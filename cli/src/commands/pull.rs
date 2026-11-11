@@ -711,7 +711,7 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
                         .and_then(|v| v.to_str().ok())
                         .unwrap_or("-")
                         .to_string();
-                    let chunk_content = chunk_resp
+                    let chunk_bytes = chunk_resp
                         .bytes()
                         .await
                         .map_err(|e| OakError::Http(e.to_string()))?;
@@ -719,13 +719,13 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
                     output::vlog(&format!(
                         "pull: chunk {} ({} B) cf-cache={} in {:.3}s ({:.0} KiB/s)",
                         &hash[..hash.len().min(8)],
-                        chunk_content.len(),
+                        chunk_bytes.len(),
                         cache_status,
                         dt,
-                        (chunk_content.len() as f64 / 1024.0) / dt.max(0.001),
+                        (chunk_bytes.len() as f64 / 1024.0) / dt.max(0.001),
                     ));
                     pb.inc(chunk_size);
-                    Ok((Hash(hash), chunk_content.to_vec(), chunk_size))
+                    Ok((Hash(hash), chunk_bytes.to_vec(), chunk_size))
                 });
             } else {
                 pb.finish_and_clear();
@@ -1077,7 +1077,12 @@ pub(crate) fn store_verified_blob_chunks(
         .get_blob(blob_hash)?
         .ok_or_else(|| OakError::BlobNotFound(blob_hash.to_string()))?;
     let mut infos = Vec::new();
-    for (info, data) in oak_core::chunk_content(&blob.content) {
+    for (chunk, data) in crate::transfer::map_blob(&blob.content)? {
+        let info = ChunkInfo {
+            hash: Hash::from_hex(&chunk.hash)?,
+            offset: chunk.offset,
+            length: chunk.size,
+        };
         repo.store_chunk(&info.hash, &data)?;
         infos.push(info);
     }

@@ -1,27 +1,16 @@
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 
 use dialoguer::{Confirm, Input, Select};
-use oak_core::{
-    chunk_content, hash_bytes, Blob, Hash, MetadataKey, OakError, Result, LARGE_FILE_THRESHOLD,
-};
+use oak_core::{hash_bytes, Blob, Hash, MetadataKey, OakError, Result};
 use oak_core::{Repository, SqliteRepository};
 use serde::Deserialize;
-use tokio::sync::Semaphore;
-use tokio::task::JoinSet;
 
 use super::merge_check::{self, MergeCheckJson, MergeCheckTarget};
 use crate::output;
+use crate::transfer::{self, ChunkBusyRetryState, ChunkUploader, TransferCounts, TransferSession};
 
-/// Default number of concurrent chunk uploads.
-///
-/// Each upload to R2 runs on its own connection and tends to be throttled
-/// per-connection (bandwidth-delay-product limited over a high-RTT path), so
-/// aggregate throughput scales roughly linearly with concurrency until the
-/// link's real ceiling — a single 1 MB-chunk stream leaves a fast uplink idle.
-/// Override with `OAK_UPLOAD_CONCURRENCY` for very fast or very slow links.
-const DEFAULT_CONCURRENT_TRANSFERS: usize = 32;
 pub const DEFAULT_REMOTE: &str = "https://oak.space";
 pub const PUSH_REPO_PLACEHOLDER_COMMAND: &str = "oak push --repo <org>/<repo>";
 
@@ -66,52 +55,6 @@ pub fn env_remote_override() -> Option<String> {
         .and_then(|remote| normalize_remote_url(&remote))
 }
 
-/// Resolve the chunk-upload concurrency, honoring `OAK_UPLOAD_CONCURRENCY`.
-fn max_concurrent_transfers() -> usize {
-    std::env::var("OAK_UPLOAD_CONCURRENCY")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(DEFAULT_CONCURRENT_TRANSFERS)
-}
-
-/// HTTP client dedicated to chunk uploads.
-///
-/// The default `reqwest::Client` negotiates HTTP/2 with R2/Cloudflare, which
-/// multiplexes *every* concurrent upload over a single TCP connection. h2's
-/// flow-control window (~64 KB) then caps aggregate throughput at
-/// `window / RTT` no matter how many tasks we spawn — the bug that pinned
-/// uploads to ~1.5 MiB/s. Forcing HTTP/1.1 gives each concurrent upload its
-/// own pooled connection (each with its own window), so throughput scales with
-/// `OAK_UPLOAD_CONCURRENCY` up to the real link ceiling. We keep up to
-/// `concurrency` connections warm for reuse across the batch.
-fn upload_client(concurrency: usize) -> reqwest::Client {
-    crate::http::ensure_crypto_provider();
-    reqwest::Client::builder()
-        .user_agent(crate::http::USER_AGENT)
-        .http1_only()
-        .pool_max_idle_per_host(concurrency)
-        .tcp_nodelay(true)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap_or_else(|_| crate::http::api_client())
-}
-
-/// Encode chunks into the length-framed body the server's `/chunks/batch`
-/// endpoint expects: `[u32 BE hash_len][hash][u32 BE data_len][data]` per
-/// entry. Binary framing avoids the ~5x inflation of JSON number arrays.
-fn encode_chunk_batch(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
-    let cap: usize = entries.iter().map(|(h, d)| 8 + h.len() + d.len()).sum();
-    let mut buf = Vec::with_capacity(cap);
-    for (hash, data) in entries {
-        buf.extend_from_slice(&(hash.len() as u32).to_be_bytes());
-        buf.extend_from_slice(hash.as_bytes());
-        buf.extend_from_slice(&(data.len() as u32).to_be_bytes());
-        buf.extend_from_slice(data);
-    }
-    buf
-}
-
 // Wire protocol types live in `oak_core::protocol` (the single source of truth
 // shared by the CLI, the hosted server, and `oak serve`). They're aliased back
 // to the names this module has always used so the call sites below are
@@ -120,8 +63,7 @@ fn encode_chunk_batch(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
 use oak_core::protocol::{
     BlobCheckRequest, BlobCheckResponse, BlobData, BlobProofChunk, BlobProofDescriptor,
     BlobProofFinalizeRequest, BlobProofMappingPage, BlobProofPagesRequest, BlobProofPagesResponse,
-    BlobProofRequest, BlobProofResponse, BranchPushData as BranchData,
-    ChunkCheckServerResponse as ChunkCheckResponse, ChunkRefData as ChunkRef, ChunkUploadInfo,
+    BlobProofRequest, BlobProofResponse, BranchPushData as BranchData, ChunkRefData as ChunkRef,
     CommitData, CommitInfoRequest, CommitInfoResponse, ErrorResponse, FileChangeData,
     MappingProofJob, PushRequest, PushResponse, StagedAbortRequest, StagedPushRequest, TreeData,
 };
@@ -274,12 +216,17 @@ fn admit_local_blob_descriptor(
             }));
         }
     }
-    let blob = repo.get_blob(expected_hash)?.ok_or_else(|| {
-        OakError::InvalidArgument(format!(
-            "push admission phase rejected local blob {expected_hash}: metadata exists but bytes are missing; no remote state was mutated"
-        ))
-    })?;
-    admit_local_blob(&blob, expected_hash)?;
+    if transfer::is_content_defined(size) {
+        // Stream and hash; a large blob is never held whole.
+        verify_local_blob_stream(repo, expected_hash, size)?;
+    } else {
+        let blob = repo.get_blob(expected_hash)?.ok_or_else(|| {
+            OakError::InvalidArgument(format!(
+                "push admission phase rejected local blob {expected_hash}: metadata exists but bytes are missing; no remote state was mutated"
+            ))
+        })?;
+        admit_local_blob(&blob, expected_hash)?;
+    }
     Ok(Some(PlannedBlob {
         hash: expected_hash.clone(),
         size,
@@ -1398,30 +1345,6 @@ fn validate_receipt_predicate_ack(
     Ok(())
 }
 
-fn validate_chunk_check_missing(
-    requested: &[String],
-    returned: Vec<ChunkUploadInfo>,
-    context: &str,
-) -> Result<Vec<ChunkUploadInfo>> {
-    let expected: std::collections::HashSet<&str> = requested.iter().map(String::as_str).collect();
-    let mut seen = std::collections::HashSet::new();
-    for chunk in &returned {
-        if !expected.contains(chunk.hash.as_str()) {
-            return Err(OakError::InvalidArgument(format!(
-                "{context} returned unrequested hash {}; no remote state was mutated",
-                chunk.hash
-            )));
-        }
-        if !seen.insert(chunk.hash.as_str()) {
-            return Err(OakError::InvalidArgument(format!(
-                "{context} returned duplicate hash {}; no remote state was mutated",
-                chunk.hash
-            )));
-        }
-    }
-    Ok(returned)
-}
-
 async fn confirm_staged_missing_blobs_available(
     client: &reqwest::Client,
     remote: &str,
@@ -1543,382 +1466,285 @@ struct PreparedMappingProof {
     chunks: Vec<BlobProofChunk>,
 }
 
-struct MappingPreflightWriter<'a> {
-    chunk_hasher: blake3::Hasher,
-    content_hasher: &'a mut blake3::Hasher,
-    tempfile: Option<&'a mut std::fs::File>,
+/// Reads a blob's bytes back through its locally stored chunk mapping,
+/// verifying each chunk as it is read.
+struct StoredChunkReader<'a> {
+    repo: &'a SqliteRepository,
+    chunks: std::vec::IntoIter<oak_core::ChunkInfo>,
+    current: std::io::Cursor<Vec<u8>>,
 }
 
-impl std::io::Write for MappingPreflightWriter<'_> {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.chunk_hasher.update(bytes);
-        self.content_hasher.update(bytes);
-        if let Some(file) = self.tempfile.as_mut() {
-            file.write_all(bytes)?;
-        }
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        if let Some(file) = self.tempfile.as_mut() {
-            file.flush()
-        } else {
-            Ok(())
+impl Read for StoredChunkReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            let read = self.current.read(buf)?;
+            if read > 0 || buf.is_empty() {
+                return Ok(read);
+            }
+            let Some(chunk) = self.chunks.next() else {
+                return Ok(0);
+            };
+            let bytes = self
+                .repo
+                .get_chunk(&chunk.hash)
+                .map_err(|error| std::io::Error::other(error.to_string()))?
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("local chunk {} is missing", chunk.hash),
+                    )
+                })?;
+            if bytes.len() != chunk.length as usize || hash_bytes(&bytes) != chunk.hash {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("local chunk {} fails size/hash verification", chunk.hash),
+                ));
+            }
+            self.current = std::io::Cursor::new(bytes);
         }
     }
 }
 
-#[cfg(target_os = "macos")]
-fn reserve_rechunk_file(file: &std::fs::File, bytes: u64) -> Result<()> {
-    use std::os::fd::AsRawFd;
-    let length = libc::off_t::try_from(bytes).map_err(|_| {
-        OakError::InvalidArgument("rechunk reservation exceeds platform file size".to_string())
+/// A sequential, bounded-memory reader over a locally held blob, whichever
+/// way the local store holds it: as chunks under a stored mapping (how a
+/// pulled blob is kept) or as one content row (how a committed blob is
+/// kept). At most one stored chunk, or about a megabyte of a row, is
+/// resident.
+enum LocalBlobReader<'a> {
+    Chunks(StoredChunkReader<'a>),
+    Row(oak_core::StoredBlobReader),
+}
+
+impl Read for LocalBlobReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Chunks(reader) => reader.read(buf),
+            Self::Row(reader) => reader.read(buf),
+        }
+    }
+}
+
+fn open_local_blob<'a>(
+    repo: &'a SqliteRepository,
+    hash: &Hash,
+) -> Result<Option<LocalBlobReader<'a>>> {
+    if let Some(mut mapping) = repo.get_blob_chunks(hash)? {
+        if !mapping.is_empty() {
+            mapping.sort_by_key(|chunk| chunk.offset);
+            return Ok(Some(LocalBlobReader::Chunks(StoredChunkReader {
+                repo,
+                chunks: mapping.into_iter(),
+                current: std::io::Cursor::new(Vec::new()),
+            })));
+        }
+    }
+    Ok(repo
+        .stored_blob_reader(hash)?
+        .map(|(_, reader)| LocalBlobReader::Row(reader)))
+}
+
+/// Stream a locally held blob and require it to be exactly `size` bytes
+/// hashing to `hash`, without holding it in memory.
+fn verify_local_blob_stream(repo: &SqliteRepository, hash: &Hash, size: u64) -> Result<()> {
+    let mut reader = open_local_blob(repo, hash)?.ok_or_else(|| {
+        OakError::InvalidArgument(format!(
+            "push admission phase rejected local blob {hash}: metadata exists but bytes are missing; no remote state was mutated"
+        ))
     })?;
-    let mut reservation = libc::fstore_t {
-        fst_flags: libc::F_ALLOCATEALL,
-        fst_posmode: libc::F_PEOFPOSMODE,
-        fst_offset: 0,
-        fst_length: length,
-        fst_bytesalloc: 0,
-    };
-    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PREALLOCATE, &mut reservation) } == -1 {
-        return Err(OakError::Io(std::io::Error::last_os_error()));
+    let mut hasher = blake3::Hasher::new();
+    let read = std::io::copy(&mut reader, &mut hasher).map_err(|error| {
+        OakError::InvalidArgument(format!(
+            "push admission phase rejected local blob {hash}: {error}; no remote state was mutated"
+        ))
+    })?;
+    if read != size {
+        return Err(OakError::InvalidArgument(format!(
+            "push admission phase rejected local blob {hash}: stored size {size} does not match decoded content size {read}; no remote state was mutated"
+        )));
     }
-    file.set_len(bytes)?;
+    let actual = Hash(hasher.finalize().to_hex().to_string());
+    if &actual != hash {
+        return Err(OakError::InvalidArgument(format!(
+            "push admission phase rejected local blob {hash}: content hash mismatch (decoded bytes hash to {actual}); no remote state was mutated"
+        )));
+    }
     Ok(())
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
-fn reserve_rechunk_file(file: &std::fs::File, bytes: u64) -> Result<()> {
-    use std::os::fd::AsRawFd;
-    let length = libc::off_t::try_from(bytes).map_err(|_| {
-        OakError::InvalidArgument("rechunk reservation exceeds platform file size".to_string())
-    })?;
-    let status = unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, length) };
-    if status != 0 {
-        return Err(OakError::Io(std::io::Error::from_raw_os_error(status)));
-    }
-    Ok(())
+/// The one chunk mapping (`crate::transfer`) of a locally held blob, cut
+/// lazily from the local store: one chunk's bytes at a time. However the
+/// blob is stored — a content row, or chunks cut by some earlier transfer —
+/// the bytes are streamed through the mapping function, so the mapping on
+/// the wire depends on the bytes alone and nothing is written locally. The
+/// stream ends with an error unless the bytes were exactly `size` long and
+/// hash to `hash`.
+struct LocalBlobChunks<'a> {
+    mapping: Box<dyn Iterator<Item = Result<(ChunkRef, Vec<u8>)>> + Send + 'a>,
+    hasher: blake3::Hasher,
+    hash: Hash,
+    finished: bool,
 }
 
-#[cfg(not(unix))]
-fn reserve_rechunk_file(_file: &std::fs::File, _bytes: u64) -> Result<()> {
-    Err(OakError::InvalidArgument(
-        "safe repository-local rechunking is not supported on this platform because Oak cannot reserve physical disk blocks and lock the repository atomically; push from macOS or Linux"
-            .to_string(),
-    ))
-}
-
-/// Repository-local, physically reserved rechunk workspace.
-///
-/// This path intentionally fails closed on non-Unix platforms: sparse
-/// `set_len` and process-local locking cannot guarantee that the SQLite/WAL
-/// write has capacity after preflight. Windows support requires native block
-/// allocation and an inter-process repository lock before this can be enabled.
-struct RechunkWorkspace {
-    source: tempfile::NamedTempFile,
-    persistence_reservation: tempfile::NamedTempFile,
-    persistence_remaining: u64,
-    #[cfg(unix)]
-    lock: std::fs::File,
-}
-
-impl RechunkWorkspace {
-    fn create(repo: &SqliteRepository, blob_size: u64) -> Result<Self> {
-        Self::create_with_reserver(repo, blob_size, reserve_rechunk_file)
-    }
-
-    #[cfg(unix)]
-    fn create_with_reserver(
-        repo: &SqliteRepository,
-        blob_size: u64,
-        mut reserve: impl FnMut(&std::fs::File, u64) -> Result<()>,
-    ) -> Result<Self> {
-        let db_path = repo.database_path()?;
-        let directory = db_path.parent().ok_or_else(|| {
-            OakError::InvalidArgument("repository database has no parent directory".to_string())
+impl<'a> LocalBlobChunks<'a> {
+    fn open(repo: &'a SqliteRepository, hash: &Hash, size: u64) -> Result<Self> {
+        let reader = open_local_blob(repo, hash)?.ok_or_else(|| {
+            OakError::InvalidArgument(format!(
+                "push admission phase lost staged blob {hash}; no branch state was mutated"
+            ))
         })?;
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(directory.join(".oak-rechunk.lock"))?;
-        use std::os::fd::AsRawFd;
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            return Err(OakError::Io(std::io::Error::last_os_error()));
-        }
-        let source = tempfile::Builder::new()
-            .prefix(".oak-rechunk-source-")
-            .tempfile_in(directory)
-            .map_err(OakError::Io)?;
-        let persistence_reservation = tempfile::Builder::new()
-            .prefix(".oak-rechunk-capacity-")
-            .tempfile_in(directory)
-            .map_err(OakError::Io)?;
-        reserve(source.as_file(), blob_size)?;
-        let database_and_wal = blob_size.checked_mul(2).ok_or_else(|| {
-            OakError::InvalidArgument(
-                "rechunk persistence reservation exceeds platform file size".to_string(),
-            )
-        })?;
-        reserve(persistence_reservation.as_file(), database_and_wal)?;
         Ok(Self {
-            source,
-            persistence_reservation,
-            persistence_remaining: database_and_wal,
-            lock,
+            mapping: Box::new(transfer::map_blob_reader(size, reader)),
+            hasher: blake3::Hasher::new(),
+            hash: hash.clone(),
+            finished: false,
         })
     }
-
-    #[cfg(not(unix))]
-    fn create_with_reserver(
-        _repo: &SqliteRepository,
-        _blob_size: u64,
-        _reserve: impl FnMut(&std::fs::File, u64) -> Result<()>,
-    ) -> Result<Self> {
-        Err(OakError::InvalidArgument(
-            "safe repository-local rechunking is not supported on this platform because Oak cannot reserve physical disk blocks and lock the repository atomically; push from macOS or Linux"
-                .to_string(),
-        ))
-    }
-
-    fn source_file_mut(&mut self) -> &mut std::fs::File {
-        self.source.as_file_mut()
-    }
-
-    fn transfer_remaining_capacity(&mut self) -> Result<()> {
-        self.persistence_remaining = 0;
-        self.persistence_reservation.as_file().set_len(0)?;
-        Ok(())
-    }
-
-    fn persistence_is_durable(&self, repo: &SqliteRepository) -> Result<()> {
-        repo.checkpoint_wal_truncate()?;
-        Ok(())
-    }
 }
 
-impl Drop for RechunkWorkspace {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            use std::os::fd::AsRawFd;
-            let _ = unsafe { libc::flock(self.lock.as_raw_fd(), libc::LOCK_UN) };
+impl Iterator for LocalBlobChunks<'_> {
+    type Item = Result<(ChunkRef, Vec<u8>)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.finished {
+            return None;
+        }
+        let unreadable = |hash: &Hash, detail: String| {
+            OakError::InvalidArgument(format!(
+                "push admission phase rejected local blob {hash}: {detail}; no branch state was mutated"
+            ))
+        };
+        match self.mapping.next() {
+            Some(Ok((chunk, bytes))) => {
+                self.hasher.update(&bytes);
+                Some(Ok((chunk, bytes)))
+            }
+            Some(Err(error)) => {
+                self.finished = true;
+                Some(Err(unreadable(&self.hash, error.to_string())))
+            }
+            None => {
+                self.finished = true;
+                let actual = Hash(self.hasher.finalize().to_hex().to_string());
+                (actual != self.hash).then(|| {
+                    Err(unreadable(
+                        &self.hash,
+                        format!("content hash mismatch (decoded bytes hash to {actual})"),
+                    ))
+                })
+            }
         }
     }
 }
 
-fn spill_inline_blobs_to_chunks(
-    repo: &SqliteRepository,
-    blobs: &mut [BlobData],
-    sources: &mut Vec<PreparedChunk>,
-) -> Result<()> {
+/// The chunk mapping of a locally held content-defined blob, as references
+/// only (one streaming pass, nothing retained but the references).
+fn local_blob_mapping(repo: &SqliteRepository, hash: &Hash, size: u64) -> Result<Vec<ChunkRef>> {
+    LocalBlobChunks::open(repo, hash, size)?
+        .map(|chunk| chunk.map(|(chunk_ref, _)| chunk_ref))
+        .collect()
+}
+
+/// Whether `blob` is a content-defined blob still to be mapped: it carries
+/// neither inline bytes nor chunk references, and its bytes are streamed
+/// from the local store when its chunks are needed.
+fn is_deferred(blob: &BlobData) -> bool {
+    blob.chunks.is_empty() && transfer::is_content_defined(blob.size)
+}
+
+/// Give every outgoing blob its wire shape under the one chunk mapping
+/// (`crate::transfer`). Every transport's blobs pass through here, so the
+/// shape depends on the bytes alone:
+///
+/// - a content-defined blob (at or above the large-file threshold) always
+///   travels as its FastCDC chunks — never inline, never as one chunk. Its
+///   bytes are not loaded here: a [`PreparedChunk::Blob`] source cuts them
+///   from the local store while they upload;
+/// - a smaller blob is one chunk that is the blob itself. It stays inline in
+///   the request unless the inline total would approach the request-body
+///   envelope, in which case that same single chunk goes through the chunk
+///   endpoints instead.
+fn map_outgoing_blobs(blobs: &mut [BlobData], sources: &mut Vec<PreparedChunk>) -> Result<()> {
     // Vec<u8> serializes as a JSON number array, so 15 MiB raw is already
-    // close to the hosted request-body envelope. Persist the exact mapping
-    // locally so the operation-wide preflight can later rematerialize it
-    // without retaining the content in memory.
+    // close to the hosted request-body envelope.
     const MAX_INLINE_BYTES: u64 = 15 * 1024 * 1024;
-    let total_inline: u64 = blobs.iter().map(|blob| blob.content.len() as u64).sum();
-    if total_inline <= MAX_INLINE_BYTES {
-        return Ok(());
-    }
+    let total_inline: u64 = blobs
+        .iter()
+        .filter(|blob| !transfer::is_content_defined(blob.size))
+        .map(|blob| blob.content.len() as u64)
+        .sum();
+    let spill_small_blobs = total_inline > MAX_INLINE_BYTES;
     for blob in blobs {
-        if !blob.chunks.is_empty() || blob.content.is_empty() {
+        if !blob.chunks.is_empty() {
+            continue;
+        }
+        if transfer::is_content_defined(blob.size) {
+            // Never inline: whatever loaded these bytes, the local store
+            // still holds them and the upload streams them from there.
+            blob.content = Vec::new();
+            sources.push(PreparedChunk::Blob {
+                hash: Hash::from_hex(&blob.hash)?,
+                size: blob.size,
+            });
+            continue;
+        }
+        if blob.content.is_empty() || !spill_small_blobs {
             continue;
         }
         let data = std::mem::take(&mut blob.content);
-        if data.len() as u64 > oak_core::protocol::MAPPING_PROOF_MAX_CHUNK_BYTES {
-            for chunk in oak_core::stream_chunk_content(data.as_slice()) {
-                let (info, bytes) = chunk?;
-                repo.store_chunk(&info.hash, &bytes)?;
-                let chunk_ref = ChunkRef {
-                    hash: info.hash.to_string(),
-                    offset: info.offset,
-                    size: info.length,
-                };
-                sources.push(PreparedChunk::Stored(chunk_ref.clone()));
-                blob.chunks.push(chunk_ref);
-            }
-        } else {
-            let chunk_ref = ChunkRef {
-                hash: blob.hash.clone(),
-                offset: 0,
-                size: u32::try_from(data.len()).map_err(|_| {
-                    OakError::InvalidArgument(format!(
-                        "inline blob {} exceeds the chunk length wire type; no remote state was mutated",
-                        blob.hash
-                    ))
-                })?,
-            };
-            sources.push(PreparedChunk::Buffered(chunk_ref.clone(), data));
-            blob.chunks = vec![chunk_ref];
+        for (chunk_ref, bytes) in transfer::map_blob(&data)? {
+            sources.push(PreparedChunk::Buffered(chunk_ref.clone(), bytes));
+            blob.chunks.push(chunk_ref);
         }
     }
     Ok(())
 }
 
+/// Prove, before any remote mutation, the exact chunk mapping every chunked
+/// blob of a staged batch will be published with. A content-defined blob's
+/// mapping is computed here in one streaming pass over the local store
+/// (verifying its bytes against its hash); the upload later cuts the same
+/// bytes with the same function and is checked against it.
 fn prepare_staged_mapping_proofs(
     repo: &SqliteRepository,
     blobs: &mut [BlobData],
-    sources: &mut Vec<PreparedChunk>,
-    max_blob_refs: usize,
 ) -> Result<Vec<PreparedMappingProof>> {
-    let mut buffered = std::collections::HashMap::<String, Vec<u8>>::new();
-    for source in sources.drain(..) {
-        if let PreparedChunk::Buffered(chunk, bytes) = source {
-            buffered.entry(chunk.hash).or_insert(bytes);
-        }
-    }
-
     let mut proofs = Vec::new();
-    for blob in blobs.iter_mut().filter(|blob| !blob.chunks.is_empty()) {
-        if blob.size > oak_core::protocol::MAPPING_PROOF_MAX_BLOB_BYTES {
-            return Err(OakError::InvalidArgument(format!(
-                "push admission phase rejected blob {}: declared size {} exceeds async_v1 per-blob limit {}; no remote state was mutated",
-                blob.hash,
-                blob.size,
-                oak_core::protocol::MAPPING_PROOF_MAX_BLOB_BYTES
-            )));
+    for blob in blobs.iter_mut() {
+        if is_deferred(blob) {
+            if blob.size > oak_core::protocol::MAPPING_PROOF_MAX_BLOB_BYTES {
+                return Err(OakError::InvalidArgument(format!(
+                    "push admission phase rejected blob {}: declared size {} exceeds async_v1 per-blob limit {}; no remote state was mutated",
+                    blob.hash,
+                    blob.size,
+                    oak_core::protocol::MAPPING_PROOF_MAX_BLOB_BYTES
+                )));
+            }
+            blob.chunks = local_blob_mapping(repo, &Hash::from_hex(&blob.hash)?, blob.size)
+                .map_err(|error| match error {
+                    OakError::InvalidArgument(detail) => OakError::InvalidArgument(
+                        detail
+                            .replace("no branch state was mutated", "no remote state was mutated"),
+                    ),
+                    other => other,
+                })?;
         }
-        let needs_rechunk = blob.chunks.len() > max_blob_refs
+        if blob.chunks.is_empty() {
+            continue;
+        }
+        // The one chunk mapping keeps every chunk far below these limits
+        // for any blob async_v1 admits; a mapping outside them is refused,
+        // never re-cut into a transport-specific shape.
+        if blob.chunks.len() > oak_core::protocol::MAPPING_PROOF_MAX_BLOB_CHUNK_REFS
             || blob
                 .chunks
                 .iter()
-                .any(|chunk| chunk.size as u64 > oak_core::protocol::MAPPING_PROOF_MAX_CHUNK_BYTES);
-        let mut tempfile = if needs_rechunk {
-            let workspace = RechunkWorkspace::create(repo, blob.size).map_err(|error| {
-                OakError::InvalidArgument(format!(
-                    "push admission phase could not reserve repository-local temporary, SQLite, and WAL capacity for blob {}: {error}; no remote state was mutated",
-                    blob.hash
-                ))
-            })?;
-            Some(workspace)
-        } else {
-            None
-        };
-        let expected_hash = Hash::from_hex(&blob.hash)?;
-        let mut expected_offset = 0u64;
-        let mut content_hasher = blake3::Hasher::new();
-        let mut original = Vec::with_capacity(blob.chunks.len());
-        for chunk in &blob.chunks {
-            if chunk.offset != expected_offset || chunk.size == 0 {
-                return Err(OakError::InvalidArgument(format!(
-                    "push admission phase rejected blob {}: non-contiguous or empty chunk mapping; no remote state was mutated",
-                    blob.hash
-                )));
-            }
-            let chunk_hash = Hash::from_hex(&chunk.hash)?;
-            let mut writer = MappingPreflightWriter {
-                chunk_hasher: blake3::Hasher::new(),
-                content_hasher: &mut content_hasher,
-                tempfile: tempfile.as_mut().map(RechunkWorkspace::source_file_mut),
-            };
-            let copied = if let Some(bytes) = buffered.remove(&chunk.hash) {
-                writer.write_all(&bytes)?;
-                if !needs_rechunk {
-                    repo.store_chunk(&chunk_hash, &bytes)?;
-                }
-                Some(bytes.len() as u64)
-            } else {
-                repo.copy_chunk_to_writer(&chunk_hash, &mut writer)?
-            };
-            if copied != Some(chunk.size as u64)
-                || Hash(writer.chunk_hasher.finalize().to_hex().to_string()) != chunk_hash
-            {
-                return Err(OakError::InvalidArgument(format!(
-                    "push admission phase rejected blob {}: local chunk {} fails size/hash verification; no remote state was mutated",
-                    blob.hash, chunk.hash
-                )));
-            }
-            original.push(oak_core::ChunkInfo {
-                hash: chunk_hash,
-                offset: chunk.offset,
-                length: chunk.size,
-            });
-            expected_offset = expected_offset
-                .checked_add(chunk.size as u64)
-                .ok_or_else(|| OakError::InvalidArgument("chunk offsets overflow".to_string()))?;
-        }
-        let actual_hash = Hash(content_hasher.finalize().to_hex().to_string());
-        if expected_offset != blob.size || actual_hash != expected_hash {
+                .any(|chunk| chunk.size as u64 > oak_core::protocol::MAPPING_PROOF_MAX_CHUNK_BYTES)
+        {
             return Err(OakError::InvalidArgument(format!(
-                "push admission phase rejected blob {}: local mapping reconstructed {} bytes as {}; no remote state was mutated",
-                blob.hash, expected_offset, actual_hash
+                "push admission phase rejected blob {}: its chunk mapping exceeds async_v1's per-blob limits; no remote state was mutated",
+                blob.hash
             )));
         }
-
-        let (final_mapping, mapping_already_persisted) = if let Some(mut workspace) = tempfile {
-            workspace.source_file_mut().seek(SeekFrom::Start(0))?;
-            repo.write_txn_begin()?;
-            let persisted = (|| -> Result<Vec<oak_core::ChunkInfo>> {
-                let mut mapping = Vec::new();
-                let mut rechunked_hasher = blake3::Hasher::new();
-                let RechunkWorkspace {
-                    source,
-                    persistence_reservation,
-                    persistence_remaining,
-                    ..
-                } = &mut workspace;
-                let source = source.as_file_mut().take(blob.size);
-                for chunk in oak_core::stream_chunk_content(source) {
-                    let (info, bytes) = chunk?;
-                    if mapping.len() == max_blob_refs {
-                        return Err(OakError::InvalidArgument(format!(
-                            "push admission phase could not rechunk blob {} beneath async_v1's {}-reference limit; no remote state was mutated",
-                            blob.hash, max_blob_refs
-                        )));
-                    }
-                    rechunked_hasher.update(&bytes);
-                    let release = (bytes.len() as u64)
-                        .saturating_mul(2)
-                        .min(*persistence_remaining);
-                    *persistence_remaining -= release;
-                    persistence_reservation
-                        .as_file()
-                        .set_len(*persistence_remaining)?;
-                    repo.store_chunk(&info.hash, &bytes)?;
-                    mapping.push(info);
-                }
-                let rechunked_hash = Hash(rechunked_hasher.finalize().to_hex().to_string());
-                if rechunked_hash != expected_hash {
-                    return Err(OakError::InvalidArgument(format!(
-                        "push admission phase rechunked blob {} as {}; no remote state was mutated",
-                        blob.hash, rechunked_hash
-                    )));
-                }
-                workspace.transfer_remaining_capacity()?;
-                repo.replace_blob_chunks(&expected_hash, &mapping)?;
-                Ok(mapping)
-            })();
-            let mapping = match persisted {
-                Ok(mapping) => mapping,
-                Err(error) => {
-                    repo.write_txn_rollback();
-                    return Err(error);
-                }
-            };
-            if let Err(error) = repo.write_txn_commit() {
-                repo.write_txn_rollback();
-                return Err(error);
-            }
-            workspace.persistence_is_durable(repo)?;
-            (mapping, true)
-        } else {
-            (original, false)
-        };
-        if !mapping_already_persisted {
-            repo.replace_blob_chunks(&expected_hash, &final_mapping)?;
-        }
-        blob.chunks = final_mapping
-            .iter()
-            .map(|chunk| ChunkRef {
-                hash: chunk.hash.to_string(),
-                offset: chunk.offset,
-                size: chunk.length,
-            })
-            .collect();
-        sources.extend(blob.chunks.iter().cloned().map(PreparedChunk::Stored));
         let proof_chunks: Vec<BlobProofChunk> = blob
             .chunks
             .iter()
@@ -1951,13 +1777,8 @@ fn preflight_staged_blob_batches(
     let batches = split_staged_blob_batches(blobs)?;
     for batch in &batches {
         let mut objects = materialize_planned_blob_batch(repo, batch.clone())?;
-        spill_inline_blobs_to_chunks(repo, &mut objects.blobs, &mut objects.chunks)?;
-        prepare_staged_mapping_proofs(
-            repo,
-            &mut objects.blobs,
-            &mut objects.chunks,
-            oak_core::protocol::MAPPING_PROOF_MAX_BLOB_CHUNK_REFS,
-        )?;
+        map_outgoing_blobs(&mut objects.blobs, &mut objects.chunks)?;
+        prepare_staged_mapping_proofs(repo, &mut objects.blobs)?;
     }
     Ok(batches)
 }
@@ -2032,190 +1853,6 @@ const MAPPING_PROOF_MAX_RESTARTS: usize = 3;
 const STAGED_PUBLICATION_REQUEST_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(5 * 60);
 const STAGED_PUBLICATION_RESPONSE_MAX_BYTES: usize = 64 * 1024;
-const CHUNK_BUSY_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
-const CHUNK_BUSY_MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(5);
-
-#[derive(Deserialize)]
-struct ChunkObjectBusyResponse {
-    error: String,
-    retry_after_ms: u64,
-}
-
-pub(crate) struct ChunkBusyRetryState {
-    overall_deadline: tokio::time::Instant,
-    busy_wait_budget: std::time::Duration,
-    busy_wait_reserved: tokio::sync::Mutex<std::time::Duration>,
-}
-
-impl ChunkBusyRetryState {
-    /// The size-aware deadline and busy-retry budget push uses for
-    /// `declared_bytes` of chunk uploads.
-    pub(crate) fn for_upload(declared_bytes: u64) -> Arc<Self> {
-        Arc::new(Self::new(
-            tokio::time::Instant::now() + mapping_proof_overall_timeout(declared_bytes),
-            CHUNK_BUSY_RETRY_BUDGET,
-        ))
-    }
-
-    fn new(overall_deadline: tokio::time::Instant, busy_wait_budget: std::time::Duration) -> Self {
-        Self {
-            overall_deadline,
-            busy_wait_budget,
-            busy_wait_reserved: tokio::sync::Mutex::new(std::time::Duration::ZERO),
-        }
-    }
-}
-
-fn chunk_request_remaining(
-    retry_state: &ChunkBusyRetryState,
-    context: &str,
-) -> Result<std::time::Duration> {
-    let remaining = retry_state
-        .overall_deadline
-        .saturating_duration_since(tokio::time::Instant::now());
-    if remaining.is_zero() {
-        return Err(OakError::Server(format!(
-            "{context} exceeded the size-aware push deadline; retry the push"
-        )));
-    }
-    Ok(remaining)
-}
-
-async fn decode_chunk_response_json<T: serde::de::DeserializeOwned>(
-    response: reqwest::Response,
-    retry_state: &ChunkBusyRetryState,
-    context: &str,
-) -> Result<T> {
-    let remaining = chunk_request_remaining(retry_state, context)?;
-    tokio::time::timeout(remaining, response.json())
-        .await
-        .map_err(|_| {
-            OakError::Server(format!(
-                "{context} response body exceeded the size-aware push deadline"
-            ))
-        })?
-        .map_err(|error| OakError::Http(error.to_string()))
-}
-
-async fn chunk_error_text_with_deadline(
-    response: reqwest::Response,
-    retry_state: &ChunkBusyRetryState,
-    context: &str,
-) -> String {
-    let Ok(remaining) = chunk_request_remaining(retry_state, context) else {
-        return format!("{context} response body exceeded the size-aware push deadline");
-    };
-    match tokio::time::timeout(remaining, crate::http::error_text(response)).await {
-        Ok(detail) => detail,
-        Err(_) => format!("{context} response body exceeded the size-aware push deadline"),
-    }
-}
-
-async fn send_presigned_chunk_put(
-    client: &reqwest::Client,
-    url: &str,
-    body: Vec<u8>,
-    retry_state: &ChunkBusyRetryState,
-) -> Result<reqwest::Response> {
-    let remaining = chunk_request_remaining(retry_state, "presigned chunk upload")?;
-    client
-        .put(url)
-        .header("content-type", "application/octet-stream")
-        .body(body)
-        .timeout(remaining)
-        .send()
-        .await
-        .map_err(|error| OakError::Http(error.to_string()))
-}
-
-async fn send_chunk_request_with_busy_retry(
-    request: reqwest::RequestBuilder,
-    retry_state: Arc<ChunkBusyRetryState>,
-    context: &str,
-) -> Result<reqwest::Response> {
-    let template = request.try_clone().ok_or_else(|| {
-        OakError::InvalidArgument(format!(
-            "{context} request body cannot be replayed safely; retry the push"
-        ))
-    })?;
-    let mut backoff = std::time::Duration::from_millis(250);
-    loop {
-        let remaining = chunk_request_remaining(&retry_state, context)?;
-        let attempt = template.try_clone().ok_or_else(|| {
-            OakError::InvalidArgument(format!(
-                "{context} request body cannot be replayed safely; retry the push"
-            ))
-        })?;
-        let response = crate::http::send_idempotent_with_retry_until(
-            attempt,
-            context,
-            tokio::time::Instant::now() + remaining,
-        )
-        .await?;
-        if response.status() != reqwest::StatusCode::CONFLICT {
-            return Ok(response);
-        }
-
-        let retry_after_header = response
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok())
-            .map(std::time::Duration::from_secs)
-            .unwrap_or_default();
-        let remaining_after_headers = retry_state
-            .overall_deadline
-            .saturating_duration_since(tokio::time::Instant::now());
-        if remaining_after_headers.is_zero() {
-            return Err(OakError::Server(format!(
-                "{context} exhausted the bounded push deadline while reading a chunk maintenance conflict"
-            )));
-        }
-        let body = tokio::time::timeout(remaining_after_headers, response.bytes())
-            .await
-            .map_err(|_| OakError::Server(format!("{context} conflict response body timed out")))?
-            .map_err(|error| OakError::Http(error.to_string()))?;
-        let busy: ChunkObjectBusyResponse = serde_json::from_slice(&body).map_err(|_| {
-            OakError::Server(format!(
-                "{context} returned 409 Conflict: {}",
-                String::from_utf8_lossy(&body)
-            ))
-        })?;
-        if busy.error != "chunk_object_busy" {
-            return Err(OakError::Server(format!(
-                "{context} returned 409 Conflict: {}",
-                String::from_utf8_lossy(&body)
-            )));
-        }
-
-        let advertised =
-            retry_after_header.max(std::time::Duration::from_millis(busy.retry_after_ms));
-        let wait = advertised.max(backoff.min(CHUNK_BUSY_MAX_BACKOFF));
-        let remaining_before_sleep = retry_state
-            .overall_deadline
-            .saturating_duration_since(tokio::time::Instant::now());
-        let mut busy_reserved = retry_state.busy_wait_reserved.lock().await;
-        let busy_remaining = retry_state.busy_wait_budget.saturating_sub(*busy_reserved);
-        if wait > remaining_before_sleep || wait > busy_remaining {
-            return Err(OakError::Server(format!(
-                "{context} remained fenced by chunk object maintenance past its cumulative busy-wait budget; retry the push"
-            )));
-        }
-        *busy_reserved += wait;
-        drop(busy_reserved);
-        tokio::time::sleep(wait).await;
-        backoff = (backoff * 2).min(CHUNK_BUSY_MAX_BACKOFF);
-    }
-}
-
-fn mapping_proof_overall_timeout(declared_bytes: u64) -> std::time::Duration {
-    // One MiB/s is deliberately conservative enough for a congested agent or
-    // local Serve process, while the 23-hour ceiling leaves an hour to abort or
-    // finalize before the staged session's 24-hour expiry.
-    let transfer_seconds = declared_bytes.div_ceil(1024 * 1024);
-    std::time::Duration::from_secs((15 * 60 + transfer_seconds).clamp(60 * 60, 23 * 60 * 60))
-}
-
 async fn read_staged_publication_body(
     mut response: reqwest::Response,
     timeout: std::time::Duration,
@@ -2764,51 +2401,97 @@ fn split_staged_blob_batches(blobs: Vec<PlannedBlob>) -> Result<Vec<Vec<PlannedB
     Ok(batches)
 }
 
+/// The verified bytes of a small (not content-defined) locally held blob,
+/// whether the local store keeps it as a content row or as chunks. `None`
+/// when the local store does not hold its bytes.
+fn load_small_local_blob(
+    repo: &SqliteRepository,
+    hash: &Hash,
+    size: u64,
+) -> Result<Option<Vec<u8>>> {
+    let content = if repo
+        .get_blob_chunks(hash)?
+        .is_some_and(|mapping| !mapping.is_empty())
+    {
+        let mut content = Vec::with_capacity(size as usize);
+        let Some(mut reader) = open_local_blob(repo, hash)? else {
+            return Ok(None);
+        };
+        reader.read_to_end(&mut content).map_err(|error| {
+            OakError::InvalidArgument(format!(
+                "push admission phase rejected local blob {hash}: {error}; no remote state was mutated"
+            ))
+        })?;
+        content
+    } else {
+        match repo.get_blob(hash)? {
+            Some(blob) => blob.content,
+            None => return Ok(None),
+        }
+    };
+    let blob = Blob {
+        hash: hash.clone(),
+        content,
+        size,
+    };
+    admit_local_blob(&blob, hash)?;
+    Ok(Some(blob.content))
+}
+
+/// Admit one locally held blob for sending and queue it in the shape
+/// `map_outgoing_blobs` expects: a small blob with its verified bytes, a
+/// content-defined blob with none (its bytes are streamed and hashed here,
+/// unless the planner already did, and again while its chunks upload).
+/// `None` when the local store does not hold the blob.
+fn admit_outgoing_blob(
+    repo: &SqliteRepository,
+    hash: &Hash,
+    admitted_by_plan: bool,
+) -> Result<Option<BlobData>> {
+    let Some(size) = repo.get_blob_size(hash)? else {
+        return Ok(None);
+    };
+    let content = if transfer::is_content_defined(size) {
+        if !admitted_by_plan {
+            verify_local_blob_stream(repo, hash, size)?;
+        }
+        Vec::new()
+    } else {
+        match load_small_local_blob(repo, hash, size)? {
+            Some(content) => content,
+            None => return Ok(None),
+        }
+    };
+    Ok(Some(BlobData {
+        hash: hash.to_string(),
+        content,
+        size,
+        chunks: Vec::new(),
+        mapping_proof_token: None,
+    }))
+}
+
 fn materialize_planned_blob_batch(
     repo: &SqliteRepository,
     planned: Vec<PlannedBlob>,
 ) -> Result<PreplannedObjects> {
     let mut blobs = Vec::with_capacity(planned.len());
-    let mut chunks = Vec::new();
     for descriptor in planned {
-        if let Some(mut mapping) = repo.get_blob_chunks(&descriptor.hash)? {
-            if !mapping.is_empty() {
-                mapping.sort_by_key(|chunk| chunk.offset);
-                let refs: Vec<ChunkRef> = mapping
-                    .iter()
-                    .map(|chunk| ChunkRef {
-                        hash: chunk.hash.to_string(),
-                        offset: chunk.offset,
-                        size: chunk.length,
-                    })
-                    .collect();
-                chunks.extend(mapping.into_iter().map(|chunk| {
-                    PreparedChunk::Stored(ChunkRef {
-                        hash: chunk.hash.to_string(),
-                        offset: chunk.offset,
-                        size: chunk.length,
-                    })
-                }));
-                blobs.push(BlobData {
-                    hash: descriptor.hash.to_string(),
-                    content: Vec::new(),
-                    size: descriptor.size,
-                    chunks: refs,
-                    mapping_proof_token: None,
-                });
-                continue;
-            }
-        }
-        let blob = repo.get_blob(&descriptor.hash)?.ok_or_else(|| {
-            OakError::InvalidArgument(format!(
-                "push admission phase lost staged blob {}; no remote state was mutated",
-                descriptor.hash
-            ))
-        })?;
-        admit_local_blob(&blob, &descriptor.hash)?;
+        let content = if transfer::is_content_defined(descriptor.size) {
+            // Admitted (streamed and hashed) when the operation was planned;
+            // its bytes stay in the local store until its chunks upload.
+            Vec::new()
+        } else {
+            load_small_local_blob(repo, &descriptor.hash, descriptor.size)?.ok_or_else(|| {
+                OakError::InvalidArgument(format!(
+                    "push admission phase lost staged blob {}; no remote state was mutated",
+                    descriptor.hash
+                ))
+            })?
+        };
         blobs.push(BlobData {
             hash: descriptor.hash.to_string(),
-            content: blob.content,
+            content,
             size: descriptor.size,
             chunks: Vec::new(),
             mapping_proof_token: None,
@@ -2817,7 +2500,7 @@ fn materialize_planned_blob_batch(
     Ok(PreplannedObjects {
         trees: Vec::new(),
         blobs,
-        chunks,
+        chunks: Vec::new(),
     })
 }
 
@@ -3124,6 +2807,7 @@ async fn publish_staged_plan(
     commits: Vec<oak_core::Commit>,
     objects: PlannedObjects,
     progress: Option<&indicatif::ProgressBar>,
+    transfer: &Arc<TransferSession>,
 ) -> Result<()> {
     let client = crate::http::api_client();
     let PlannedObjects {
@@ -3184,7 +2868,13 @@ async fn publish_staged_plan(
     let final_handoff = StagedFinalHandoff::default();
     let final_handoff_for_operation = final_handoff.clone();
     let operation = async {
-        for batch in blob_batches {
+        // Staged batches share one server-side session and stay sequential;
+        // each batch's chunks upload concurrently through the one uploader.
+        let blob_batch_count = blob_batches.len();
+        for (index, batch) in blob_batches.into_iter().enumerate() {
+            if index > 0 {
+                transfer.report_phase(&format!("Staged {index}/{blob_batch_count} blob batch(es)"));
+            }
             let objects = materialize_planned_blob_batch(repo, batch)?;
             Box::pin(push_async_with_endpoint(
                 repo,
@@ -3204,6 +2894,7 @@ async fn publish_staged_plan(
                     target_head: None,
                     objects: Some(objects),
                     final_handoff: None,
+                    transfer: transfer.clone(),
                 }),
                 None,
                 false,
@@ -3230,6 +2921,7 @@ async fn publish_staged_plan(
                     target_head: None,
                     objects: Some(objects),
                     final_handoff: None,
+                    transfer: transfer.clone(),
                 }),
                 None,
                 false,
@@ -3260,6 +2952,7 @@ async fn publish_staged_plan(
                         chunks: Vec::new(),
                     }),
                     final_handoff: None,
+                    transfer: transfer.clone(),
                 }),
                 None,
                 false,
@@ -3291,6 +2984,7 @@ async fn publish_staged_plan(
                     chunks: Vec::new(),
                 }),
                 final_handoff: Some(final_handoff_for_operation.clone()),
+                transfer: transfer.clone(),
             }),
             None,
             false,
@@ -3371,6 +3065,7 @@ async fn publish_phase_one_ordinary_bootstrap(
     commits: Vec<oak_core::Commit>,
     objects: PlannedObjects,
     progress: Option<&indicatif::ProgressBar>,
+    transfer: &Arc<TransferSession>,
 ) -> Result<()> {
     if expected_head.is_some() || !outgoing_operation_is_self_contained(&commits) {
         return Err(OakError::InvalidArgument(
@@ -3399,7 +3094,14 @@ async fn publish_phase_one_ordinary_bootstrap(
     // Reuse the staged client's bounded materializers, but deliberately send
     // ordinary wire requests. Each preload has no commits and therefore no
     // candidate head; only the final complete commit envelope is visible.
-    for batch in preflight_staged_blob_batches(repo, blobs)? {
+    let blob_batches = preflight_staged_blob_batches(repo, blobs)?;
+    let blob_batch_count = blob_batches.len();
+    for (index, batch) in blob_batches.into_iter().enumerate() {
+        if index > 0 {
+            transfer.report_phase(&format!(
+                "Preloaded {index}/{blob_batch_count} blob batch(es)"
+            ));
+        }
         let objects = materialize_planned_blob_batch(repo, batch)?;
         Box::pin(push_async_with_endpoint(
             repo,
@@ -3419,6 +3121,7 @@ async fn publish_phase_one_ordinary_bootstrap(
                 target_head: None,
                 objects: Some(objects),
                 final_handoff: None,
+                transfer: transfer.clone(),
             }),
             None,
             false,
@@ -3445,6 +3148,7 @@ async fn publish_phase_one_ordinary_bootstrap(
                 target_head: None,
                 objects: Some(objects),
                 final_handoff: None,
+                transfer: transfer.clone(),
             }),
             None,
             false,
@@ -3474,6 +3178,7 @@ async fn publish_phase_one_ordinary_bootstrap(
                 chunks: Vec::new(),
             }),
             final_handoff: None,
+            transfer: transfer.clone(),
         }),
         None,
         false,
@@ -3485,60 +3190,78 @@ async fn publish_phase_one_ordinary_bootstrap(
     Ok(())
 }
 
-/// Upload prepared chunks in bounded pages, re-reading and re-verifying
-/// stored chunks only when their page is processed.
-async fn upload_prepared_chunk_pages(
-    client: &reqwest::Client,
+/// Upload the chunks of `blobs` through the one uploader and record the
+/// mapping each content-defined blob was sent with. A
+/// [`PreparedChunk::Blob`] source is cut from the local store one
+/// negotiation page at a time, so memory does not grow with blob size. When
+/// a blob already carries a mapping (a staged proof), the uploaded mapping
+/// must be exactly that one.
+async fn upload_outgoing_chunks(
+    uploader: &ChunkUploader<'_>,
     repo: &SqliteRepository,
-    remote: &str,
-    endpoint_path: &str,
-    api_key: Option<&str>,
-    all_chunk_data: Vec<PreparedChunk>,
-    chunk_retry_state: &Arc<ChunkBusyRetryState>,
+    prepared: Vec<PreparedChunk>,
+    blobs: &mut [BlobData],
 ) -> Result<()> {
-    const CHUNK_CHECK_PAGE: usize = 32;
-    let mut pending_chunks = all_chunk_data.into_iter();
-    loop {
-        let mut unique_chunks: std::collections::HashMap<String, Vec<u8>> =
-            std::collections::HashMap::new();
-        while unique_chunks.len() < CHUNK_CHECK_PAGE {
-            let Some(source) = pending_chunks.next() else {
-                break;
-            };
-            let (chunk_ref, data) = match source {
-                PreparedChunk::Buffered(chunk_ref, data) => (chunk_ref, data),
-                PreparedChunk::Stored(chunk_ref) => {
-                    let hash = Hash::from_hex(&chunk_ref.hash)?;
-                    let data = repo.get_chunk(&hash)?.ok_or_else(|| {
-                        OakError::InvalidArgument(format!(
-                            "push admission phase lost staged chunk {hash}; no branch state was mutated"
-                        ))
-                    })?;
-                    if data.len() != chunk_ref.size as usize || hash_bytes(&data) != hash {
-                        return Err(OakError::InvalidArgument(format!(
-                            "push admission phase rejected staged chunk {hash}; no branch state was mutated"
-                        )));
-                    }
-                    (chunk_ref, data)
+    type ChunkStream<'a> = Box<dyn Iterator<Item = Result<(String, Vec<u8>)>> + Send + 'a>;
+    let mapped: std::sync::Mutex<std::collections::HashMap<String, Vec<ChunkRef>>> =
+        std::sync::Mutex::new(std::collections::HashMap::new());
+    let mapped_ref = &mapped;
+    let chunks = prepared
+        .into_iter()
+        .flat_map(move |source| -> ChunkStream<'_> {
+            match source {
+                PreparedChunk::Buffered(chunk_ref, data) => {
+                    Box::new(std::iter::once(Ok((chunk_ref.hash, data))))
                 }
-            };
-            unique_chunks.entry(chunk_ref.hash).or_insert(data);
+                PreparedChunk::Blob { hash, size } => {
+                    let stream = match LocalBlobChunks::open(repo, &hash, size) {
+                        Ok(stream) => stream,
+                        Err(error) => return Box::new(std::iter::once(Err(error))),
+                    };
+                    let key = hash.to_string();
+                    mapped_ref
+                        .lock()
+                        .expect("uploaded mapping lock poisoned")
+                        .insert(key.clone(), Vec::new());
+                    Box::new(stream.map(move |chunk| {
+                        let (chunk_ref, data) = chunk?;
+                        let chunk_hash = chunk_ref.hash.clone();
+                        mapped_ref
+                            .lock()
+                            .expect("uploaded mapping lock poisoned")
+                            .get_mut(&key)
+                            .expect("mapping entry inserted above")
+                            .push(chunk_ref);
+                        Ok((chunk_hash, data))
+                    }))
+                }
+            }
+        });
+    uploader.upload(chunks).await?;
+    let mut mapped = mapped.into_inner().expect("uploaded mapping lock poisoned");
+    for blob in blobs.iter_mut() {
+        let Some(uploaded) = mapped.remove(&blob.hash) else {
+            continue;
+        };
+        if blob.chunks.is_empty() {
+            blob.chunks = uploaded;
+        } else if blob.chunks.len() != uploaded.len()
+            || blob.chunks.iter().zip(&uploaded).any(|(proven, sent)| {
+                proven.hash != sent.hash || proven.offset != sent.offset || proven.size != sent.size
+            })
+        {
+            return Err(OakError::InvalidArgument(format!(
+                "push admission phase rejected blob {}: its local bytes changed between mapping proof and upload; no branch state was mutated",
+                blob.hash
+            )));
         }
-        if unique_chunks.is_empty() {
-            break;
-        }
-
-        upload_chunk_page(
-            client,
-            remote,
-            endpoint_path,
-            api_key,
-            unique_chunks,
-            chunk_retry_state,
-        )
-        .await?;
     }
-
+    if let Some(blob) = blobs.iter().find(|blob| is_deferred(blob)) {
+        return Err(OakError::InvalidArgument(format!(
+            "push admission phase did not map blob {}; no branch state was mutated",
+            blob.hash
+        )));
+    }
     Ok(())
 }
 
@@ -3551,6 +3274,22 @@ fn preload_refused(detail: String) -> OakError {
     }
 }
 
+/// Headless preload requests in flight at once. Every request is a
+/// blob-only ordinary `/push`: content-addressed, idempotent and coupled to
+/// the others only through the repository-head guard, which none of them
+/// moves, so they are safe to run concurrently. The hosted server publishes
+/// each blob under one per-organization lock, which bounds what more
+/// requests can gain; `OAK_PRELOAD_CONCURRENCY` overrides for measurement.
+const PRELOAD_CONCURRENCY: usize = 3;
+
+fn preload_concurrency() -> usize {
+    std::env::var("OAK_PRELOAD_CONCURRENCY")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(PRELOAD_CONCURRENCY)
+}
+
 /// Upload remote-missing blobs to an existing repository ahead of one
 /// ordinary publication (`ordinary_bootstrap_protocol: headless_preload_v1`).
 ///
@@ -3559,164 +3298,290 @@ fn preload_refused(detail: String) -> OakError {
 /// and nothing else: no branch row, description, head, publication event or
 /// webhook. The requests are idempotent, and a retried push asks the server
 /// which blobs it already holds before planning, so an interrupted preload
-/// resumes with only the blobs still missing.
+/// resumes with only the blobs still missing. After the first request has
+/// been accepted, up to [`PRELOAD_CONCURRENCY`] requests run at once; after
+/// a failure no new request starts, and the ones in flight are allowed to
+/// finish so the reported stored count is what the server acknowledged.
+#[allow(clippy::too_many_arguments)]
 async fn preload_blobs_headless(
     client: &reqwest::Client,
     repo: &SqliteRepository,
     remote: &str,
     endpoint_path: &str,
     api_key: Option<&str>,
-    mut repo_head: Option<Hash>,
+    repo_head: Option<Hash>,
     batches: Vec<Vec<PlannedBlob>>,
+    transfer: &Arc<TransferSession>,
 ) -> Result<()> {
-    const PRELOAD_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
-    const PRELOAD_HEAD_RETRIES: usize = 3;
+    use futures_util::stream::{FuturesUnordered, StreamExt};
+
     let total_requests = batches.len();
     let total_blobs: usize = batches.iter().map(Vec::len).sum();
+    let concurrency = preload_concurrency();
     push_info(&format!(
         "Preloading {total_blobs} new blob(s) in {total_requests} request(s) before publication..."
     ));
-    let request_path = format!("{remote}/api/{endpoint_path}/push");
-    let mut stored_blobs = 0usize;
-    for (index, batch) in batches.into_iter().enumerate() {
-        let ordinal = index + 1;
-        let batch_blobs = batch.len();
-        let outcome: Result<()> = async {
-            let declared_bytes = batch
-                .iter()
-                .fold(0u64, |total, blob| total.saturating_add(blob.size));
-            let mut objects = materialize_planned_blob_batch(repo, batch)?;
-            spill_inline_blobs_to_chunks(repo, &mut objects.blobs, &mut objects.chunks)?;
-            upload_prepared_chunk_pages(
-                client,
-                repo,
-                remote,
-                endpoint_path,
-                api_key,
-                std::mem::take(&mut objects.chunks),
-                &ChunkBusyRetryState::for_upload(declared_bytes),
+    output::vlog(&format!(
+        "push: headless blob preload: {total_requests} request(s), up to {concurrency} at once"
+    ));
+    let request = PreloadRequestContext {
+        client,
+        repo,
+        remote,
+        endpoint_path,
+        api_key,
+        request_path: format!("{remote}/api/{endpoint_path}/push"),
+        // Shared so a head observed by one request guards the others too.
+        repo_head: std::sync::Mutex::new(repo_head),
+        total_requests,
+        transfer,
+    };
+    // The first request runs alone as the admission probe (below), so send
+    // the cheapest batch first: the fewest blobs, then the fewest bytes.
+    let mut batches = batches;
+    let probe = batches
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, batch)| {
+            (
+                batch.len(),
+                batch
+                    .iter()
+                    .fold(0u64, |total, blob| total.saturating_add(blob.size)),
             )
-            .await?;
-            let mut blobs = objects.blobs;
-            for attempt in 0..=PRELOAD_HEAD_RETRIES {
-                let request = PushRequest {
-                    // Without branch metadata the server compares this with
-                    // the repository head; it is a guard, not a head move.
-                    expected_head: repo_head.as_ref().map(ToString::to_string),
-                    expected_branch_head: None,
-                    force: false,
-                    branch: None,
-                    commits: Vec::new(),
-                    blobs,
-                    trees: Vec::new(),
-                };
-                let body = serde_json::to_vec(&request).map_err(|_| {
-                    OakError::InvalidArgument("could not encode the blob preload request".to_string())
-                })?;
-                blobs = request.blobs;
-                output::vlog(&format!(
-                    "push: POST {request_path} (headless blob preload {ordinal}/{total_requests}: 0 commit(s), {batch_blobs} blob(s), 0 tree(s))"
-                ));
-                let response = crate::http::send_idempotent_with_retry_until(
-                    with_auth(
-                        client
-                            .post(&request_path)
-                            .header("x-oak-user", super::commit::get_author())
-                            .header(reqwest::header::CONTENT_TYPE, "application/json")
-                            .body(body),
-                        api_key,
-                    ),
-                    "blob preload",
-                    tokio::time::Instant::now() + PRELOAD_REQUEST_TIMEOUT,
+        })
+        .map(|(index, _)| index);
+    if let Some(probe) = probe {
+        let batch = batches.remove(probe);
+        batches.insert(0, batch);
+    }
+    let mut queue = batches.into_iter().enumerate();
+    let mut in_flight = FuturesUnordered::new();
+    let mut stored_blobs = 0usize;
+    let mut finished_requests = 0usize;
+    let mut failure: Option<(usize, OakError)> = None;
+    loop {
+        // The first request runs alone: it is the admission probe. A server
+        // that refuses the preload, a stale head guard or a transient
+        // conflict is discovered (and retried) by one request, exactly as
+        // when the requests were sequential; only once the server has
+        // accepted one do the rest fan out.
+        let limit = if finished_requests == 0 {
+            1
+        } else {
+            concurrency
+        };
+        while failure.is_none() && in_flight.len() < limit {
+            let Some((index, batch)) = queue.next() else {
+                break;
+            };
+            let ordinal = index + 1;
+            let batch_blobs = batch.len();
+            let request = &request;
+            in_flight.push(async move {
+                (
+                    ordinal,
+                    batch_blobs,
+                    preload_one_batch(request, ordinal, batch).await,
                 )
-                .await?;
-                let status = response.status();
-                if status.is_redirection() {
-                    return Err(crate::http::server_error(response).await);
-                }
-                if status.as_u16() == 401 {
-                    return Err(OakError::AuthRequired {
-                        remote: remote.to_string(),
-                        status: 401,
-                    });
-                }
-                if matches!(status.as_u16(), 409 | 423 | 425) {
-                    // The server's "changed during push; retry" family:
-                    // transient, never a statement about capabilities.
-                    if attempt < PRELOAD_HEAD_RETRIES {
-                        tokio::time::sleep(std::time::Duration::from_millis(
-                            250 * (attempt as u64 + 1),
-                        ))
-                        .await;
-                        continue;
-                    }
-                    return Err(OakError::Server(format!(
-                        "the server kept answering HTTP {status} (a transient conflict it asks clients to retry)"
-                    )));
-                }
-                if status.is_client_error()
-                    && !crate::http::retryable_idempotent_status(status)
-                {
-                    // A deterministic refusal of the preload itself (for
-                    // example a caller the server lets push only its own
-                    // branch): not a credential problem, and resending the
-                    // same request cannot succeed.
-                    return Err(preload_refused(format!("HTTP {status}")));
-                }
-                if !status.is_success() {
-                    return Err(OakError::Server(format!(
-                        "the server returned HTTP {status}; the response body was omitted because remote diagnostics may contain secrets"
-                    )));
-                }
-                let ack: PushResponse = response.json().await.map_err(|_| {
-                    OakError::Server("the server's reply was not a push receipt".to_string())
-                })?;
-                if ack.success {
-                    return Ok(());
-                }
-                // The repository head moved since it was read. Nothing was
-                // stored; resend against the head the server reported.
-                if attempt == PRELOAD_HEAD_RETRIES {
-                    break;
-                }
-                repo_head = match ack.new_head {
-                    Some(head) => Some(Hash::from_hex(&head)?),
-                    None => None,
-                };
-            }
-            // `main` genuinely moved under every attempt: transient.
-            Err(OakError::Server(
-                "the repository head kept moving during preload".to_string(),
-            ))
+            });
         }
-        .await;
+        let Some((ordinal, batch_blobs, outcome)) = in_flight.next().await else {
+            break;
+        };
         match outcome {
-            Ok(()) => stored_blobs += batch_blobs,
-            Err(
-                error @ (OakError::AuthRequired { .. }
-                | OakError::RemoteMoved { .. }
-                | OakError::RepoLocked),
-            ) => return Err(error),
-            Err(OakError::PushCapabilityUnavailable { message, .. }) => {
-                return Err(OakError::PushCapabilityUnavailable {
-                    message: format!(
-                        "the server refused blob preload for this repository (request {ordinal}/{total_requests}: {message}), and this push exceeds the ordinary publication envelope, so it requires staged_v1, which the server has not activated; no branch state was changed; {stored_blobs} of {total_blobs} new blob(s) were uploaded and remain unreferenced content-addressed objects; the commits stay safe locally and publish unchanged once the server accepts the preload or activates staged_v1"
-                    ),
-                    recommended_next_commands: vec!["oak status --json".to_string()],
-                });
+            Ok(()) => {
+                stored_blobs += batch_blobs;
+                finished_requests += 1;
+                transfer.report_phase(&format!(
+                    "Preloaded {stored_blobs}/{total_blobs} blob(s) ({finished_requests}/{total_requests} request(s))"
+                ));
             }
             Err(error) => {
-                let detail = match error {
-                    OakError::Server(detail) | OakError::Http(detail) => detail,
-                    other => other.to_string(),
-                };
-                return Err(OakError::Server(format!(
-                    "blob preload request {ordinal}/{total_requests} failed: {detail}. No branch head was moved and nothing was published; {stored_blobs} of {total_blobs} new blob(s) are stored on the server as unreferenced content-addressed objects and will not be re-sent. Retry `oak push`"
-                )));
+                failure.get_or_insert((ordinal, error));
             }
         }
     }
-    Ok(())
+    let Some((ordinal, error)) = failure else {
+        return Ok(());
+    };
+    match error {
+        error @ (OakError::AuthRequired { .. }
+        | OakError::RemoteMoved { .. }
+        | OakError::RepoLocked) => Err(error),
+        OakError::PushCapabilityUnavailable { message, .. } => {
+            Err(OakError::PushCapabilityUnavailable {
+                message: format!(
+                    "the server refused blob preload for this repository (request {ordinal}/{total_requests}: {message}), and this push exceeds the ordinary publication envelope, so it requires staged_v1, which the server has not activated; no branch state was changed; {stored_blobs} of {total_blobs} new blob(s) were uploaded and remain unreferenced content-addressed objects; the commits stay safe locally and publish unchanged once the server accepts the preload or activates staged_v1"
+                ),
+                recommended_next_commands: vec!["oak status --json".to_string()],
+            })
+        }
+        error => {
+            let detail = match error {
+                OakError::Server(detail) | OakError::Http(detail) => detail,
+                other => other.to_string(),
+            };
+            Err(OakError::Server(format!(
+                "blob preload request {ordinal}/{total_requests} failed: {detail}. No branch head was moved and nothing was published; {stored_blobs} of {total_blobs} new blob(s) are stored on the server as unreferenced content-addressed objects and will not be re-sent. Retry `oak push`"
+            )))
+        }
+    }
+}
+
+struct PreloadRequestContext<'a> {
+    client: &'a reqwest::Client,
+    repo: &'a SqliteRepository,
+    remote: &'a str,
+    endpoint_path: &'a str,
+    api_key: Option<&'a str>,
+    request_path: String,
+    repo_head: std::sync::Mutex<Option<Hash>>,
+    total_requests: usize,
+    transfer: &'a Arc<TransferSession>,
+}
+
+/// One headless preload request: upload the batch's chunks through the one
+/// uploader, then store its blobs with a blob-only ordinary `/push`.
+async fn preload_one_batch(
+    context: &PreloadRequestContext<'_>,
+    ordinal: usize,
+    batch: Vec<PlannedBlob>,
+) -> Result<()> {
+    const PRELOAD_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+    const PRELOAD_HEAD_RETRIES: usize = 3;
+    let PreloadRequestContext {
+        client,
+        repo,
+        remote,
+        endpoint_path,
+        api_key,
+        request_path,
+        repo_head,
+        total_requests,
+        transfer,
+    } = context;
+    let batch_blobs = batch.len();
+    let declared_bytes = batch
+        .iter()
+        .fold(0u64, |total, blob| total.saturating_add(blob.size));
+    let mut objects = materialize_planned_blob_batch(repo, batch)?;
+    map_outgoing_blobs(&mut objects.blobs, &mut objects.chunks)?;
+    let uploader = ChunkUploader {
+        remote,
+        endpoint_path,
+        api_key: *api_key,
+        retry: ChunkBusyRetryState::for_upload(declared_bytes),
+        session: (*transfer).clone(),
+    };
+    upload_outgoing_chunks(
+        &uploader,
+        repo,
+        std::mem::take(&mut objects.chunks),
+        &mut objects.blobs,
+    )
+    .await?;
+    let mut blobs = objects.blobs;
+    let inline_blobs = blobs.iter().filter(|blob| !blob.content.is_empty()).count() as u64;
+    let inline_bytes: u64 = blobs.iter().map(|blob| blob.content.len() as u64).sum();
+    for attempt in 0..=PRELOAD_HEAD_RETRIES {
+        let expected_head = repo_head
+            .lock()
+            .expect("preload head lock poisoned")
+            .as_ref()
+            .map(ToString::to_string);
+        let request = PushRequest {
+            // Without branch metadata the server compares this with
+            // the repository head; it is a guard, not a head move.
+            expected_head,
+            expected_branch_head: None,
+            force: false,
+            branch: None,
+            commits: Vec::new(),
+            blobs,
+            trees: Vec::new(),
+        };
+        let body = serde_json::to_vec(&request).map_err(|_| {
+            OakError::InvalidArgument("could not encode the blob preload request".to_string())
+        })?;
+        blobs = request.blobs;
+        output::vlog(&format!(
+            "push: POST {request_path} (headless blob preload {ordinal}/{total_requests}: 0 commit(s), {batch_blobs} blob(s), 0 tree(s))"
+        ));
+        let started = std::time::Instant::now();
+        let response = crate::http::send_idempotent_with_retry_until(
+            with_auth(
+                client
+                    .post(request_path)
+                    .header("x-oak-user", super::commit::get_author())
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .body(body),
+                *api_key,
+            ),
+            "blob preload",
+            tokio::time::Instant::now() + PRELOAD_REQUEST_TIMEOUT,
+        )
+        .await?;
+        let status = response.status();
+        output::vlog(&format!(
+            "push: headless blob preload {ordinal}/{total_requests} returned {status} in {:.3}s",
+            started.elapsed().as_secs_f64()
+        ));
+        if status.is_redirection() {
+            return Err(crate::http::server_error(response).await);
+        }
+        if status.as_u16() == 401 {
+            return Err(OakError::AuthRequired {
+                remote: remote.to_string(),
+                status: 401,
+            });
+        }
+        if matches!(status.as_u16(), 409 | 423 | 425) {
+            // The server's "changed during push; retry" family:
+            // transient, never a statement about capabilities.
+            if attempt < PRELOAD_HEAD_RETRIES {
+                tokio::time::sleep(std::time::Duration::from_millis(250 * (attempt as u64 + 1)))
+                    .await;
+                continue;
+            }
+            return Err(OakError::Server(format!(
+                "the server kept answering HTTP {status} (a transient conflict it asks clients to retry)"
+            )));
+        }
+        if status.is_client_error() && !crate::http::retryable_idempotent_status(status) {
+            // A deterministic refusal of the preload itself (for
+            // example a caller the server lets push only its own
+            // branch): not a credential problem, and resending the
+            // same request cannot succeed.
+            return Err(preload_refused(format!("HTTP {status}")));
+        }
+        if !status.is_success() {
+            return Err(OakError::Server(format!(
+                "the server returned HTTP {status}; the response body was omitted because remote diagnostics may contain secrets"
+            )));
+        }
+        let ack: PushResponse = response.json().await.map_err(|_| {
+            OakError::Server("the server's reply was not a push receipt".to_string())
+        })?;
+        if ack.success {
+            transfer.record_inline_blobs(inline_blobs, inline_bytes);
+            return Ok(());
+        }
+        // The repository head moved since it was read. Nothing was
+        // stored; resend against the head the server reported.
+        if attempt == PRELOAD_HEAD_RETRIES {
+            break;
+        }
+        let observed = match ack.new_head {
+            Some(head) => Some(Hash::from_hex(&head)?),
+            None => None,
+        };
+        *repo_head.lock().expect("preload head lock poisoned") = observed;
+    }
+    // `main` genuinely moved under every attempt: transient.
+    Err(OakError::Server(
+        "the repository head kept moving during preload".to_string(),
+    ))
 }
 
 /// Trees and blobs the server already holds because they are reachable from
@@ -4287,363 +4152,6 @@ fn quiet_stdout() -> bool {
     !std::io::stdout().is_terminal()
 }
 
-/// Upload one page of chunks (push sends 32 at a time) that the server is
-/// missing: `/chunks/check`, then presigned direct-to-R2 PUTs for large
-/// chunks (server-proxied when R2 is off), length-framed `/chunks/batch`
-/// for small ones, and `/chunks/uploaded` to confirm the presigned uploads.
-/// Chunks the server already has are skipped. Shared by push and
-/// `oak release upload`.
-pub(crate) async fn upload_chunk_page(
-    client: &reqwest::Client,
-    remote: &str,
-    endpoint_path: &str,
-    api_key: Option<&str>,
-    mut unique_chunks: std::collections::HashMap<String, Vec<u8>>,
-    chunk_retry_state: &Arc<ChunkBusyRetryState>,
-) -> Result<()> {
-    let chunk_hashes: Vec<String> = unique_chunks.keys().cloned().collect();
-    // Sizes parallel to chunk_hashes — sent so the server can enforce the
-    // organization storage quota before issuing presigned upload URLs.
-    let chunk_sizes: Vec<u64> = chunk_hashes
-        .iter()
-        .map(|h| unique_chunks.get(h).map(|d| d.len() as u64).unwrap_or(0))
-        .collect();
-
-    push_info(&format!(
-        "Checking {} chunk(s) on server...",
-        chunk_hashes.len()
-    ));
-
-    // Ask server which chunks are missing (returns presigned upload URLs if R2 is configured)
-    output::vlog(&format!(
-        "push: POST {}/api/{}/chunks/check ({} hashes)",
-        remote,
-        endpoint_path,
-        chunk_hashes.len()
-    ));
-    let t_check = std::time::Instant::now();
-    let check_request = with_auth(
-        client
-            .post(format!("{remote}/api/{endpoint_path}/chunks/check"))
-            .json(&serde_json::json!({
-                "hashes": &chunk_hashes,
-                "sizes": chunk_sizes,
-                "chunk_batch_protocol": oak_core::protocol::CHUNK_BATCH_PROTOCOL,
-            })),
-        api_key,
-    );
-    let check_resp =
-        send_chunk_request_with_busy_retry(check_request, chunk_retry_state.clone(), "chunk check")
-            .await?;
-    output::vlog(&format!(
-        "push: chunks/check returned {} in {:.3}s",
-        check_resp.status(),
-        t_check.elapsed().as_secs_f64()
-    ));
-
-    if !check_resp.status().is_success() {
-        let detail =
-            chunk_error_text_with_deadline(check_resp, chunk_retry_state, "chunk check").await;
-        return Err(OakError::Server(format!(
-            "Failed to check chunks: {}",
-            detail
-        )));
-    }
-
-    let check_result: ChunkCheckResponse =
-        decode_chunk_response_json(check_resp, chunk_retry_state, "chunk check").await?;
-    let missing =
-        validate_chunk_check_missing(&chunk_hashes, check_result.missing, "chunk check response")?;
-
-    if !missing.is_empty() {
-        let total = missing.len();
-        let total_bytes: u64 = missing
-            .iter()
-            .filter_map(|info| unique_chunks.get(&info.hash).map(|d| d.len() as u64))
-            .sum();
-
-        let pb = indicatif::ProgressBar::new(total_bytes);
-        pb.set_style(
-            indicatif::ProgressStyle::default_bar()
-                .template(
-                    "  Uploading [{bar:30.green/dim}] {bytes}/{total_bytes} ({bytes_per_sec})",
-                )
-                .unwrap()
-                .progress_chars("━╸─"),
-        );
-
-        // Partition missing chunks by size. Tiny objects (below the FastCDC
-        // floor) are the killer: a push that spills thousands of small blobs
-        // into the chunk pipeline would do one presigned PUT each, paying a
-        // fixed ~0.5s round-trip per object regardless of payload. Those ship
-        // in bulk to the server's /chunks/batch endpoint instead — a handful
-        // of large requests, with R2 writes fanned out server-side. Genuinely
-        // large CDC chunks keep the presigned-direct-to-R2 path, where the
-        // per-request RTT amortizes over megabytes.
-        const SMALL_CHUNK_THRESHOLD: usize = 256 * 1024; // == FastCDC MIN_CHUNK_SIZE
-        const BATCH_MAX_BYTES: usize = 12 * 1024 * 1024; // per bulk request, under CF's 100MB body cap
-        const BATCH_CONCURRENCY: usize = 6;
-
-        let mut small: Vec<(String, Vec<u8>)> = Vec::new();
-        let mut large: Vec<(String, Option<String>, Vec<u8>)> = Vec::new();
-        for info in missing {
-            if let Some(data) = unique_chunks.remove(&info.hash) {
-                if data.len() < SMALL_CHUNK_THRESHOLD {
-                    small.push((info.hash, data));
-                } else {
-                    large.push((info.hash, info.upload_url, data));
-                }
-            }
-        }
-
-        let concurrency = max_concurrent_transfers();
-        output::vlog(&format!(
-            "push: uploading {} large chunk(s) (presigned, concurrency={concurrency}) + {} small chunk(s) (batched, concurrency={BATCH_CONCURRENCY})",
-            large.len(),
-            small.len(),
-        ));
-        let t_upload = std::time::Instant::now();
-
-        // Shared HTTP/1.1 client: each concurrent upload gets its own
-        // connection instead of being multiplexed (and flow-control
-        // throttled) onto one shared HTTP/2 connection — see `upload_client`.
-        let upload_client = upload_client(concurrency.max(BATCH_CONCURRENCY));
-        let remote_owned = remote.to_string();
-        let endpoint_owned = endpoint_path.to_string();
-        let api_key_owned = api_key.map(|s| s.to_string());
-
-        // --- Large chunks: presigned-direct-to-R2 (server-proxied fallback) ---
-        let semaphore = Arc::new(Semaphore::new(concurrency));
-        let mut join_set: JoinSet<Result<Option<(String, u64)>>> = JoinSet::new();
-        for (hash, upload_url, data) in large {
-            let client = upload_client.clone();
-            let pb = pb.clone();
-            let sem = semaphore.clone();
-            let remote = remote_owned.clone();
-            let endpoint = endpoint_owned.clone();
-            let api_key = api_key_owned.clone();
-            let retry_state = chunk_retry_state.clone();
-
-            join_set.spawn(async move {
-                let _permit = sem
-                    .acquire_owned()
-                    .await
-                    .map_err(|e| OakError::Http(e.to_string()))?;
-                let data_len = data.len() as u64;
-                let t_chunk = std::time::Instant::now();
-
-                if let Some(url) = upload_url {
-                    // Upload directly to R2 via presigned URL. The server
-                    // never sees these bytes (so can't compress them for
-                    // us); compress here. Download paths detect-and-decode.
-                    let body = oak_core::chunk_encode(&data);
-                    let resp = send_presigned_chunk_put(&client, &url, body, &retry_state).await?;
-                    if !resp.status().is_success() {
-                        let detail = chunk_error_text_with_deadline(
-                            resp,
-                            &retry_state,
-                            "presigned chunk upload",
-                        )
-                        .await;
-                        return Err(OakError::Server(format!(
-                            "Failed to upload chunk to R2: {}",
-                            detail
-                        )));
-                    }
-                    let dt = t_chunk.elapsed().as_secs_f64();
-                    output::vlog(&format!(
-                        "push: chunk {} ({} B) -> R2 in {:.3}s ({:.0} KiB/s)",
-                        &hash[..hash.len().min(8)],
-                        data_len,
-                        dt,
-                        (data_len as f64 / 1024.0) / dt.max(0.001),
-                    ));
-                    pb.inc(data_len);
-                    Ok(Some((hash, data_len)))
-                } else {
-                    // No R2 — upload through the server
-                    let mut builder = client
-                        .put(format!("{remote}/api/{endpoint}/chunks/{hash}"))
-                        .header("content-type", "application/octet-stream")
-                        .body(data);
-                    if let Some(ref key) = api_key {
-                        builder = builder.header("authorization", format!("Bearer {key}"));
-                    }
-                    let resp = send_chunk_request_with_busy_retry(
-                        builder,
-                        retry_state.clone(),
-                        "server chunk upload",
-                    )
-                    .await?;
-                    if !resp.status().is_success() {
-                        let detail = chunk_error_text_with_deadline(
-                            resp,
-                            &retry_state,
-                            "server chunk upload",
-                        )
-                        .await;
-                        return Err(OakError::Server(format!(
-                            "Failed to upload chunk: {}",
-                            detail
-                        )));
-                    }
-                    let dt = t_chunk.elapsed().as_secs_f64();
-                    output::vlog(&format!(
-                        "push: chunk {} ({} B) -> server in {:.3}s ({:.0} KiB/s)",
-                        &hash[..hash.len().min(8)],
-                        data_len,
-                        dt,
-                        (data_len as f64 / 1024.0) / dt.max(0.001),
-                    ));
-                    pb.inc(data_len);
-                    Ok(None)
-                }
-            });
-        }
-
-        // Collect large-chunk results, then check for errors
-        let mut raw_results = Vec::new();
-        while let Some(result) = join_set.join_next().await {
-            raw_results.push(result);
-        }
-
-        let mut r2_uploaded: Vec<(String, u64)> = Vec::new();
-        for result in raw_results {
-            let inner = result.map_err(|e| OakError::Http(format!("Upload task panicked: {e}")))?;
-            if let Some(r2_info) = inner? {
-                r2_uploaded.push(r2_info);
-            }
-        }
-
-        // --- Small chunks: bulk batches through the server ---
-        if !small.is_empty() {
-            // Pack into batches under BATCH_MAX_BYTES (8 bytes of framing
-            // overhead per entry: two u32 length prefixes).
-            let mut batches: Vec<Vec<(String, Vec<u8>)>> = Vec::new();
-            let mut cur: Vec<(String, Vec<u8>)> = Vec::new();
-            let mut cur_bytes = 0usize;
-            for (hash, data) in small {
-                let entry_bytes = 8 + hash.len() + data.len();
-                if (cur_bytes + entry_bytes > BATCH_MAX_BYTES || cur.len() == 256)
-                    && !cur.is_empty()
-                {
-                    batches.push(std::mem::take(&mut cur));
-                    cur_bytes = 0;
-                }
-                cur_bytes += entry_bytes;
-                cur.push((hash, data));
-            }
-            if !cur.is_empty() {
-                batches.push(cur);
-            }
-
-            output::vlog(&format!("push: {} small-chunk batch(es)", batches.len()));
-            let batch_sem = Arc::new(Semaphore::new(BATCH_CONCURRENCY));
-            let mut batch_set: JoinSet<Result<()>> = JoinSet::new();
-            for batch in batches {
-                let client = upload_client.clone();
-                let pb = pb.clone();
-                let sem = batch_sem.clone();
-                let remote = remote_owned.clone();
-                let endpoint = endpoint_owned.clone();
-                let api_key = api_key_owned.clone();
-                let retry_state = chunk_retry_state.clone();
-
-                batch_set.spawn(async move {
-                    let _permit = sem
-                        .acquire_owned()
-                        .await
-                        .map_err(|e| OakError::Http(e.to_string()))?;
-                    let batch_bytes: u64 = batch.iter().map(|(_, d)| d.len() as u64).sum();
-                    let body = encode_chunk_batch(&batch);
-                    let t = std::time::Instant::now();
-                    let mut builder = client
-                        .post(format!("{remote}/api/{endpoint}/chunks/batch"))
-                        .header("content-type", "application/octet-stream")
-                        .body(body);
-                    if let Some(ref key) = api_key {
-                        builder = builder.header("authorization", format!("Bearer {key}"));
-                    }
-                    let resp = send_chunk_request_with_busy_retry(
-                        builder,
-                        retry_state.clone(),
-                        "chunk batch upload",
-                    )
-                    .await?;
-                    if !resp.status().is_success() {
-                        let detail = chunk_error_text_with_deadline(
-                            resp,
-                            &retry_state,
-                            "chunk batch upload",
-                        )
-                        .await;
-                        return Err(OakError::Server(format!(
-                            "Failed to upload chunk batch: {}",
-                            detail
-                        )));
-                    }
-                    output::vlog(&format!(
-                        "push: batch of {} chunk(s) ({} B) -> server in {:.3}s",
-                        batch.len(),
-                        batch_bytes,
-                        t.elapsed().as_secs_f64(),
-                    ));
-                    pb.inc(batch_bytes);
-                    Ok(())
-                });
-            }
-            while let Some(res) = batch_set.join_next().await {
-                res.map_err(|e| OakError::Http(format!("Batch task panicked: {e}")))??;
-            }
-        }
-
-        pb.finish_and_clear();
-
-        output::vlog(&format!(
-            "push: chunk uploads done in {:.3}s",
-            t_upload.elapsed().as_secs_f64()
-        ));
-        push_success(&format!("Uploaded {total} chunk(s)"));
-
-        // Confirm presigned (large) R2 uploads so the server records their
-        // metadata. Batched chunks are already recorded server-side by
-        // /chunks/batch, so they're not in `r2_uploaded`.
-        if !r2_uploaded.is_empty() {
-            let entries: Vec<serde_json::Value> = r2_uploaded
-                .iter()
-                .map(|(hash, size)| serde_json::json!({ "hash": hash, "size": size }))
-                .collect();
-            let confirm_request = with_auth(
-                client
-                    .post(format!("{remote}/api/{endpoint_path}/chunks/uploaded"))
-                    .json(&serde_json::json!({ "hashes": entries })),
-                api_key,
-            );
-            let confirm_resp = send_chunk_request_with_busy_retry(
-                confirm_request,
-                chunk_retry_state.clone(),
-                "chunk upload confirmation",
-            )
-            .await?;
-            if !confirm_resp.status().is_success() {
-                let detail = chunk_error_text_with_deadline(
-                    confirm_resp,
-                    chunk_retry_state,
-                    "chunk upload confirmation",
-                )
-                .await;
-                return Err(OakError::Server(format!(
-                    "Failed to confirm chunk uploads: {}",
-                    detail
-                )));
-            }
-        }
-    } else {
-        push_info("All chunks already on server, skipping upload");
-    }
-    Ok(())
-}
-
 fn push_info(msg: &str) {
     if !quiet_stdout() {
         output::info(msg);
@@ -4675,6 +4183,11 @@ struct PushJson {
     /// the branch has no merge target.
     #[serde(skip_serializing_if = "Option::is_none")]
     merge_check: Option<MergeCheckJson>,
+    /// What this push transferred, from server acknowledgements:
+    /// `chunks_required`, `chunks_already_present`, `chunks_uploaded`,
+    /// `bytes_uploaded` (see [`TransferCounts`]).
+    #[serde(flatten)]
+    transfer: TransferCounts,
     recommended_next_commands: Vec<String>,
 }
 
@@ -4687,12 +4200,14 @@ struct PushCommandOutcome {
     branch: String,
     published: bool,
     current_branch_pushed_head: Option<String>,
+    transfer: TransferCounts,
 }
 
 #[derive(Debug)]
 struct EndpointPushOutcome {
     published: bool,
     current_branch_pushed_head: Option<Hash>,
+    transfer: TransferCounts,
 }
 
 const REMOTE_OVERRIDE_RECONCILIATION_NOTE: &str = "the mutation used a remote override that is not the checkout's configured remote, so `oak branch show --remote` would inspect a different server; `oak info --json` only identifies the configured local context";
@@ -5131,6 +4646,7 @@ fn print_push_receipt(
         current_branch_push_checked: true,
         review_url,
         merge_check,
+        transfer: outcome.transfer,
         recommended_next_commands,
     })
 }
@@ -5189,6 +4705,7 @@ pub(crate) async fn push_json_for_repo(
             branch: branch.to_string(),
             published: publication.published,
             current_branch_pushed_head: head.as_ref().map(ToString::to_string),
+            transfer: publication.transfer,
         },
         check,
     )?;
@@ -5737,6 +5254,7 @@ async fn run_once(
         current_branch_pushed_head: publication
             .current_branch_pushed_head
             .map(|hash| hash.to_string()),
+        transfer: publication.transfer,
     })
 }
 
@@ -6098,11 +5616,12 @@ struct PreplannedObjects {
 }
 
 enum PreparedChunk {
-    /// Bytes already resident because a legacy inline blob had to be split.
+    /// A small blob travelling as its own single chunk; its bytes are
+    /// resident (it was loaded to be sent inline).
     Buffered(ChunkRef, Vec<u8>),
-    /// Content-addressed local storage location. Bytes are re-read and
-    /// re-verified only when this bounded upload page is processed.
-    Stored(ChunkRef),
+    /// A content-defined blob held in the local store. Its chunks are cut
+    /// from there, one negotiation page at a time, while they upload.
+    Blob { hash: Hash, size: u64 },
 }
 
 struct PreplannedBatch {
@@ -6115,6 +5634,9 @@ struct PreplannedBatch {
     target_head: Option<Hash>,
     objects: Option<PreplannedObjects>,
     final_handoff: Option<StagedFinalHandoff>,
+    /// The operation's content-transfer session: every batch of one push
+    /// shares its upload slots, observed counts and progress.
+    transfer: Arc<TransferSession>,
 }
 
 #[derive(Clone, Default)]
@@ -6192,6 +5714,30 @@ async fn push_async_with_endpoint_outcome(
     emit_result: bool,
 ) -> Result<EndpointPushOutcome> {
     let client = crate::http::api_client();
+    // One content-transfer session per push operation: the top-level call
+    // creates it, every preplanned batch of the operation shares it.
+    let owns_transfer_session = preplanned_batch.is_none();
+    let transfer_session = preplanned_batch
+        .as_ref()
+        .map(|batch| batch.transfer.clone())
+        .unwrap_or_else(TransferSession::new);
+    // The human summary of what was transferred, printed by the top-level
+    // call just before its result line.
+    let announce_transfer = || {
+        if owns_transfer_session && transfer_session.counts().chunks_required > 0 {
+            push_success(&transfer_session.summary());
+        }
+    };
+    let finish = |published: bool, head: Option<Hash>| {
+        if owns_transfer_session {
+            transfer_session.finish_progress();
+        }
+        EndpointPushOutcome {
+            published,
+            current_branch_pushed_head: head,
+            transfer: transfer_session.counts(),
+        }
+    };
 
     // Get remote head — and, for a branch-scoped push, the branch head in
     // the same network window.
@@ -6426,6 +5972,7 @@ async fn push_async_with_endpoint_outcome(
                             main_commits,
                             objects,
                             Some(&pb),
+                            &transfer_session,
                         )
                         .await?;
                     } else if matches!(
@@ -6453,6 +6000,7 @@ async fn push_async_with_endpoint_outcome(
                             main_commits,
                             objects,
                             Some(&pb),
+                            &transfer_session,
                         )
                         .await?;
                     } else {
@@ -6478,6 +6026,7 @@ async fn push_async_with_endpoint_outcome(
                                     target_head: None,
                                     objects: None,
                                     final_handoff: None,
+                                    transfer: transfer_session.clone(),
                                 }),
                                 repo_path_for_web,
                                 emit_result,
@@ -6524,10 +6073,7 @@ async fn push_async_with_endpoint_outcome(
                                 api_key,
                             )
                             .await?;
-                            return Ok(EndpointPushOutcome {
-                                published: true,
-                                current_branch_pushed_head: Some(target),
-                            });
+                            return Ok(finish(true, Some(target)));
                         }
                     }
                 }
@@ -6632,6 +6178,7 @@ async fn push_async_with_endpoint_outcome(
         .flatten()
         .collect();
     let mut blob_preload_performed = false;
+    let mut plan_admitted: std::collections::HashSet<Hash> = std::collections::HashSet::new();
     let server_known = if branch_name.is_some() && !commits.is_empty() {
         server_known_objects(
             repo,
@@ -6645,6 +6192,15 @@ async fn push_async_with_endpoint_outcome(
         if let Some(name) = branch_name {
             let refs: Vec<&oak_core::Commit> = commits.iter().collect();
             let objects = collect_planned_objects_with_known(repo, &refs, Some(&server_known))?;
+            // The planner streamed and hashed every blob the server is not
+            // known to hold; collection below need not read them again.
+            plan_admitted.extend(
+                objects
+                    .blobs
+                    .iter()
+                    .filter(|blob| !objects.server_has_blobs.contains(&blob.hash))
+                    .map(|blob| blob.hash.clone()),
+            );
             let branch = repo
                 .get_branch(name)?
                 .ok_or_else(|| OakError::BranchNotFound(name.to_string()))?;
@@ -6683,6 +6239,7 @@ async fn push_async_with_endpoint_outcome(
                     api_key,
                     repo_head.clone(),
                     decision.preload_batches,
+                    &transfer_session,
                 )
                 .await?;
                 blob_preload_performed = true;
@@ -6701,9 +6258,11 @@ async fn push_async_with_endpoint_outcome(
                     commits,
                     objects,
                     None,
+                    &transfer_session,
                 )
                 .await?;
                 if emit_result {
+                    announce_transfer();
                     if quiet_stdout() {
                         output::print_line(&format!("Pushed to {remote}"));
                     } else if let Some(repo_path) = repo_path_for_web {
@@ -6715,10 +6274,7 @@ async fn push_async_with_endpoint_outcome(
                         output::success("Push complete");
                     }
                 }
-                return Ok(EndpointPushOutcome {
-                    published: true,
-                    current_branch_pushed_head: target,
-                });
+                return Ok(finish(true, target));
             }
             if matches!(
                 transport,
@@ -6744,9 +6300,11 @@ async fn push_async_with_endpoint_outcome(
                     commits,
                     objects,
                     None,
+                    &transfer_session,
                 )
                 .await?;
                 if emit_result {
+                    announce_transfer();
                     if quiet_stdout() {
                         output::print_line(&format!("Pushed to {remote}"));
                     } else if let Some(repo_path) = repo_path_for_web {
@@ -6758,10 +6316,7 @@ async fn push_async_with_endpoint_outcome(
                         output::success("Push complete");
                     }
                 }
-                return Ok(EndpointPushOutcome {
-                    published: true,
-                    current_branch_pushed_head: Some(target),
-                });
+                return Ok(finish(true, Some(target)));
             }
         }
     }
@@ -6791,10 +6346,7 @@ async fn push_async_with_endpoint_outcome(
                         api_key,
                     )
                     .await?;
-                    return Ok(EndpointPushOutcome {
-                        published: true,
-                        current_branch_pushed_head: Some(target),
-                    });
+                    return Ok(finish(true, Some(target)));
                 }
             }
         }
@@ -6811,10 +6363,7 @@ async fn push_async_with_endpoint_outcome(
                 output::info("Already up to date, nothing to push");
             }
         }
-        return Ok(EndpointPushOutcome {
-            published: false,
-            current_branch_pushed_head: remote_head,
-        });
+        return Ok(finish(false, remote_head));
     }
 
     push_info(&format!("Pushing {} commit(s)...", commits.len()));
@@ -6881,48 +6430,15 @@ async fn push_async_with_endpoint_outcome(
                     oak_core::TreeEntryKind::Tree => tree_stack.push(entry.hash),
                     oak_core::TreeEntryKind::Blob if server_known.has_blob(&entry.hash) => {}
                     oak_core::TreeEntryKind::Blob if seen_blobs.insert(entry.hash.clone()) => {
-                        if let Some(blob) = repo.get_blob(&entry.hash)? {
-                            admit_local_blob(&blob, &entry.hash)?;
-                            if blob.size >= LARGE_FILE_THRESHOLD {
-                                let chunked = chunk_content(&blob.content);
-                                let chunk_refs: Vec<ChunkRef> = chunked
-                                    .iter()
-                                    .map(|(info, _)| ChunkRef {
-                                        hash: info.hash.to_string(),
-                                        offset: info.offset,
-                                        size: info.length,
-                                    })
-                                    .collect();
-
-                                for (info, data) in chunked {
-                                    all_chunk_data.push(PreparedChunk::Buffered(
-                                        ChunkRef {
-                                            hash: info.hash.to_string(),
-                                            offset: info.offset,
-                                            size: info.length,
-                                        },
-                                        data,
-                                    ));
-                                }
-
-                                blobs.push(BlobData {
-                                    hash: blob.hash.to_string(),
-                                    content: Vec::new(),
-                                    size: blob.size,
-                                    chunks: chunk_refs,
-                                    mapping_proof_token: None,
-                                });
-                            } else {
-                                blobs.push(BlobData {
-                                    hash: blob.hash.to_string(),
-                                    content: blob.content,
-                                    size: blob.size,
-                                    chunks: Vec::new(),
-                                    mapping_proof_token: None,
-                                });
+                        // `map_outgoing_blobs` gives every still-missing
+                        // blob its one chunk mapping after the server said
+                        // what it lacks.
+                        let admitted_by_plan = plan_admitted.contains(&entry.hash);
+                        match admit_outgoing_blob(repo, &entry.hash, admitted_by_plan)? {
+                            Some(blob) => blobs.push(blob),
+                            None => {
+                                missing_local_blobs.insert(entry.hash);
                             }
-                        } else {
-                            missing_local_blobs.insert(entry.hash);
                         }
                     }
                     oak_core::TreeEntryKind::Blob => {}
@@ -7064,48 +6580,12 @@ async fn push_async_with_endpoint_outcome(
                     ))
                 })?;
                 for hash in missing {
-                    let blob = repo.get_blob(&hash)?.ok_or_else(|| {
+                    let blob = admit_outgoing_blob(repo, &hash, false)?.ok_or_else(|| {
                         OakError::InvalidArgument(format!(
                             "push admission phase restored no bytes for blob {hash}; no remote state was mutated"
                         ))
                     })?;
-                    admit_local_blob(&blob, &hash)?;
-                    if blob.size >= LARGE_FILE_THRESHOLD {
-                        let chunked = chunk_content(&blob.content);
-                        let chunks: Vec<ChunkRef> = chunked
-                            .iter()
-                            .map(|(info, _)| ChunkRef {
-                                hash: info.hash.to_string(),
-                                offset: info.offset,
-                                size: info.length,
-                            })
-                            .collect();
-                        all_chunk_data.extend(chunked.into_iter().map(|(info, data)| {
-                            PreparedChunk::Buffered(
-                                ChunkRef {
-                                    hash: info.hash.to_string(),
-                                    offset: info.offset,
-                                    size: info.length,
-                                },
-                                data,
-                            )
-                        }));
-                        blobs.push(BlobData {
-                            hash: blob.hash.to_string(),
-                            content: Vec::new(),
-                            size: blob.size,
-                            chunks,
-                            mapping_proof_token: None,
-                        });
-                    } else {
-                        blobs.push(BlobData {
-                            hash: blob.hash.to_string(),
-                            content: blob.content,
-                            size: blob.size,
-                            chunks: Vec::new(),
-                            mapping_proof_token: None,
-                        });
-                    }
+                    blobs.push(blob);
                 }
             }
         }
@@ -7141,6 +6621,9 @@ async fn push_async_with_endpoint_outcome(
         // past it by resending blobs the server already holds.
         && blobs.len() <= oak_core::protocol::MAPPING_PROOF_MAX_BLOBS
         && all_chunk_data.is_empty()
+        // A content-defined blob always goes through the check: its chunk
+        // pipeline is only worth starting for what the server lacks.
+        && !blobs.iter().any(is_deferred)
         && inline_payload < BLOB_CHECK_MIN_BYTES;
     if skip_blob_check {
         output::vlog(&format!(
@@ -7262,23 +6745,14 @@ async fn push_async_with_endpoint_outcome(
                 blobs.len()
             )));
         }
-        // Chunks of blobs the server now holds were uploaded by the preload.
-        let kept: std::collections::HashSet<&str> = blobs
-            .iter()
-            .flat_map(|blob| blob.chunks.iter().map(|chunk| chunk.hash.as_str()))
-            .collect();
-        all_chunk_data.retain(|source| match source {
-            PreparedChunk::Buffered(chunk, _) | PreparedChunk::Stored(chunk) => {
-                kept.contains(chunk.hash.as_str())
-            }
-        });
     }
 
-    spill_inline_blobs_to_chunks(repo, &mut blobs, &mut all_chunk_data)?;
+    map_outgoing_blobs(&mut blobs, &mut all_chunk_data)?;
 
+    let inline_blob_count = blobs.iter().filter(|b| !b.content.is_empty()).count() as u64;
     let total_inline_bytes: u64 = blobs.iter().map(|b| b.content.len() as u64).sum();
     output::vlog(&format!(
-        "push: collected {} blob(s) ({} inline bytes), {} tree(s), {} chunk(s) in {:.3}s",
+        "push: collected {} blob(s) ({} inline bytes), {} tree(s), {} chunk source(s) in {:.3}s",
         blobs.len(),
         total_inline_bytes,
         trees.len(),
@@ -7286,17 +6760,12 @@ async fn push_async_with_endpoint_outcome(
         t_collect.elapsed().as_secs_f64()
     ));
 
-    // Persist/verify/rechunk every missing mapping locally before the first
+    // Verify and map every missing chunked blob locally before the first
     // remote mutation. Then create its exact inactive proof generation and
     // upload bounded metadata pages before any chunk upload.
     let mut uploaded_mapping_proof = None;
     let mapping_proofs = if staged {
-        prepare_staged_mapping_proofs(
-            repo,
-            &mut blobs,
-            &mut all_chunk_data,
-            oak_core::protocol::MAPPING_PROOF_MAX_BLOB_CHUNK_REFS,
-        )?
+        prepare_staged_mapping_proofs(repo, &mut blobs)?
     } else {
         Vec::new()
     };
@@ -7321,7 +6790,7 @@ async fn push_async_with_endpoint_outcome(
                     .to_string(),
             ));
         }
-        let deadline = tokio::time::Instant::now() + mapping_proof_overall_timeout(total_bytes);
+        let deadline = tokio::time::Instant::now() + transfer::size_aware_timeout(total_bytes);
         let uploaded = upload_mapping_set_with_restarts(
             &client,
             remote,
@@ -7334,35 +6803,29 @@ async fn push_async_with_endpoint_outcome(
         uploaded_mapping_proof = Some((uploaded, deadline));
     }
 
-    // Upload chunks for large blobs in bounded pages. Planned staged pushes
-    // carry only content-addressed locations, so even a multi-gigabyte blob
-    // retains at most one page of chunk bytes while checking/uploading.
-    // FastCDC chunks top out at 8 MiB. A 32-object page therefore also stays
-    // within the hosted 256 MiB aggregate confirmation cap.
+    // Upload the chunks the server lacks through the one uploader
+    // (`crate::transfer`): bounded negotiation pages, bounded concurrency,
+    // acknowledgement as uploads finish. Planned staged pushes carry only
+    // content-addressed locations, so even a multi-gigabyte blob retains at
+    // most one page of chunk bytes while checking/uploading.
     let chunk_declared_bytes = blobs
         .iter()
-        .filter(|blob| !blob.chunks.is_empty())
+        .filter(|blob| !blob.chunks.is_empty() || is_deferred(blob))
         .fold(0u64, |total, blob| total.saturating_add(blob.size));
     let chunk_overall_deadline = uploaded_mapping_proof
         .as_ref()
         .map(|(_, deadline)| *deadline)
         .unwrap_or_else(|| {
-            tokio::time::Instant::now() + mapping_proof_overall_timeout(chunk_declared_bytes)
+            tokio::time::Instant::now() + transfer::size_aware_timeout(chunk_declared_bytes)
         });
-    let chunk_retry_state = Arc::new(ChunkBusyRetryState::new(
-        chunk_overall_deadline,
-        CHUNK_BUSY_RETRY_BUDGET,
-    ));
-    upload_prepared_chunk_pages(
-        &client,
-        repo,
+    let uploader = ChunkUploader {
         remote,
         endpoint_path,
         api_key,
-        all_chunk_data,
-        &chunk_retry_state,
-    )
-    .await?;
+        retry: ChunkBusyRetryState::until(chunk_overall_deadline),
+        session: transfer_session.clone(),
+    };
+    upload_outgoing_chunks(&uploader, repo, all_chunk_data, &mut blobs).await?;
 
     if let Some((uploaded, deadline)) = uploaded_mapping_proof {
         let proof_token = match finalize_mapping_set(
@@ -7647,6 +7110,9 @@ async fn push_async_with_endpoint_outcome(
     }
 
     if push_resp.success {
+        // Inline blobs are their own single chunks, carried by the request
+        // the server just acknowledged.
+        transfer_session.record_inline_blobs(inline_blob_count, total_inline_bytes);
         acknowledge_and_finish_publication_attempt(
             &mut publication_attempt,
             work_tree,
@@ -7666,11 +7132,12 @@ async fn push_async_with_endpoint_outcome(
             }
         }
         if !emit_result {
-            return Ok(EndpointPushOutcome {
-                published: intended_published_head.is_some(),
-                current_branch_pushed_head: intended_published_head,
-            });
+            return Ok(finish(
+                intended_published_head.is_some(),
+                intended_published_head,
+            ));
         }
+        announce_transfer();
         if quiet_stdout() {
             output::print_line(&format!("Pushed to {remote}"));
         } else if let (Some(repo_path), Some(branch)) = (repo_path_for_web, branch_name) {
@@ -7729,10 +7196,10 @@ async fn push_async_with_endpoint_outcome(
         }
     }
 
-    Ok(EndpointPushOutcome {
-        published: intended_published_head.is_some(),
-        current_branch_pushed_head: intended_published_head,
-    })
+    Ok(finish(
+        intended_published_head.is_some(),
+        intended_published_head,
+    ))
 }
 
 /// Whether stdin is a TTY — used to skip interactive prompts in scripted
@@ -8125,33 +7592,28 @@ async fn create_organization_interactive(
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
-    use std::io::{Read, Seek, SeekFrom};
-
-    #[cfg(unix)]
-    use super::reserve_rechunk_file;
     use super::{
-        admit_local_blob_descriptor, best_effort_abort_staged_session,
+        admit_local_blob_descriptor, admit_outgoing_blob, best_effort_abort_staged_session,
         best_effort_abort_staged_session_with_timeout, collect_planned_objects, commit_to_wire,
-        decode_chunk_response_json, materialize_planned_blob_batch, parse_remote_identity,
-        plan_outgoing_commits, prepare_staged_mapping_proofs, prove_mapping_set_once,
-        publication_reconciliation_context, remote_missing_staged_blobs, select_staged_protocol,
-        send_chunk_request_with_busy_retry, send_mapping_proof_request_with_cap,
-        send_presigned_chunk_put, send_staged_publication_with_cap, server_push_capability,
-        split_staged_blob_batches, split_staged_tree_batches_with_limits, staged_protocol_required,
+        local_blob_mapping, map_outgoing_blobs, materialize_planned_blob_batch,
+        parse_remote_identity, plan_outgoing_commits, prepare_staged_mapping_proofs,
+        prove_mapping_set_once, publication_reconciliation_context, remote_missing_staged_blobs,
+        select_staged_protocol, send_mapping_proof_request_with_cap,
+        send_staged_publication_with_cap, server_push_capability, split_staged_blob_batches,
+        split_staged_tree_batches_with_limits, staged_protocol_required,
         staged_session_capability_available, upload_mapping_set_once,
         upload_mapping_set_with_restarts, validate_blob_check_missing,
-        validate_chunk_check_missing, validate_external_edge_proofs, validate_push_operation_caps,
-        validate_receipt_predicate_ack, validate_successful_publication_ack, ChunkBusyRetryState,
-        PlannedBlob, PreparedChunk, PreparedMappingProof, PushOperationTotals, RechunkWorkspace,
-        ServerPushCapability, BOOTSTRAP_BATCH_SIZE, STAGED_PUBLICATION_RESPONSE_MAX_BYTES,
+        validate_external_edge_proofs, validate_push_operation_caps,
+        validate_receipt_predicate_ack, validate_successful_publication_ack, PlannedBlob,
+        PreparedChunk, PreparedMappingProof, PushOperationTotals, ServerPushCapability,
+        BOOTSTRAP_BATCH_SIZE, STAGED_PUBLICATION_RESPONSE_MAX_BYTES,
     };
     use oak_core::OakError;
     use oak_core::{
         hash_bytes,
         protocol::{
-            tree_to_wire, BlobCheckResponse, BlobData, BranchPushData, ChunkRefData as ChunkRef,
-            ChunkUploadInfo, PushResponse, StagedPushRequest,
+            tree_to_wire, BlobCheckResponse, BlobData, BranchPushData, PushResponse,
+            StagedPushRequest,
         },
         Blob, Branch, ChunkInfo, Commit, FileMode, Hash, ManifestEntry, MetadataKey, Repository,
         SqliteRepository, Tree, TreeEntry, TreeEntryKind,
@@ -8520,48 +7982,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn chunk_check_missing_must_be_a_unique_subset_of_the_request_page() {
-        let requested = vec!["aa".repeat(32), "bb".repeat(32)];
-        let upload = |hash: String| ChunkUploadInfo {
-            hash,
-            upload_url: None,
-        };
-
-        let unknown =
-            validate_chunk_check_missing(&requested, vec![upload("cc".repeat(32))], "chunk check")
-                .err()
-                .unwrap();
-        assert!(unknown.to_string().contains("unrequested hash"));
-
-        let duplicate = validate_chunk_check_missing(
-            &requested,
-            vec![upload(requested[0].clone()), upload(requested[0].clone())],
-            "chunk check",
-        )
-        .err()
-        .unwrap();
-        assert!(duplicate.to_string().contains("duplicate hash"));
-
-        let mixed = validate_chunk_check_missing(
-            &requested,
-            vec![upload(requested[0].clone()), upload("cc".repeat(32))],
-            "chunk check",
-        )
-        .err()
-        .unwrap();
-        assert!(mixed.to_string().contains("unrequested hash"));
-
-        let valid = validate_chunk_check_missing(
-            &requested,
-            vec![upload(requested[1].clone())],
-            "chunk check",
-        )
-        .unwrap();
-        assert_eq!(valid.len(), 1);
-        assert_eq!(valid[0].hash, requested[1]);
-    }
-
     #[tokio::test(flavor = "current_thread")]
     async fn staged_abort_posts_exact_session_boundary_with_auth() {
         use wiremock::matchers::{body_json, header, method, path};
@@ -8778,6 +8198,7 @@ mod tests {
                     chunks: Vec::new(),
                 }),
                 final_handoff: None,
+                transfer: crate::transfer::TransferSession::new(),
             }),
             Some("oak/oak"),
             false,
@@ -9420,209 +8841,6 @@ mod tests {
         assert!(error.to_string().contains("deadline"));
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn chunk_check_replays_exact_payload_after_typed_object_busy_conflict() {
-        use wiremock::matchers::{body_json, header, method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let server = MockServer::start().await;
-        let body = serde_json::json!({
-            "hashes": ["a".repeat(64)],
-            "sizes": [3],
-            "chunk_batch_protocol": oak_core::protocol::CHUNK_BATCH_PROTOCOL,
-        });
-        Mock::given(method("POST"))
-            .and(path("/api/oak/oak/chunks/check"))
-            .and(header("authorization", "Bearer secret"))
-            .and(body_json(body.clone()))
-            .respond_with(
-                ResponseTemplate::new(429)
-                    .insert_header("Retry-After", "0")
-                    .set_body_string("admission busy"),
-            )
-            .with_priority(1)
-            .up_to_n_times(1)
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/api/oak/oak/chunks/check"))
-            .and(header("authorization", "Bearer secret"))
-            .and(body_json(body.clone()))
-            .respond_with(
-                ResponseTemplate::new(409)
-                    .insert_header("Retry-After", "1")
-                    .set_body_json(serde_json::json!({
-                        "error": "chunk_object_busy",
-                        "retry_after_ms": 250
-                    })),
-            )
-            .with_priority(2)
-            .up_to_n_times(1)
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/api/oak/oak/chunks/check"))
-            .and(header("authorization", "Bearer secret"))
-            .and(body_json(body.clone()))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "missing": []
-            })))
-            .with_priority(3)
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let response = send_chunk_request_with_busy_retry(
-            crate::http::api_client()
-                .post(format!("{}/api/oak/oak/chunks/check", server.uri()))
-                .header("authorization", "Bearer secret")
-                .json(&body),
-            std::sync::Arc::new(ChunkBusyRetryState::new(
-                tokio::time::Instant::now() + std::time::Duration::from_secs(3),
-                std::time::Duration::from_secs(3),
-            )),
-            "chunk check",
-        )
-        .await
-        .unwrap();
-        assert_eq!(response.status(), reqwest::StatusCode::OK);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn chunk_busy_retry_never_sleeps_past_remaining_overall_deadline() {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/busy"))
-            .respond_with(
-                ResponseTemplate::new(409)
-                    .insert_header("Retry-After", "1")
-                    .set_body_json(serde_json::json!({
-                        "error": "chunk_object_busy",
-                        "retry_after_ms": 250
-                    })),
-            )
-            .expect(1)
-            .mount(&server)
-            .await;
-        let started = std::time::Instant::now();
-        let error = send_chunk_request_with_busy_retry(
-            crate::http::api_client().post(format!("{}/busy", server.uri())),
-            std::sync::Arc::new(ChunkBusyRetryState::new(
-                tokio::time::Instant::now() + std::time::Duration::from_millis(100),
-                std::time::Duration::from_secs(60),
-            )),
-            "chunk upload",
-        )
-        .await
-        .unwrap_err();
-        assert!(error.to_string().contains("busy-wait budget"));
-        assert!(started.elapsed() < std::time::Duration::from_millis(500));
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn slow_never_busy_chunk_request_does_not_consume_busy_wait_budget() {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let server = MockServer::start().await;
-        Mock::given(method("PUT"))
-            .and(path("/slow"))
-            .respond_with(
-                ResponseTemplate::new(200).set_delay(std::time::Duration::from_millis(100)),
-            )
-            .expect(1)
-            .mount(&server)
-            .await;
-        let state = std::sync::Arc::new(ChunkBusyRetryState::new(
-            tokio::time::Instant::now() + std::time::Duration::from_secs(2),
-            std::time::Duration::ZERO,
-        ));
-        let response = send_chunk_request_with_busy_retry(
-            crate::http::api_client().put(format!("{}/slow", server.uri())),
-            state.clone(),
-            "chunk upload",
-        )
-        .await
-        .unwrap();
-        assert_eq!(response.status(), reqwest::StatusCode::OK);
-        assert_eq!(
-            *state.busy_wait_reserved.lock().await,
-            std::time::Duration::ZERO
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn successful_chunk_check_body_is_bounded_by_the_overall_deadline() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = vec![0; 4096];
-            let _ = stream.read(&mut request).await.unwrap();
-            stream
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1024\r\n\r\n{",
-                )
-                .await
-                .unwrap();
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-        });
-        let response = crate::http::api_client()
-            .get(format!("http://{address}/withheld-body"))
-            .send()
-            .await
-            .unwrap();
-        let state = ChunkBusyRetryState::new(
-            tokio::time::Instant::now() + std::time::Duration::from_millis(40),
-            std::time::Duration::ZERO,
-        );
-        let error =
-            decode_chunk_response_json::<serde_json::Value>(response, &state, "chunk check")
-                .await
-                .unwrap_err();
-        assert!(error.to_string().contains("response body exceeded"));
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn slow_presigned_put_uses_transfer_deadline_not_busy_budget() {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let server = MockServer::start().await;
-        Mock::given(method("PUT"))
-            .and(path("/presigned"))
-            .respond_with(
-                ResponseTemplate::new(200).set_delay(std::time::Duration::from_millis(100)),
-            )
-            .expect(1)
-            .mount(&server)
-            .await;
-        let state = ChunkBusyRetryState::new(
-            tokio::time::Instant::now() + std::time::Duration::from_secs(2),
-            std::time::Duration::ZERO,
-        );
-        let response = send_presigned_chunk_put(
-            &crate::http::api_client(),
-            &format!("{}/presigned", server.uri()),
-            vec![7; 1024],
-            &state,
-        )
-        .await
-        .unwrap();
-        assert_eq!(response.status(), reqwest::StatusCode::OK);
-        assert_eq!(
-            *state.busy_wait_reserved.lock().await,
-            std::time::Duration::ZERO
-        );
-    }
-
     #[test]
     fn parse_remote_identity_returns_valid_owner_and_repo() {
         let linked = parse_remote_identity("oak/benchmarks").unwrap();
@@ -10082,134 +9300,6 @@ mod tests {
         assert_eq!(sets[1].len(), 1);
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn rechunk_workspace_is_reserved_before_use_and_removed_on_drop() {
-        let blob_size = 1024 * 1024;
-        let (directory, repo) = temp_repo();
-        let mut workspace = RechunkWorkspace::create(&repo, blob_size).unwrap();
-        let source_path = workspace.source.path().to_path_buf();
-        let capacity_path = workspace.persistence_reservation.path().to_path_buf();
-        assert_eq!(
-            source_path.parent().unwrap().canonicalize().unwrap(),
-            directory.path().canonicalize().unwrap()
-        );
-        assert_eq!(
-            capacity_path.parent().unwrap().canonicalize().unwrap(),
-            directory.path().canonicalize().unwrap()
-        );
-        assert_eq!(
-            workspace.source.as_file().metadata().unwrap().len(),
-            blob_size
-        );
-        assert_eq!(
-            workspace
-                .persistence_reservation
-                .as_file()
-                .metadata()
-                .unwrap()
-                .len(),
-            blob_size * 2
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            assert!(workspace.source.as_file().metadata().unwrap().blocks() > 0);
-            assert!(
-                workspace
-                    .persistence_reservation
-                    .as_file()
-                    .metadata()
-                    .unwrap()
-                    .blocks()
-                    > 0
-            );
-        }
-        workspace
-            .source_file_mut()
-            .seek(SeekFrom::Start(0))
-            .unwrap();
-        let mut source = workspace.source_file_mut().take(blob_size);
-        assert_eq!(
-            std::io::copy(&mut source, &mut std::io::sink()).unwrap(),
-            blob_size
-        );
-        drop(workspace);
-        assert!(!source_path.exists());
-        assert!(!capacity_path.exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn rechunk_workspace_cleans_up_after_repository_local_enospc() {
-        let (directory, repo) = temp_repo();
-        let mut reservations = 0;
-        let error = RechunkWorkspace::create_with_reserver(&repo, 1024, |file, bytes| {
-            reservations += 1;
-            if reservations == 2 {
-                Err(OakError::Io(std::io::Error::from_raw_os_error(
-                    libc::ENOSPC,
-                )))
-            } else {
-                reserve_rechunk_file(file, bytes)
-            }
-        })
-        .err()
-        .expect("persistence reservation must fail closed");
-        assert!(error.to_string().contains("No space left"));
-        let leftovers: Vec<_> = std::fs::read_dir(directory.path())
-            .unwrap()
-            .filter_map(|entry| entry.ok())
-            .filter(|entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with(".oak-rechunk-")
-                    && entry.file_name() != ".oak-rechunk.lock"
-            })
-            .collect();
-        assert!(
-            leftovers.is_empty(),
-            "temporary reservations leaked: {leftovers:?}"
-        );
-    }
-
-    #[cfg(not(unix))]
-    #[test]
-    fn rechunk_workspace_refuses_before_reservation_or_filesystem_mutation() {
-        let (directory, repo) = temp_repo();
-        let mut before: Vec<_> = std::fs::read_dir(directory.path())
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        before.sort();
-        let mut reserver_called = false;
-
-        let error = RechunkWorkspace::create_with_reserver(&repo, 1024, |_file, _bytes| {
-            reserver_called = true;
-            Ok(())
-        })
-        .err()
-        .expect("non-Unix rechunk workspace creation must fail closed");
-
-        assert!(
-            !reserver_called,
-            "non-Unix refusal must precede reservation"
-        );
-        assert!(error
-            .to_string()
-            .contains("safe repository-local rechunking is not supported"));
-        let mut after: Vec<_> = std::fs::read_dir(directory.path())
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        after.sort();
-        assert_eq!(
-            after, before,
-            "refusal must not create scratch or lock files"
-        );
-    }
-
     #[test]
     fn ordinary_push_is_not_rejected_by_staged_operation_aggregate_caps() {
         let legacy_ordinary = PushOperationTotals {
@@ -10368,25 +9458,51 @@ mod tests {
         assert!(objects.missing_blobs.is_empty());
     }
 
-    #[test]
-    fn planned_large_blob_retains_only_chunk_locations() {
-        const CHUNKS: usize = 12;
-        const CHUNK_BYTES: usize = 1024 * 1024;
-        let (_dir, repo) = temp_repo();
-        let mut content = Vec::with_capacity(CHUNKS * CHUNK_BYTES);
+    fn pseudo_random(len: usize, mut state: u32) -> Vec<u8> {
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                (state & 0xFF) as u8
+            })
+            .collect()
+    }
+
+    /// The one mapping of `content`, as wire references.
+    fn one_mapping(content: &[u8]) -> Vec<(String, u64, u32)> {
+        crate::transfer::map_blob(content)
+            .unwrap()
+            .into_iter()
+            .map(|(chunk, _)| (chunk.hash, chunk.offset, chunk.size))
+            .collect()
+    }
+
+    fn wire_mapping(blob: &BlobData) -> Vec<(String, u64, u32)> {
+        blob.chunks
+            .iter()
+            .map(|chunk| (chunk.hash.clone(), chunk.offset, chunk.size))
+            .collect()
+    }
+
+    /// Store `content` as a blob whose bytes live only in `parts`-shaped
+    /// local chunks (how a pulled or legacy-pushed blob is held).
+    fn store_blob_as_chunks(repo: &SqliteRepository, content: &[u8], cuts: &[usize]) -> Hash {
+        let blob_hash = hash_bytes(content);
         let mut mapping = Vec::new();
-        for index in 0..CHUNKS {
-            let bytes = vec![index as u8; CHUNK_BYTES];
-            let hash = hash_bytes(&bytes);
-            repo.store_chunk(&hash, &bytes).unwrap();
+        let mut offset = 0usize;
+        for &length in cuts {
+            let bytes = &content[offset..offset + length];
+            let hash = hash_bytes(bytes);
+            repo.store_chunk(&hash, bytes).unwrap();
             mapping.push(ChunkInfo {
                 hash,
-                offset: (index * CHUNK_BYTES) as u64,
-                length: CHUNK_BYTES as u32,
+                offset: offset as u64,
+                length: length as u32,
             });
-            content.extend_from_slice(&bytes);
+            offset += length;
         }
-        let blob_hash = hash_bytes(&content);
+        assert_eq!(offset, content.len());
         repo.store_blob(&Blob {
             hash: blob_hash.clone(),
             content: Vec::new(),
@@ -10394,10 +9510,209 @@ mod tests {
         })
         .unwrap();
         repo.store_blob_chunks(&blob_hash, &mapping).unwrap();
+        blob_hash
+    }
+
+    fn planned(hash: &Hash, size: usize) -> PlannedBlob {
+        PlannedBlob {
+            hash: hash.clone(),
+            size: size as u64,
+            chunk_refs: 0,
+        }
+    }
+
+    /// The mapping a prepared batch will put on the wire for `hash`: the
+    /// batch must carry the blob as exactly one deferred source with no
+    /// inline bytes, and that source is cut by `local_blob_mapping` — the
+    /// same stream `upload_outgoing_chunks` uploads from.
+    fn deferred_wire_mapping(
+        repo: &SqliteRepository,
+        blobs: &[BlobData],
+        sources: &[PreparedChunk],
+        hash: &Hash,
+    ) -> Vec<(String, u64, u32)> {
+        let blob = blobs
+            .iter()
+            .find(|blob| blob.hash == hash.as_str())
+            .expect("the blob is part of the batch");
+        assert!(blob.content.is_empty(), "a large blob never travels inline");
+        let deferred: Vec<u64> = sources
+            .iter()
+            .filter_map(|source| match source {
+                PreparedChunk::Blob { hash: source, size } if source == hash => Some(*size),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deferred, vec![blob.size], "exactly one deferred source");
+        local_blob_mapping(repo, hash, blob.size)
+            .unwrap()
+            .into_iter()
+            .map(|chunk| (chunk.hash, chunk.offset, chunk.size))
+            .collect()
+    }
+
+    /// The invariant: a blob's chunk mapping is a pure function of its
+    /// bytes. Every transport's blob preparation — ordinary collection,
+    /// headless preload, phase-one bootstrap, staged — and a blob held
+    /// locally in any earlier shape must put exactly `transfer::map_blob`'s
+    /// mapping on the wire. The wire itself is pinned per transport in
+    /// `push_blob_preload::a_large_file_has_one_chunk_mapping_on_every_ordinary_wire_transport`;
+    /// release upload uses `transfer::map_blob_reader` directly.
+    #[test]
+    fn every_transport_sends_the_one_chunk_mapping_for_the_same_bytes() {
+        let large = pseudo_random(
+            oak_core::LARGE_FILE_THRESHOLD as usize + 1_234_567,
+            0xC0FFEE,
+        );
+        let expected = one_mapping(&large);
+        assert!(expected.len() > 1, "a large blob is never one chunk");
+        assert!(expected.iter().all(|(_, _, size)| *size <= 4 * 1024 * 1024));
+
+        // Ordinary push: collection admits the blob without loading it and
+        // `map_outgoing_blobs` shapes whatever the server still lacks.
+        let (_ordinary_dir, ordinary_repo) = temp_repo();
+        let hash = ordinary_repo.put_blob(large.clone()).unwrap();
+        let mut ordinary = vec![admit_outgoing_blob(&ordinary_repo, &hash, false)
+            .unwrap()
+            .unwrap()];
+        let mut ordinary_sources = Vec::new();
+        map_outgoing_blobs(&mut ordinary, &mut ordinary_sources).unwrap();
+        assert_eq!(
+            deferred_wire_mapping(&ordinary_repo, &ordinary, &ordinary_sources, &hash),
+            expected,
+            "ordinary"
+        );
+
+        // Headless preload: the blob is committed locally as whole content.
+        let (_preload_dir, preload_repo) = temp_repo();
+        let hash = preload_repo.put_blob(large.clone()).unwrap();
+        let mut preload =
+            materialize_planned_blob_batch(&preload_repo, vec![planned(&hash, large.len())])
+                .unwrap();
+        map_outgoing_blobs(&mut preload.blobs, &mut preload.chunks).unwrap();
+        assert_eq!(
+            deferred_wire_mapping(&preload_repo, &preload.blobs, &preload.chunks, &hash),
+            expected,
+            "headless preload"
+        );
+
+        // Phase-one bootstrap and staged: operation-wide preflight, then each
+        // batch is rematerialized for execution; staged additionally proves
+        // the mapping it is about to send.
+        let (_staged_dir, staged_repo) = temp_repo();
+        let hash = staged_repo.put_blob(large.clone()).unwrap();
+        let batches =
+            super::preflight_staged_blob_batches(&staged_repo, vec![planned(&hash, large.len())])
+                .unwrap();
+        assert_eq!(batches.len(), 1);
+        let mut bootstrap =
+            materialize_planned_blob_batch(&staged_repo, batches[0].clone()).unwrap();
+        map_outgoing_blobs(&mut bootstrap.blobs, &mut bootstrap.chunks).unwrap();
+        assert_eq!(
+            deferred_wire_mapping(&staged_repo, &bootstrap.blobs, &bootstrap.chunks, &hash),
+            expected,
+            "bootstrap"
+        );
+        let proofs = prepare_staged_mapping_proofs(&staged_repo, &mut bootstrap.blobs).unwrap();
+        assert_eq!(wire_mapping(&bootstrap.blobs[0]), expected, "staged");
+        assert_eq!(
+            proofs[0]
+                .chunks
+                .iter()
+                .map(|chunk| (chunk.hash.clone(), chunk.offset, chunk.size))
+                .collect::<Vec<_>>(),
+            expected,
+            "staged mapping proof"
+        );
+        for (name, repo) in [("preload", &preload_repo), ("staged", &staged_repo)] {
+            assert!(
+                repo.get_blob_chunks(&hash)
+                    .unwrap()
+                    .is_none_or(|mapping| mapping.is_empty()),
+                "{name} must not write a second copy into the local store"
+            );
+        }
+
+        // A blob held locally in the legacy whole-blob shape (what older
+        // clients' preplanned transports stored) or in arbitrary cuts (a
+        // server's advertisement) still goes out as the one mapping, and
+        // the local store is left exactly as it was.
+        for cuts in [
+            vec![large.len()],
+            vec![5_000_000, 5_000_000, large.len() - 10_000_000],
+        ] {
+            let (_dir, repo) = temp_repo();
+            let hash = store_blob_as_chunks(&repo, &large, &cuts);
+            assert!(admit_local_blob_descriptor(&repo, &hash).unwrap().is_some());
+            let mut legacy =
+                materialize_planned_blob_batch(&repo, vec![planned(&hash, large.len())]).unwrap();
+            map_outgoing_blobs(&mut legacy.blobs, &mut legacy.chunks).unwrap();
+            assert_eq!(
+                deferred_wire_mapping(&repo, &legacy.blobs, &legacy.chunks, &hash),
+                expected,
+                "stored as {cuts:?}"
+            );
+            prepare_staged_mapping_proofs(&repo, &mut legacy.blobs).unwrap();
+            assert_eq!(
+                wire_mapping(&legacy.blobs[0]),
+                expected,
+                "staged, stored as {cuts:?}"
+            );
+            let stored: Vec<usize> = repo
+                .get_blob_chunks(&hash)
+                .unwrap()
+                .unwrap()
+                .iter()
+                .map(|chunk| chunk.length as usize)
+                .collect();
+            assert_eq!(stored, cuts, "the local mapping is not rewritten");
+        }
+
+        // Below the threshold the one mapping is the blob itself: inline in
+        // the request, or — when the inline total would approach the request
+        // envelope — the same single chunk through the chunk endpoints.
+        let inline = |content: &[u8]| BlobData {
+            hash: hash_bytes(content).to_string(),
+            content: content.to_vec(),
+            size: content.len() as u64,
+            chunks: Vec::new(),
+            mapping_proof_token: None,
+        };
+        let small: Vec<Vec<u8>> = (0..4)
+            .map(|index| pseudo_random(4 * 1024 * 1024 + index, 77 + index as u32))
+            .collect();
+        let mut alone = vec![inline(&small[0])];
+        map_outgoing_blobs(&mut alone, &mut Vec::new()).unwrap();
+        assert!(alone[0].chunks.is_empty());
+        assert_eq!(alone[0].content, small[0]);
+        let mut together: Vec<BlobData> = small.iter().map(|content| inline(content)).collect();
+        let mut sources = Vec::new();
+        map_outgoing_blobs(&mut together, &mut sources).unwrap();
+        for (blob, content) in together.iter().zip(&small) {
+            assert!(blob.content.is_empty());
+            assert_eq!(wire_mapping(blob), one_mapping(content));
+            assert_eq!(blob.chunks.len(), 1);
+            assert_eq!(
+                blob.chunks[0].hash, blob.hash,
+                "a small blob is its own chunk"
+            );
+        }
+        assert_eq!(sources.len(), small.len());
+        assert!(sources
+            .iter()
+            .all(|source| matches!(source, PreparedChunk::Buffered(..))));
+    }
+
+    #[test]
+    fn a_planned_large_blob_is_never_loaded_whole() {
+        let (_dir, repo) = temp_repo();
+        let content = pseudo_random(12 * 1024 * 1024, 0xABCD_EF01);
+        let expected = one_mapping(&content);
+        let blob_hash = repo.put_blob(content).unwrap();
         let tree = Tree::new(vec![TreeEntry {
             name: "large.bin".to_string(),
             kind: TreeEntryKind::Blob,
-            hash: blob_hash,
+            hash: blob_hash.clone(),
             mode: FileMode::Regular,
         }])
         .unwrap();
@@ -10413,26 +9728,57 @@ mod tests {
             chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
         )
         .unwrap();
-        drop(content);
 
         let plan = collect_planned_objects(&repo, &[&commit]).unwrap();
         assert_eq!(plan.blobs.len(), 1);
-        let materialized = materialize_planned_blob_batch(&repo, plan.blobs).unwrap();
-        assert_eq!(materialized.chunks.len(), CHUNKS);
-        assert!(materialized
-            .chunks
-            .iter()
-            .all(|chunk| matches!(chunk, PreparedChunk::Stored(_))));
+        let mut materialized = materialize_planned_blob_batch(&repo, plan.blobs).unwrap();
+        assert!(materialized.blobs[0].content.is_empty());
+        map_outgoing_blobs(&mut materialized.blobs, &mut materialized.chunks).unwrap();
+        // The whole batch retains one descriptor for the 12 MiB blob: no
+        // bytes, no per-chunk entries.
+        assert!(matches!(
+            materialized.chunks.as_slice(),
+            [PreparedChunk::Blob { hash, size }] if *hash == blob_hash && *size == 12 * 1024 * 1024
+        ));
+        assert!(materialized.blobs[0].content.is_empty());
+        assert!(materialized.blobs[0].chunks.is_empty());
         assert_eq!(
-            std::mem::size_of_val(materialized.chunks.as_slice()),
-            CHUNKS * std::mem::size_of::<PreparedChunk>(),
-            "the 12 MiB fixture must retain descriptors, not a second byte copy"
+            deferred_wire_mapping(&repo, &materialized.blobs, &materialized.chunks, &blob_hash),
+            expected
         );
     }
 
-    #[cfg(unix)]
     #[test]
-    fn staged_mapping_preflight_rechunks_before_network_payloads_exist() {
+    fn a_corrupt_large_blob_is_rejected_by_the_stream_without_loading_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("oak.db");
+        let repo = SqliteRepository::open(&db_path).unwrap();
+        let size = oak_core::LARGE_FILE_THRESHOLD as usize + 4096;
+        let hash = repo.put_blob(pseudo_random(size, 9)).unwrap();
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE blobs SET content = ?1, codec = 0 WHERE hash = ?2",
+            rusqlite::params![pseudo_random(size, 10), hash.as_str()],
+        )
+        .unwrap();
+        drop(conn);
+
+        for error in [
+            admit_local_blob_descriptor(&repo, &hash).unwrap_err(),
+            admit_outgoing_blob(&repo, &hash, false).err().unwrap(),
+            local_blob_mapping(&repo, &hash, size as u64).err().unwrap(),
+        ] {
+            let message = error.to_string();
+            assert!(
+                message.contains("push admission phase rejected local blob")
+                    && message.contains("hash mismatch"),
+                "got: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_small_blob_held_as_chunks_is_sent_as_itself_and_left_as_stored() {
         let (_dir, repo) = temp_repo();
         let parts = [
             vec![b'a'; 300_000],
@@ -10440,156 +9786,22 @@ mod tests {
             vec![b'c'; 300_000],
         ];
         let content: Vec<u8> = parts.iter().flatten().copied().collect();
-        let blob_hash = hash_bytes(&content);
-        let mut offset = 0u64;
-        let mut mapping = Vec::new();
-        for bytes in &parts {
-            let hash = hash_bytes(bytes);
-            repo.store_chunk(&hash, bytes).unwrap();
-            mapping.push(ChunkInfo {
-                hash,
-                offset,
-                length: bytes.len() as u32,
-            });
-            offset += bytes.len() as u64;
-        }
-        repo.store_blob(&Blob {
-            hash: blob_hash.clone(),
-            content: Vec::new(),
-            size: content.len() as u64,
-        })
-        .unwrap();
-        repo.store_blob_chunks(&blob_hash, &mapping).unwrap();
+        let blob_hash = store_blob_as_chunks(&repo, &content, &[300_000, 300_000, 300_000]);
 
-        let mut blobs = vec![BlobData {
-            hash: blob_hash.to_string(),
-            content: Vec::new(),
-            size: content.len() as u64,
-            chunks: mapping
-                .iter()
-                .map(|chunk| ChunkRef {
-                    hash: chunk.hash.to_string(),
-                    offset: chunk.offset,
-                    size: chunk.length,
-                })
-                .collect(),
-            mapping_proof_token: None,
-        }];
-        let mut sources = mapping
-            .iter()
-            .map(|chunk| {
-                PreparedChunk::Stored(ChunkRef {
-                    hash: chunk.hash.to_string(),
-                    offset: chunk.offset,
-                    size: chunk.length,
-                })
-            })
-            .collect();
+        let mut objects =
+            materialize_planned_blob_batch(&repo, vec![planned(&blob_hash, content.len())])
+                .unwrap();
+        map_outgoing_blobs(&mut objects.blobs, &mut objects.chunks).unwrap();
 
-        let proofs = prepare_staged_mapping_proofs(&repo, &mut blobs, &mut sources, 2).unwrap();
-
-        assert_eq!(proofs.len(), 1);
-        assert!(proofs[0].chunks.len() <= 2);
-        assert_eq!(
-            proofs[0].descriptor.total_chunks as usize,
-            proofs[0].chunks.len()
-        );
-        assert_eq!(sources.len(), proofs[0].chunks.len());
-        let stored = repo.get_blob_chunks(&blob_hash).unwrap().unwrap();
-        assert_eq!(stored.len(), proofs[0].chunks.len());
-        let rebuilt: Vec<u8> = stored
-            .iter()
-            .flat_map(|chunk| repo.get_chunk(&chunk.hash).unwrap().unwrap())
-            .collect();
-        assert_eq!(hash_bytes(&rebuilt), blob_hash);
-    }
-
-    #[cfg(not(unix))]
-    #[test]
-    fn staged_mapping_preflight_rechunk_refuses_without_mutating_repository() {
-        let (directory, repo) = temp_repo();
-        let parts = [
-            vec![b'a'; 300_000],
-            vec![b'b'; 300_000],
-            vec![b'c'; 300_000],
-        ];
-        let content: Vec<u8> = parts.iter().flatten().copied().collect();
-        let blob_hash = hash_bytes(&content);
-        let mut offset = 0u64;
-        let mut mapping = Vec::new();
-        for bytes in &parts {
-            let hash = hash_bytes(bytes);
-            repo.store_chunk(&hash, bytes).unwrap();
-            mapping.push(ChunkInfo {
-                hash,
-                offset,
-                length: bytes.len() as u32,
-            });
-            offset += bytes.len() as u64;
-        }
-        repo.store_blob(&Blob {
-            hash: blob_hash.clone(),
-            content: Vec::new(),
-            size: content.len() as u64,
-        })
-        .unwrap();
-        repo.store_blob_chunks(&blob_hash, &mapping).unwrap();
-        let mut before_files: Vec<_> = std::fs::read_dir(directory.path())
+        // Below the large-file threshold the one mapping is the blob itself:
+        // inline here, with nothing to prove and nothing written locally.
+        assert_eq!(objects.blobs[0].content, content);
+        assert!(objects.blobs[0].chunks.is_empty());
+        assert!(objects.chunks.is_empty());
+        assert!(prepare_staged_mapping_proofs(&repo, &mut objects.blobs)
             .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        before_files.sort();
-
-        let mut blobs = vec![BlobData {
-            hash: blob_hash.to_string(),
-            content: Vec::new(),
-            size: content.len() as u64,
-            chunks: mapping
-                .iter()
-                .map(|chunk| ChunkRef {
-                    hash: chunk.hash.to_string(),
-                    offset: chunk.offset,
-                    size: chunk.length,
-                })
-                .collect(),
-            mapping_proof_token: None,
-        }];
-        let mut sources = mapping
-            .iter()
-            .map(|chunk| {
-                PreparedChunk::Stored(ChunkRef {
-                    hash: chunk.hash.to_string(),
-                    offset: chunk.offset,
-                    size: chunk.length,
-                })
-            })
-            .collect();
-
-        let error = prepare_staged_mapping_proofs(&repo, &mut blobs, &mut sources, 2)
-            .expect_err("non-Unix rechunking must fail before network payload construction");
-
-        assert!(error
-            .to_string()
-            .contains("safe repository-local rechunking is not supported"));
-        assert!(error.to_string().contains("no remote state was mutated"));
-        let stored_mapping: Vec<_> = repo
-            .get_blob_chunks(&blob_hash)
-            .unwrap()
-            .expect("mapping must remain present")
-            .into_iter()
-            .map(|chunk| (chunk.hash, chunk.offset, chunk.length))
-            .collect();
-        let expected_mapping: Vec<_> = mapping
-            .into_iter()
-            .map(|chunk| (chunk.hash, chunk.offset, chunk.length))
-            .collect();
-        assert_eq!(stored_mapping, expected_mapping);
-        let mut after_files: Vec<_> = std::fs::read_dir(directory.path())
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        after_files.sort();
-        assert_eq!(after_files, before_files);
+            .is_empty());
+        assert_eq!(repo.get_blob_chunks(&blob_hash).unwrap().unwrap().len(), 3);
     }
 
     #[test]

@@ -82,6 +82,20 @@ struct Hosted {
     concurrent_repo_head: Option<String>,
     seeded_branch_rows: HashSet<String>,
     seeded_branch_heads: HashMap<String, String>,
+    /// Statuses scripted per preload arrival ordinal (1-based).
+    scripted_preload_status: HashMap<usize, u16>,
+    /// Every preload arrival from this ordinal on answers this status.
+    preload_status_from: Option<(usize, u16)>,
+    /// Delay of every `/push` response.
+    push_delay_ms: u64,
+    /// Arrival instant of every preload request.
+    preload_arrivals: Vec<Instant>,
+    /// Answer `scripted_preload_status` immediately instead of after
+    /// `push_delay_ms`, so the scripted failure is observed while its
+    /// siblings are still in flight.
+    scripted_status_immediate: bool,
+    /// Whether the response being built came from `scripted_preload_status`.
+    answered_scripted: bool,
 }
 
 impl Hosted {
@@ -90,6 +104,7 @@ impl Hosted {
     }
 
     fn push(&mut self, body: &Value) -> ResponseTemplate {
+        self.answered_scripted = false;
         let commits = body["commits"].as_array().cloned().unwrap_or_default();
         let blobs = body["blobs"].as_array().cloned().unwrap_or_default();
         let trees = body["trees"].as_array().map_or(0, Vec::len);
@@ -112,6 +127,16 @@ impl Hosted {
         if commits.is_empty() && branch.is_none() {
             // Headless preload: guarded by the repository head, stores blobs.
             self.preload_requests += 1;
+            self.preload_arrivals.push(Instant::now());
+            if let Some(status) = self.scripted_preload_status.remove(&self.preload_requests) {
+                self.answered_scripted = true;
+                return ResponseTemplate::new(status).set_body_string("scripted status");
+            }
+            if let Some((from, status)) = self.preload_status_from {
+                if self.preload_requests >= from {
+                    return ResponseTemplate::new(status).set_body_string("scripted status");
+                }
+            }
             if self.fail_preload_request == Some(self.preload_requests) {
                 return ResponseTemplate::new(500).set_body_string("injected preload failure");
             }
@@ -283,7 +308,14 @@ async fn hosted(capabilities: Value, repo_head: Option<&Hash>) -> (MockServer, S
         .and(path(format!("/api/{OWNER}/{REPO}/push")))
         .respond_with(move |request: &Request| {
             let body: Value = serde_json::from_slice(&request.body).unwrap();
-            shared.lock().unwrap().push(&body)
+            let mut hosted = shared.lock().unwrap();
+            let response = hosted.push(&body);
+            let delay = if hosted.answered_scripted && hosted.scripted_status_immediate {
+                0
+            } else {
+                hosted.push_delay_ms
+            };
+            response.set_delay(Duration::from_millis(delay))
         })
         .mount(&server)
         .await;
@@ -586,10 +618,11 @@ async fn interrupted_preload_reports_truthfully_and_the_retry_sends_only_missing
     let message = error.to_string();
     assert!(matches!(error, OakError::Server(_)), "{error:?}");
     for needle in [
-        "blob preload request 2/4 failed",
+        "blob preload request ",
+        "/4 failed",
         "HTTP 500",
         "No branch head was moved and nothing was published",
-        "128 of 400 new blob(s) are stored",
+        " of 400 new blob(s) are stored",
         "Retry `oak push`",
     ] {
         assert!(message.contains(needle), "missing {needle:?} in: {message}");
@@ -598,23 +631,57 @@ async fn interrupted_preload_reports_truthfully_and_the_retry_sends_only_missing
         !message.contains("injected"),
         "server bodies stay out of errors"
     );
-    {
+    // After the first request the rest run concurrently: the failed request
+    // is whichever arrived second, and requests already in flight finish.
+    // The reported count must be exactly what the server stored.
+    let reported: usize = message
+        .split(" of 400 new blob(s) are stored")
+        .next()
+        .and_then(|head| head.rsplit(' ').next())
+        .and_then(|count| count.parse().ok())
+        .unwrap_or_else(|| panic!("no stored count in: {message}"));
+    let stored = {
         let mut hosted = state.lock().unwrap();
         assert_eq!(hosted.head_moves, 0);
         assert!(!hosted.branch_state_changed());
-        assert_eq!(hosted.blobs.len(), 128);
+        assert_eq!(hosted.blobs.len(), reported, "{message}");
+        assert!((16..400).contains(&reported), "{message}");
         hosted.fail_preload_request = None;
         hosted.pushes.clear();
-    }
+        reported
+    };
 
     push(&repo, temp.path(), &server, branch)
         .await
         .expect("the retry completes the publication");
 
-    assert_published_once(&state, branch, &seed, 1);
+    // What is left may fit one ordinary publication (no second preload), so
+    // only the outcome is pinned: byte-identical content, one head move.
     let hosted = state.lock().unwrap();
+    for (hash, bytes) in &seed.files {
+        assert_eq!(hosted.blobs.get(hash.as_str()), Some(bytes));
+    }
+    assert_eq!(hosted.branch_heads.get(branch), Some(&seed.tip.to_string()));
+    assert_eq!(hosted.head_moves, 1, "exactly one branch-head move");
+    assert!(
+        hosted
+            .pushes
+            .iter()
+            .all(|push| !push.branch_state_changed_before),
+        "no branch row or head may change before the publication: {:?}",
+        hosted.pushes
+    );
+    let (publication, earlier) = hosted.pushes.split_last().unwrap();
+    assert!(publication.had_branch && publication.commits == 1);
+    assert!(earlier
+        .iter()
+        .all(|push| push.commits == 0 && !push.had_branch));
     let resent: usize = hosted.pushes.iter().map(|push| push.blobs).sum();
-    assert_eq!(resent, 272, "only the blobs still missing are sent again");
+    assert_eq!(
+        resent,
+        400 - stored,
+        "only the blobs still missing are sent again"
+    );
 }
 
 /// A server that refuses the preload itself (an external contributor's 403,
@@ -931,6 +998,167 @@ async fn one_blob_above_64_mib_travels_alone_as_chunk_references() {
     assert_eq!(preloads.iter().map(|push| push.blobs).sum::<usize>(), 2);
 }
 
+/// One commit on `branch` (after an empty base commit) adding `files`.
+fn seed_commit_with_files(
+    repo: &SqliteRepository,
+    branch: &str,
+    files: Vec<(String, Vec<u8>)>,
+) -> (Hash, Hash) {
+    repo.store_branch(&Branch::new(
+        branch.to_string(),
+        None,
+        Some("main".to_string()),
+    ))
+    .unwrap();
+    repo.set_current_branch(branch).unwrap();
+    let base = repo
+        .put_commit(
+            branch.to_string(),
+            None,
+            None,
+            oak_core::Tree::empty_hash(),
+            "tester".to_string(),
+            None,
+            Utc::now(),
+            Vec::new(),
+        )
+        .unwrap();
+    let entries = files
+        .into_iter()
+        .map(|(path, bytes)| ManifestEntry {
+            path,
+            blob_hash: repo.put_blob(bytes).unwrap(),
+            mode: FileMode::Regular,
+        })
+        .collect();
+    let manifest = repo.put_manifest(entries).unwrap();
+    let tip = repo
+        .put_commit(
+            branch.to_string(),
+            Some(base.clone()),
+            None,
+            manifest,
+            "tester".to_string(),
+            None,
+            Utc::now(),
+            Vec::new(),
+        )
+        .unwrap();
+    repo.set_branch_head(branch, &tip).unwrap();
+    repo.set_head(&tip).unwrap();
+    (base, tip)
+}
+
+/// fb-632: a blob's chunk mapping is a pure function of its bytes. The same
+/// large file must reach the server as the same chunk references whether the
+/// push that carries it is an ordinary publication, a headless blob preload
+/// or a phase-one bootstrap — otherwise an edit pushed by another transport
+/// shares no chunk with the stored version and re-uploads the whole file.
+#[tokio::test(flavor = "current_thread")]
+async fn a_large_file_has_one_chunk_mapping_on_every_ordinary_wire_transport() {
+    let mut state = 0x2545_F491u32;
+    let large: Vec<u8> = (0..oak_core::LARGE_FILE_THRESHOLD as usize + 2_345_678)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state & 0xFF) as u8
+        })
+        .collect();
+    let large_hash = oak_core::hash_bytes(&large);
+    let expected: Vec<Value> = oak_core::blob_chunk_mapping(large.len() as u64, large.as_slice())
+        .map(|chunk| {
+            let (info, _) = chunk.unwrap();
+            json!({"hash": info.hash.as_str(), "offset": info.offset, "size": info.length})
+        })
+        .collect();
+    assert!(expected.len() > 1);
+    let crowd = |count: usize| -> Vec<(String, Vec<u8>)> {
+        (0..count)
+            .map(|index| {
+                (
+                    format!("small/f{index:04}.txt"),
+                    format!("small neighbour {index}\n").into_bytes(),
+                )
+            })
+            .collect()
+    };
+
+    let mut seen = Vec::new();
+    for transport in ["ordinary", "headless preload", "phase-one bootstrap"] {
+        let temp = TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        let branch = "feature-one-mapping";
+        let mut files = vec![("assets/large.bin".to_string(), large.clone())];
+        if transport != "ordinary" {
+            // 130 new blobs exceed the ordinary 128-blob envelope.
+            files.extend(crowd(129));
+        }
+        let (base, _tip) = seed_commit_with_files(&repo, branch, files);
+        let (server, state) = if transport == "phase-one bootstrap" {
+            // A brand-new repository: nothing published, no repository head.
+            hosted(headless_capabilities(), None).await
+        } else {
+            let (server, state) = hosted(headless_capabilities(), Some(&base)).await;
+            publish_base(&state, branch, &base);
+            (server, state)
+        };
+
+        push(&repo, temp.path(), &server, branch)
+            .await
+            .unwrap_or_else(|error| panic!("{transport}: {error}"));
+
+        // Read the mapping off the wire: every `/push` request body that
+        // carries the large blob.
+        let pushes: Vec<Value> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.url.path() == format!("/api/{OWNER}/{REPO}/push"))
+            .map(|request| serde_json::from_slice(&request.body).unwrap())
+            .collect();
+        let object_requests = pushes
+            .iter()
+            .filter(|push| push["commits"].as_array().is_none_or(Vec::is_empty))
+            .count();
+        assert_eq!(
+            object_requests > 0,
+            transport != "ordinary",
+            "{transport}: {} push request(s)",
+            pushes.len()
+        );
+        if transport == "headless preload" {
+            assert!(pushes[..object_requests]
+                .iter()
+                .all(|push| push["branch"].is_null()));
+        }
+        let carried: Vec<&Value> = pushes
+            .iter()
+            .flat_map(|push| push["blobs"].as_array().unwrap())
+            .filter(|blob| blob["hash"] == large_hash.as_str())
+            .collect();
+        assert_eq!(carried.len(), 1, "{transport}: the large blob is sent once");
+        let stored = carried[0];
+        assert!(
+            stored["content"].as_array().unwrap().is_empty(),
+            "{transport}: no inline bytes"
+        );
+        let chunks = stored["chunks"].as_array().unwrap().clone();
+        assert!(
+            chunks
+                .iter()
+                .all(|chunk| chunk["hash"] != large_hash.as_str()),
+            "{transport}: never one whole-blob chunk"
+        );
+        drop(state);
+        seen.push((transport, chunks));
+    }
+    for (transport, chunks) in &seen {
+        assert_eq!(chunks, &expected, "{transport} must send the one mapping");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The real binary: exit codes, JSON envelopes, `--plan`, and `oak watch`.
 // ---------------------------------------------------------------------------
@@ -1065,6 +1293,20 @@ async fn cli_push_and_plan_agree_on_the_preload_and_publish_129_files() {
     let (code, receipt, stderr) = checkout.run(&["push", "--json"]).await;
     assert_eq!(code, 0, "{receipt} {stderr}");
     assert_eq!(receipt["published"], true);
+    // The receipt states what was transferred, from server acknowledgements:
+    // each of the 129 new files is its own single chunk, carried inline by
+    // an acknowledged preload request.
+    let bytes: usize = (0..129)
+        .map(|index| format!("many file {index}\n").len())
+        .sum();
+    assert_eq!(receipt["chunks_required"], 129, "{receipt}");
+    assert_eq!(receipt["chunks_already_present"], 0, "{receipt}");
+    assert_eq!(receipt["chunks_uploaded"], 129, "{receipt}");
+    assert_eq!(receipt["bytes_uploaded"], bytes, "{receipt}");
+    assert!(
+        !stderr.contains("Uploaded") && !stderr.contains("Preloaded"),
+        "--json prints no progress: {stderr}"
+    );
     let hosted = state.lock().unwrap();
     assert_eq!(
         receipt["pushed_head"],
@@ -1444,4 +1686,157 @@ async fn mutating_watch_pushes(server: &MockServer) -> usize {
             request.method.as_str() == "POST" && request.url.path().ends_with("/push")
         })
         .count()
+}
+
+// ---------------------------------------------------------------------------
+// The concurrent preload: fan-out bound, admission probe, failure handling.
+// (From the independent review of the transfer branch.)
+// ---------------------------------------------------------------------------
+
+fn preload_overlap(arrivals: &[Instant], delay: Duration) -> (usize, usize) {
+    // (requests overlapping the first one, max requests in flight)
+    let first = arrivals
+        .iter()
+        .skip(1)
+        .filter(|at| **at < arrivals[0] + delay)
+        .count();
+    let max = arrivals
+        .iter()
+        .map(|at| {
+            arrivals
+                .iter()
+                .filter(|other| **other <= *at && *at < **other + delay)
+                .count()
+        })
+        .max()
+        .unwrap_or(0);
+    (first, max)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn preload_probe_runs_alone_and_fanout_is_bounded_to_three() {
+    let temp = TempDir::new().unwrap();
+    let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+    let branch = "feature-fanout";
+    let seed = seed_branch(&repo, branch, &[1000]);
+    let (server, state) = hosted(headless_capabilities(), Some(&seed.base)).await;
+    publish_base(&state, branch, &seed.base);
+    state.lock().unwrap().push_delay_ms = 200;
+    push(&repo, temp.path(), &server, branch).await.unwrap();
+    let hosted = state.lock().unwrap();
+    let (with_first, max) = preload_overlap(&hosted.preload_arrivals, Duration::from_millis(200));
+    assert_eq!(with_first, 0, "the probe must run alone");
+    assert!(max <= 3, "max in flight {max}");
+    assert!(max >= 2, "no concurrency observed");
+    drop(hosted);
+    assert_published_once(&state, branch, &seed, 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn transient_statuses_on_concurrent_preload_requests_are_retried() {
+    let temp = TempDir::new().unwrap();
+    let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+    let branch = "feature-transient";
+    let seed = seed_branch(&repo, branch, &[1000]);
+    let (server, state) = hosted(headless_capabilities(), Some(&seed.base)).await;
+    publish_base(&state, branch, &seed.base);
+    {
+        let mut hosted = state.lock().unwrap();
+        hosted.push_delay_ms = 50;
+        hosted.scripted_preload_status =
+            HashMap::from([(2, 409), (3, 423), (4, 425), (6, 429), (7, 503)]);
+    }
+    push(&repo, temp.path(), &server, branch).await.unwrap();
+    assert_published_once(&state, branch, &seed, 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn persistent_423_after_the_probe_fails_closed_with_a_truthful_count() {
+    let temp = TempDir::new().unwrap();
+    let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+    let branch = "feature-423";
+    let seed = seed_branch(&repo, branch, &[1000]);
+    let (server, state) = hosted(headless_capabilities(), Some(&seed.base)).await;
+    publish_base(&state, branch, &seed.base);
+    {
+        let mut hosted = state.lock().unwrap();
+        hosted.push_delay_ms = 20;
+        hosted.preload_status_from = Some((3, 423));
+    }
+    let error = push(&repo, temp.path(), &server, branch).await.unwrap_err();
+    let message = error.to_string();
+    let hosted = state.lock().unwrap();
+    assert_eq!(hosted.head_moves, 0);
+    assert!(!hosted.branch_state_changed());
+    let reported: usize = message
+        .split(" of 1000 new blob(s) are stored")
+        .next()
+        .and_then(|head| head.rsplit(' ').next())
+        .and_then(|count| count.parse().ok())
+        .unwrap_or_else(|| panic!("no stored count in: {message}"));
+    assert_eq!(hosted.blobs.len(), reported, "{message}");
+    assert!(hosted.pushes.iter().all(|push| !push.had_branch));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_401_midway_starts_no_new_preload_request_and_publishes_nothing() {
+    let temp = TempDir::new().unwrap();
+    let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+    let branch = "feature-401";
+    let seed = seed_branch(&repo, branch, &[1000]);
+    let (server, state) = hosted(headless_capabilities(), Some(&seed.base)).await;
+    publish_base(&state, branch, &seed.base);
+    {
+        let mut hosted = state.lock().unwrap();
+        // The probe runs alone, then three requests fan out together; the
+        // third arrival is refused at once while the other two take 300 ms.
+        hosted.push_delay_ms = 300;
+        hosted.scripted_preload_status = HashMap::from([(3, 401)]);
+        hosted.scripted_status_immediate = true;
+    }
+    let error = push(&repo, temp.path(), &server, branch).await.unwrap_err();
+    assert!(matches!(error, OakError::AuthRequired { .. }), "{error:?}");
+    {
+        let mut hosted = state.lock().unwrap();
+        assert_eq!(hosted.head_moves, 0);
+        assert!(!hosted.branch_state_changed());
+        // The probe plus the three-wide fan-out: no request starts once the
+        // 401 is observed, though the two siblings in flight may finish.
+        assert_eq!(
+            hosted.preload_arrivals.len(),
+            4,
+            "a request started after the 401"
+        );
+        assert!(hosted.pushes.iter().all(|push| push.commits == 0));
+        hosted.pushes.clear();
+    }
+    push(&repo, temp.path(), &server, branch).await.unwrap();
+    let hosted = state.lock().unwrap();
+    for (hash, bytes) in &seed.files {
+        assert_eq!(hosted.blobs.get(hash.as_str()), Some(bytes));
+    }
+    assert_eq!(hosted.head_moves, 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn head_moving_during_concurrent_preload_is_followed() {
+    let temp = TempDir::new().unwrap();
+    let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+    let branch = "feature-headmove";
+    let seed = seed_branch(&repo, branch, &[1000]);
+    let (server, state) = hosted(headless_capabilities(), Some(&seed.base)).await;
+    publish_base(&state, branch, &seed.base);
+    state.lock().unwrap().push_delay_ms = 80;
+    // `main` moves while the fan-out is in flight.
+    let mover = state.clone();
+    let moved = oak_core::hash_bytes(b"moved main").to_string();
+    let moved_for_task = moved.clone();
+    let task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        mover.lock().unwrap().repo_head = Some(moved_for_task);
+    });
+    let result = push(&repo, temp.path(), &server, branch).await;
+    task.await.unwrap();
+    result.unwrap();
+    assert_published_once(&state, branch, &seed, 1);
 }

@@ -16,6 +16,7 @@ pub mod pathutil;
 pub mod publication_state;
 pub mod remote_head;
 pub mod resolve;
+pub(crate) mod transfer;
 pub mod work_state;
 pub mod workdir_lock;
 pub mod worktree_update;

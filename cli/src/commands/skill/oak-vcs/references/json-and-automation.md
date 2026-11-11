@@ -233,6 +233,16 @@ These are interactive without flags and will hang or fail unattended:
   `oak push --plan --json` reports the same under `publication_blocked` with
   `transport: "unavailable"`. The commits stay local and publish unchanged
   later; nothing needs to be discarded.
+- `oak push --json` receipts report what was transferred, from server
+  acknowledgements: `chunks_required` (unique chunks), `chunks_already_present`,
+  `chunks_uploaded`, `bytes_uploaded` (content bytes of the uploaded chunks).
+  A file under 10 MiB is one chunk; larger files are content-defined chunks,
+  identical on every transport, so an edit uploads only the chunks it
+  touched and an interrupted push resumes with only what the server never
+  acknowledged. On an interactive terminal a long transfer prints a progress
+  line to stderr every few seconds; like the spinner it is off for `--json`,
+  pipes and CI unless `OAK_PROGRESS=always`, and `OAK_PROGRESS=never`
+  silences it.
 - `oak push --json` — machine-readable publication receipt; the next offline
   `oak agent state --json` uses its repository-bound local pushed-head receipt.
   `--refresh` remains authoritative and durably replaces contradicted receipt
@@ -289,7 +299,8 @@ These are interactive without flags and will hang or fail unattended:
   `oak agent state --refresh` (default 5). An invalid value is ignored and
   each keeps its own default.
 - `OAK_UPLOAD_CONCURRENCY` / `OAK_DOWNLOAD_CONCURRENCY` — chunk transfer
-  concurrency for push / clone and pull.
+  concurrency for push / clone and pull. `OAK_PRELOAD_CONCURRENCY` — blob
+  preload requests in flight at once (default 3).
 - `OAK_ALLOW_PARTIAL_CLONE` — recovery only: skip blobs a broken server failed
   to ship instead of erroring.
 - `OAK_AUTHOR` — commit author override; `OAK_EMAIL` — `oak feedback` contact.

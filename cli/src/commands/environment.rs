@@ -136,6 +136,13 @@ pub(crate) const REGISTRY: &[EnvVar] = &[
     },
     EnvVar {
         read_by: "oak",
+        name: "OAK_PRELOAD_CONCURRENCY",
+        category: "network",
+        policy: ValuePolicy::Shown,
+        description: "Blob preload requests in flight at once when a push exceeds the ordinary envelope (positive integer, default 3).",
+    },
+    EnvVar {
+        read_by: "oak",
         name: "OAK_DOWNLOAD_CONCURRENCY",
         category: "network",
         policy: ValuePolicy::Shown,

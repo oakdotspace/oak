@@ -34,7 +34,10 @@ pub use change_set::{
     CanonicalChangeSetV1, CanonicalPathChangeV1, ChangeScopeV1, ChangeStateV1,
     CHANGE_SET_OBJECT_FORMAT_V1,
 };
-pub use chunking::{chunk_content, reassemble_chunks, stream_chunk_content, ChunkInfo};
+pub use chunking::{
+    blob_chunk_mapping, chunk_content, reassemble_chunks, stream_chunk_content, BlobChunkMapping,
+    ChunkInfo,
+};
 #[cfg(feature = "local-repo")]
 pub use chunking::{chunk_decode, chunk_encode};
 pub use diff::{
@@ -78,7 +81,7 @@ pub use git::GitRepository;
 #[cfg(feature = "local-repo")]
 pub use sqlite::{
     BulkImporter, ChangeCaptureProvenance, CompactStats, ServeMappingProofRecord, SqliteRepository,
-    StoredChangeCapture,
+    StoredBlobReader, StoredChangeCapture,
 };
 #[cfg(feature = "local-repo")]
 pub use traits::{BlobSource, Repository, StatCacheEntry};

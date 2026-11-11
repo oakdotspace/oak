@@ -576,7 +576,9 @@ withheld files.
 ### oak push
 - `-f` — force: overwrite diverged remote history
 - `--json` — publish and emit the exact branch, pushed head, remote, review
-  URL, and next commands as one append-only result (regular checkouts)
+  URL, transfer counts (`chunks_required`, `chunks_already_present`,
+  `chunks_uploaded`, `bytes_uploaded`) and next commands as one append-only
+  result (regular checkouts)
 - `--repo ORG/REPO` (env `OAK_REPO`) — link a fresh repo on first push
   without the interactive org picker (repo is created if missing)
 - `-r URL` remote override (env `OAK_REMOTE`)

@@ -108,6 +108,129 @@ pub fn stream_chunk_content<R: Read>(
     )
 }
 
+/// The chunk mapping of a blob: the ONE function every transport (ordinary
+/// push, headless preload, bootstrap, staged, release upload) and every local
+/// re-mapping uses, so a blob's mapping is a pure function of its bytes:
+///
+/// - zero bytes: no chunks (see [`chunk_content`]);
+/// - below [`crate::LARGE_FILE_THRESHOLD`]: one chunk covering the whole
+///   blob, whose hash is therefore the blob hash (an inline blob on the wire
+///   is this same mapping);
+/// - otherwise: FastCDC ([`stream_chunk_content`]).
+///
+/// Two versions of a large file therefore share every chunk an edit did not
+/// touch, whichever transport carried either version. `size` selects the
+/// shape and is verified: the iterator ends with an error when `reader` does
+/// not yield exactly `size` bytes. Memory is bounded by one chunk (at most
+/// the threshold, or FastCDC's maximum).
+pub fn blob_chunk_mapping<R: Read>(size: u64, reader: R) -> BlobChunkMapping<R> {
+    let shape = if size == 0 {
+        MappingShape::Empty(reader)
+    } else if size < crate::LARGE_FILE_THRESHOLD {
+        MappingShape::Whole(reader)
+    } else {
+        MappingShape::ContentDefined(fastcdc::v2020::StreamCDC::new(
+            reader,
+            MIN_CHUNK_SIZE,
+            AVG_CHUNK_SIZE,
+            MAX_CHUNK_SIZE,
+        ))
+    };
+    BlobChunkMapping {
+        shape: Some(shape),
+        size,
+        seen: 0,
+    }
+}
+
+enum MappingShape<R: Read> {
+    Empty(R),
+    Whole(R),
+    ContentDefined(fastcdc::v2020::StreamCDC<R>),
+}
+
+/// Iterator returned by [`blob_chunk_mapping`].
+pub struct BlobChunkMapping<R: Read> {
+    shape: Option<MappingShape<R>>,
+    size: u64,
+    seen: u64,
+}
+
+impl<R: Read> BlobChunkMapping<R> {
+    fn size_mismatch(&self) -> std::io::Error {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "blob content is {} bytes, not the declared {}",
+                self.seen, self.size
+            ),
+        )
+    }
+
+    fn finish(&mut self) -> Option<std::io::Result<(ChunkInfo, Vec<u8>)>> {
+        self.shape = None;
+        (self.seen != self.size).then(|| Err(self.size_mismatch()))
+    }
+}
+
+impl<R: Read> Iterator for BlobChunkMapping<R> {
+    type Item = std::io::Result<(ChunkInfo, Vec<u8>)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self.shape.take()? {
+            MappingShape::Empty(mut reader) => {
+                let mut probe = [0u8; 1];
+                match reader.read(&mut probe) {
+                    Ok(read) => {
+                        self.seen = read as u64;
+                        self.finish()
+                    }
+                    Err(error) => Some(Err(error)),
+                }
+            }
+            MappingShape::Whole(reader) => {
+                // One byte past the declared size is enough to detect a
+                // longer source without buffering it.
+                let mut data = Vec::with_capacity(self.size as usize);
+                if let Err(error) = reader.take(self.size + 1).read_to_end(&mut data) {
+                    return Some(Err(error));
+                }
+                self.seen = data.len() as u64;
+                if self.seen != self.size {
+                    return Some(Err(self.size_mismatch()));
+                }
+                let info = ChunkInfo {
+                    hash: hash_bytes(&data),
+                    offset: 0,
+                    // Below LARGE_FILE_THRESHOLD, far inside u32.
+                    length: data.len() as u32,
+                };
+                Some(Ok((info, data)))
+            }
+            MappingShape::ContentDefined(mut chunker) => match chunker.next() {
+                None => self.finish(),
+                Some(Err(error)) => Some(Err(std::io::Error::other(error))),
+                Some(Ok(chunk)) => {
+                    let length = match u32::try_from(chunk.data.len()) {
+                        Ok(length) => length,
+                        Err(error) => return Some(Err(std::io::Error::other(error))),
+                    };
+                    self.seen += u64::from(length);
+                    self.shape = Some(MappingShape::ContentDefined(chunker));
+                    Some(Ok((
+                        ChunkInfo {
+                            hash: hash_bytes(&chunk.data),
+                            offset: chunk.offset,
+                            length,
+                        },
+                        chunk.data,
+                    )))
+                }
+            },
+        }
+    }
+}
+
 /// Reassemble original content from ordered chunk data.
 pub fn reassemble_chunks(chunk_data: &[&[u8]]) -> Vec<u8> {
     let total: usize = chunk_data.iter().map(|c| c.len()).sum();
@@ -190,6 +313,95 @@ mod tests {
             assert_eq!(actual_info.offset, expected_info.offset);
             assert_eq!(actual_info.length, expected_info.length);
             assert_eq!(actual_bytes, expected_bytes);
+        }
+    }
+
+    fn mapping(content: &[u8]) -> Vec<(ChunkInfo, Vec<u8>)> {
+        blob_chunk_mapping(content.len() as u64, content)
+            .collect::<std::io::Result<_>>()
+            .unwrap()
+    }
+
+    fn pseudo_random(len: usize, mut state: u32) -> Vec<u8> {
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                (state & 0xFF) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn blob_mapping_is_empty_whole_or_content_defined_by_size_alone() {
+        assert!(mapping(&[]).is_empty());
+
+        // Below the threshold: one chunk that IS the blob, even where FastCDC
+        // alone would have cut the content into several chunks.
+        let small = pseudo_random(3 * 1024 * 1024, 7);
+        assert!(chunk_content(&small).len() > 1);
+        let whole = mapping(&small);
+        assert_eq!(whole.len(), 1);
+        assert_eq!(whole[0].0.hash, hash_bytes(&small));
+        assert_eq!(whole[0].0.offset, 0);
+        assert_eq!(whole[0].0.length as usize, small.len());
+
+        // At and above the threshold: exactly the FastCDC mapping, never one
+        // chunk covering the whole blob.
+        for extra in [0usize, 1, 777_777] {
+            let large = pseudo_random(crate::LARGE_FILE_THRESHOLD as usize + extra, 11);
+            let chunks = mapping(&large);
+            let expected = chunk_content(&large);
+            assert!(chunks.len() > 1);
+            assert_eq!(chunks.len(), expected.len());
+            for ((info, bytes), (expected_info, expected_bytes)) in chunks.iter().zip(&expected) {
+                assert_eq!(info.hash, expected_info.hash);
+                assert_eq!(info.offset, expected_info.offset);
+                assert_eq!(info.length, expected_info.length);
+                assert_eq!(bytes, expected_bytes);
+                assert!(info.length as usize <= MAX_CHUNK_SIZE);
+            }
+        }
+    }
+
+    #[test]
+    fn an_in_place_edit_of_a_large_blob_changes_only_the_chunks_it_touches() {
+        let base = pseudo_random(24 * 1024 * 1024, 0xDEAD_BEEF);
+        let mut edited = base.clone();
+        for byte in &mut edited[12_000_000..12_000_008] {
+            *byte ^= 0xFF;
+        }
+        let before: std::collections::HashSet<_> = mapping(&base)
+            .into_iter()
+            .map(|(info, _)| info.hash)
+            .collect();
+        let after = mapping(&edited);
+        let changed = after
+            .iter()
+            .filter(|(info, _)| !before.contains(&info.hash))
+            .count();
+        assert!(after.len() >= 6);
+        assert!(
+            (1..=2).contains(&changed),
+            "an 8-byte edit re-mapped {changed} of {} chunks",
+            after.len()
+        );
+    }
+
+    #[test]
+    fn blob_mapping_rejects_a_source_that_is_not_the_declared_size() {
+        let content = pseudo_random(1024, 3);
+        for declared in [0u64, 1023, 1025] {
+            let result: std::io::Result<Vec<_>> =
+                blob_chunk_mapping(declared, content.as_slice()).collect();
+            assert!(result.is_err(), "declared {declared} was accepted");
+        }
+        let large = pseudo_random(crate::LARGE_FILE_THRESHOLD as usize + 5, 5);
+        for declared in [large.len() as u64 - 1, large.len() as u64 + 1] {
+            let result: std::io::Result<Vec<_>> =
+                blob_chunk_mapping(declared, large.as_slice()).collect();
+            assert!(result.is_err(), "declared {declared} was accepted");
         }
     }
 

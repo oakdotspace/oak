@@ -946,6 +946,74 @@ fn filesystem_is_full(_path: &Path) -> bool {
     false
 }
 
+/// Buffer between SQLite incremental blob I/O and the decoder.
+const STORED_BLOB_READ_BYTES: usize = 1024 * 1024;
+
+/// One open incremental-I/O handle on a `blobs.content` row, together with
+/// the read-only connection it belongs to.
+///
+/// The handle must stay open for the whole stream: SQLite finds an offset in
+/// a large row by walking its overflow-page chain, and only an open handle
+/// remembers that chain, so re-opening per read makes a sequential read
+/// quadratic. A handle borrows its connection, and the repository's own
+/// connection sits behind a mutex that must not stay locked between reads,
+/// so the stream owns a private read-only connection instead.
+struct StoredBlobRows {
+    // Field order is drop order: the handle is closed before its connection.
+    blob: rusqlite::blob::Blob<'static>,
+    _conn: Box<Connection>,
+}
+
+// SAFETY: `blob` borrows only `_conn`, which this struct owns exclusively and
+// which is never shared, so the pair is used by one thread at a time and may
+// move between threads together (`Connection` itself is `Send`).
+unsafe impl Send for StoredBlobRows {}
+
+impl StoredBlobRows {
+    fn open(db_path: &Path, rowid: i64) -> Result<Self> {
+        let conn = Box::new(
+            Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(|e| OakError::Database(e.to_string()))?,
+        );
+        let blob = conn
+            .blob_open(rusqlite::MAIN_DB, "blobs", "content", rowid, true)
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        // SAFETY: the handle borrows the boxed connection, whose heap address
+        // is stable for as long as `_conn` lives; the struct never hands out
+        // the connection and drops `blob` first (field order above), so the
+        // extended lifetime never outlives the connection it refers to.
+        let blob = unsafe {
+            std::mem::transmute::<rusqlite::blob::Blob<'_>, rusqlite::blob::Blob<'static>>(blob)
+        };
+        Ok(Self { blob, _conn: conn })
+    }
+}
+
+impl std::io::Read for StoredBlobRows {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        std::io::Read::read(&mut self.blob, buf)
+    }
+}
+
+enum StoredBlobReaderInner {
+    Raw(std::io::BufReader<StoredBlobRows>),
+    Zstd(Box<zstd::stream::read::Decoder<'static, std::io::BufReader<StoredBlobRows>>>),
+}
+
+/// Reader returned by [`SqliteRepository::stored_blob_reader`].
+pub struct StoredBlobReader {
+    inner: StoredBlobReaderInner,
+}
+
+impl std::io::Read for StoredBlobReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match &mut self.inner {
+            StoredBlobReaderInner::Raw(rows) => rows.read(buf),
+            StoredBlobReaderInner::Zstd(decoder) => decoder.read(buf),
+        }
+    }
+}
+
 impl SqliteRepository {
     /// Run `f` inside one read transaction when the connection isn't already
     /// in one. In WAL mode every autocommit statement takes and releases the
@@ -1088,6 +1156,42 @@ impl SqliteRepository {
             })
         })()
         .map_err(|error| diagnose_open_storage_error(db_path, error))
+    }
+
+    /// A sequential reader over a stored blob's plaintext that never holds
+    /// the whole blob: the stored row is read through SQLite incremental
+    /// blob I/O on a private read-only connection (the repository's own
+    /// connection is not locked while the stream is open) and zstd rows are
+    /// decoded as a stream. It reads committed state. Returns the blob's
+    /// declared size with the reader, or `None` when the blob has no
+    /// content row. The caller verifies the bytes against the hash.
+    pub fn stored_blob_reader(&self, hash: &Hash) -> Result<Option<(u64, StoredBlobReader)>> {
+        let row: Option<(i64, i64, i64)> = {
+            let conn = self.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT rowid, size, codec FROM blobs WHERE hash = ?1",
+                params![hash.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| OakError::Database(e.to_string()))?
+        };
+        let Some((rowid, size, codec)) = row else {
+            return Ok(None);
+        };
+        let rows = std::io::BufReader::with_capacity(
+            STORED_BLOB_READ_BYTES,
+            StoredBlobRows::open(&self.database_path()?, rowid)?,
+        );
+        let inner = if codec == CODEC_ZSTD {
+            StoredBlobReaderInner::Zstd(Box::new(
+                zstd::stream::read::Decoder::with_buffer(rows)
+                    .map_err(|e| OakError::Database(format!("zstd decompress: {e}")))?,
+            ))
+        } else {
+            StoredBlobReaderInner::Raw(rows)
+        };
+        Ok(Some((size as u64, StoredBlobReader { inner })))
     }
 
     pub fn database_path(&self) -> Result<PathBuf> {
@@ -6798,6 +6902,41 @@ mod tests {
 
         let retrieved = repo.get_chunk(&hash).unwrap().unwrap();
         assert_eq!(retrieved, data);
+    }
+
+    #[test]
+    fn stored_blob_reader_streams_raw_and_compressed_rows() {
+        use std::io::Read;
+        let dir = tempfile::tempdir().unwrap();
+        let repo = SqliteRepository::open(&dir.path().join("oak.db")).unwrap();
+        let mut state = 0x9E37_79B9u32;
+        let incompressible: Vec<u8> = (0..3 * 1024 * 1024 + 17)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                (state & 0xFF) as u8
+            })
+            .collect();
+        let compressible = b"oak stored blob reader\n".repeat(200_000);
+        for content in [incompressible, compressible, Vec::new()] {
+            let hash = repo.put_blob(content.clone()).unwrap();
+            let (size, mut reader) = repo.stored_blob_reader(&hash).unwrap().unwrap();
+            assert_eq!(size, content.len() as u64);
+            let mut read = Vec::new();
+            reader.read_to_end(&mut read).unwrap();
+            assert!(read == content, "streamed bytes differ for {hash}");
+            // Other repository calls interleave with an open reader.
+            let (_, mut interleaved) = repo.stored_blob_reader(&hash).unwrap().unwrap();
+            let mut first = [0u8; 7];
+            let got = interleaved.read(&mut first).unwrap();
+            assert_eq!(repo.get_blob_size(&hash).unwrap(), Some(size));
+            assert_eq!(&first[..got], &content[..got]);
+        }
+        assert!(repo
+            .stored_blob_reader(&crate::hash_bytes(b"absent"))
+            .unwrap()
+            .is_none());
     }
 
     #[test]

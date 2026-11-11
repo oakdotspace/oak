@@ -412,6 +412,12 @@ pub fn api_client() -> reqwest::Client {
 }
 
 fn build_api_client(view: Option<&ActiveView>) -> reqwest::Client {
+    api_client_builder(view)
+        .build()
+        .expect("building a reqwest client with a redirect policy cannot fail")
+}
+
+fn api_client_builder(view: Option<&ActiveView>) -> reqwest::ClientBuilder {
     ensure_crypto_provider();
     let mut builder = reqwest::Client::builder()
         .user_agent(USER_AGENT)
@@ -420,8 +426,19 @@ fn build_api_client(view: Option<&ActiveView>) -> reqwest::Client {
         builder = builder.default_headers(view_headers(view));
     }
     builder
+}
+
+/// An API client (same identity, redirect policy and view headers as
+/// [`api_client`]) on its own HTTP/1.1 connections. For small control
+/// requests that must not queue behind large request bodies multiplexed on
+/// the shared HTTP/2 API connection.
+pub(crate) fn dedicated_http1_api_client(connections: usize) -> reqwest::Client {
+    api_client_builder(active_view().as_ref())
+        .http1_only()
+        .pool_max_idle_per_host(connections)
+        .tcp_nodelay(true)
         .build()
-        .expect("building a reqwest client with a redirect policy cannot fail")
+        .unwrap_or_else(|_| api_client())
 }
 
 /// The `oak-view-*` headers for `view`.

@@ -547,6 +547,17 @@ fn emit_stderr_line(s: &str) {
     }
 }
 
+/// A plain (non-animated) progress line for a long-running operation. It
+/// follows exactly the rules of the animated [`activity`] indicator —
+/// interactive terminals only by default, `OAK_PROGRESS=always|never`,
+/// never for structured or captured output — and goes to stderr, never
+/// stdout.
+pub fn progress_line(msg: &str) {
+    if activity_enabled() {
+        eprintln!("{msg}");
+    }
+}
+
 /// Print a plain line (replaces direct `println!` calls in command modules).
 pub fn print_line(msg: &str) {
     emit_line(msg);

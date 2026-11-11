@@ -38,9 +38,6 @@ pub(crate) fn sync_tag_snapshot(repo: &SqliteRepository, tags: Option<&[TagData]
     repo.replace_synced_releases(&snapshot)
 }
 
-/// Chunks uploaded per `/chunks/check` page. FastCDC caps a chunk at 4 MiB,
-/// so a page holds at most 32 MiB in memory.
-const UPLOAD_PAGE_CHUNKS: usize = 8;
 /// Bound on a JSON response from the tags API (a tag with 1000 assets and
 /// 128 KiB of notes stays well under this).
 const MAX_JSON_BYTES: usize = 8 * 1024 * 1024;
@@ -999,84 +996,41 @@ fn guess_content_type(name: &str) -> &'static str {
         .unwrap_or("application/octet-stream")
 }
 
-/// Chunk `path` exactly as push chunks a file (one self-chunk under the
-/// large-file threshold, FastCDC above it), upload the chunks the server
-/// lacks a page at a time, and hash the whole file in the same pass.
+/// Map `path` with the one chunk mapping every push transport uses
+/// (`crate::transfer`), upload the chunks the server lacks through the one
+/// uploader, and hash the whole file in the same pass.
 async fn upload_file_chunks(
     target: &Target,
     path: &Path,
 ) -> Result<(String, u64, Vec<oak_core::protocol::ChunkRefData>)> {
     target.require_linked()?;
     let size = std::fs::metadata(path)?.len();
-    let retry = super::push::ChunkBusyRetryState::for_upload(size);
-    let client = crate::http::api_client();
     let endpoint = format!("{}/{}", target.owner, target.name);
+    let session = crate::transfer::TransferSession::new();
+    let uploader = crate::transfer::ChunkUploader {
+        remote: &target.remote,
+        endpoint_path: &endpoint,
+        api_key: target.token.as_deref(),
+        retry: crate::transfer::ChunkBusyRetryState::for_upload(size),
+        session: session.clone(),
+    };
     let mut refs = Vec::new();
-
-    if size < oak_core::LARGE_FILE_THRESHOLD {
-        let data = std::fs::read(path)?;
-        let hash = oak_core::hash_bytes(&data).to_string();
-        refs.push(oak_core::protocol::ChunkRefData {
-            hash: hash.clone(),
-            offset: 0,
-            size: data.len() as u32,
-        });
-        let page = std::collections::HashMap::from([(hash.clone(), data)]);
-        super::push::upload_chunk_page(
-            &client,
-            &target.remote,
-            &endpoint,
-            target.token.as_deref(),
-            page,
-            &retry,
-        )
-        .await?;
-        return Ok((hash, size, refs));
-    }
-
-    let file = std::fs::File::open(path)?;
     let mut hasher = blake3::Hasher::new();
-    let mut page: std::collections::HashMap<String, Vec<u8>> = std::collections::HashMap::new();
-    let mut total = 0u64;
-    for item in oak_core::chunking::stream_chunk_content(std::io::BufReader::new(file)) {
-        let (info, data) = item?;
+    let file = std::io::BufReader::new(std::fs::File::open(path)?);
+    let mapped = crate::transfer::map_blob_reader(size, file).map(|chunk| {
+        let (chunk_ref, data) = chunk.map_err(|error| {
+            OakError::InvalidArgument(format!(
+                "{} changed while it was being uploaded ({error}); retry",
+                path.display()
+            ))
+        })?;
         hasher.update(&data);
-        total += u64::from(info.length);
-        refs.push(oak_core::protocol::ChunkRefData {
-            hash: info.hash.to_string(),
-            offset: info.offset,
-            size: info.length,
-        });
-        page.entry(info.hash.to_string()).or_insert(data);
-        if page.len() >= UPLOAD_PAGE_CHUNKS {
-            super::push::upload_chunk_page(
-                &client,
-                &target.remote,
-                &endpoint,
-                target.token.as_deref(),
-                std::mem::take(&mut page),
-                &retry,
-            )
-            .await?;
-        }
-    }
-    if !page.is_empty() {
-        super::push::upload_chunk_page(
-            &client,
-            &target.remote,
-            &endpoint,
-            target.token.as_deref(),
-            page,
-            &retry,
-        )
-        .await?;
-    }
-    if total != size {
-        return Err(OakError::InvalidArgument(format!(
-            "{} changed while it was being uploaded ({size} bytes, then {total}); retry",
-            path.display()
-        )));
-    }
+        let hash = chunk_ref.hash.clone();
+        refs.push(chunk_ref);
+        Ok((hash, data))
+    });
+    uploader.upload(mapped).await?;
+    session.finish_progress();
     Ok((hasher.finalize().to_hex().to_string(), size, refs))
 }
 
@@ -1425,10 +1379,10 @@ mod tests {
             .collect();
         let mut hasher = blake3::Hasher::new();
         let mut offset = 0u64;
-        for item in oak_core::chunking::stream_chunk_content(&data[..]) {
-            let (info, bytes) = item.unwrap();
-            assert_eq!(info.offset, offset);
-            offset += u64::from(info.length);
+        for item in crate::transfer::map_blob_reader(data.len() as u64, &data[..]) {
+            let (chunk, bytes) = item.unwrap();
+            assert_eq!(chunk.offset, offset);
+            offset += u64::from(chunk.size);
             hasher.update(&bytes);
         }
         assert_eq!(offset, data.len() as u64);
