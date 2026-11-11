@@ -52,8 +52,9 @@ repo creates a second, conflicting source of truth; `git status` just fails.)
    To answer whether a branch already landed, use that reference's "Did this
    branch land?" recipe: remote closure plus squash provenance, never stale
    local open status or branch/main hash equality.
-6. **No stash.** `oak switch -c` keeps your dirty files and carries them onto
-   the new branch; add `--clean` to discard them and start from fresh main.
+6. **No stash.** `oak switch -c` keeps your dirty files that main didn't
+   change and carries them onto the new branch; it refuses (exit 4) when main
+   changed one. Add `--clean` to discard them and start from fresh main.
 7. **Worktree-style parallelism uses mounts, not clones.** `oak mount`
    presents a repo as a lazy virtual filesystem on its own virtual branch.
    Nothing is downloaded up front, so creating one is quick even for a huge
@@ -107,7 +108,7 @@ Starting work — **begin every task with `oak start`**:
 ```bash
 oak start "fix the auth redirect" # branch from latest main named after the task, description set,
                                   # pushed right away, and `oak watch` started (--json for a receipt)
-oak switch -c fix-auth-redirect   # new branch off latest available main (keeps dirty files)
+oak switch -c fix-auth-redirect   # new branch off latest available main (keeps dirty files that main didn't change; refuses (exit 4) when main changed one)
 oak switch -c                     # same, with a generated name
 oak switch -c --clean             # new branch, discard dirty files, fresh main
 oak switch -c part-2 --stack      # new branch stacked on the current branch (not main)
@@ -165,6 +166,16 @@ If a command exits 4 with `error.code: "interrupted_worktree_update"` (an
 --json` and read its receipt — never commit around it or delete the record.
 See `references/conflicts-and-recovery.md`.
 
+If `oak start`, `oak switch -c` or `oak pull` exits 4 with `error.code` (or a
+pull receipt's `parent_sync_error_code`) `"local_changes_would_be_overwritten"`,
+a file you changed without committing is one the update also changes (or
+something of yours is in the way of it); the paths are listed and nothing was
+written. Follow `recommended_next_commands`: for `oak pull`, `oak commit` then
+`oak pull` (the overlap is merged or reported as a conflict); for `oak start` /
+`oak switch -c`, either keep the edit on the current branch (`oak commit`, then
+`oak pull` there) or rerun the same command with `--clean` (discards the edit).
+When only `oak status --json` is offered, the path must be moved aside first.
+
 Watch acts on the checkout while you work. When main moves, your uncommitted
 edits become a commit (hooks skipped) that is then pushed, so keep secrets and
 scratch files out of the tree or in `.oakignore`, and expect files to change
@@ -215,7 +226,7 @@ Watch only runs in regular checkouts linked to a remote, never in mounts.
 | `git fetch` | `oak fetch` |
 | merge a PR | `oak merge` (CI-gated, squash, server-side) |
 | `git restore <p>` / `git reset --hard` | `oak restore <p>` / `oak reset -f` |
-| `git stash` | not needed — `oak switch -c` carries dirty files |
+| `git stash` | not needed — `oak switch -c` carries dirty files that main didn't change (refuses, exit 4, when main changed one) |
 | `git rebase -i` (reorder/drop/split) | `oak split --plan <file>` |
 | `git worktree add` | `oak mount ORG/REPO ./dir` |
 | `git clone org/repo` | `oak clone org/repo` (`--shallow`, `--path <prefix>` sparse) |

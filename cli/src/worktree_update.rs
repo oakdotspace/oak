@@ -68,7 +68,7 @@ enum Side {
     },
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct PathChange {
     path: String,
     before: Side,
@@ -170,6 +170,502 @@ pub(crate) struct Plan<'a> {
     /// `replaced` was just read from the disk (a whole-tree capture), so it
     /// need not be read again.
     pub replaced_is_disk: bool,
+    /// What happens to a path whose on-disk content is neither the old
+    /// snapshot's nor the new one's.
+    pub on_overlap: OnOverlap,
+}
+
+/// The policy for a path the transition writes whose on-disk content is
+/// neither side of it: the user's uncommitted work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OnOverlap {
+    /// Refuse the whole transition before its first write
+    /// ([`OakError::LocalChangesWouldBeOverwritten`], exit 4). The default
+    /// for every transition the user did not ask to discard work with.
+    Refuse,
+    /// Overwrite: the user asked for exactly that (`--clean`, `--force`), or
+    /// a clean guard already proved there is nothing to lose and the old
+    /// snapshot is not available to classify against.
+    Overwrite,
+}
+
+/// Why a path is an [`Overlap`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OverlapKind {
+    /// A tracked file with an uncommitted edit, which the transition rewrites.
+    Modified,
+    /// A tracked file with an uncommitted edit, which the transition removes.
+    ModifiedRemovedByUpdate,
+    /// A tracked file deleted locally, which the transition rewrites.
+    Deleted,
+    /// An untracked file at a path the transition creates.
+    Untracked,
+    /// An ignored file at a path the transition creates.
+    Ignored,
+    /// An untracked file whose name differs only in case or Unicode
+    /// normalization from a path the transition creates: on a filesystem that
+    /// folds either (APFS, HFS+) the two names are one file. Listed under the
+    /// spelling on disk.
+    CaseTwin,
+    /// Something that is not a file, symlink or directory at a path the
+    /// transition creates.
+    NotAFile,
+    /// A directory holding untracked or ignored content where the
+    /// transition writes a file.
+    DirectoryInTheWay,
+    /// A file or symlink where the transition needs a directory.
+    InTheWayOfDirectory,
+    /// A tracked file with an uncommitted edit inside a directory the
+    /// transition replaces with a file.
+    ModifiedInReplacedDirectory,
+}
+
+impl OverlapKind {
+    pub(crate) fn describe(self) -> &'static str {
+        match self {
+            OverlapKind::Modified => "modified locally",
+            OverlapKind::ModifiedRemovedByUpdate => "modified locally, removed by the update",
+            OverlapKind::Deleted => "deleted locally",
+            OverlapKind::Untracked => "untracked file in the way",
+            OverlapKind::Ignored => "ignored file in the way",
+            OverlapKind::CaseTwin => {
+                "untracked file whose name differs only in case or Unicode form from one the update creates"
+            }
+            OverlapKind::NotAFile => "not a regular file",
+            OverlapKind::DirectoryInTheWay => {
+                "directory with untracked or ignored content where the update writes a file"
+            }
+            OverlapKind::InTheWayOfDirectory => {
+                "file or symlink where the update creates a directory"
+            }
+            OverlapKind::ModifiedInReplacedDirectory => {
+                "modified locally, in a directory the update replaces with a file"
+            }
+        }
+    }
+
+    /// A commit does not resolve it: it has to be moved aside by hand.
+    fn in_the_way(self) -> bool {
+        match self {
+            OverlapKind::Modified
+            | OverlapKind::ModifiedRemovedByUpdate
+            | OverlapKind::Deleted
+            | OverlapKind::Untracked
+            | OverlapKind::ModifiedInReplacedDirectory => false,
+            OverlapKind::Ignored
+            | OverlapKind::CaseTwin
+            | OverlapKind::NotAFile
+            | OverlapKind::DirectoryInTheWay
+            | OverlapKind::InTheWayOfDirectory => true,
+        }
+    }
+
+    /// The materializer cannot write through it whatever the policy, so it
+    /// refuses even a transition that overwrites uncommitted work.
+    fn obstructs(self) -> bool {
+        match self {
+            OverlapKind::DirectoryInTheWay
+            | OverlapKind::InTheWayOfDirectory
+            | OverlapKind::ModifiedInReplacedDirectory => true,
+            OverlapKind::Modified
+            | OverlapKind::ModifiedRemovedByUpdate
+            | OverlapKind::Deleted
+            | OverlapKind::Untracked
+            | OverlapKind::Ignored
+            | OverlapKind::CaseTwin
+            | OverlapKind::NotAFile => false,
+        }
+    }
+}
+
+/// A path the transition writes that holds content of neither snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Overlap {
+    pub path: String,
+    pub kind: OverlapKind,
+}
+
+/// A working-tree transition base -> target, classified against the disk.
+///
+/// Every path the two snapshots disagree on falls in exactly one set. Paths
+/// they agree on are not listed and are never touched, which is what carries
+/// an uncommitted edit to such a file across the transition.
+#[derive(Debug, Default)]
+pub(crate) struct Transition {
+    /// Disk holds the old snapshot's content: written (or removed).
+    pub update: Vec<String>,
+    /// Disk already holds the new snapshot's content: left as it is.
+    pub keep: Vec<String>,
+    /// Disk holds neither. Never resolved silently: see [`OnOverlap`].
+    pub overlap: Vec<Overlap>,
+    /// What the record lists per path.
+    changes: Vec<PathChange>,
+}
+
+/// How many overlapping paths a refusal names.
+const OVERLAP_PATHS_SHOWN: usize = 20;
+
+/// The refusal for a transition that would overwrite or remove the user's
+/// work at `overlap`. Raised as [`oak_core::WorktreeTransition::Other`]; the
+/// command that knows what it is names it
+/// ([`OakError::in_transition`]).
+fn refusal(overlap: &[&Overlap]) -> OakError {
+    let mut overlap = overlap.to_vec();
+    overlap.sort_by(|a, b| a.path.cmp(&b.path));
+    OakError::LocalChangesWouldBeOverwritten {
+        command: crate::output::invoked_command()
+            .unwrap_or_else(|| format!("oak {}", operation_name())),
+        clean_command: crate::output::invoked_command_with_flag("--clean"),
+        transition: oak_core::WorktreeTransition::Other,
+        paths: overlap
+            .iter()
+            .take(OVERLAP_PATHS_SHOWN)
+            .map(|o| (o.path.clone(), o.kind.describe().to_string()))
+            .collect(),
+        total: overlap.len(),
+        in_the_way: overlap.iter().any(|o| o.kind.in_the_way()),
+    }
+}
+
+impl Transition {
+    /// `Err` when the user's work is in the way under `policy`: any overlap
+    /// when refusing, and an obstruction (which nothing writes through)
+    /// always.
+    pub(crate) fn refuse_under(&self, policy: OnOverlap) -> Result<()> {
+        let blocking: Vec<&Overlap> = self
+            .overlap
+            .iter()
+            .filter(|o| policy == OnOverlap::Refuse || o.kind.obstructs())
+            .collect();
+        if blocking.is_empty() {
+            Ok(())
+        } else {
+            Err(refusal(&blocking))
+        }
+    }
+}
+
+/// Classify a transition and refuse it when it would overwrite uncommitted
+/// work, without writing anything: for a caller whose own journal covers the
+/// writes ([`covered`]), which must call this before that journal exists.
+pub(crate) fn preflight(repo: &dyn Repository, root: &Path, plan: &Plan<'_>) -> Result<Transition> {
+    let transition = classify(repo, root, plan)?;
+    transition.refuse_under(plan.on_overlap)?;
+    Ok(transition)
+}
+
+/// Refuse a whole-tree rewrite to `target` (one that overwrites uncommitted
+/// files by request) when a file/directory obstruction stands in its way,
+/// before anything is recorded or written: the materializer would stop
+/// there part-way.
+pub(crate) fn refuse_obstructions(
+    repo: &dyn Repository,
+    root: &Path,
+    target: &Manifest,
+) -> Result<()> {
+    let cone = oak_core::SparseCone::from_metadata(
+        repo.get_metadata(oak_core::MetadataKey::SparsePaths)?
+            .as_deref(),
+    );
+    let in_cone = |path: &str| cone.as_ref().is_none_or(|c| c.covers(path));
+    let overlap: Vec<Overlap> =
+        crate::materialize::transition_obstructions(root, repo, target, &in_cone, None)?
+            .into_iter()
+            .map(|obstruction| Overlap {
+                kind: obstruction_kind(&obstruction),
+                path: obstruction.path().to_string(),
+            })
+            .collect();
+    if overlap.is_empty() {
+        Ok(())
+    } else {
+        Err(refusal(&overlap.iter().collect::<Vec<_>>()))
+    }
+}
+
+fn obstruction_kind(obstruction: &crate::materialize::Obstruction) -> OverlapKind {
+    use crate::materialize::Obstruction;
+    match obstruction {
+        Obstruction::Directory(_) => OverlapKind::DirectoryInTheWay,
+        Obstruction::ModifiedInDirectory(_) => OverlapKind::ModifiedInReplacedDirectory,
+        Obstruction::NotADirectory(_) => OverlapKind::InTheWayOfDirectory,
+    }
+}
+
+/// The one planner: sort every path a transition writes by what the disk
+/// holds there — the old snapshot's content (`update`), already the new
+/// one's (`keep`), or neither (`overlap`). One hash per path the snapshots
+/// disagree on; paths they agree on are not read.
+///
+/// With [`OnOverlap::Overwrite`] and `capture_unknown`, the content of an
+/// overlapping file is stored so a rollback can put it back.
+pub(crate) fn classify(repo: &dyn Repository, root: &Path, plan: &Plan<'_>) -> Result<Transition> {
+    let mut out = Transition::default();
+    let capture = plan.capture_unknown && plan.on_overlap == OnOverlap::Overwrite;
+    let cone = match plan.sparse_paths_before {
+        Some(_) => None,
+        None => oak_core::SparseCone::from_metadata(
+            repo.get_metadata(oak_core::MetadataKey::SparsePaths)?
+                .as_deref(),
+        ),
+    };
+    let in_cone = |path: &str| cone.as_ref().is_none_or(|c| c.covers(path));
+    let replaced: HashMap<&str, &ManifestEntry> = plan
+        .replaced
+        .iter()
+        .map(|entry| (entry.path.as_str(), entry))
+        .collect();
+    // Content the server withheld, that was declared lost, or that is not
+    // in local storage (not hydrated yet) was never written here: a tracked
+    // file absent for that reason is not a deletion.
+    let withheld = crate::commands::restricted::load_restricted_blobs(repo);
+    let known_lost = crate::commands::known_loss::load_known_lost_blobs(repo);
+    let never_written = |hash: &Hash| {
+        withheld.contains(hash.as_str())
+            || known_lost.contains(hash.as_str())
+            || !repo.has_blob(hash).unwrap_or(true)
+    };
+    let disk = Disk::new(root, repo);
+    // Read only when an untracked file is in the way: an ignored one is
+    // reported as such, since a commit does not pick it up.
+    let mut ignore: Option<oak_core::IgnorePatterns> = None;
+    let mut is_ignored = |path: &str| -> Result<bool> {
+        if ignore.is_none() {
+            ignore = Some(oak_core::IgnorePatterns::new(root)?);
+        }
+        Ok(ignore
+            .as_ref()
+            .is_some_and(|ignore| ignore.is_ignored(Path::new(path), false)))
+    };
+    let dropped_paths: HashSet<&str> = plan.dropped.iter().map(|e| e.path.as_str()).collect();
+    for entry in plan.target.entries.iter().filter(|e| in_cone(&e.path)) {
+        let after = Side::File {
+            hash: entry.blob_hash.clone(),
+            mode: entry.mode,
+        };
+        let old = replaced.get(entry.path.as_str());
+        let committed = old.map(|old| Side::File {
+            hash: old.blob_hash.clone(),
+            mode: old.mode,
+        });
+        let mut overlap = None;
+        // Where the overlap is listed, when not at `entry.path`.
+        let mut overlap_at = None;
+        let before = match fs::symlink_metadata(root.join(&entry.path)) {
+            // A directory here is replaced by the file. Its tracked files
+            // are among the dropped paths; anything else inside is an
+            // obstruction, found by the pass below.
+            Ok(md) if md.is_dir() => Side::Missing,
+            Err(_) => {
+                // A tracked file that is gone was deleted locally — unless
+                // it was never written (withheld), or sits under another
+                // spelling (then it is one of the dropped paths).
+                if let Some(old) = old {
+                    if !plan.replaced_is_disk
+                        && !never_written(&old.blob_hash)
+                        && disk.actual_spelling(&entry.path).is_none()
+                    {
+                        overlap = Some(OverlapKind::Deleted);
+                    }
+                }
+                Side::Missing
+            }
+            Ok(md) => match (old, committed) {
+                (Some(old), Some(committed)) => {
+                    // What is on disk is read, not assumed: one hash per
+                    // file the update is about to overwrite (which it
+                    // reads again anyway to skip files already right).
+                    // (Read directly: a path both snapshots track is
+                    // spelled the same in both, so no listing is needed.)
+                    let on_disk = (!plan.replaced_is_disk)
+                        .then(|| entry_mode(&md))
+                        .flatten()
+                        .and_then(|mode| {
+                            let bytes = read_entry(&root.join(&entry.path), mode).ok()?;
+                            Some((repo.hash_blob_content(&bytes), mode, bytes))
+                        });
+                    match on_disk {
+                        // A whole-tree capture: `replaced` is the disk.
+                        None if plan.replaced_is_disk => committed,
+                        Some((hash, mode, _)) if is_entry(&hash, mode, old) => committed,
+                        // Already the incoming content: recorded as
+                        // unchanged, so nothing is undone there.
+                        Some((hash, mode, _)) if is_entry(&hash, mode, entry) => {
+                            Side::File { hash, mode }
+                        }
+                        // An uncommitted edit.
+                        Some((hash, mode, bytes)) => {
+                            overlap = Some(OverlapKind::Modified);
+                            if capture {
+                                // Stored, so a rollback puts back the edit
+                                // and not the committed file.
+                                repo.put_blob(bytes)?;
+                                Side::File { hash, mode }
+                            } else {
+                                committed
+                            }
+                        }
+                        // Not a file or a symlink, or unreadable.
+                        None => {
+                            overlap = Some(OverlapKind::NotAFile);
+                            committed
+                        }
+                    }
+                }
+                // Rare, so worth a closer look: a file the old snapshot
+                // does not have at this path. Under another spelling (a
+                // case-only rename on a case-insensitive filesystem) it
+                // is one of the dropped paths, and this spelling is new.
+                // Otherwise it is the user's untracked file.
+                _ => match disk.probe(&entry.path) {
+                    // Reached (the lstat above found it) but not listed
+                    // under this spelling: a name differing only in case,
+                    // which the filesystem treats as the same file (fb-656).
+                    // Writing this path would write into it. Only a tracked
+                    // file the update drops there (a case-only rename) is
+                    // the update's to replace.
+                    Probe::Missing => match disk.actual_spelling(&entry.path) {
+                        Some(actual)
+                            if !dropped_paths.contains(actual.as_str())
+                                && !tracked_at_head(repo, &actual)? =>
+                        {
+                            overlap = Some(OverlapKind::CaseTwin);
+                            let side = match (capture, entry_mode(&md)) {
+                                (true, Some(mode)) => {
+                                    let bytes = read_entry(&root.join(&entry.path), mode)?;
+                                    let hash = repo.hash_blob_content(&bytes);
+                                    repo.put_blob(bytes)?;
+                                    Side::File { hash, mode }
+                                }
+                                _ => Side::Unknown,
+                            };
+                            overlap_at = Some(actual);
+                            side
+                        }
+                        _ => Side::Missing,
+                    },
+                    Probe::Directory => Side::Missing,
+                    Probe::File { hash, mode } if is_entry(&hash, mode, entry) => {
+                        Side::File { hash, mode }
+                    }
+                    Probe::File { hash, mode } => {
+                        overlap = Some(if is_ignored(&entry.path)? {
+                            OverlapKind::Ignored
+                        } else {
+                            OverlapKind::Untracked
+                        });
+                        if capture {
+                            repo.put_blob(read_entry(&root.join(&entry.path), mode)?)?;
+                            Side::File { hash, mode }
+                        } else {
+                            Side::Unknown
+                        }
+                    }
+                    Probe::Other => {
+                        overlap = Some(OverlapKind::NotAFile);
+                        Side::Unknown
+                    }
+                },
+            },
+        };
+        match overlap {
+            Some(kind) => out.overlap.push(Overlap {
+                path: overlap_at.unwrap_or_else(|| entry.path.clone()),
+                kind,
+            }),
+            None if before == after => out.keep.push(entry.path.clone()),
+            None => out.update.push(entry.path.clone()),
+        }
+        out.changes.push(PathChange {
+            path: entry.path.clone(),
+            before,
+            after,
+        });
+    }
+    for entry in plan.dropped.iter().filter(|e| in_cone(&e.path)) {
+        // By exact spelling: on a case-insensitive filesystem the old side
+        // of a case-only rename reaches the file that now carries the new
+        // spelling, which is the target's.
+        let on_disk = if plan.replaced_is_disk {
+            fs::symlink_metadata(root.join(&entry.path))
+                .is_ok_and(|md| !md.is_dir())
+                .then_some(None)
+        } else {
+            match disk.probe(&entry.path) {
+                // A tracked file the user had already deleted is not this
+                // update's to remove, or to restore.
+                Probe::Missing | Probe::Directory => None,
+                Probe::File { hash, mode } => Some(Some((hash, mode))),
+                Probe::Other => Some(None),
+            }
+        };
+        let Some(on_disk) = on_disk else {
+            out.keep.push(entry.path.clone());
+            continue;
+        };
+        match on_disk {
+            Some((hash, mode)) if !is_entry(&hash, mode, entry) => out.overlap.push(Overlap {
+                path: entry.path.clone(),
+                kind: OverlapKind::ModifiedRemovedByUpdate,
+            }),
+            None if !plan.replaced_is_disk => out.overlap.push(Overlap {
+                path: entry.path.clone(),
+                kind: OverlapKind::NotAFile,
+            }),
+            _ => out.update.push(entry.path.clone()),
+        }
+        out.changes.push(PathChange {
+            path: entry.path.clone(),
+            before: Side::File {
+                hash: entry.blob_hash.clone(),
+                mode: entry.mode,
+            },
+            after: Side::Missing,
+        });
+    }
+    // File/directory obstructions (fb-657): something of the user's where
+    // the target needs the other kind of entry, or under a path the target
+    // needs as a directory. The materializer's own check, run here so the
+    // refusal comes before any record or journal exists. A whole-tree
+    // capture's `dropped` is the disk itself, not tracked files: there only
+    // HEAD's files are replaceable, as in the materializer.
+    let old = (!plan.replaced_is_disk).then_some(plan.dropped);
+    for obstruction in
+        crate::materialize::transition_obstructions(root, repo, plan.target, &in_cone, old)?
+    {
+        let kind = obstruction_kind(&obstruction);
+        match out
+            .overlap
+            .iter_mut()
+            .find(|o| o.path == obstruction.path())
+        {
+            Some(existing) => existing.kind = kind,
+            None => out.overlap.push(Overlap {
+                path: obstruction.path().to_string(),
+                kind,
+            }),
+        }
+    }
+    Ok(out)
+}
+
+/// Whether HEAD's snapshot tracks `path` (a file).
+fn tracked_at_head(repo: &dyn Repository, path: &str) -> Result<bool> {
+    let Some(head) = repo.get_head()? else {
+        return Ok(false);
+    };
+    let Some(commit) = repo.get_commit(&head)? else {
+        return Ok(false);
+    };
+    Ok(repo
+        .resolve_path_in_tree(&commit.manifest_hash, path)?
+        .is_some_and(|entry| entry.kind != oak_core::TreeEntryKind::Tree))
+}
+
+/// Whether content with `hash` and `mode` on disk is exactly `entry`.
+fn is_entry(hash: &Hash, mode: FileMode, entry: &ManifestEntry) -> bool {
+    // Off unix there is no executable bit to compare.
+    *hash == entry.blob_hash && (mode == entry.mode || !cfg!(unix))
 }
 
 /// Proof that a working-tree update was recorded. The record outlives the
@@ -354,105 +850,12 @@ pub(crate) fn begin(
     let mut sparse_paths = None;
     let mut refs_after = None;
     if let Some(plan) = plan {
+        // Classified, and refused when uncommitted work is in the way,
+        // before the record exists and before the first write. The record
+        // lists exactly the classified plan.
+        paths = preflight(repo, root, &plan)?.changes;
         refs_after = plan.refs_after;
-        let cone = match plan.sparse_paths_before {
-            Some(_) => None,
-            None => oak_core::SparseCone::from_metadata(
-                repo.get_metadata(oak_core::MetadataKey::SparsePaths)?
-                    .as_deref(),
-            ),
-        };
         sparse_paths = plan.sparse_paths_before;
-        let in_cone = |path: &str| cone.as_ref().is_none_or(|c| c.covers(path));
-        let replaced: HashMap<&str, &ManifestEntry> = plan
-            .replaced
-            .iter()
-            .map(|entry| (entry.path.as_str(), entry))
-            .collect();
-        let disk = Disk::new(root, repo);
-        for entry in plan.target.entries.iter().filter(|e| in_cone(&e.path)) {
-            let before = match fs::symlink_metadata(root.join(&entry.path)) {
-                Err(_) => Side::Missing,
-                // A directory here is replaced by the file; its tracked
-                // files are among the dropped paths.
-                Ok(md) if md.is_dir() => Side::Missing,
-                Ok(md) => match replaced.get(entry.path.as_str()) {
-                    Some(old) => {
-                        let committed = Side::File {
-                            hash: old.blob_hash.clone(),
-                            mode: old.mode,
-                        };
-                        // What is on disk is read, not assumed: one hash per
-                        // file the update is about to overwrite (which it
-                        // reads again anyway to skip files already right).
-                        // A file that already holds the incoming content is
-                        // recorded as unchanged, so nothing is undone there;
-                        // an uncommitted edit is stored, so a rollback puts
-                        // back the edit and not the committed file.
-                        // (Read directly: a path both snapshots track is
-                        // spelled the same in both, so no listing is needed.)
-                        let on_disk = (!plan.replaced_is_disk)
-                            .then(|| entry_mode(&md))
-                            .flatten()
-                            .and_then(|mode| {
-                                let bytes = read_entry(&root.join(&entry.path), mode).ok()?;
-                                Some((repo.hash_blob_content(&bytes), mode, bytes))
-                            });
-                        match on_disk {
-                            Some((hash, mode, _)) if hash == old.blob_hash && mode == old.mode => {
-                                committed
-                            }
-                            Some((hash, mode, _))
-                                if hash == entry.blob_hash && mode == entry.mode =>
-                            {
-                                Side::File { hash, mode }
-                            }
-                            Some((hash, mode, bytes)) if plan.capture_unknown => {
-                                repo.put_blob(bytes)?;
-                                Side::File { hash, mode }
-                            }
-                            _ => committed,
-                        }
-                    }
-                    // Rare, so worth a closer look: a file the old snapshot
-                    // does not have at this path. Under another spelling (a
-                    // case-only rename on a case-insensitive filesystem) it
-                    // is one of the dropped paths, and this spelling is new.
-                    // Otherwise it is the user's untracked file.
-                    None => match disk.probe(&entry.path) {
-                        Probe::Missing | Probe::Directory => Side::Missing,
-                        Probe::File { .. } if !plan.capture_unknown => Side::Unknown,
-                        Probe::File { mode, .. } => Side::File {
-                            hash: repo.put_blob(read_entry(&root.join(&entry.path), mode)?)?,
-                            mode,
-                        },
-                        Probe::Other => Side::Unknown,
-                    },
-                },
-            };
-            paths.push(PathChange {
-                path: entry.path.clone(),
-                before,
-                after: Side::File {
-                    hash: entry.blob_hash.clone(),
-                    mode: entry.mode,
-                },
-            });
-        }
-        for entry in plan.dropped.iter().filter(|e| in_cone(&e.path)) {
-            // A tracked file the user had already deleted is not this
-            // update's to restore.
-            if fs::symlink_metadata(root.join(&entry.path)).is_ok_and(|md| !md.is_dir()) {
-                paths.push(PathChange {
-                    path: entry.path.clone(),
-                    before: Side::File {
-                        hash: entry.blob_hash.clone(),
-                        mode: entry.mode,
-                    },
-                    after: Side::Missing,
-                });
-            }
-        }
     }
 
     let refs = Refs::current(repo)?;
@@ -942,8 +1345,14 @@ impl<'a> Disk<'a> {
     }
 
     /// How `path` is spelled on disk when it is reachable only under another
-    /// spelling (differing in case): `None` when it is present as spelled or
-    /// not reachable at all.
+    /// spelling: `None` when it is present as spelled or not reachable at all.
+    ///
+    /// Which spellings name one entry is the filesystem's decision, not ours:
+    /// APFS and HFS+ fold case *and* Unicode normalization (an NFD `café`
+    /// is the same file as an NFC one), other filesystems fold neither. So
+    /// instead of guessing a folding rule, ask the filesystem whether the
+    /// spelling resolves at all, and if it does, find the listed entry it
+    /// resolves to by identity (same device and inode).
     fn actual_spelling(&self, path: &str) -> Option<String> {
         let mut dir = self.root.to_path_buf();
         let mut actual = Vec::new();
@@ -952,16 +1361,14 @@ impl<'a> Disk<'a> {
             let name = if self.lists(&dir, component) {
                 component.to_string()
             } else {
-                let folded = component.to_lowercase();
+                let spelled = dir.join(component);
+                // Not reachable under this spelling: nothing is in the way.
+                fs::symlink_metadata(&spelled).ok()?;
                 let found = fs::read_dir(&dir)
                     .ok()?
                     .flatten()
                     .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                    .find(|name| name.to_lowercase() == folded)?;
-                // Only where the filesystem itself treats them as one name.
-                if !crate::materialize::same_entry(&dir.join(&found), &dir.join(component)) {
-                    return None;
-                }
+                    .find(|name| crate::materialize::same_entry(&dir.join(name), &spelled))?;
                 differs = true;
                 found
             };
@@ -1424,6 +1831,7 @@ mod tests {
                 capture_unknown: true,
                 refs_after,
                 replaced_is_disk: false,
+                on_overlap: OnOverlap::Overwrite,
             }),
         )
         .unwrap();
@@ -1431,6 +1839,709 @@ mod tests {
         edit_record(f, |journal| {
             journal["pid"] = serde_json::json!(u32::MAX - 7)
         });
+    }
+
+    // ---- The transition planner -------------------------------------
+
+    fn entry_with_mode(f: &Fixture, path: &str, content: &str, mode: FileMode) -> ManifestEntry {
+        ManifestEntry {
+            mode,
+            ..blob(f, path, content)
+        }
+    }
+
+    /// Classify base -> target the way `WorktreeDiff` hands it over: `target`
+    /// holds the files that differ, `replaced` their old entries, `dropped`
+    /// the files only the base has.
+    fn plan_and_classify(
+        f: &Fixture,
+        target: Vec<ManifestEntry>,
+        dropped: &[ManifestEntry],
+        replaced: &[ManifestEntry],
+        on_overlap: OnOverlap,
+    ) -> Result<Transition> {
+        preflight(
+            &f.repo,
+            &f.root,
+            &Plan {
+                target: &Manifest {
+                    hash: oak_core::Tree::empty_hash(),
+                    entries: target,
+                },
+                dropped,
+                replaced,
+                sparse_paths_before: None,
+                capture_unknown: true,
+                refs_after: None,
+                replaced_is_disk: false,
+                on_overlap,
+            },
+        )
+    }
+
+    fn overlaps(error: OakError) -> (Vec<(String, String)>, usize) {
+        match error {
+            OakError::LocalChangesWouldBeOverwritten { paths, total, .. } => (paths, total),
+            other => panic!("expected a local-changes refusal, got {other:?}"),
+        }
+    }
+
+    /// The truth table: per path, (base, disk, target) decides the set.
+    #[test]
+    fn classify_sorts_every_differing_path_by_what_the_disk_holds() {
+        let f = fixture();
+        // disk == base, target modifies / deletes / creates.
+        let clean_old = blob(&f, "clean.txt", "old\n");
+        write(&f, "clean.txt", "old\n");
+        let removed_old = blob(&f, "removed.txt", "old\n");
+        write(&f, "removed.txt", "old\n");
+        // disk == target already.
+        let done_old = blob(&f, "done.txt", "old\n");
+        write(&f, "done.txt", "new\n");
+        // already deleted locally, deleted by target too.
+        let both_gone = blob(&f, "both-gone.txt", "old\n");
+        // an untracked file whose content is exactly what target creates.
+        write(&f, "same-new.txt", "created\n");
+
+        let target = vec![
+            blob(&f, "clean.txt", "new\n"),
+            blob(&f, "created.txt", "created\n"),
+            blob(&f, "done.txt", "new\n"),
+            blob(&f, "same-new.txt", "created\n"),
+        ];
+        let transition = plan_and_classify(
+            &f,
+            target,
+            &[removed_old, both_gone],
+            &[clean_old, done_old],
+            OnOverlap::Refuse,
+        )
+        .unwrap();
+        let sorted = |mut v: Vec<String>| {
+            v.sort();
+            v
+        };
+        assert_eq!(
+            sorted(transition.update),
+            ["clean.txt", "created.txt", "removed.txt"]
+        );
+        assert_eq!(
+            sorted(transition.keep),
+            ["both-gone.txt", "done.txt", "same-new.txt"]
+        );
+        assert!(transition.overlap.is_empty());
+        // The record lists what will be executed; nothing was written.
+        assert_eq!(read_file(&f, "clean.txt").as_deref(), Some("old\n"));
+        assert!(!f.oak_dir.join(FILE).exists());
+    }
+
+    #[test]
+    fn every_kind_of_overlap_refuses_before_anything_is_written_or_recorded() {
+        let f = fixture();
+        let edited_old = blob(&f, "edited.txt", "old\n");
+        write(&f, "edited.txt", "the user's edit\n");
+        let deleted_old = blob(&f, "deleted.txt", "old\n");
+        let edited_removed_old = blob(&f, "edited-removed.txt", "old\n");
+        write(&f, "edited-removed.txt", "the user's edit\n");
+        write(&f, "untracked.txt", "the user's untracked file\n");
+        let clean_old = blob(&f, "clean.txt", "old\n");
+        write(&f, "clean.txt", "old\n");
+        let before = listing(&f);
+
+        let target = || {
+            vec![
+                blob(&f, "clean.txt", "new\n"),
+                blob(&f, "deleted.txt", "new\n"),
+                blob(&f, "edited.txt", "new\n"),
+                blob(&f, "untracked.txt", "created\n"),
+            ]
+        };
+        let dropped = [edited_removed_old];
+        let replaced = [edited_old, deleted_old, clean_old];
+        let error =
+            plan_and_classify(&f, target(), &dropped, &replaced, OnOverlap::Refuse).unwrap_err();
+        let (paths, total) = overlaps(error);
+        assert_eq!(total, 4);
+        assert_eq!(
+            paths,
+            [
+                ("deleted.txt".to_string(), "deleted locally".to_string()),
+                (
+                    "edited-removed.txt".to_string(),
+                    "modified locally, removed by the update".to_string()
+                ),
+                ("edited.txt".to_string(), "modified locally".to_string()),
+                (
+                    "untracked.txt".to_string(),
+                    "untracked file in the way".to_string()
+                ),
+            ]
+        );
+
+        // `begin` refuses the same way and leaves no record and no change.
+        let lock = WorkdirLock::acquire(&f.oak_dir).unwrap();
+        let result = begin(
+            &lock,
+            &f.repo,
+            &f.root,
+            Recovery::Rollback,
+            Some(Plan {
+                target: &Manifest {
+                    hash: oak_core::Tree::empty_hash(),
+                    entries: target(),
+                },
+                dropped: &dropped,
+                replaced: &replaced,
+                sparse_paths_before: None,
+                capture_unknown: true,
+                refs_after: None,
+                replaced_is_disk: false,
+                on_overlap: OnOverlap::Refuse,
+            }),
+        );
+        assert!(matches!(
+            result,
+            Err(OakError::LocalChangesWouldBeOverwritten { .. })
+        ));
+        assert!(!f.oak_dir.join(FILE).exists());
+        assert_eq!(listing(&f), before);
+        assert_eq!(
+            read_file(&f, "edited.txt").as_deref(),
+            Some("the user's edit\n")
+        );
+        // Refusing stores nothing: the user's bytes are not copied into the
+        // object store.
+        assert!(!f
+            .repo
+            .has_blob(&f.repo.hash_blob_content(b"the user's edit\n"))
+            .unwrap());
+    }
+
+    #[test]
+    fn overwrite_classifies_the_same_overlap_and_proceeds() {
+        let f = fixture();
+        let edited_old = blob(&f, "edited.txt", "old\n");
+        write(&f, "edited.txt", "the user's edit\n");
+        let transition = plan_and_classify(
+            &f,
+            vec![blob(&f, "edited.txt", "new\n")],
+            &[],
+            &[edited_old],
+            OnOverlap::Overwrite,
+        )
+        .unwrap();
+        assert_eq!(
+            transition.overlap,
+            [Overlap {
+                path: "edited.txt".to_string(),
+                kind: OverlapKind::Modified
+            }]
+        );
+        // Captured, so a rollback of the forced update restores the edit.
+        assert!(f
+            .repo
+            .has_blob(&f.repo.hash_blob_content(b"the user's edit\n"))
+            .unwrap());
+    }
+
+    #[test]
+    fn a_refusal_names_a_bounded_sample_and_the_total() {
+        let f = fixture();
+        let mut target = Vec::new();
+        for i in 0..(OVERLAP_PATHS_SHOWN + 7) {
+            let path = format!("n{i:03}.txt");
+            write(&f, &path, "the user's\n");
+            target.push(blob(&f, &path, "incoming\n"));
+        }
+        let error = plan_and_classify(&f, target, &[], &[], OnOverlap::Refuse).unwrap_err();
+        let message = error.to_string();
+        let (paths, total) = overlaps(error);
+        assert_eq!(total, OVERLAP_PATHS_SHOWN + 7);
+        assert_eq!(paths.len(), OVERLAP_PATHS_SHOWN);
+        assert_eq!(paths[0].0, "n000.txt");
+        assert!(message.contains("... and 7 more"), "{message}");
+        assert!(message.contains("oak commit"), "{message}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mode_and_symlink_differences_count_as_content() {
+        let f = fixture();
+        // Upstream only flips the executable bit; the disk holds the old
+        // mode: clean, updated.
+        let script_old = blob(&f, "run.sh", "#!/bin/sh\n");
+        write(&f, "run.sh", "#!/bin/sh\n");
+        // The user made a file executable and upstream changes its content.
+        let tool_old = blob(&f, "tool.sh", "v1\n");
+        write(&f, "tool.sh", "v1\n");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(f.root.join("tool.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // The user replaced a tracked file with a symlink; upstream edits it.
+        let link_old = blob(&f, "link.txt", "v1\n");
+        std::os::unix::fs::symlink("elsewhere", f.root.join("link.txt")).unwrap();
+        // Upstream turns a file the user did not touch into a symlink.
+        let becomes_link_old = blob(&f, "becomes-link", "v1\n");
+        write(&f, "becomes-link", "v1\n");
+
+        let error = plan_and_classify(
+            &f,
+            vec![
+                entry_with_mode(&f, "becomes-link", "target", FileMode::Symlink),
+                blob(&f, "link.txt", "v2\n"),
+                entry_with_mode(&f, "run.sh", "#!/bin/sh\n", FileMode::Executable),
+                blob(&f, "tool.sh", "v2\n"),
+            ],
+            &[],
+            &[script_old, tool_old, link_old, becomes_link_old],
+            OnOverlap::Refuse,
+        )
+        .unwrap_err();
+        let (paths, _) = overlaps(error);
+        let paths: Vec<&str> = paths.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(paths, ["link.txt", "tool.sh"]);
+    }
+
+    /// fb-657: each file/directory obstruction is classified by the planner
+    /// and refuses before anything is recorded or written — under both
+    /// policies, since nothing writes through it — while the same shapes
+    /// built only of tracked, unmodified files are updates.
+    #[test]
+    fn file_and_directory_obstructions_refuse_before_any_record() {
+        let refused = |f: &Fixture,
+                       target: Vec<ManifestEntry>,
+                       dropped: &[ManifestEntry],
+                       want: (&str, OverlapKind)| {
+            let before = listing(f);
+            for policy in [OnOverlap::Refuse, OnOverlap::Overwrite] {
+                let lock = WorkdirLock::acquire(&f.oak_dir).unwrap();
+                let result = begin(
+                    &lock,
+                    &f.repo,
+                    &f.root,
+                    Recovery::Rollback,
+                    Some(Plan {
+                        target: &Manifest {
+                            hash: oak_core::Tree::empty_hash(),
+                            entries: target.clone(),
+                        },
+                        dropped,
+                        replaced: &[],
+                        sparse_paths_before: None,
+                        capture_unknown: true,
+                        refs_after: None,
+                        replaced_is_disk: false,
+                        on_overlap: policy,
+                    }),
+                );
+                let error = match result {
+                    Err(error) => error,
+                    Ok(_) => panic!("{want:?} under {policy:?} must refuse"),
+                };
+                let (paths, _) = overlaps(error);
+                assert_eq!(
+                    paths,
+                    [(want.0.to_string(), want.1.describe().to_string())],
+                    "{policy:?}"
+                );
+                assert!(!f.oak_dir.join(FILE).exists(), "no record");
+                assert_eq!(listing(f), before, "nothing written");
+            }
+        };
+
+        // An untracked (or ignored) directory where the update adds a file.
+        let f = fixture();
+        write(&f, "nd/mine", "the user's\n");
+        refused(
+            &f,
+            vec![blob(&f, "nd", "incoming\n")],
+            &[],
+            ("nd", OverlapKind::DirectoryInTheWay),
+        );
+        // An untracked file where the update adds a directory.
+        let f = fixture();
+        write(&f, "nf", "the user's\n");
+        refused(
+            &f,
+            vec![blob(&f, "nf/x", "incoming\n")],
+            &[],
+            ("nf", OverlapKind::InTheWayOfDirectory),
+        );
+        // An untracked file inside a directory the update turns into a file.
+        let f = fixture();
+        let inner = blob(&f, "df/a", "a\n");
+        write(&f, "df/a", "a\n");
+        write(&f, "df/mine-untracked", "the user's\n");
+        refused(
+            &f,
+            vec![blob(&f, "df", "now a file\n")],
+            std::slice::from_ref(&inner),
+            ("df", OverlapKind::DirectoryInTheWay),
+        );
+        // A tracked file edited inside that directory.
+        let f = fixture();
+        let inner = blob(&f, "df/a", "a\n");
+        write(&f, "df/a", "the user's edit\n");
+        refused(
+            &f,
+            vec![blob(&f, "df", "now a file\n")],
+            std::slice::from_ref(&inner),
+            ("df/a", OverlapKind::ModifiedInReplacedDirectory),
+        );
+        // An untracked symlink where the update adds a directory.
+        #[cfg(unix)]
+        {
+            let f = fixture();
+            std::os::unix::fs::symlink("elsewhere", f.root.join("sd")).unwrap();
+            refused(
+                &f,
+                vec![blob(&f, "sd/x", "incoming\n")],
+                &[],
+                ("sd", OverlapKind::InTheWayOfDirectory),
+            );
+        }
+
+        // The same shapes made only of the snapshot's own unmodified files,
+        // or empty, are ordinary updates.
+        let f = fixture();
+        let inner = blob(&f, "d/a", "inner\n");
+        write(&f, "d/a", "inner\n");
+        fs::create_dir_all(f.root.join("empty")).unwrap();
+        let file_old = blob(&f, "x", "file\n");
+        write(&f, "x", "file\n");
+        let transition = plan_and_classify(
+            &f,
+            vec![
+                blob(&f, "d", "now a file\n"),
+                blob(&f, "empty", "now a file\n"),
+                blob(&f, "x/inner", "inner\n"),
+            ],
+            &[inner, file_old.clone()],
+            &[],
+            OnOverlap::Refuse,
+        )
+        .unwrap();
+        assert!(transition.overlap.is_empty(), "{:?}", transition.overlap);
+        // A tracked file edited where a directory goes is the user's edit.
+        write(&f, "x", "edited\n");
+        let error = plan_and_classify(
+            &f,
+            vec![blob(&f, "x/inner", "inner\n")],
+            &[file_old],
+            &[],
+            OnOverlap::Refuse,
+        )
+        .unwrap_err();
+        assert_eq!(overlaps(error).0[0].0, "x");
+    }
+
+    /// An ignored file at a path the update creates is named as ignored: a
+    /// commit would not pick it up, so the advice is to move it.
+    #[test]
+    fn an_ignored_file_in_the_way_is_named_as_ignored() {
+        let f = fixture();
+        write(&f, ".oakignore", "*.log\n");
+        write(&f, "x.log", "the user's log\n");
+        let error = plan_and_classify(
+            &f,
+            vec![blob(&f, "x.log", "tracked now\n")],
+            &[],
+            &[],
+            OnOverlap::Refuse,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                OakError::LocalChangesWouldBeOverwritten {
+                    in_the_way: true,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(
+            overlaps(error).0,
+            [("x.log".to_string(), "ignored file in the way".to_string())]
+        );
+    }
+
+    /// fb-656: on a case-insensitive filesystem an untracked `case.txt` IS
+    /// the `Case.txt` the update creates; it is in the way, listed under its
+    /// own spelling. (On a case-sensitive filesystem they are two files and
+    /// nothing is in the way.)
+    #[test]
+    fn an_untracked_case_twin_of_a_created_path_is_in_the_way() {
+        let f = fixture();
+        write(&f, "case.txt", "the user's\n");
+        let folds = f.root.join("CASE.TXT").exists();
+        let result = plan_and_classify(
+            &f,
+            vec![blob(&f, "Case.txt", "incoming\n")],
+            &[],
+            &[],
+            OnOverlap::Refuse,
+        );
+        if folds {
+            let error = result.unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    OakError::LocalChangesWouldBeOverwritten {
+                        in_the_way: true,
+                        ..
+                    }
+                ),
+                "{error:?}"
+            );
+            assert_eq!(
+                overlaps(error).0,
+                [(
+                    "case.txt".to_string(),
+                    OverlapKind::CaseTwin.describe().to_string()
+                )]
+            );
+        } else {
+            assert!(result.unwrap().overlap.is_empty());
+        }
+        assert_eq!(read_file(&f, "case.txt").as_deref(), Some("the user's\n"));
+        assert!(!f.oak_dir.join(FILE).exists());
+    }
+
+    /// APFS and HFS+ also fold Unicode normalization: an untracked file named
+    /// in NFD (`cafe` + combining acute) is the same entry as the NFC
+    /// `café.txt` the update creates, so writing it would replace the user's
+    /// bytes. Also under a twin directory, and combined with a case change.
+    #[test]
+    fn an_untracked_normalization_twin_of_a_created_path_is_in_the_way() {
+        for (on_disk, created) in [
+            ("cafe\u{301}.txt", "caf\u{e9}.txt"),
+            ("nai\u{308}ve/x.txt", "na\u{ef}ve/x.txt"),
+            ("cafe\u{301}.txt", "Caf\u{e9}.txt"),
+        ] {
+            let f = fixture();
+            write(&f, on_disk, "the user's\n");
+            let folds = f.root.join(created).exists();
+            let result = plan_and_classify(
+                &f,
+                vec![blob(&f, created, "incoming\n")],
+                &[],
+                &[],
+                OnOverlap::Refuse,
+            );
+            if folds {
+                let error = result.unwrap_err();
+                assert!(
+                    matches!(
+                        &error,
+                        OakError::LocalChangesWouldBeOverwritten {
+                            in_the_way: true,
+                            ..
+                        }
+                    ),
+                    "{on_disk} vs {created}: {error:?}"
+                );
+                assert_eq!(overlaps(error).0.len(), 1, "{on_disk} vs {created}");
+            } else {
+                assert!(result.unwrap().overlap.is_empty(), "{on_disk} vs {created}");
+            }
+            assert_eq!(
+                read_file(&f, on_disk).as_deref(),
+                Some("the user's\n"),
+                "{on_disk} vs {created}"
+            );
+            assert!(!f.oak_dir.join(FILE).exists());
+        }
+    }
+
+    #[test]
+    fn a_case_only_rename_of_an_untouched_file_is_not_an_overlap() {
+        let f = fixture();
+        let old = blob(&f, "readme.md", "text\n");
+        write(&f, "readme.md", "text\n");
+        let transition = plan_and_classify(
+            &f,
+            vec![blob(&f, "README.md", "text\n")],
+            std::slice::from_ref(&old),
+            &[],
+            OnOverlap::Refuse,
+        )
+        .unwrap();
+        assert!(transition.overlap.is_empty(), "{:?}", transition.overlap);
+        // Edited under the old spelling: the edit is in the way.
+        write(&f, "readme.md", "edited\n");
+        let error = plan_and_classify(
+            &f,
+            vec![blob(&f, "README.md", "text\n")],
+            &[old],
+            &[],
+            OnOverlap::Refuse,
+        )
+        .unwrap_err();
+        assert!(overlaps(error).1 >= 1);
+    }
+
+    #[test]
+    fn paths_outside_the_sparse_cone_and_withheld_files_are_not_local_changes() {
+        let f = fixture();
+        f.repo
+            .set_metadata(
+                oak_core::MetadataKey::SparsePaths,
+                &oak_core::SparseCone::new(vec!["in".to_string()])
+                    .unwrap()
+                    .to_metadata(),
+            )
+            .unwrap();
+        // Outside the cone: never on disk, never classified.
+        let outside_old = blob(&f, "out/a.txt", "old\n");
+        // Inside, withheld by the server: tracked, never written.
+        let withheld_old = blob(&f, "in/secret.txt", "secret\n");
+        crate::commands::restricted::record_restricted_blobs(
+            &f.repo,
+            &[withheld_old.blob_hash.to_string()],
+        )
+        .unwrap();
+        // Inside, tracked, content never fetched: never written either.
+        let unhydrated_old = ManifestEntry {
+            path: "in/lazy.txt".to_string(),
+            blob_hash: f.repo.hash_blob_content(b"never fetched\n"),
+            mode: FileMode::Regular,
+        };
+        // Inside and really deleted by the user.
+        let deleted_old = blob(&f, "in/deleted.txt", "old\n");
+        fs::create_dir_all(f.root.join("in")).unwrap();
+        let error = plan_and_classify(
+            &f,
+            vec![
+                blob(&f, "in/deleted.txt", "new\n"),
+                blob(&f, "in/lazy.txt", "new lazy\n"),
+                blob(&f, "in/secret.txt", "new secret\n"),
+                blob(&f, "out/a.txt", "new\n"),
+            ],
+            &[],
+            &[outside_old, withheld_old, unhydrated_old, deleted_old],
+            OnOverlap::Refuse,
+        )
+        .unwrap_err();
+        let (paths, total) = overlaps(error);
+        assert_eq!(total, 1, "{paths:?}");
+        assert_eq!(paths[0].0, "in/deleted.txt");
+    }
+
+    /// Every call that writes tracked content into the working tree goes
+    /// through the planner, or is listed here with the reason it need not.
+    /// Adding a call site changes a count and fails this test: route the new
+    /// site through `WorktreeDiff` / `WorkingDirMove` (planned, refuses on
+    /// overlap), or add it here and say why overwriting is right.
+    #[test]
+    fn no_tree_writer_bypasses_the_planner() {
+        // (file, token, expected occurrences outside tests and comments, why)
+        const ALLOWED: &[(&str, &str, usize, &str)] = &[
+            // The planner and the materializer themselves.
+            ("worktree_update.rs", "apply_manifest_unrecorded(", 1, "recovery replays a recorded plan"),
+            ("worktree_update.rs", "OnOverlap::Overwrite", 1, "the capture switch inside classify"),
+            ("materialize.rs", "apply_manifest(", 1, "definition"),
+            ("materialize.rs", "apply_manifest_unrecorded(", 2, "definition and its one caller"),
+            ("materialize.rs", "materialize_path(", 1, "definition"),
+            ("materialize.rs", "worktree_update::begin(", 1, "apply_manifest's own Clear record"),
+            // Planned transitions: every one of these is classified first.
+            ("commands/merge_tree.rs", "apply_manifest(", 1, "WorktreeDiff::apply_with, after begin() classified the plan"),
+            ("commands/merge_tree.rs", "worktree_update::begin(", 2, "WorktreeDiff::apply_with and begin_reset_after_refs: both pass a Plan"),
+            ("commands/merge_tree.rs", "OnOverlap::Overwrite", 2, "pull --force (rewrite_everything); reset with no known old snapshot, whose callers proved the tree clean"),
+            ("commands/merge_tree.rs", "reset_to_manifest(", 1, "ResetAfterRefs::write when the old snapshot is unknown (callers proved the tree clean)"),
+            ("commands/sparse.rs", "worktree_update::begin(", 1, "cone change: passes a Plan, refuses on overlap"),
+            ("commands/sparse.rs", "apply_manifest(", 1, "writes the entering files classified by the Plan above"),
+            ("commands/switch.rs", "worktree_update::begin(", 1, "record_whole_tree_move: --clean, or a tree a clean guard passed"),
+            ("commands/switch.rs", "OnOverlap::Overwrite", 1, "record_whole_tree_move, as above"),
+            ("commands/switch.rs", "apply_manifest(", 1, "update_working_dir: the whole-tree rewrite behind --clean / init / clone"),
+            ("commands/switch.rs", "update_working_dir(", 2, "definition; MovePlan::Full (--clean or proved clean)"),
+            ("commands/switch/journal.rs", "apply_manifest(", 1, "switch recovery replays the journal's recorded paths"),
+            ("commands/pull.rs", "update_working_dir(", 3, "pull's own diff-based update (definition + 2 callers): WorktreeDiff, classified"),
+            // Writing toward the snapshot the refs already name, at the
+            // user's explicit request to discard.
+            ("commands/reset.rs", "apply_manifest(", 2, "oak reset: the user asks to discard"),
+            ("commands/reset.rs", "reset_to_manifest(", 1, "definition"),
+            ("commands/restore.rs", "apply_manifest(", 1, "oak restore: the user asks to discard"),
+            ("commands/merge.rs", "apply_manifest(", 1, "merge/pull --abort: undoes exactly the paths the conflict write-out changed"),
+            ("commands/sync.rs", "reset_to_manifest(", 1, "pull --continue of a sync paused by an older binary: commits and resets to the user's resolved whole-tree snapshot"),
+            // Only where nothing is on disk.
+            ("commands/hydrate.rs", "apply_manifest(", 1, "hydration writes files that are absent"),
+            ("commands/hydrate.rs", "write_unwritten_files(", 1, "definition"),
+            ("commands/pull.rs", "write_unwritten_files(", 2, "newly granted files, only where nothing is on disk"),
+            // A tree that is new or not a checkout of this repository.
+            ("commands/init.rs", "update_working_dir(", 1, "fresh repository"),
+            ("commands/git_clone.rs", "update_working_dir(", 1, "fresh clone"),
+            ("commands/root.rs", "materialize_path(", 1, "oak root pull: the separate personal-root timeline under me/ (not journaled; F4 owns it)"),
+            ("commands/repo.rs", "materialize_path(", 1, "oak repo move: writes into the destination repository's import directory"),
+        ];
+        const TOKENS: &[&str] = &[
+            "apply_manifest(",
+            "apply_manifest_unrecorded(",
+            "materialize_path(",
+            "update_working_dir(",
+            "reset_to_manifest(",
+            "write_unwritten_files(",
+            "worktree_update::begin(",
+            "OnOverlap::Overwrite",
+        ];
+        fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
+            for item in fs::read_dir(dir).unwrap().flatten() {
+                let path = item.path();
+                if path.is_dir() {
+                    sources(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        sources(&src, &mut files);
+        let mut found: Vec<(String, &str, usize)> = Vec::new();
+        for file in files {
+            let text = fs::read_to_string(&file).unwrap();
+            // Unit tests build fixtures by writing trees directly.
+            let code = text.split("#[cfg(test)]\nmod tests").next().unwrap();
+            let code: String = code
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let name = file
+                .strip_prefix(&src)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            for token in TOKENS {
+                let count = code.matches(token).count();
+                if count > 0 {
+                    found.push((name.clone(), token, count));
+                }
+            }
+        }
+        let mut problems = Vec::new();
+        for (file, token, count) in &found {
+            match ALLOWED.iter().find(|(f, t, _, _)| f == file && t == token) {
+                Some((_, _, expected, _)) if expected == count => {}
+                Some((_, _, expected, why)) => problems.push(format!(
+                    "{file}: `{token}` appears {count} time(s), expected {expected} ({why})"
+                )),
+                None => problems.push(format!(
+                    "{file}: `{token}` appears {count} time(s) and is not listed"
+                )),
+            }
+        }
+        for (file, token, _, _) in ALLOWED {
+            if !found.iter().any(|(f, t, _)| f == file && t == token) {
+                problems.push(format!("{file}: `{token}` is listed but no longer present"));
+            }
+        }
+        assert!(
+            problems.is_empty(),
+            "working-tree writers changed; see the comment on this test:\n  {}",
+            problems.join("\n  ")
+        );
     }
 
     fn edit_record(f: &Fixture, edit: impl FnOnce(&mut serde_json::Value)) {

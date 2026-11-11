@@ -505,6 +505,17 @@ fn create_from_main(
     name: Option<&str>,
     policy: WorktreePolicy,
 ) -> Result<BranchCreated> {
+    // A refusal to overwrite local work is advised as a branch creation's:
+    // the edit conflicts with the newer main the branch would start from.
+    create_from_main_inner(path, name, policy)
+        .map_err(|error| error.in_transition(oak_core::WorktreeTransition::CreateBranch))
+}
+
+fn create_from_main_inner(
+    path: &Path,
+    name: Option<&str>,
+    policy: WorktreePolicy,
+) -> Result<BranchCreated> {
     let ctx = crate::resolve::resolve(path)?;
     // Branch creation changes the current branch and HEAD even when carrying
     // the worktree without materializing files. Serialize the entire state
@@ -515,35 +526,29 @@ fn create_from_main(
     let discard = policy == WorktreePolicy::Discard;
 
     let repo_probe = ctx.open()?;
-    let has_remote = repo_probe
-        .get_metadata(MetadataKey::RemoteUrl)?
-        .map(|remote| !remote.trim().is_empty())
-        .unwrap_or(false);
-    let local_main_head = repo_probe.get_branch_head(oak_core::DEFAULT_BRANCH)?;
     let current_branch_name = repo_probe.get_current_branch_name()?;
     let current_branch_head = match current_branch_name.as_deref() {
         Some(branch) => repo_probe.get_branch_head(branch)?,
         None => None,
     };
 
-    // Dirtiness must be probed BEFORE the main refresh below: fetching can
-    // move HEAD, which would make the unchanged worktree read as dirty and
-    // wrongly skip materialization. A dirty tree is carried as it is, so the
-    // clean check proves the yes/no by tree hash; a clean tree holds the
-    // snapshot the check compared against, which materializing main then
-    // diffs from.
-    let (dirty, holds) = if !discard && (has_remote || local_main_head.is_some()) {
-        if worktree_is_clean_without_storing_blobs(repo_probe.as_ref(), &root)? {
-            (
-                false,
-                WorktreeHolds::after_clean_guard(repo_probe.as_ref())?,
-            )
-        } else {
-            (true, WorktreeHolds::Unknown)
-        }
+    // What the working tree holds is read BEFORE the main refresh below:
+    // fetching can move HEAD, and the move to main is planned from the
+    // snapshot the files on disk were checked out from. Uncommitted work is
+    // carried by that plan — a file main did not change keeps the edit, a
+    // file only main changed takes main's content, and a file both changed
+    // refuses the creation (see `worktree_update::classify`) — so no
+    // dirtiness probe is needed, and nothing is ever left at an older
+    // main's content under a branch that starts at the newer one.
+    let holds = if discard {
+        WorktreeHolds::Unknown
     } else {
-        (false, WorktreeHolds::Unknown)
+        match super::commit::clean_worktree_root(repo_probe.as_ref())? {
+            Some(root) => WorktreeHolds::Snapshot(root),
+            None => WorktreeHolds::Unknown,
+        }
     };
+    let head_before_refresh = repo_probe.get_head()?;
     drop(repo_probe);
     let base = observe_main_for_branch_creation(&ctx)?;
     let main_head = base.head.clone();
@@ -557,8 +562,7 @@ fn create_from_main(
     // instead (the `git checkout -b` expectation); the branch still
     // parents onto `main`, so a later merge squashes the full chain as
     // usual. The worktree already IS that state (plus any dirty edits we
-    // want to carry), so this path needs no status probe and no
-    // materialization — branch creation stays O(1) in tree size.
+    // want to carry), so this path moves no file.
     let seeded_from_current = main_head.is_none() && current_branch_head.is_some();
     let seed_head = main_head.or(current_branch_head);
 
@@ -579,10 +583,28 @@ fn create_from_main(
         Some(oak_core::DEFAULT_BRANCH.to_string()),
     );
 
-    let materialize = discard || (!dirty && !seeded_from_current && seed_head.is_some());
+    let materialize = discard || (!seeded_from_current && seed_head.is_some());
     let journal = if materialize {
         let seed_root = root_for_head(repo.as_ref(), seed_head.as_ref())?;
         let plan = WorkingDirMove::plan(repo.as_ref(), &holds, &seed_root)?;
+        // The move could not be planned as a diff from the snapshot the
+        // tree was checked out from (that snapshot, or a tree on the way,
+        // is not stored), so nothing says which files are the user's
+        // edits. A whole-tree rewrite is then right only for a tree proved
+        // clean — against the HEAD it was checked out from. A HEAD snapshot
+        // that is itself incomplete locally can't prove the tree clean, so
+        // it refuses the same way (fail closed), never with a storage error.
+        if !discard
+            && plan.rewrites_whole_tree()
+            && (repo.get_head()? != head_before_refresh
+                || !match worktree_is_clean_without_storing_blobs(repo.as_ref(), &root) {
+                    Ok(clean) => clean,
+                    Err(OakError::ManifestNotFound(_)) => false,
+                    Err(error) => return Err(error),
+                })
+        {
+            return Err(OakError::UncommittedChanges);
+        }
         let journal = journal::Journal::begin(
             &ctx,
             repo.as_ref(),
@@ -607,11 +629,6 @@ fn create_from_main(
         }
         repo.set_current_branch(&branch_name)?;
     }
-
-    // Preserving the worktree changes branch metadata only. Leave the stat
-    // cache in place and let the next status/diff/commit validate paths with
-    // the normal `(mtime, ctime, size)` guard instead of rehashing everything
-    // during branch creation.
 
     if std::io::stdout().is_terminal() {
         output::success(&format!("Created branch '{branch_name}' (parent: 'main')"));
@@ -1147,6 +1164,28 @@ impl WorkingDirMove {
         }
     }
 
+    /// Whether this is a whole-tree rewrite, which overwrites every file
+    /// and removes the untracked ones: right only for `--clean` or a tree
+    /// proved clean.
+    pub(crate) fn rewrites_whole_tree(&self) -> bool {
+        matches!(self.plan, MovePlan::Full(_))
+    }
+
+    /// Refuse, writing nothing, when the move would overwrite uncommitted
+    /// work (see [`crate::worktree_update::classify`]). A whole-tree rewrite
+    /// is planned only for `--clean` or a tree a clean guard passed, and
+    /// overwrites files by definition — but not a file/directory
+    /// obstruction, which it could not write through: that refuses here,
+    /// before the switch journal exists.
+    pub(crate) fn preflight(&self, root: &Path, repo: &dyn Repository) -> Result<()> {
+        match &self.plan {
+            MovePlan::Diff(diff) => diff.preflight(root, repo),
+            MovePlan::Full(manifest) => {
+                crate::worktree_update::refuse_obstructions(repo, root, manifest)
+            }
+        }
+    }
+
     /// Fail where [`Self::apply`] would stop on a missing blob, without
     /// touching the working tree. For callers that move refs first.
     pub(crate) fn require_blobs(&self, repo: &dyn Repository) -> Result<()> {
@@ -1227,6 +1266,10 @@ fn record_whole_tree_move(
             capture_unknown: true,
             refs_after: None,
             replaced_is_disk: true,
+            // A whole-tree rewrite is planned only where the user asked to
+            // discard (`--clean`) or a clean guard passed: see
+            // `WorkingDirMove::plan`.
+            on_overlap: crate::worktree_update::OnOverlap::Overwrite,
         }),
     )
 }

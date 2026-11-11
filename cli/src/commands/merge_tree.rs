@@ -26,7 +26,7 @@ use oak_core::{
 
 use crate::materialize::{apply_manifest, ApplyOpts, ApplyReport, DeleteScope, MissingBlobs};
 use crate::workdir_lock::WorkdirLock;
-use crate::worktree_update::{Recovery, WorktreeUpdate};
+use crate::worktree_update::{OnOverlap, Recovery, WorktreeUpdate};
 
 /// A snapshot as trees: its root, plus the tree objects under it that aren't
 /// stored yet.
@@ -276,6 +276,8 @@ pub(crate) struct WorktreeDiff {
     removed: Removed,
     /// How an interrupted apply is recovered.
     recovery: Recovery,
+    /// What happens to uncommitted work at a path this writes.
+    on_overlap: OnOverlap,
 }
 
 impl WorktreeDiff {
@@ -334,15 +336,44 @@ impl WorktreeDiff {
             replaced,
             removed,
             recovery: Recovery::Rollback,
+            on_overlap: OnOverlap::Refuse,
         })
     }
 
     /// Write every file of the new snapshot (`entries`, its flattened form),
     /// not only the ones that differ, still removing only the dropped paths.
     /// For a working tree not known to hold the old snapshot: O(files).
+    ///
+    /// This is the one diff that overwrites uncommitted work
+    /// ([`OnOverlap::Overwrite`]): `oak pull --force` asks for exactly that.
     pub(crate) fn rewrite_everything(mut self, entries: Vec<ManifestEntry>) -> Self {
         self.target.entries = entries;
+        self.on_overlap = OnOverlap::Overwrite;
         self
+    }
+
+    /// The transition as the planner reads it.
+    fn transition_plan(&self) -> crate::worktree_update::Plan<'_> {
+        crate::worktree_update::Plan {
+            target: &self.target,
+            dropped: match self.removed {
+                Removed::Delete => &self.dropped.entries,
+                Removed::Keep => &[],
+            },
+            replaced: &self.replaced,
+            sparse_paths_before: None,
+            capture_unknown: true,
+            refs_after: None,
+            replaced_is_disk: false,
+            on_overlap: self.on_overlap,
+        }
+    }
+
+    /// Classify this move against the disk and refuse it when it would
+    /// overwrite uncommitted work, writing nothing: for `oak switch`, whose
+    /// own journal covers the writes and must not exist when this refuses.
+    pub(crate) fn preflight(&self, work_tree: &Path, repo: &dyn Repository) -> Result<()> {
+        crate::worktree_update::preflight(repo, work_tree, &self.transition_plan()).map(|_| ())
     }
 
     /// The refs already name the new snapshot when this is applied, so an
@@ -361,14 +392,6 @@ impl WorktreeDiff {
     /// them from disk).
     pub(crate) fn dropped(&self) -> &Manifest {
         &self.dropped
-    }
-
-    /// Leave `paths` on disk even under [`Removed::Delete`]: dropped files
-    /// with local modifications a conflict write-out must not destroy.
-    pub(crate) fn keep_dropped(&mut self, paths: &HashSet<String>) {
-        if !paths.is_empty() {
-            self.dropped.entries.retain(|e| !paths.contains(&e.path));
-        }
     }
 
     /// Write the planned files (and, for [`Removed::Delete`], remove the
@@ -408,18 +431,7 @@ impl WorktreeDiff {
             repo,
             work_tree,
             self.recovery,
-            Some(crate::worktree_update::Plan {
-                target: &self.target,
-                dropped: match self.removed {
-                    Removed::Delete => &self.dropped.entries,
-                    Removed::Keep => &[],
-                },
-                replaced: &self.replaced,
-                sparse_paths_before: None,
-                capture_unknown: true,
-                refs_after: None,
-                replaced_is_disk: false,
-            }),
+            Some(self.transition_plan()),
         )?;
         let opts = match self.removed {
             Removed::Delete => ApplyOpts {
@@ -463,7 +475,7 @@ pub(crate) fn begin_reset_after_refs(
     old_root: Option<&Hash>,
     new_root: &Hash,
     refs_after: crate::worktree_update::Refs,
-) -> Result<WorktreeUpdate> {
+) -> Result<ResetAfterRefs> {
     let empty = Tree::empty_hash();
     let mut fetch = |hash: &Hash| {
         if hash == &empty {
@@ -485,7 +497,7 @@ pub(crate) fn begin_reset_after_refs(
             (&whole, &[], &[])
         }
     };
-    crate::worktree_update::begin(
+    let update = crate::worktree_update::begin(
         lock,
         repo,
         work_tree,
@@ -498,8 +510,53 @@ pub(crate) fn begin_reset_after_refs(
             capture_unknown: diff.is_some(),
             refs_after: Some(refs_after),
             replaced_is_disk: false,
+            // With the old snapshot known, uncommitted work in the way
+            // refuses before the refs move. Without it nothing can be
+            // classified: those callers reset a tree their own guard proved
+            // clean.
+            on_overlap: if diff.is_some() {
+                OnOverlap::Refuse
+            } else {
+                OnOverlap::Overwrite
+            },
         }),
-    )
+    )?;
+    Ok(ResetAfterRefs {
+        update,
+        diff: diff.map(WorktreeDiff::after_refs),
+    })
+}
+
+/// A reset recorded by [`begin_reset_after_refs`]: move the refs, then
+/// [`Self::write`].
+#[must_use = "write() the tree after moving the refs"]
+pub(crate) struct ResetAfterRefs {
+    update: WorktreeUpdate,
+    /// The planned move, when the snapshot the tree holds is known.
+    diff: Option<WorktreeDiff>,
+}
+
+impl ResetAfterRefs {
+    /// Write the tree now that the refs name `manifest` and clear the
+    /// record. With the held snapshot known only the files that differ are
+    /// written, exactly as planned and classified before the refs moved, so
+    /// uncommitted work the move does not touch stays; otherwise the whole
+    /// tree is reset to `manifest`. A failure leaves the record: the refs
+    /// have moved, so the tree must be finished before anything records it.
+    pub(crate) fn write(
+        self,
+        lock: &WorkdirLock,
+        work_tree: &Path,
+        repo: &dyn Repository,
+        manifest: &Manifest,
+    ) -> Result<()> {
+        match &self.diff {
+            Some(diff) => diff.apply(lock, work_tree, repo)?.finish(),
+            None => crate::commands::reset::reset_to_manifest(lock, work_tree, repo, manifest)?,
+        }
+        self.update.finish();
+        Ok(())
+    }
 }
 
 /// [`WorktreeDiff::plan`] and apply in one step, for callers with no refs to

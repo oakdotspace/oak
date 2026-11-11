@@ -277,8 +277,8 @@ the remote on every start; the receipt's `base_branch`, `base_head`,
 `base_head_source: "verified_remote"`, or `"unverified"` with
 `base_head_error` when the remote was unreachable and local main was used)
 named after SUMMARY (slugified, `-2`/`-3` when taken locally or on the remote; or
-`--name`), with `oak switch -c` semantics (dirty files carried; `--clean`
-discards them), set its description to SUMMARY, publish it, and start
+`--name`), with `oak switch -c` semantics (dirty files that main didn't change
+are carried; refuses (exit 4) when main changed one; `--clean` discards them), set its description to SUMMARY, publish it, and start
 `oak watch`. Push is skipped by `--no-push` or `watch.auto_push = false` (and
 when the checkout is not linked yet); watch by `--no-watch` or
 `watch.enabled = false`. A push or watch failure keeps the branch; the receipt
@@ -299,7 +299,9 @@ publication request; they cannot silently ignore the expected-head fence.
 - `NAME` — switch to a branch (fetched from remote when not local), or with
   `-d/--detach`, detach HEAD at a commit hash
 - `-c, --create [NAME]` — create off latest main, verified against the remote
-  each time (generated name if omitted); keeps dirty files; falls back to
+  each time (generated name if omitted); keeps dirty files that main didn't
+  change and refuses (exit 4, `local_changes_would_be_overwritten`) when main
+  changed one; falls back to
   local main, with a warning, if the remote is unreachable
 - `--clean` — discard working-tree changes and start from fresh main
 - `--json` — one receipt (`kind: switch`, `branch`, `head`,

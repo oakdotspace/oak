@@ -16,6 +16,46 @@ blocked the operation — it is dirty (commit or reset, then retry), or an
 interrupted update must be recovered first (below); 3 means the repo is
 locked by another oak process.
 
+## Uncommitted work in the way of an update
+
+Moving the working tree to another snapshot — `oak start` / `oak switch -c`
+onto a `main` that moved, `oak pull` merging the parent in, a conflicted
+pull's write-out — writes only the files the two snapshots disagree on. Your
+uncommitted edits to other files are carried. When a file the update writes
+also holds uncommitted work (an edit, an untracked file at a path the update
+adds, a file you deleted that the update changes, an edit to a file the
+update deletes), Oak picks neither side: the command exits 4 before writing
+anything, with `error.code: "local_changes_would_be_overwritten"` and
+`error.local_changes` (`paths[]` of `{path, state}`, `total`, `truncated`).
+`oak pull --json` reports it as `parent_sync_error_code` with
+`parent_sync_local_changes`.
+
+What resolves it depends on the command; `recommended_next_commands` names
+exactly that:
+
+```bash
+# oak pull refused:
+oak commit            # record your side
+oak pull              # now a merge, or a reported conflict
+
+# oak start / oak switch -c refused (the new branch starts from the newer main):
+oak commit            # keep the edit on the CURRENT branch ...
+oak pull              # ... and merge main into it (a conflict is reported)
+oak switch -c work --clean   # or: the same command with --clean — DISCARDS the edit
+```
+
+Committing and then re-running `oak switch -c` does not carry the edit: it
+stays committed on the old branch. Some things a commit cannot resolve — an
+ignored file at a path the update adds, an untracked directory where it writes
+a file (or a file where it needs a directory), a name differing only in case
+from one it creates on a case-insensitive filesystem. Then only `oak status
+--json` is recommended: move the path aside and run the command again. Oak
+never deletes such content implicitly, ignored files included.
+
+`oak switch NAME` and a fast-forward of the branch itself still require a
+clean tree (`dirty_worktree`, exit 4). `oak pull --abort` after a conflicted
+pull undoes only the files that pull wrote; unrelated uncommitted edits stay.
+
 ## An oak command was killed mid-update
 
 If a command that rewrites the working tree (`oak pull`, `oak watch`'s pull,

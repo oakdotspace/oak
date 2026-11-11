@@ -538,9 +538,10 @@ pub(crate) fn write_sync_conflict_state(
     // deletions and the old side of its renames — as a clean sync would.
     // Leaving them would keep files on disk that match the branch HEAD, so
     // `oak status` can't show them, while builds and tests still see them.
-    // A dropped file with local modifications stays on disk; `--continue`
-    // reports it as an unrelated local change.
-    let mut diff = merge_tree::WorktreeDiff::plan(
+    // A path the write-out changes that holds uncommitted work (an edit, an
+    // untracked file, a local deletion) refuses the sync before anything is
+    // written: see `worktree_update::classify`.
+    let diff = merge_tree::WorktreeDiff::plan(
         repo,
         &[],
         worktree_root,
@@ -549,24 +550,6 @@ pub(crate) fn write_sync_conflict_state(
         branch_name,
         parent_name,
     )?;
-    if !diff.dropped().entries.is_empty() {
-        let dropped: std::collections::HashSet<&str> = diff
-            .dropped()
-            .entries
-            .iter()
-            .map(|e| e.path.as_str())
-            .collect();
-        let modified: std::collections::HashSet<String> = super::commit::dirty_paths_in_scope(
-            repo,
-            root,
-            diff.dropped(),
-            &|path| dropped.contains(path),
-            &|_| false,
-        )?
-        .into_iter()
-        .collect();
-        diff.keep_dropped(&modified);
-    }
     let worktree_update = diff.apply(lock, root, repo)?;
 
     let state = SyncState {

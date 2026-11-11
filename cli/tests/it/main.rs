@@ -107,4 +107,5 @@ mod subdirectory;
 mod tree_merge;
 mod watch;
 mod worktree_moves;
+mod worktree_transition;
 mod zero_byte_blobs;

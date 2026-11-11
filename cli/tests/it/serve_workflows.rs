@@ -759,8 +759,9 @@ async fn conflicted_pull_removes_files_parent_deleted() {
     assert_eq!(read(&d, "README.md"), "ours and theirs\n");
 }
 
-/// The conflict write-out removes only dropped files that still match the
-/// branch HEAD: an uncommitted edit to a file `main` deleted stays on disk.
+/// An uncommitted edit to a file `main` deleted is in the way of the sync:
+/// the pull refuses before writing anything, and once the edit is committed
+/// the same pull reports it as the modify/delete conflict it is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn conflicted_pull_keeps_locally_modified_file_parent_deleted() {
     let h = Harness::start().await;
@@ -778,6 +779,18 @@ async fn conflicted_pull_keeps_locally_modified_file_parent_deleted() {
     assert_eq!(h.json(&b, &["merge", "--json"])["merged"], true);
 
     write(&c, "src/main.rs", "fn main() { local_edit(); }\n");
+    let pulled = h.oak(&c, &["pull"]);
+    assert_eq!(pulled.status.code(), Some(4), "{pulled:?}");
+    let stderr = String::from_utf8_lossy(&pulled.stderr);
+    assert!(
+        stderr.contains("src/main.rs (modified locally, removed by the update)"),
+        "{stderr}"
+    );
+    assert_eq!(read(&c, "src/main.rs"), "fn main() { local_edit(); }\n");
+    assert_eq!(read(&c, "README.md"), "theirs\n", "nothing was written");
+    assert!(!c.join(".oak/SYNC_HEAD").exists());
+
+    h.ok(&c, &["commit"]);
     let pulled = h.oak(&c, &["pull"]);
     assert_eq!(pulled.status.code(), Some(5), "{pulled:?}");
     assert_eq!(read(&c, "src/main.rs"), "fn main() { local_edit(); }\n");

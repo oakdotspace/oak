@@ -60,6 +60,8 @@ pub enum NextCommand {
     ConflictStatusJson,
     /// `oak conflict show --json`
     ConflictShowJson,
+    /// `oak commit`
+    Commit,
     /// `oak pull`
     Pull,
     /// `oak pull --force`
@@ -108,6 +110,10 @@ pub enum NextCommand {
     /// The exact command line this process was invoked with ("try the same
     /// thing again"), already shell-quoted with credentials redacted.
     SameInvocation(String),
+    /// [`NextCommand::SameInvocation`] with `--clean` added (see
+    /// [`crate::output::invoked_command_with_flag`]): the same branch
+    /// creation, discarding uncommitted changes.
+    SameInvocationClean(String),
     /// A command line that was rendered where the failure was raised and
     /// carried here on the error (`OakError` fields such as
     /// `recommended_next_commands`, `retry_command`). The escape hatch for
@@ -132,6 +138,7 @@ oak_core::closed_vocabulary! {
         MergeAbort => "merge_abort",
         ConflictStatusJson => "conflict_status_json",
         ConflictShowJson => "conflict_show_json",
+        Commit => "commit",
         Pull => "pull",
         PullForce => "pull_force",
         PullContinue => "pull_continue",
@@ -152,6 +159,7 @@ oak_core::closed_vocabulary! {
         SparseListJson => "sparse_list_json",
         MountListJson => "mount_list_json",
         SameInvocation => "same_invocation",
+        SameInvocationClean => "same_invocation_clean",
         Carried => "carried",
     }
 }
@@ -170,6 +178,7 @@ impl NextCommand {
             NextCommand::MergeAbort => NextCommandKind::MergeAbort,
             NextCommand::ConflictStatusJson => NextCommandKind::ConflictStatusJson,
             NextCommand::ConflictShowJson => NextCommandKind::ConflictShowJson,
+            NextCommand::Commit => NextCommandKind::Commit,
             NextCommand::Pull => NextCommandKind::Pull,
             NextCommand::PullForce => NextCommandKind::PullForce,
             NextCommand::PullContinue => NextCommandKind::PullContinue,
@@ -192,6 +201,7 @@ impl NextCommand {
             NextCommand::SparseListJson => NextCommandKind::SparseListJson,
             NextCommand::MountListJson => NextCommandKind::MountListJson,
             NextCommand::SameInvocation(_) => NextCommandKind::SameInvocation,
+            NextCommand::SameInvocationClean(_) => NextCommandKind::SameInvocationClean,
             NextCommand::Carried(_) => NextCommandKind::Carried,
         }
     }
@@ -213,6 +223,7 @@ impl NextCommand {
             NextCommand::MergeAbort,
             NextCommand::ConflictStatusJson,
             NextCommand::ConflictShowJson,
+            NextCommand::Commit,
             NextCommand::Pull,
             NextCommand::PullForce,
             NextCommand::PullContinue,
@@ -252,6 +263,7 @@ impl NextCommand {
             NextCommand::SparseListJson,
             NextCommand::MountListJson,
             NextCommand::SameInvocation("oak merge --dry-run --json".to_string()),
+            NextCommand::SameInvocationClean("oak switch -c work --clean".to_string()),
             NextCommand::Carried("oak status --json".to_string()),
         ]
     }
@@ -270,6 +282,7 @@ impl NextCommand {
             NextCommand::MergeAbort => "oak merge --abort".to_string(),
             NextCommand::ConflictStatusJson => "oak conflict status --json".to_string(),
             NextCommand::ConflictShowJson => "oak conflict show --json".to_string(),
+            NextCommand::Commit => "oak commit".to_string(),
             NextCommand::Pull => "oak pull".to_string(),
             NextCommand::PullForce => "oak pull --force".to_string(),
             NextCommand::PullContinue => "oak pull --continue".to_string(),
@@ -329,7 +342,9 @@ impl NextCommand {
             }
             NextCommand::SparseListJson => "oak sparse list --json".to_string(),
             NextCommand::MountListJson => MOUNT_LIST_JSON.to_string(),
-            NextCommand::SameInvocation(command) | NextCommand::Carried(command) => command.clone(),
+            NextCommand::SameInvocation(command)
+            | NextCommand::SameInvocationClean(command)
+            | NextCommand::Carried(command) => command.clone(),
         }
     }
 
@@ -608,6 +623,30 @@ pub fn classify_in(err: &OakError, context: &AdviceContext) -> ErrorContract {
             contract(Code::InterruptedWorktreeUpdate, Exit::WorktreeBlocked)
                 .next(Next::carried(next_commands))
         }
+        // What resolves it depends on the transition (see
+        // `local_changes_message`, which states the same commands): a pull
+        // merges committed work, so commit-then-pull surfaces a conflict; a
+        // new branch starts from the newer main, so the edit is either kept
+        // on the current branch (commit, pull there) or discarded with
+        // `--clean`. Something in the way that a commit cannot resolve has to
+        // be moved by hand first: only the read-only status is offered.
+        OakError::LocalChangesWouldBeOverwritten {
+            transition,
+            in_the_way,
+            clean_command,
+            ..
+        } => contract(Code::LocalChangesWouldBeOverwritten, Exit::WorktreeBlocked).next(
+            match (in_the_way, transition) {
+                (true, _) => vec![Next::StatusJson],
+                (false, oak_core::WorktreeTransition::Pull) => vec![Next::Commit, Next::Pull],
+                (false, oak_core::WorktreeTransition::CreateBranch) => {
+                    let mut next = vec![Next::Commit, Next::Pull];
+                    next.extend(clean_command.clone().map(Next::SameInvocationClean));
+                    next
+                }
+                (false, oak_core::WorktreeTransition::Other) => vec![Next::StatusJson],
+            },
+        ),
         OakError::PathOutsideView {
             recommended_next_commands,
             ..
@@ -994,6 +1033,30 @@ pub fn sample_errors() -> Vec<OakError> {
         OakError::InterruptedWorktreeUpdate {
             message: s("interrupted"),
             next_commands: vec![s("oak pull --abort"), s("oak pull")],
+        },
+        OakError::LocalChangesWouldBeOverwritten {
+            command: s("oak switch -c work"),
+            clean_command: Some(s("oak switch -c work --clean")),
+            transition: oak_core::WorktreeTransition::CreateBranch,
+            paths: vec![(s("a.txt"), s("modified locally"))],
+            total: 1,
+            in_the_way: false,
+        },
+        OakError::LocalChangesWouldBeOverwritten {
+            command: s("oak pull --json"),
+            clean_command: None,
+            transition: oak_core::WorktreeTransition::Pull,
+            paths: vec![(s("a.txt"), s("modified locally"))],
+            total: 3,
+            in_the_way: false,
+        },
+        OakError::LocalChangesWouldBeOverwritten {
+            command: s("oak merge"),
+            clean_command: None,
+            transition: oak_core::WorktreeTransition::Other,
+            paths: vec![(s("build"), s("in the way"))],
+            total: 1,
+            in_the_way: true,
         },
         OakError::NoMergeInProgress,
         OakError::Io(std::io::Error::other("io")),

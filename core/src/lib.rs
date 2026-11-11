@@ -45,6 +45,7 @@ pub use engine::{detect_engine, GameEngine};
 pub use error::{
     CommitPhaseError, DescriptionStaleState, ErrorCode, ExitCode, FinishBlocker, FinishPhaseError,
     FinishPreflightError, MissingApproval, OakError, OakErrorKind, Result, RootRefusal,
+    WorktreeTransition,
 };
 pub use hash::{hash_bytes, hash_string, Hash, HashKind};
 pub use hash_format::HashFormat;

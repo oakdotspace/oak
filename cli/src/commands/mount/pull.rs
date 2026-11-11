@@ -223,6 +223,7 @@ pub async fn run_receipt(dest: &Path, branch_only: bool, json: bool) -> Result<(
         parent_sync,
         parent_sync_error,
         parent_sync_error_code,
+        parent_sync_local_changes: None,
         convergence,
         description: description_str,
         description_refreshed: description_str == "refreshed",

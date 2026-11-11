@@ -234,6 +234,8 @@ fn apply_cone(
             capture_unknown: true,
             refs_after: None,
             replaced_is_disk: false,
+            // An untracked file at a path entering the cone is the user's.
+            on_overlap: crate::worktree_update::OnOverlap::Refuse,
         }),
     )?;
     let mut removed: Vec<String> = Vec::new();

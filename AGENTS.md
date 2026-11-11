@@ -45,8 +45,8 @@ oak config set watch.enabled false # turn watch off here (--global: ~/.oak/confi
 oak config set watch.share_working true # show uncommitted text files on the branch page (off by default)
 oak init --json                    # create a repository here without prompting; receipt: path, branch
 oak fetch --json                   # refresh local main only; receipt: head_before, head_after, updated
-oak switch -c                      # create a generated branch from latest available main (keeps dirty files)
-oak switch -c my-feature           # create a named branch from latest available main (keeps dirty files)
+oak switch -c                      # create a generated branch from latest available main (keeps dirty files that main didn't change; refuses (exit 4) when main changed one)
+oak switch -c my-feature           # create a named branch from latest available main (keeps dirty files that main didn't change; refuses (exit 4) when main changed one)
 oak switch -c --clean              # create a clean generated branch, discarding dirty files
 oak switch -c part-2 --stack       # stack a new branch on the current branch (lands after it)
 oak desc "what this branch does"   # set the current branch's description

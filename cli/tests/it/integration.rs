@@ -1582,6 +1582,33 @@ fn test_switch_create_cli_serializes_all_modes_and_releases_the_lock() {
                 drop(lock);
 
                 let completed = oak_bin(temp.path(), &args);
+                if !discard && main_available {
+                    // `file.txt` holds an uncommitted edit and `main` changed
+                    // it too: neither side is chosen silently.
+                    assert_eq!(
+                        completed.status.code(),
+                        Some(4),
+                        "{}",
+                        String::from_utf8_lossy(&completed.stderr)
+                    );
+                    assert!(String::from_utf8_lossy(&completed.stderr)
+                        .contains("file.txt (modified locally)"));
+                    assert_eq!(repo.get_head().unwrap(), old_head);
+                    assert_eq!(
+                        repo.get_current_branch_name().unwrap().as_deref(),
+                        Some(DEFAULT_BRANCH)
+                    );
+                    assert_eq!(repo.list_branches().unwrap().len(), branch_count);
+                    assert_eq!(
+                        fs::read_to_string(temp.path().join("file.txt")).unwrap(),
+                        "dirty\n"
+                    );
+                    let released =
+                        oak_cli::workdir_lock::WorkdirLock::acquire(&temp.path().join(".oak"))
+                            .unwrap();
+                    drop(released);
+                    continue;
+                }
                 assert!(
                     completed.status.success(),
                     "{}",
@@ -2755,8 +2782,13 @@ async fn test_switch_refuses_branch_already_merged_on_remote() {
     );
 }
 
+/// Leaving a branch with commits of its own for a new one off `main`: the
+/// working tree moves to `main` and only uncommitted work is carried. The
+/// old branch's committed files stay on that branch — carried as "uncommitted
+/// work" they would also carry every file `main` changed since the old
+/// branch forked, as a revert (fb-653).
 #[test]
-fn test_switch_create_without_name_carries_committed_divergence_as_uncommitted_work() {
+fn test_switch_create_without_name_carries_uncommitted_work_not_committed_divergence() {
     let temp = TempDir::new().unwrap();
     init_repo(temp.path());
 
@@ -2779,9 +2811,9 @@ fn test_switch_create_without_name_carries_committed_divergence_as_uncommitted_w
         Some(&main_hash),
         "new branch should still be based on main, not the divergent old branch"
     );
-    assert_eq!(
-        fs::read_to_string(temp.path().join("feature.txt")).unwrap(),
-        "committed divergence\n"
+    assert!(
+        !temp.path().join("feature.txt").exists(),
+        "a file committed on the old branch is not uncommitted work"
     );
     assert_eq!(
         fs::read_to_string(temp.path().join("dirty.txt")).unwrap(),
@@ -2790,16 +2822,14 @@ fn test_switch_create_without_name_carries_committed_divergence_as_uncommitted_w
 
     let (changes, _, branch_name) = oak_cli::commands::commit::get_status(temp.path()).unwrap();
     assert_eq!(branch_name.as_deref(), Some(current.as_str()));
-    let mut added_paths: Vec<&str> = changes
+    let paths: Vec<(&str, &ChangeType)> = changes
         .iter()
-        .filter(|change| change.change_type == ChangeType::Added)
-        .map(|change| change.path.as_str())
+        .map(|change| (change.path.as_str(), &change.change_type))
         .collect();
-    added_paths.sort_unstable();
     assert_eq!(
-        added_paths,
-        vec!["dirty.txt", "feature.txt"],
-        "committed divergence plus dirty edits should appear as carried work"
+        paths,
+        vec![("dirty.txt", &ChangeType::Added)],
+        "exactly the uncommitted edit is carried"
     );
 }
 

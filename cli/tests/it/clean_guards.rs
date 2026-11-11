@@ -309,15 +309,40 @@ fn switch_create_materializes_main_over_a_clean_tree_without_reading_head() {
     assert!(!fx.dir().join("legacy").exists());
 }
 
-/// …and a dirty tree is carried onto the new branch as it is, not
-/// overwritten with `main`.
+/// …and a dirty tree's uncommitted work is carried onto the new branch,
+/// while the files `feature` committed move to `main`'s content: left as
+/// they were, the next commit on the new branch would record them (and
+/// anything `main` changed since) as its own changes.
 #[test]
 fn switch_create_carries_untracked_and_edited_files() {
     Fixture::each_dirty(|fx, path, content| {
         oak_cli::commands::switch::create(fx.dir(), "fresh", WorktreePolicy::Carry).unwrap();
         assert_eq!(current_branch(fx).as_deref(), Some("fresh"));
         assert_eq!(fx.read(path), content);
-        assert_eq!(fx.read("d1/f0.txt"), "branch\n", "nothing was materialized");
+        assert_eq!(fx.read("d1/f0.txt"), "d1f0\n", "main's content");
+        assert!(!fx.dir().join("legacy").exists());
+    });
+}
+
+/// When HEAD's data is missing the move cannot be planned as a diff from
+/// what the tree was checked out from, so nothing tells the user's edits
+/// from stale files: a dirty tree then refuses instead of being rewritten
+/// whole (or, as it used to be, left whole under the new branch).
+#[test]
+fn switch_create_refuses_a_dirty_tree_it_cannot_plan_from() {
+    Fixture::each_dirty(|fx, path, content| {
+        fx.forget_legacy();
+        let before = current_branch(fx);
+        let error = oak_cli::commands::switch::create(fx.dir(), "fresh", WorktreePolicy::Carry)
+            .unwrap_err();
+        assert!(
+            matches!(error, oak_core::OakError::UncommittedChanges),
+            "{error:?}"
+        );
+        assert_eq!(current_branch(fx), before);
+        assert!(fx.repo().get_branch("fresh").unwrap().is_none());
+        assert_eq!(fx.read(path), content);
+        assert_eq!(fx.read("d1/f0.txt"), "branch\n");
         assert_eq!(fx.read("legacy/old.txt"), "legacy\n");
     });
 }

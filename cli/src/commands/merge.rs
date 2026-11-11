@@ -2365,10 +2365,42 @@ fn restore_abort_worktree(
             return AbortRestoreStatus::LeftUnchanged;
         }
     };
-    let delete = recorded_manifest
-        .as_ref()
-        .map(|old| DeleteScope::TrackedRemoved { old })
-        .unwrap_or(DeleteScope::Nothing);
+    // The conflict write-out changed exactly the paths on which the recorded
+    // merge result and the branch snapshot disagree, so undoing it rewrites
+    // exactly those: every other file — the user's unrelated uncommitted
+    // work, which the paused sync carried — is not this abort's to touch.
+    // (On those paths the abort overwrites whatever is there: discarding the
+    // conflict content and its partial resolutions is what `--abort` asks.)
+    // Without the recorded result, or its trees, every tracked file is
+    // restored as before.
+    let undo = recorded_manifest.as_ref().and_then(|recorded| {
+        let mut fetch = |hash: &Hash| {
+            repo.get_tree(hash)?
+                .ok_or_else(|| OakError::ManifestNotFound(hash.to_string()))
+        };
+        merge_tree::WorktreeDiff::between(
+            &recorded.hash,
+            &commit.manifest_hash,
+            merge_tree::Removed::Delete,
+            &mut fetch,
+        )
+        .ok()
+    });
+    let (target, delete) = match &undo {
+        Some(undo) => (
+            undo.target(),
+            DeleteScope::TrackedRemoved {
+                old: undo.dropped(),
+            },
+        ),
+        None => (
+            &manifest,
+            recorded_manifest
+                .as_ref()
+                .map(|old| DeleteScope::TrackedRemoved { old })
+                .unwrap_or(DeleteScope::Nothing),
+        ),
+    };
     // Every non-withheld in-cone blob was proved local above; withheld
     // (restricted, declared lost) files are the only ones that may skip.
     let withheld = !super::restricted::restricted_paths_in_manifest(repo, &manifest).is_empty()
@@ -2377,7 +2409,7 @@ fn restore_abort_worktree(
         lock,
         root,
         repo,
-        &manifest,
+        target,
         ApplyOpts {
             delete,
             missing_blobs: if withheld {
@@ -3110,16 +3142,16 @@ fn switch_to_fresh_main_branch_with_output(
                 Some(old) => repo.get_commit(&old)?.map(|commit| commit.manifest_hash),
                 None => None,
             };
-            merge_tree::begin_reset_after_refs(
+            Some(merge_tree::begin_reset_after_refs(
                 lock,
                 root,
                 repo,
                 held_root.as_ref(),
                 &manifest.hash,
                 crate::worktree_update::Refs::on_branch(&new_branch_name, head),
-            )?
+            )?)
         }
-        _ => crate::worktree_update::WorktreeUpdate::none(),
+        _ => None,
     };
     if let Some(ref head) = seed_head {
         repo.set_branch_head(&new_branch_name, head)?;
@@ -3138,12 +3170,11 @@ fn switch_to_fresh_main_branch_with_output(
     // deletes anything outside it, so we must skip it on the fallback
     // path — otherwise we'd blow away the user's working tree based on
     // an unknown manifest.
-    if let Some(manifest) = &reset_to {
+    if let (Some(manifest), Some(reset)) = (&reset_to, worktree_update) {
         // A failure here leaves the record: the refs have moved, so the
         // tree must be finished before anything records it.
-        crate::commands::reset::reset_to_manifest(lock, root, repo, manifest)?;
+        reset.write(lock, root, repo, manifest)?;
     }
-    worktree_update.finish();
 
     // The branch's work landed on main — drop the local row entirely (the
     // server keeps the authoritative closed record; local commits stay,
@@ -3471,15 +3502,15 @@ pub(crate) fn apply_remote_merge_reconcile(
     let new_br = oak_core::Branch::new(new_branch_name.clone(), None, Some("main".to_string()));
     // Recorded before the refs move; see `switch_to_fresh_main_branch`.
     let worktree_update = match &main_manifest {
-        Some(main_manifest) => merge_tree::begin_reset_after_refs(
+        Some(main_manifest) => Some(merge_tree::begin_reset_after_refs(
             lock,
             root,
             repo,
             held_root.as_ref(),
             &main_manifest.hash,
             crate::worktree_update::Refs::on_branch(&new_branch_name, &seed_head),
-        )?,
-        None => crate::worktree_update::WorktreeUpdate::none(),
+        )?),
+        None => None,
     };
     repo.reconcile_remote_merge_branch_state(&branch_name, &new_br, &seed_head)?;
     // The merged branch's work is on main now — drop the closed tombstone
@@ -3487,10 +3518,9 @@ pub(crate) fn apply_remote_merge_reconcile(
     // delete support keep the closed row).
     let _ = repo.delete_branch(&branch_name);
 
-    if let Some(main_manifest) = main_manifest {
-        crate::commands::reset::reset_to_manifest(lock, root, repo, &main_manifest)?;
+    if let (Some(main_manifest), Some(reset)) = (main_manifest, worktree_update) {
+        reset.write(lock, root, repo, &main_manifest)?;
     }
-    worktree_update.finish();
 
     Ok(Some(RemoteMergeReconcile {
         closed_branch: branch_name,

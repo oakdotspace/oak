@@ -1370,6 +1370,10 @@ pub struct PullJson {
     /// error envelope would have carried), e.g. `remote_error`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_sync_error_code: Option<String>,
+    /// `parent_sync_error_code: "local_changes_would_be_overwritten"` only:
+    /// the uncommitted paths that refused the sync (bounded, with the total).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_sync_local_changes: Option<output::LocalChangesJson>,
     /// Summary: `up_to_date`, `fast_forward`, `kept_local` (unpushed local
     /// commits kept; the remote head is behind them), `reparented`,
     /// `merged`, `reconciled_merged_branch`, `conflict`, `failed`,
@@ -1847,6 +1851,9 @@ async fn run_once(
     let mut deferred_error = None;
     let mut parent_sync_error = None;
     let mut parent_sync_error_code = None;
+    let mut parent_sync_local_changes = None;
+    // The refusal's own next commands, when it carries exact ones.
+    let mut parent_sync_next_commands: Vec<String> = Vec::new();
     let mut conflict_count = None;
     let mut pruned = Vec::new();
     let mut reconciled_behind_parent = false;
@@ -1875,6 +1882,9 @@ async fn run_once(
             Some(remote_url),
         )
         .await
+        // A refusal to overwrite local work is advised as a pull's:
+        // commit, then pull again.
+        .map_err(|error| error.in_transition(oak_core::WorktreeTransition::Pull))
         {
             Ok(Some(reconciled)) => {
                 super::merge::print_remote_merge_reconcile(&reconciled);
@@ -1896,7 +1906,12 @@ async fn run_once(
             }
             Err(error) => {
                 parent_sync_error = Some(error.to_string());
-                parent_sync_error_code = Some(crate::contract::classify(&error).code.to_string());
+                let envelope = output::JsonErrorEnvelope::from_error(&error).error;
+                parent_sync_error_code = Some(envelope.code.to_string());
+                parent_sync_local_changes = envelope.local_changes;
+                if parent_sync_local_changes.is_some() {
+                    parent_sync_next_commands = envelope.recommended_next_commands;
+                }
                 deferred_error = Some(error);
                 ParentSyncState::Failed
             }
@@ -1964,6 +1979,11 @@ async fn run_once(
                 "oak pull --abort".to_string(),
             ]);
         }
+        // The refusal's own advice (`contract::classify`) is complete: for
+        // a pull, commit then pull again; with something in the way, status.
+        ParentSyncState::Failed if !parent_sync_next_commands.is_empty() => {
+            recommended_next_commands.extend(parent_sync_next_commands);
+        }
         ParentSyncState::Failed => {
             recommended_next_commands.push("oak status --json".to_string());
         }
@@ -2028,6 +2048,7 @@ async fn run_once(
         parent_sync,
         parent_sync_error,
         parent_sync_error_code,
+        parent_sync_local_changes,
         convergence,
         description,
         description_refreshed: description == "refreshed",

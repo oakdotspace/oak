@@ -1215,28 +1215,36 @@ async fn review_n1_user_files_shaped_like_temp_files_survive_recovery() {
 }
 
 /// Review N2. An uncommitted edit that keeps a tracked file's exact size is
-/// read (not assumed committed) before the update overwrites it, so the
-/// receipt's `written` is true for it: the edit itself comes back.
+/// read (not assumed committed) before the update would overwrite it. It
+/// used to be captured so a rollback could put it back; now the update never
+/// starts: the pull refuses before the first write, so there is nothing to
+/// interrupt and nothing to restore.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn review_n2_a_same_size_uncommitted_edit_is_restored_not_the_committed_file() {
+async fn review_n2_a_same_size_uncommitted_edit_refuses_the_update() {
     let f = fixture().await;
     write(&f.b, "a.txt", "a vX\n"); // committed: "a v1\n"
     let before = tree(&f.b);
-    oak_killed_at(&f.home, &f.b, &["pull"], "materialize:after");
-    assert_eq!(
-        std::fs::read(f.b.join("a.txt")).unwrap(),
-        b"a v2 from main\n"
-    );
+    let head_before = head(&f.b);
 
-    let receipt = ok_json(&f.home, &f.b, &["pull", "--abort", "--json"]);
-    let written = receipt["recovered"]["written"].to_string();
-    assert!(written.contains("a.txt"), "{receipt}");
-    assert_eq!(
-        receipt["recovered"]["preserved"],
-        Value::from(Vec::<Value>::new())
+    let pulled = oak_env(
+        &f.home,
+        &f.b,
+        &["pull", "--json"],
+        &[("OAK_TEST_CRASH_AT", "materialize:before")],
     );
-    assert_recovered(&f, &f.b);
-    assert_same_tree(&f.b, &before, "the edit, not the committed file");
+    assert_eq!(pulled.status.code(), Some(4), "refused, not killed");
+    let receipt = json(&pulled);
+    assert_eq!(
+        receipt["parent_sync_error_code"],
+        "local_changes_would_be_overwritten"
+    );
+    assert_eq!(
+        receipt["parent_sync_local_changes"]["paths"][0]["path"],
+        "a.txt"
+    );
+    assert_same_tree(&f.b, &before, "the edit, untouched");
+    assert_eq!(head(&f.b), head_before);
+    assert!(!f.b.join(".oak/WORKTREE_UPDATE").exists());
     assert_eq!(
         status_changes(&f.home, &f.b),
         vec![("a.txt".to_string(), "modified".to_string())]

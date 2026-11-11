@@ -740,6 +740,24 @@ pub struct OutsideViewJson {
     pub paths: Vec<String>,
 }
 
+/// `local_changes_would_be_overwritten` only: paths holding uncommitted
+/// content that the refused working-tree update also changes. `paths` is
+/// bounded; `total` counts them all and `truncated` says whether some were
+/// left out.
+#[derive(Debug, Serialize)]
+pub struct LocalChangesJson {
+    pub paths: Vec<LocalChangePathJson>,
+    pub total: usize,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LocalChangePathJson {
+    pub path: String,
+    /// Why it is in the way, e.g. `modified locally`.
+    pub state: String,
+}
+
 #[derive(Debug, Serialize)]
 pub struct JsonErrorBody {
     /// One of the closed [`oak_core::ErrorCode`] set; never a generic value.
@@ -763,6 +781,10 @@ pub struct JsonErrorBody {
     pub retryable: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outside_view: Option<OutsideViewJson>,
+    /// `local_changes_would_be_overwritten` only: the uncommitted paths in
+    /// the way.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_changes: Option<LocalChangesJson>,
     /// `approvals_required` only: the boundaries still needing an approval.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub missing_approvals: Vec<oak_core::MissingApproval>,
@@ -838,6 +860,7 @@ impl JsonErrorEnvelope {
             branch: None,
             retryable: contract.retryable,
             outside_view: None,
+            local_changes: None,
             missing_approvals: Vec::new(),
             hidden_missing_approvals: None,
             server_code: None,
@@ -905,6 +928,19 @@ impl JsonErrorEnvelope {
             }
             oak_core::OakError::RootRefused { paths, .. } => {
                 body.conflict_paths = paths.clone();
+            }
+            oak_core::OakError::LocalChangesWouldBeOverwritten { paths, total, .. } => {
+                body.local_changes = Some(LocalChangesJson {
+                    paths: paths
+                        .iter()
+                        .map(|(path, state)| LocalChangePathJson {
+                            path: path.clone(),
+                            state: state.clone(),
+                        })
+                        .collect(),
+                    total: *total,
+                    truncated: *total > paths.len(),
+                });
             }
             oak_core::OakError::PathOutsideView { paths, .. } => {
                 body.outside_view = Some(OutsideViewJson {
@@ -998,7 +1034,29 @@ fn clone_shallow_retry_for(arguments: &[String]) -> Option<String> {
 /// The exact command line this process was invoked with, shell-quoted, for
 /// errors whose natural next step is "retry the same command later".
 pub(crate) fn invoked_command() -> Option<String> {
-    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    render_invocation(std::env::args().skip(1).collect())
+}
+
+/// [`invoked_command`] with `flag` added: before a bare `--` (after which
+/// everything is positional), else at the end. `None` when the process has
+/// no arguments or already passed `flag`.
+pub(crate) fn invoked_command_with_flag(flag: &str) -> Option<String> {
+    with_flag(std::env::args().skip(1).collect(), flag)
+}
+
+fn with_flag(mut arguments: Vec<String>, flag: &str) -> Option<String> {
+    let positional_from = arguments
+        .iter()
+        .position(|argument| argument == "--")
+        .unwrap_or(arguments.len());
+    if arguments.is_empty() || arguments[..positional_from].iter().any(|a| a == flag) {
+        return None;
+    }
+    arguments.insert(positional_from, flag.to_string());
+    render_invocation(arguments)
+}
+
+fn render_invocation(arguments: Vec<String>) -> Option<String> {
     if arguments.is_empty() {
         return None;
     }
@@ -1008,6 +1066,30 @@ pub(crate) fn invoked_command() -> Option<String> {
         command.push_str(&shell_quote(&redact_argument_userinfo(&argument)));
     }
     Some(command)
+}
+
+#[cfg(test)]
+mod invocation_tests {
+    #[test]
+    fn a_flag_is_added_before_the_positional_separator() {
+        let args = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            super::with_flag(args(&["switch", "-c", "work"]), "--clean").as_deref(),
+            Some("oak switch -c work --clean")
+        );
+        assert_eq!(
+            super::with_flag(
+                args(&["start", "--name", "w", "--", "--odd summary"]),
+                "--clean"
+            )
+            .as_deref(),
+            Some("oak start --name w --clean -- '--odd summary'")
+        );
+        assert_eq!(
+            super::with_flag(args(&["switch", "-c", "--clean"]), "--clean"),
+            None
+        );
+    }
 }
 
 /// Strip URL userinfo (credentials) from one argv element before it is echoed

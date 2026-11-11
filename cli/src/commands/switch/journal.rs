@@ -161,6 +161,9 @@ impl Journal {
     ) -> Result<Self> {
         ensure_no_pending(&ctx.oak_dir)?;
         plan.require_blobs(repo)?;
+        // This journal covers the move's writes, so the planner's refusal
+        // has to come before it exists.
+        plan.preflight(&ctx.work_tree, repo)?;
         let sparse_paths = repo.get_metadata(MetadataKey::SparsePaths)?;
         let cone = oak_core::SparseCone::from_metadata(sparse_paths.as_deref());
         let in_cone = |path: &str| cone.as_ref().is_none_or(|c| c.covers(path));

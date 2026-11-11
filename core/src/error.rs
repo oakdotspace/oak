@@ -253,6 +253,31 @@ pub enum OakError {
         next_commands: Vec<String>,
     },
 
+    /// A working-tree transition (branch creation, pull, sync, switch, ...)
+    /// would have overwritten uncommitted work: a path it writes holds
+    /// content that is neither the snapshot it moves from nor the one it
+    /// moves to, or something the user owns is in the way of it. Refused
+    /// before the first write. `paths` is a bounded sample of `(path, why)`;
+    /// `total` counts them all. The message and the next commands are both
+    /// derived from `transition` and `in_the_way`, so they always agree.
+    #[error(
+        "{}",
+        local_changes_message(command, clean_command.as_deref(), *transition, paths, *total, *in_the_way)
+    )]
+    LocalChangesWouldBeOverwritten {
+        /// The refused invocation, shell-quoted, credentials redacted.
+        command: String,
+        /// `command` with `--clean` added, when that is a valid invocation.
+        clean_command: Option<String>,
+        transition: WorktreeTransition,
+        paths: Vec<(String, String)>,
+        total: usize,
+        /// Some path is in the way in a way a commit does not resolve (an
+        /// ignored file, a file/directory obstruction, a name differing only
+        /// in case): it has to be moved aside first.
+        in_the_way: bool,
+    },
+
     #[error("No merge in progress.")]
     NoMergeInProgress,
 
@@ -546,6 +571,7 @@ closed_vocabulary! {
         DirtyWorktree => "dirty_worktree",
         InterruptedWorktreeUpdate => "interrupted_worktree_update",
         PathOutsideView => "path_outside_view",
+        LocalChangesWouldBeOverwritten => "local_changes_would_be_overwritten",
         // Change capture.
         WorktreeCaptureRaced => "worktree_capture_raced",
         CapturedBlobIntegrity => "captured_blob_integrity",
@@ -655,6 +681,76 @@ closed_vocabulary! {
         PullRequired => "pull_required",
         HeadMoved => "head_moved",
     }
+}
+
+/// Which kind of working-tree transition refused with
+/// [`OakError::LocalChangesWouldBeOverwritten`]: what resolves the refusal
+/// depends on it. Set by the command that knows (the planner raises
+/// [`WorktreeTransition::Other`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorktreeTransition {
+    /// `oak pull` (parent sync), and the watch daemon's pull.
+    Pull,
+    /// `oak switch -c` / `oak start`: a new branch from the newer main.
+    CreateBranch,
+    /// Anything else that moves the tree.
+    Other,
+}
+
+fn local_changes_message(
+    command: &str,
+    clean_command: Option<&str>,
+    transition: WorktreeTransition,
+    paths: &[(String, String)],
+    total: usize,
+    in_the_way: bool,
+) -> String {
+    let mut message = format!(
+        "`{command}` would overwrite or remove local work in {total} path(s), so nothing was \
+         changed:"
+    );
+    for (path, why) in paths {
+        message.push_str(&format!("\n  {path} ({why})"));
+    }
+    if total > paths.len() {
+        message.push_str(&format!("\n  ... and {} more", total - paths.len()));
+    }
+    if in_the_way {
+        message.push_str(&format!(
+            "\nMove these out of the way (rename, move or delete them; a commit does not \
+             resolve this), then run `{command}` again."
+        ));
+        return message;
+    }
+    match transition {
+        WorktreeTransition::Pull => message.push_str(
+            "\nCommit them (`oak commit`) and run `oak pull` again: main is then merged into \
+             this branch, and a path changed on both sides is reported as a conflict to resolve \
+             instead of being overwritten.",
+        ),
+        WorktreeTransition::CreateBranch => {
+            message.push_str(
+                "\nThe new branch starts from the newer main, which has different content at \
+                 these paths than your uncommitted version. Either:\n  - keep your changes on \
+                 the current branch and merge main into it: `oak commit`, then `oak pull` (a \
+                 path changed on both sides is reported as a conflict to resolve); or",
+            );
+            match clean_command {
+                Some(clean) => message.push_str(&format!(
+                    "\n  - create the branch without them: `{clean}` (DISCARDS these \
+                     uncommitted changes)."
+                )),
+                None => message.push_str(&format!(
+                    "\n  - create the branch without them: run `{command}` with `--clean` \
+                     (DISCARDS these uncommitted changes)."
+                )),
+            }
+        }
+        WorktreeTransition::Other => message.push_str(&format!(
+            "\nCommit them (`oak commit`) or move them aside, then run `{command}` again."
+        )),
+    }
+    message
 }
 
 impl ErrorCode {
@@ -818,10 +914,21 @@ closed_vocabulary! {
         ApprovalRefused => "ApprovalRefused",
         PushCapabilityUnavailable => "PushCapabilityUnavailable",
         PathOutsideView => "PathOutsideView",
+        LocalChangesWouldBeOverwritten => "LocalChangesWouldBeOverwritten",
     }
 }
 
 impl OakError {
+    /// Name the transition a [`OakError::LocalChangesWouldBeOverwritten`]
+    /// refused, so its message and next commands fit it. Any other error is
+    /// returned unchanged.
+    pub fn in_transition(mut self, kind: WorktreeTransition) -> Self {
+        if let OakError::LocalChangesWouldBeOverwritten { transition, .. } = &mut self {
+            *transition = kind;
+        }
+        self
+    }
+
     /// Which variant this is. Exhaustive on purpose (no wildcard arm).
     pub fn kind(&self) -> OakErrorKind {
         match self {
@@ -876,6 +983,9 @@ impl OakError {
             OakError::IntegrityAdmissionBusy(_) => OakErrorKind::IntegrityAdmissionBusy,
             OakError::MergeInProgress => OakErrorKind::MergeInProgress,
             OakError::InterruptedWorktreeUpdate { .. } => OakErrorKind::InterruptedWorktreeUpdate,
+            OakError::LocalChangesWouldBeOverwritten { .. } => {
+                OakErrorKind::LocalChangesWouldBeOverwritten
+            }
             OakError::NoMergeInProgress => OakErrorKind::NoMergeInProgress,
             OakError::Io(_) => OakErrorKind::Io,
             OakError::Database(_) => OakErrorKind::Database,

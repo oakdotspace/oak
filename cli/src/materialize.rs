@@ -178,7 +178,7 @@ pub(crate) fn apply_manifest_unrecorded(
     // File/directory transitions must be checked as a whole before writing
     // any entry. Only tracked blockers may be removed; a late untracked
     // obstruction must not leave earlier files partially updated.
-    let blockers = directory_transition_blockers(
+    let (blockers, obstructions) = directory_transition_blockers(
         root,
         repo,
         target,
@@ -186,6 +186,12 @@ pub(crate) fn apply_manifest_unrecorded(
         opts.missing_blobs,
         &replaceable_paths,
     )?;
+    // The planner refuses these before any record or write
+    // (`worktree_update::classify`); this is the backstop for callers that
+    // reach the materializer without a plan.
+    if let Some(obstruction) = obstructions.first() {
+        return Err(OakError::DirtyWorkingTree(obstruction.message(root)));
+    }
     crash.reached("materialize:before");
     for path in blockers {
         fs::remove_file(root.join(path))?;
@@ -665,23 +671,20 @@ fn materialize_path_inner(
 /// HEAD.
 struct ReplaceablePaths<'a> {
     repo: &'a dyn Repository,
-    old: Option<&'a Manifest>,
+    old: Option<&'a [ManifestEntry]>,
 }
 
 impl<'a> ReplaceablePaths<'a> {
     fn new(repo: &'a dyn Repository, opts: &ApplyOpts<'a>) -> Self {
         let old = match opts.delete {
-            DeleteScope::TrackedRemoved { old } => Some(old),
+            DeleteScope::TrackedRemoved { old } => Some(old.entries.as_slice()),
             _ => None,
         };
         ReplaceablePaths { repo, old }
     }
 
     fn entry(&self, path: &str) -> Result<Option<ManifestEntry>> {
-        if let Some(entry) = self
-            .old
-            .and_then(|old| old.entries.iter().find(|e| e.path == path))
-        {
+        if let Some(entry) = self.old.and_then(|old| old.iter().find(|e| e.path == path)) {
             return Ok(Some(entry.clone()));
         }
         let Some(head) = self.repo.get_head()? else {
@@ -769,14 +772,78 @@ impl<'a> ReplaceablePaths<'a> {
         }
         if let Some(old) = self.old {
             paths.extend(
-                old.entries
-                    .iter()
+                old.iter()
                     .filter(|entry| entry.path.starts_with(&prefix))
                     .map(|entry| entry.path.clone()),
             );
         }
         Ok(paths)
     }
+}
+
+/// Something of the user's standing where a transition needs the other kind
+/// of entry. Never removed implicitly: ignored content included.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Obstruction {
+    /// A non-empty directory where the target writes a file, holding
+    /// something other than tracked files of the snapshot being left
+    /// (untracked or ignored content, an empty directory, a non-UTF-8 name).
+    Directory(String),
+    /// A tracked file inside such a directory, modified locally.
+    ModifiedInDirectory(String),
+    /// A file or symlink, untracked or modified, where the target needs a
+    /// directory.
+    NotADirectory(String),
+}
+
+impl Obstruction {
+    pub(crate) fn path(&self) -> &str {
+        match self {
+            Obstruction::Directory(path)
+            | Obstruction::ModifiedInDirectory(path)
+            | Obstruction::NotADirectory(path) => path,
+        }
+    }
+
+    fn message(&self, root: &Path) -> String {
+        match self {
+            Obstruction::Directory(path) => format!(
+                "refusing to replace non-empty directory '{}' with a tracked file",
+                root.join(path).display()
+            ),
+            Obstruction::ModifiedInDirectory(path) => {
+                format!("refusing to replace directory containing modified tracked path '{path}'")
+            }
+            Obstruction::NotADirectory(path) => {
+                format!("refusing to replace modified or untracked path '{path}' with a directory")
+            }
+        }
+    }
+}
+
+/// Every file/directory obstruction the move to `target` meets, without
+/// writing, sorted by path: the same check `apply_manifest` makes before
+/// its first write, for the planner to refuse with before any record exists.
+/// `old` holds the tracked files the move drops (besides HEAD's): those may
+/// be replaced when unmodified. Entries whose blob is not local are skipped,
+/// as the materializer skips (or refuses) them before this matters.
+pub(crate) fn transition_obstructions(
+    root: &Path,
+    repo: &dyn Repository,
+    target: &Manifest,
+    matches: &dyn Fn(&str) -> bool,
+    old: Option<&[ManifestEntry]>,
+) -> Result<Vec<Obstruction>> {
+    let replaceable = ReplaceablePaths { repo, old };
+    let (_, obstructions) = directory_transition_blockers(
+        root,
+        repo,
+        target,
+        matches,
+        MissingBlobs::Skip,
+        &replaceable,
+    )?;
+    Ok(obstructions)
 }
 
 fn directory_transition_blockers(
@@ -786,8 +853,10 @@ fn directory_transition_blockers(
     matches: &dyn Fn(&str) -> bool,
     missing: MissingBlobs,
     replaceable: &ReplaceablePaths<'_>,
-) -> Result<HashSet<String>> {
+) -> Result<(HashSet<String>, Vec<Obstruction>)> {
     let mut blockers = HashSet::new();
+    let mut obstructions = std::collections::BTreeMap::new();
+    let mut checked_dirs: HashSet<String> = HashSet::new();
     for entry in &target.entries {
         if !matches(&entry.path)
             || (matches!(missing, MissingBlobs::Skip) && !repo.has_blob(&entry.blob_hash)?)
@@ -802,13 +871,21 @@ fn directory_transition_blockers(
                 relative.push('/');
             }
             relative.push_str(component);
+            if checked_dirs.contains(&relative) {
+                continue;
+            }
             match fs::symlink_metadata(root.join(&relative)) {
-                Ok(md) if md.is_dir() => {}
+                Ok(md) if md.is_dir() => {
+                    checked_dirs.insert(relative.clone());
+                }
                 // Never inspect descendants through a link. The write path
                 // replaces the link before creating its real directories.
                 Ok(md) if md.file_type().is_symlink() => {
                     if !replaceable.unchanged(root, &relative)? {
-                        return Err(OakError::DirtyWorkingTree(format!("refusing to replace modified or untracked path '{relative}' with a directory")));
+                        obstructions.insert(
+                            relative.clone(),
+                            Obstruction::NotADirectory(relative.clone()),
+                        );
                     }
                     parent_missing = true;
                     break;
@@ -819,9 +896,12 @@ fn directory_transition_blockers(
                     break;
                 }
                 Ok(_) => {
-                    return Err(OakError::DirtyWorkingTree(format!(
-                    "refusing to replace modified or untracked path '{relative}' with a directory"
-                )))
+                    obstructions.insert(
+                        relative.clone(),
+                        Obstruction::NotADirectory(relative.clone()),
+                    );
+                    parent_missing = true;
+                    break;
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     parent_missing = true;
@@ -838,14 +918,23 @@ fn directory_transition_blockers(
             Ok(md) if md.is_dir() && dir_has_entries(&path)? => {
                 let tracked = replaceable.under(&entry.path)?;
                 if !directory_contains_only_replaceable_paths(&path, root, &tracked)? {
-                    return Err(OakError::DirtyWorkingTree(format!(
-                        "refusing to replace non-empty directory '{}' with a tracked file",
-                        path.display()
-                    )));
+                    obstructions.insert(
+                        entry.path.clone(),
+                        Obstruction::Directory(entry.path.clone()),
+                    );
+                    continue;
                 }
                 for tracked_path in &tracked {
+                    // A tracked file already deleted is what the target
+                    // has there too: nothing to lose.
+                    if fs::symlink_metadata(root.join(tracked_path)).is_err() {
+                        continue;
+                    }
                     if !replaceable.unchanged(root, tracked_path)? {
-                        return Err(OakError::DirtyWorkingTree(format!("refusing to replace directory containing modified tracked path '{tracked_path}'")));
+                        obstructions.insert(
+                            tracked_path.clone(),
+                            Obstruction::ModifiedInDirectory(tracked_path.clone()),
+                        );
                     }
                 }
             }
@@ -853,7 +942,7 @@ fn directory_transition_blockers(
             _ => {}
         }
     }
-    Ok(blockers)
+    Ok((blockers, obstructions.into_values().collect()))
 }
 
 fn directory_contains_only_replaceable_paths(
@@ -874,11 +963,9 @@ fn directory_contains_only_replaceable_paths(
             continue;
         }
         let relative = path.strip_prefix(root).unwrap();
+        // A non-UTF-8 name is never a tracked path.
         let Some(rel_str) = relative.to_str() else {
-            return Err(OakError::DirtyWorkingTree(format!(
-                "refusing to replace directory containing non-UTF-8 path '{}'",
-                relative.display()
-            )));
+            return Ok(false);
         };
         if !replaceable_paths.contains(rel_str) {
             return Ok(false);
