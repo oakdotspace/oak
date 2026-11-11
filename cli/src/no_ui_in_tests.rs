@@ -54,6 +54,10 @@ const TEST_FORBIDDEN: &[&str] = &[
     "\"/Applications",
     "Command::new(\"launchctl\")",
     "Command::new(\"pluginkit\")",
+    // A copied Apple-signed binary is killed at launch (platform signature
+    // check); symlink it instead.
+    "copy(\"/bin/",
+    "copy(\"/usr/bin/",
 ];
 
 /// Naming an app bundle at all in test code is limited to these files.

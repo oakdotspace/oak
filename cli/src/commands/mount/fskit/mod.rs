@@ -1179,7 +1179,12 @@ mod tests {
     }
 
     /// Never run this out of an `.app` directory: macOS shows the logged-in
-    /// user a "damaged app" alert for an executed fake bundle.
+    /// user a "damaged app" alert for an executed fake bundle. And never
+    /// *copy* a system binary to run it: a copied Apple-signed binary fails
+    /// its platform signature check and is killed at once (signal 9), which
+    /// races every assertion below. A symlink keeps the real binary (and its
+    /// signature) while the process's command line shows the link's path,
+    /// which is what `stop_process_running_from` matches.
     #[test]
     fn stopping_ends_only_a_copy_running_from_that_path() {
         let root = tempfile::tempdir().unwrap();
@@ -1187,12 +1192,12 @@ mod tests {
         let dir = root.path().join("Apps+1").join("Oak Mount.bundle-test");
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("Oak Mount");
-        std::fs::copy("/bin/sleep", &exe).unwrap();
+        std::os::unix::fs::symlink("/bin/sleep", &exe).unwrap();
         // Same name in a sibling dir: must survive.
         let other_dir = root.path().join("Apps+2");
         std::fs::create_dir_all(&other_dir).unwrap();
         let other_exe = other_dir.join("Oak Mount");
-        std::fs::copy("/bin/sleep", &other_exe).unwrap();
+        std::os::unix::fs::symlink("/bin/sleep", &other_exe).unwrap();
 
         assert!(!stop_process_running_from(&exe));
 
