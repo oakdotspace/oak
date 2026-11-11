@@ -317,7 +317,7 @@ impl CredentialFileLock {
             fs::create_dir_all(parent)?;
         }
 
-        let deadline = Instant::now() + CREDENTIAL_LOCK_TIMEOUT;
+        let deadline = Instant::now() + credential_lock_timeout();
         let mut backoff = crate::workdir_lock::LockBackoff::new();
         loop {
             match create_lock_file(&lock_path) {
@@ -402,6 +402,26 @@ fn pause_after_credentials_load_for_tests() {}
 
 #[cfg(test)]
 static SAVE_CREDENTIAL_PAUSE_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// How long a writer waits for the credentials lock. Tests that queue many
+/// processes behind one lock raise it, so a loaded machine slows them down
+/// instead of failing them.
+#[cfg(test)]
+fn credential_lock_timeout() -> Duration {
+    match CREDENTIAL_LOCK_TIMEOUT_MS_FOR_TESTS.load(std::sync::atomic::Ordering::SeqCst) {
+        0 => CREDENTIAL_LOCK_TIMEOUT,
+        ms => Duration::from_millis(ms),
+    }
+}
+
+#[cfg(not(test))]
+fn credential_lock_timeout() -> Duration {
+    CREDENTIAL_LOCK_TIMEOUT
+}
+
+#[cfg(test)]
+static CREDENTIAL_LOCK_TIMEOUT_MS_FOR_TESTS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
 /// Get the token for a given server URL
@@ -514,7 +534,7 @@ mod tests {
     use super::{
         choose_author_name, credential_lock_path, load_credentials_from_path, migrated_credential,
         remove_credential_from_path, resolve_token, save_credential_to_path, Credential,
-        SAVE_CREDENTIAL_PAUSE_MS,
+        CREDENTIAL_LOCK_TIMEOUT_MS_FOR_TESTS, SAVE_CREDENTIAL_PAUSE_MS,
     };
 
     mod origin_binding {
@@ -931,6 +951,11 @@ mod tests {
         }
         // Widen the read-modify-write window so a stolen lock loses an entry.
         SAVE_CREDENTIAL_PAUSE_MS.store(10, Ordering::SeqCst);
+        // The children queue behind one lock, each holding it across a pause
+        // and several fsyncs. On a loaded CI runner the last in line waited
+        // past the 10s production timeout; these tests are about lost
+        // entries and displaced owners, not about how long the queue takes.
+        CREDENTIAL_LOCK_TIMEOUT_MS_FOR_TESTS.store(120_000, Ordering::SeqCst);
         save_credential_to_path(
             &path,
             Credential {
