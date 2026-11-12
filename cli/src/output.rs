@@ -579,6 +579,7 @@ pub fn print_raw(msg: &str) {
 /// original order.
 pub fn print_json<T: Serialize>(value: &T) -> oak_core::Result<()> {
     let mut doc = serde_json::to_string(value)?;
+    append_kept_spellings(&mut doc)?;
     if let Some((key, extra)) = JSON_APPENDIX.with(|slot| slot.borrow_mut().take()) {
         if doc.starts_with('{') && doc.ends_with('}') {
             doc.pop();
@@ -674,6 +675,62 @@ fn assert_emitted_commands_parse(doc: &str) {
             );
         }
     }
+}
+
+/// One tracked file the filesystem resolves to an entry spelled differently
+/// on disk (case-sensitive APFS keeps an NFC/NFD respelling, for example):
+/// the bytes are the tracked file's, the name on disk is not. Listed as
+/// `kept_spellings` on a JSON document; see [`note_kept_spellings`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct KeptSpellingJson {
+    pub on_disk: String,
+    pub tracked: String,
+}
+
+/// Kept spellings noted since the last JSON document, in first-seen order.
+/// Process-wide rather than per-thread so a working-tree update run on any
+/// thread reaches the command's receipt.
+static KEPT_SPELLINGS: std::sync::Mutex<Vec<KeptSpellingJson>> = std::sync::Mutex::new(Vec::new());
+
+/// Record kept spellings (`(on-disk path, tracked path)`) for the next
+/// [`print_json`] document, which gains a trailing top-level
+/// `kept_spellings: [{"on_disk", "tracked"}]` field. Called by the
+/// materializer whenever it leaves a file under its old spelling, and by
+/// `oak status` for each such file it finds, so every receipt of a command
+/// that updated the tree (pull, switch, start, reset, restore, merge,
+/// `--continue`, ...) says so without each one plumbing the report. The field
+/// is omitted when nothing was noted.
+pub fn note_kept_spellings<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>) {
+    let Ok(mut noted) = KEPT_SPELLINGS.lock() else {
+        return;
+    };
+    for (on_disk, tracked) in pairs {
+        let entry = KeptSpellingJson {
+            on_disk: on_disk.to_string(),
+            tracked: tracked.to_string(),
+        };
+        if !noted.contains(&entry) {
+            noted.push(entry);
+        }
+    }
+}
+
+fn append_kept_spellings(doc: &mut String) -> oak_core::Result<()> {
+    let noted = match KEPT_SPELLINGS.lock() {
+        Ok(mut noted) => std::mem::take(&mut *noted),
+        Err(_) => return Ok(()),
+    };
+    if noted.is_empty() || !(doc.starts_with('{') && doc.ends_with('}')) {
+        return Ok(());
+    }
+    doc.pop();
+    if doc.len() > 1 {
+        doc.push(',');
+    }
+    doc.push_str("\"kept_spellings\":");
+    doc.push_str(&serde_json::to_string(&noted)?);
+    doc.push('}');
+    Ok(())
 }
 
 thread_local! {

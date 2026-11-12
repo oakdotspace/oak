@@ -472,3 +472,250 @@ async fn continue_keeps_normalization_renames() {
         }
     }
 }
+
+/// Run the `oak` binary in `dir` and return its exit code and stdout, which
+/// for `--json` is one document (parsed from its first `{`).
+fn oak_json(dir: &Path, args: &[&str]) -> (i32, serde_json::Value, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_oak"))
+        .args(args)
+        .current_dir(dir)
+        .env("OAK_AUTHOR", "tester")
+        .env("OAK_NO_UPDATE_CHECK", "1")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let doc = stdout
+        .find('{')
+        .and_then(|at| serde_json::from_str(stdout[at..].trim()).ok())
+        .unwrap_or_else(|| panic!("oak {args:?}: no JSON document:\n{stdout}{stderr}"));
+    (output.status.code().unwrap_or(-1), doc, stderr)
+}
+
+/// Whether this filesystem folds NFC and NFD into one name but will not
+/// respell an entry in place (case-sensitive APFS): the case where an update
+/// keeps the old spelling. Probed, not assumed from the platform.
+fn keeps_old_spelling(dir: &Path) -> bool {
+    let probe = dir.join("probe-caf\u{e9}");
+    fs::write(&probe, "").unwrap();
+    let folds = dir.join("probe-cafe\u{301}").exists();
+    let _ = fs::rename(&probe, dir.join("probe-cafe\u{301}"));
+    let respells = fs::read_dir(dir)
+        .unwrap()
+        .any(|e| e.unwrap().file_name() == "probe-cafe\u{301}");
+    for name in ["probe-caf\u{e9}", "probe-cafe\u{301}"] {
+        let _ = fs::remove_file(dir.join(name));
+    }
+    folds && !respells
+}
+
+fn kept_pairs(doc: &serde_json::Value) -> Option<Vec<(String, String)>> {
+    let list = doc.get("kept_spellings")?.as_array()?;
+    let mut pairs: Vec<(String, String)> = list
+        .iter()
+        .map(|kept| {
+            (
+                kept["on_disk"].as_str().unwrap().to_string(),
+                kept["tracked"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    pairs.sort();
+    Some(pairs)
+}
+
+/// fb-661 follow-up. Where the filesystem keeps a file's old spelling when
+/// a branch respelled it (NFC → NFD on case-sensitive APFS), the update's
+/// receipt (`oak switch --json` here; `pull --continue` below) and `oak status
+/// --json` list it as `kept_spellings`, and a plain `oak commit` refuses
+/// rather than record the old spelling back. Everywhere else no field
+/// appears. A user's own rename — here case-only, which on a folding volume
+/// looks the same on disk — is never listed.
+#[test]
+fn kept_spellings_are_reported_and_never_committed_back() {
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path();
+    let keeps = keeps_old_spelling(dir);
+    let repo = init_repo(dir);
+    let plain = [("plain.txt", "p\n")];
+    let base = commit(&repo, "dev", None, &[NFC_OLD.as_slice(), &plain].concat());
+    commit(
+        &repo,
+        "feature",
+        Some(&base),
+        &[NFC_OLD.as_slice(), &plain].concat(),
+    );
+    commit(
+        &repo,
+        "dev",
+        Some(&base),
+        &[NFD_NEW.as_slice(), &plain].concat(),
+    );
+    check_out_feature(dir, &repo);
+    drop(repo);
+
+    let (code, receipt, _) = oak_json(dir, &["switch", "dev", "--json"]);
+    assert_eq!(code, 0, "{receipt}");
+    let want: Vec<(String, String)> = {
+        let mut pairs: Vec<(String, String)> = NFC_OLD
+            .iter()
+            .zip(&NFD_NEW)
+            .map(|((was, _), (now, _))| (was.to_string(), now.to_string()))
+            .collect();
+        pairs.sort();
+        pairs
+    };
+    let (_, status, _) = oak_json(dir, &["status", "--json"]);
+    if keeps {
+        assert_eq!(kept_pairs(&receipt), Some(want.clone()), "{receipt}");
+        assert_eq!(kept_pairs(&status), Some(want.clone()), "{status}");
+        let human = oak(dir, &["status"]);
+        assert!(human.contains("kept by an update"), "{human}");
+        assert!(human.contains(".respell"), "{human}");
+
+        // A whole-tree commit would record NFC back over the branch's NFD.
+        let (code, refusal, _) = oak_json(dir, &["commit", "--json"]);
+        assert_ne!(code, 0, "{refusal}");
+        assert_eq!(refusal["error"]["code"], "dirty_worktree", "{refusal}");
+        assert_eq!(kept_pairs(&refusal), Some(want.clone()), "{refusal}");
+        let (_, after, _) = oak_json(dir, &["status", "--json"]);
+        assert_eq!(after["head"], status["head"], "nothing committed");
+
+        // The documented way out: a two-step mv takes the tracked spelling
+        // (of the directory, for the file inside `résumé/`).
+        for (on_disk, tracked) in [
+            ("caf\u{e9}.txt", "cafe\u{301}.txt"),
+            ("na\u{ef}ve.txt", "nai\u{308}ve.txt"),
+            ("r\u{e9}sum\u{e9}", "re\u{301}sume\u{301}"),
+        ] {
+            let step = format!("{on_disk}.respell");
+            fs::rename(dir.join(on_disk), dir.join(&step)).unwrap();
+            fs::rename(dir.join(&step), dir.join(tracked)).unwrap();
+        }
+    } else {
+        assert_eq!(kept_pairs(&receipt), None, "{receipt}");
+        assert_eq!(kept_pairs(&status), None, "{status}");
+    }
+    assert_eq!(
+        on_disk(dir),
+        expected(&[NFD_NEW.as_slice(), &plain].concat())
+    );
+    assert_clean(dir);
+
+    // The user's own case-only rename is a rename, listed nowhere as kept,
+    // and a plain commit records it.
+    fs::rename(dir.join("plain.txt"), dir.join("Plain.txt")).unwrap();
+    let (_, status, _) = oak_json(dir, &["status", "--json"]);
+    assert_eq!(kept_pairs(&status), None, "{status}");
+    let renamed = status["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["path"] == "Plain.txt" && c["old_path"] == "plain.txt");
+    assert!(renamed, "{status}");
+    let (code, receipt, _) = oak_json(dir, &["commit", "--json"]);
+    assert_eq!(code, 0, "{receipt}");
+    assert_eq!(receipt["committed"], true, "{receipt}");
+    assert_eq!(kept_pairs(&receipt), None, "{receipt}");
+}
+
+/// `oak pull --continue --json` finishes a parent sync that respelled files:
+/// its receipt lists the kept spellings exactly where the filesystem kept
+/// them, and carries no such field elsewhere.
+#[tokio::test(flavor = "current_thread")]
+async fn pull_continue_receipt_lists_kept_spellings() {
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path();
+    let keeps = keeps_old_spelling(dir);
+    conflicted_rename(dir, &NFC_OLD, &NFD_NEW);
+    let err = oak_cli::commands::sync::sync_from_parent(dir)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, OakError::MergeConflict(1)), "got {err}");
+    fs::write(dir.join("conflict.txt"), "resolved\n").unwrap();
+    let (code, receipt, _) = oak_json(dir, &["pull", "--continue", "--json"]);
+    assert_eq!(code, 0, "{receipt}");
+    let kept = kept_pairs(&receipt);
+    if keeps {
+        let kept = kept.unwrap_or_else(|| panic!("no kept_spellings: {receipt}"));
+        assert!(!kept.is_empty(), "{receipt}");
+        for (on_disk, tracked) in &kept {
+            assert!(NFC_OLD.iter().any(|(p, _)| p == on_disk), "{receipt}");
+            assert!(NFD_NEW.iter().any(|(p, _)| p == tracked), "{receipt}");
+        }
+    } else {
+        assert_eq!(kept, None, "{receipt}");
+    }
+}
+
+/// Round-3 review M1: editing a kept file — the ordinary pull-then-edit flow
+/// — turns its `renamed` into `added` (on-disk spelling) + `deleted`
+/// (tracked spelling). It is still the filesystem's spelling, so status
+/// still lists it and a whole-tree commit still refuses, pointing at the
+/// two-step `mv` and never at a per-path commit inside the kept directory.
+/// After the `mv`, the edits commit as plain modifications.
+#[test]
+fn edited_kept_spellings_still_refuse_whole_tree_commits() {
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path();
+    let keeps = keeps_old_spelling(dir);
+    let repo = init_repo(dir);
+    let base = commit(&repo, "dev", None, &NFC_OLD);
+    commit(&repo, "feature", Some(&base), &NFC_OLD);
+    commit(&repo, "dev", Some(&base), &NFD_NEW);
+    check_out_feature(dir, &repo);
+    drop(repo);
+    let (code, receipt, _) = oak_json(dir, &["switch", "dev", "--json"]);
+    assert_eq!(code, 0, "{receipt}");
+
+    // Edit café.txt and résumé/in.txt under whatever spelling is on disk.
+    let (cafe, in_txt) = if keeps {
+        ("caf\u{e9}.txt", "r\u{e9}sum\u{e9}/in.txt")
+    } else {
+        ("cafe\u{301}.txt", "re\u{301}sume\u{301}/in.txt")
+    };
+    fs::write(dir.join(cafe), "edited\n").unwrap();
+    fs::write(dir.join(in_txt), "edited too\n").unwrap();
+
+    if keeps {
+        let mut want: Vec<(String, String)> = NFC_OLD
+            .iter()
+            .zip(&NFD_NEW)
+            .map(|((was, _), (now, _))| (was.to_string(), now.to_string()))
+            .collect();
+        want.sort();
+        let (_, status, _) = oak_json(dir, &["status", "--json"]);
+        assert_eq!(kept_pairs(&status), Some(want.clone()), "{status}");
+
+        let (code, refusal, _) = oak_json(dir, &["commit", "--json"]);
+        assert_ne!(code, 0, "{refusal}");
+        assert_eq!(refusal["error"]["code"], "dirty_worktree", "{refusal}");
+        assert_eq!(kept_pairs(&refusal), Some(want), "{refusal}");
+        let message = refusal["error"]["message"].as_str().unwrap();
+        assert!(message.contains(".respell"), "{message}");
+        assert!(message.contains("outside"), "{message}");
+        let (_, after, _) = oak_json(dir, &["status", "--json"]);
+        assert_eq!(after["head"], status["head"], "nothing committed");
+
+        for (on_disk, tracked) in [
+            ("caf\u{e9}.txt", "cafe\u{301}.txt"),
+            ("na\u{ef}ve.txt", "nai\u{308}ve.txt"),
+            ("r\u{e9}sum\u{e9}", "re\u{301}sume\u{301}"),
+        ] {
+            let step = format!("{on_disk}.respell");
+            fs::rename(dir.join(on_disk), dir.join(&step)).unwrap();
+            fs::rename(dir.join(&step), dir.join(tracked)).unwrap();
+        }
+    }
+    let (_, status, _) = oak_json(dir, &["status", "--json"]);
+    assert_eq!(kept_pairs(&status), None, "{status}");
+    let (code, receipt, _) = oak_json(dir, &["commit", "--json"]);
+    assert_eq!(code, 0, "{receipt}");
+    assert_eq!(receipt["committed"], true, "{receipt}");
+    assert_eq!(
+        receipt["change_counts"],
+        serde_json::json!({"added": 0, "modified": 2, "deleted": 0, "renamed": 0}),
+        "{receipt}"
+    );
+}

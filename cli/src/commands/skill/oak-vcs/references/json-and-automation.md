@@ -28,6 +28,17 @@ Oak's `--json` output is a stable surface agents may build durable habits on.
   has unreadable object bytes. It does not imply binary or large content.
   Branch hunks use historical objects; missing bytes never come from the
   current checkout as a substitute.
+- **Kept spellings are explicit.** Where a volume treats two spellings as
+  one name but will not respell a file in place (NFC/NFD on case-sensitive
+  APFS), an update leaves the tracked file under its old spelling. Any JSON
+  document of a command that updated the tree then carries
+  `kept_spellings: [{"on_disk", "tracked"}]`, and `oak status --json` lists
+  the same pairs while they last; those `renamed` (or, once edited,
+  `added` + `deleted`) entries are not your renames. A plain `oak commit`
+  refuses (`dirty_worktree`) rather than record the old spelling back:
+  first respell with two `mv`s via a temporary name (status prints the
+  command). `oak commit <paths>` is safe only for paths outside the kept
+  spelling. Absent means none.
 - **Comparison identity matters.** Unknown `--against` branches error.
   Missing or disconnected ancestry produces `contribution_unavailable`
   lineage evidence (or an incomplete-data error), never invented additions

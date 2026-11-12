@@ -798,7 +798,7 @@ fn load_sync_state(path: &Path) -> Result<Option<SyncState>> {
 /// and reported instead.
 #[allow(clippy::too_many_arguments)]
 fn scope_sync_commit_to_merge(
-    _lock: &WorkdirLock,
+    lock: &WorkdirLock,
     repo: &SqliteRepository,
     root: &Path,
     ignore: &IgnorePatterns,
@@ -893,7 +893,7 @@ fn scope_sync_commit_to_merge(
         }
     }
     let (respelled, cache_upserts) =
-        super::merge::respell_dropped_paths(root, case_renames, &mut disk);
+        super::merge::respell_dropped_paths(root, lock.oak_dir(), case_renames, &mut disk);
     if !deleted.is_empty() || !respelled.is_empty() {
         // The no-cache scan above seeded rows for these paths; drop them
         // along with the files, and re-stat the renamed ones.

@@ -61,6 +61,12 @@ pub fn run(path: &Path, reconcile: bool) -> Result<()> {
         scan.branch_name,
         &scan.head_manifest,
     )?;
+    if let Some(hint) = crate::commands::commit::kept_spelling_hint(
+        &crate::commands::commit::kept_spellings(&ctx.work_tree, &ctx.oak_dir, &changes),
+    ) {
+        output::blank();
+        output::info(&hint);
+    }
 
     if let Some(interrupted) = crate::worktree_update::pending(&ctx.oak_dir) {
         // The change list above mixes the user's edits with whatever the
@@ -115,6 +121,11 @@ fn status_json(
     compact: bool,
 ) -> Result<()> {
     let scan = crate::commands::commit::scan_status(repo, &ctx.work_tree)?;
+    // Renames that are only the filesystem's spelling of a tracked file are
+    // listed as top-level `kept_spellings`, the same field update receipts
+    // carry, so they can be told apart from the user's own renames.
+    let kept = crate::commands::commit::kept_spellings(&ctx.work_tree, &ctx.oak_dir, &scan.changes);
+    output::note_kept_spellings(kept.iter().map(|(a, b)| (a.as_str(), b.as_str())));
     print_status_json(repo, ctx, scan, compact)
 }
 

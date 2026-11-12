@@ -1915,7 +1915,7 @@ fn recompute_merge_state(
 
 #[allow(clippy::too_many_arguments)]
 fn scope_merge_commit_to_recorded_merge(
-    _lock: &WorkdirLock,
+    lock: &WorkdirLock,
     repo: &dyn Repository,
     root: &Path,
     ignore: &IgnorePatterns,
@@ -2000,7 +2000,8 @@ fn scope_merge_commit_to_recorded_merge(
             deleted.insert(entry.path.clone());
         }
     }
-    let (respelled, cache_upserts) = respell_dropped_paths(root, case_renames, &mut disk);
+    let (respelled, cache_upserts) =
+        respell_dropped_paths(root, lock.oak_dir(), case_renames, &mut disk);
     if !deleted.is_empty() || !respelled.is_empty() {
         let deleted_list: Vec<String> = deleted.iter().cloned().collect();
         let pruned = [deleted_list.as_slice(), &respelled].concat();
@@ -2053,12 +2054,13 @@ fn scope_merge_commit_to_recorded_merge(
 /// rename changes ctime; symlinks are never cached).
 pub(crate) fn respell_dropped_paths<'a>(
     root: &Path,
+    oak_dir: &Path,
     case_renames: CaseRenames<'a>,
     disk: &mut HashMap<&'a str, &ManifestEntry>,
 ) -> (Vec<String>, Vec<(String, oak_core::StatCacheEntry)>) {
     let mut respelled = Vec::new();
     let mut cache_upserts = Vec::new();
-    for (from, to) in case_renames.rename_kept(root) {
+    for (from, to) in case_renames.rename_kept(root, oak_dir) {
         if let Some(scanned) = disk.remove(from.as_str()) {
             if scanned.mode != FileMode::Symlink {
                 cache_upserts.extend(super::commit::stat_cache_upsert(

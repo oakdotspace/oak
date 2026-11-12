@@ -1100,6 +1100,35 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
     ));
     reject_mismatched_known_loss_replacements(repo.as_ref(), &old_manifest, &changes)?;
 
+    // A rename that is only this filesystem's spelling of a tracked file
+    // (an update kept the old name; see `kept_spellings`) would commit the
+    // old spelling back over the branch's. Refuse a whole-tree commit rather
+    // than record it, or quietly leave it out; naming paths commits exactly
+    // those, kept spelling included.
+    if opts.paths.is_empty() {
+        let kept = kept_spellings(&work_tree, &ctx.oak_dir, &changes);
+        if let Some(hint) = kept_spelling_hint(&kept) {
+            output::note_kept_spellings(kept.iter().map(|(a, b)| (a.as_str(), b.as_str())));
+            let mut spelled: Vec<&str> = kept
+                .iter()
+                .map(|(on_disk, tracked)| respelled_prefix(on_disk, tracked).0)
+                .collect();
+            spelled.sort_unstable();
+            spelled.dedup();
+            return Err(OakError::DirtyWorkingTree(format!(
+                "Nothing committed: {} path(s) here would record an older spelling back over \
+                 the tracked one. {hint}, then run `oak commit` again. To commit other work \
+                 first, name only paths outside {} with `oak commit <paths>`",
+                kept.len(),
+                spelled
+                    .iter()
+                    .map(|path| format!("'{path}'"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
+    }
+
     // Check if there are any changes
     if changes.is_empty() {
         let mut outcome = CommitOutcome {
@@ -1740,6 +1769,104 @@ const NOW_IGNORED_GROUP_LIMIT: usize = 5;
 /// `fate` finishes the sentence — "will be removed from the branch by this
 /// commit" (commit) vs "… by the next commit" (status/diff). Best-effort: an
 /// unreadable ignore file just suppresses the warning, never fails the command.
+/// `(on-disk path, tracked path)` for each change pair in `changes` that is
+/// only the filesystem's spelling of a tracked file, not a rename anyone
+/// made: shown as `renamed`, or as `added` + `deleted` once the kept file is
+/// edited. An update recorded leaving it (`.oak/KEPT_SPELLINGS`), and the
+/// tracked path still resolves, by lstat, to the very entry the scan listed
+/// under the on-disk name (see [`crate::materialize::is_kept_spelling`]). The
+/// record matters: on a folding volume a user's own case-only rename looks
+/// the same on disk. An update leaves these where a
+/// volume folds two spellings into one name but will not respell in place
+/// (case-sensitive APFS for NFC/NFD); committing one records the old
+/// spelling back.
+pub(crate) fn kept_spellings(
+    work_tree: &Path,
+    oak_dir: &Path,
+    changes: &[FileChange],
+) -> Vec<(String, String)> {
+    // The on-disk spelling shows up as the new side of a change (`renamed`
+    // to it, or `added` once the kept file is edited) and the tracked one as
+    // the old side (`renamed` from it, or `deleted`).
+    let mut appeared = HashSet::new();
+    let mut vanished = HashSet::new();
+    for change in changes {
+        match change.change_type {
+            ChangeType::Added => {
+                appeared.insert(change.path.as_str());
+            }
+            ChangeType::Deleted => {
+                vanished.insert(change.path.as_str());
+            }
+            ChangeType::Renamed => {
+                appeared.insert(change.path.as_str());
+                if let Some(old) = change.old_path.as_deref() {
+                    vanished.insert(old);
+                }
+            }
+            _ => {}
+        }
+    }
+    if appeared.is_empty() || vanished.is_empty() {
+        return Vec::new();
+    }
+    let mut kept: Vec<(String, String)> = crate::materialize::recorded_kept_spellings(oak_dir)
+        .into_iter()
+        .filter(|(on_disk, tracked)| {
+            appeared.contains(on_disk.as_str())
+                && vanished.contains(tracked.as_str())
+                && crate::materialize::is_kept_spelling(work_tree, on_disk, tracked)
+        })
+        .collect();
+    kept.sort();
+    kept
+}
+
+/// The shortest prefixes of `on_disk` and `tracked` that differ: the
+/// component a kept spelling is respelled at.
+pub(crate) fn respelled_prefix<'a>(on_disk: &'a str, tracked: &'a str) -> (&'a str, &'a str) {
+    let (mut a, mut b) = (0, 0);
+    let mut on_disk_parts = on_disk.split('/');
+    let mut tracked_parts = tracked.split('/');
+    loop {
+        match (on_disk_parts.next(), tracked_parts.next()) {
+            (Some(x), Some(y)) => {
+                a += x.len();
+                b += y.len();
+                if x != y {
+                    return (&on_disk[..a], &tracked[..b]);
+                }
+                a += 1;
+                b += 1;
+            }
+            _ => return (on_disk, tracked),
+        }
+    }
+}
+
+/// The one-line way out for a kept spelling, shown by `oak status` and in
+/// the `oak commit` refusal.
+pub(crate) fn kept_spelling_hint(kept: &[(String, String)]) -> Option<String> {
+    // Respell the first component that differs: a kept directory spelling
+    // is renamed once, as a directory, not file by file.
+    let mut steps: Vec<(&str, &str)> = kept
+        .iter()
+        .map(|(on_disk, tracked)| respelled_prefix(on_disk, tracked))
+        .collect();
+    steps.sort_unstable();
+    steps.dedup();
+    let (on_disk, tracked) = *steps.first()?;
+    let more = match steps.len() {
+        1 => String::new(),
+        n => format!(" (likewise for the other {} kept spelling(s))", n - 1),
+    };
+    Some(format!(
+        "'{on_disk}' is this filesystem's spelling of the tracked '{tracked}', kept by an update, \
+         not a rename you made; to take the tracked spelling run `mv '{on_disk}' \
+         '{on_disk}.respell' && mv '{on_disk}.respell' '{tracked}'`{more}"
+    ))
+}
+
 pub fn warn_tracked_now_ignored(changes: &[FileChange], work_tree: &Path, fate: &str) {
     if !changes
         .iter()

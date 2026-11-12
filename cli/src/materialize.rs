@@ -320,7 +320,7 @@ pub(crate) fn apply_manifest_unrecorded(
             // Killed here, a renamed file is on disk under its old spelling
             // with the target's bytes: never deleted, only not yet renamed.
             crash.reached("materialize:deleted");
-            case_renames.respell(root, &mut cache_upserts, &mut report);
+            case_renames.respell(root, lock.oak_dir(), &mut cache_upserts, &mut report);
             if opts.clean_empty_dirs {
                 activity.set_message("Pruning empty directories...");
                 clean_empty_dirs(root, &ignore)?;
@@ -360,7 +360,7 @@ pub(crate) fn apply_manifest_unrecorded(
                 report.deleted.push(entry.path.clone());
             }
             crash.reached("materialize:deleted");
-            case_renames.respell(root, &mut cache_upserts, &mut report);
+            case_renames.respell(root, lock.oak_dir(), &mut cache_upserts, &mut report);
             if opts.clean_empty_dirs {
                 activity.set_message("Pruning empty directories...");
                 prune_emptied_dirs(root, &ignore, &report.deleted)?;
@@ -1180,10 +1180,11 @@ impl<'a> CaseRenames<'a> {
     fn respell(
         self,
         root: &Path,
+        oak_dir: &Path,
         cache_upserts: &mut [(String, oak_core::StatCacheEntry)],
         report: &mut ApplyReport,
     ) {
-        let (renamed, kept) = self.rename_kept_reporting(root);
+        let (renamed, kept) = self.rename_kept_reporting(root, oak_dir);
         report
             .kept_spellings
             .extend(kept.into_iter().map(|(from, to)| (from, to.to_string())));
@@ -1209,17 +1210,20 @@ impl<'a> CaseRenames<'a> {
     /// target path)` for each one renamed. A failed or no-op rename only
     /// warns — the content is already right, under the old spelling, which
     /// the next status reports.
-    pub(crate) fn rename_kept(self, root: &Path) -> Vec<(String, &'a str)> {
-        self.rename_kept_reporting(root).0
+    pub(crate) fn rename_kept(self, root: &Path, oak_dir: &Path) -> Vec<(String, &'a str)> {
+        self.rename_kept_reporting(root, oak_dir).0
     }
 
     /// [`Self::rename_kept`], also returning `(kept path, target path)` for
     /// each file the filesystem would not respell in place (see
     /// [`rename_spelling`]): it stays, intact, under the kept spelling.
     #[allow(clippy::type_complexity)]
+    /// The kept ones are also noted for this command's JSON document and
+    /// recorded in `.oak/KEPT_SPELLINGS` (see [`record_kept_spellings`]).
     fn rename_kept_reporting(
         self,
         root: &Path,
+        oak_dir: &Path,
     ) -> (Vec<(String, &'a str)>, Vec<(String, &'a str)>) {
         let mut renamed_dirs = HashMap::new();
         let mut renamed = Vec::new();
@@ -1245,6 +1249,8 @@ impl<'a> CaseRenames<'a> {
                 }
             }
         }
+        output::note_kept_spellings(kept.iter().map(|(from, to)| (from.as_str(), *to)));
+        record_kept_spellings(oak_dir, root, &kept);
         (renamed, kept)
     }
 }
@@ -1375,6 +1381,95 @@ fn same_file_entry(_a: &Path, _b: &Path) -> bool {
 #[cfg(not(unix))]
 fn same_directory(_a: &Path, _b: &Path) -> bool {
     false
+}
+
+/// `.oak/KEPT_SPELLINGS`: the `(on-disk path, tracked path)` pairs an update
+/// left under their old spelling, so `oak status` and `oak commit` can tell
+/// them from a rename the user made (on a folding filesystem the two look
+/// the same: one entry, two names). Rewritten by every update that deletes
+/// or respells: entries that no longer name one entry are dropped.
+const KEPT_SPELLINGS_FILE: &str = "KEPT_SPELLINGS";
+
+/// The pairs [`record_kept_spellings`] last wrote. Unreadable or absent
+/// means none: the kept file is then reported as an ordinary rename.
+pub(crate) fn recorded_kept_spellings(oak_dir: &Path) -> HashSet<(String, String)> {
+    fs::read(oak_dir.join(KEPT_SPELLINGS_FILE))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Vec<(String, String)>>(&bytes).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .collect()
+}
+
+fn record_kept_spellings(oak_dir: &Path, root: &Path, kept: &[(String, &str)]) {
+    let before = recorded_kept_spellings(oak_dir);
+    let mut pairs: Vec<(String, String)> = before
+        .iter()
+        .filter(|(on_disk, tracked)| {
+            is_kept_spelling(root, on_disk, tracked) && spelled_on_disk(root, on_disk)
+        })
+        .cloned()
+        .collect();
+    for (on_disk, tracked) in kept {
+        let pair = (on_disk.clone(), tracked.to_string());
+        if !pairs.contains(&pair) {
+            pairs.push(pair);
+        }
+    }
+    pairs.sort();
+    if pairs.len() == before.len() && pairs.iter().all(|pair| before.contains(pair)) {
+        return;
+    }
+    let path = oak_dir.join(KEPT_SPELLINGS_FILE);
+    let result = if pairs.is_empty() {
+        fs::remove_file(&path)
+    } else {
+        let tmp = oak_dir.join(format!("{KEPT_SPELLINGS_FILE}.tmp"));
+        serde_json::to_vec(&pairs)
+            .map_err(std::io::Error::other)
+            .and_then(|bytes| fs::write(&tmp, bytes))
+            .and_then(|()| fs::rename(&tmp, &path))
+    };
+    if let Err(error) = result {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            output::warning(&format!(
+                "could not record kept spellings in {}: {error}",
+                path.display()
+            ));
+        }
+    }
+}
+
+/// Whether every component of `rel` is listed in its directory byte for
+/// byte: the name is spelled this way on disk, not merely resolvable to it
+/// (a folding volume resolves either spelling). Prunes a recorded kept
+/// spelling the user has since respelled.
+fn spelled_on_disk(root: &Path, rel: &str) -> bool {
+    let mut dir = root.to_path_buf();
+    for part in rel.split('/') {
+        let listed = fs::read_dir(&dir)
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok())
+                    .any(|entry| entry.file_name() == std::ffi::OsStr::new(part))
+            })
+            .unwrap_or(false);
+        if !listed {
+            return false;
+        }
+        dir.push(part);
+    }
+    true
+}
+
+/// Whether `on_disk` is the filesystem's own spelling of the tracked path
+/// `tracked`: two different names that lstat resolves to one non-directory
+/// entry with a single link. On a filesystem that keeps names distinct
+/// (ext4 NFC vs NFD, case-sensitive volumes for case) the tracked name of a
+/// real rename no longer resolves, and a hard link has two links, so neither
+/// is mistaken for a kept spelling.
+pub(crate) fn is_kept_spelling(root: &Path, on_disk: &str, tracked: &str) -> bool {
+    on_disk != tracked && same_file_entry(&root.join(on_disk), &root.join(tracked))
 }
 
 /// Whether two paths name one filesystem entry (two spellings of a file or
