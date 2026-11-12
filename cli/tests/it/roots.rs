@@ -3,7 +3,8 @@
 //! that return the head commit and only the trees `since` doesn't reach, and
 //! blobs by hash. Covers the round trip between two checkouts, sending only
 //! new content, `head_moved`, three-way pulls and conflicts, the checkout
-//! ignoring `me/`, and the list/show/create/archive wrappers.
+//! ignoring `roots/NAME/`, a root started from a `main` commit, and the
+//! list/show/create/archive wrappers.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -11,13 +12,23 @@ use std::process::{Command, Output};
 use std::sync::{Arc, Mutex};
 
 use oak_core::protocol::TreeData;
-use oak_core::{Blob, MetadataKey, Repository, SqliteRepository, Tree, TreeEntryKind};
+use oak_core::{
+    Blob, Commit, FileMode, Hash, ManifestEntry, MetadataKey, Repository, SqliteRepository, Tree,
+    TreeEntryKind,
+};
 use serde_json::{json, Value};
 use wiremock::matchers::path_regex;
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 #[derive(Default)]
 struct RootsState {
+    /// The one root this server holds, as `~name` (default `~ops`).
+    name: String,
+    owner_group: Option<String>,
+    write_mode: String,
+    base_commit: Option<String>,
+    /// `write` unless a test narrows it.
+    access: String,
     head: Option<String>,
     /// hash → (parent, manifest, wire commit)
     commits: HashMap<String, (Option<String>, String, Value)>,
@@ -26,23 +37,101 @@ struct RootsState {
     /// Blob hashes each push carried, in order.
     pushed_blobs: Vec<Vec<String>>,
     archived: bool,
-    /// `POST roots {"kind":"personal"}` calls.
-    personal_posts: usize,
+    /// Bodies of `POST roots`.
+    create_bodies: Vec<Value>,
+    /// Requests of any kind, for checking a command never reached the server.
+    requests: usize,
 }
 
 impl RootsState {
+    fn new() -> Self {
+        RootsState {
+            name: "~ops".to_string(),
+            owner_group: Some("ops".to_string()),
+            write_mode: "direct".to_string(),
+            access: "write".to_string(),
+            ..RootsState::default()
+        }
+    }
+
     fn root_json(&self) -> Value {
-        json!({
-            "name": "~tester",
-            "kind": "personal",
-            "owner": { "type": "user", "username": "tester" },
-            "write_mode": "direct",
-            "head": self.head,
+        let mut doc = json!({
+            "name": self.name,
+            "write_mode": self.write_mode,
             "created_at": "2026-11-09T00:00:00Z",
-            "archived_at": if self.archived { json!("2026-11-09T01:00:00Z") } else { Value::Null },
-            "access": "write",
+            "access": self.access,
             "can_archive": true,
-        })
+        });
+        if let Some(group) = &self.owner_group {
+            doc["owner_group"] = json!(group);
+        }
+        if let Some(base) = &self.base_commit {
+            doc["base_commit"] = json!(base);
+        }
+        if self.access != "metadata" {
+            if let Some(head) = &self.head {
+                doc["head"] = json!(head);
+            }
+        }
+        if self.archived {
+            doc["archived_at"] = json!("2026-11-09T01:00:00Z");
+        }
+        doc
+    }
+
+    /// Seed the root as one started from a `main` commit: that commit's
+    /// parent is a `main` commit the root doesn't hold.
+    fn start_from_main(&mut self, files: &[(&str, &[u8])]) -> String {
+        let entries: Vec<ManifestEntry> = files
+            .iter()
+            .map(|(path, content)| {
+                let blob = Blob::new(content.to_vec());
+                self.blobs.insert(blob.hash.to_string(), content.to_vec());
+                ManifestEntry {
+                    path: path.to_string(),
+                    blob_hash: blob.hash,
+                    mode: FileMode::Regular,
+                }
+            })
+            .collect();
+        let built = oak_core::tree::build_tree(&entries).unwrap();
+        for tree in built.trees {
+            self.trees.insert(tree.hash.to_string(), tree);
+        }
+        let main_parent = Hash::from_hex(&"7".repeat(64)).unwrap();
+        let commit = Commit::new(
+            "main".to_string(),
+            Some(main_parent.clone()),
+            None,
+            built.root_hash.clone(),
+            "zach".to_string(),
+            Some("Release 1.0".to_string()),
+            Vec::new(),
+        )
+        .unwrap();
+        let hash = commit.hash.to_string();
+        let wire = json!({
+            "hash": hash,
+            "branch_name": "main",
+            "parent_hash": main_parent.to_string(),
+            "merge_parent_hash": null,
+            "manifest_hash": built.root_hash.to_string(),
+            "author": commit.author,
+            "message": commit.message,
+            "timestamp": commit.timestamp.to_rfc3339(),
+            "files": [],
+        });
+        self.commits.insert(
+            hash.clone(),
+            (
+                Some(main_parent.to_string()),
+                built.root_hash.to_string(),
+                wire,
+            ),
+        );
+        self.base_commit = Some(hash.clone());
+        self.head = Some(hash.clone());
+        hash
     }
 
     fn closure(&self, manifest: &str) -> HashSet<String> {
@@ -83,29 +172,32 @@ struct FakeRoots(Arc<Mutex<RootsState>>);
 impl Respond for FakeRoots {
     fn respond(&self, req: &Request) -> ResponseTemplate {
         let mut st = self.0.lock().unwrap();
+        st.requests += 1;
         let path = urlencoding::decode(req.url.path()).unwrap().into_owned();
         let rest = path.strip_prefix("/api/acme/web/roots").unwrap();
         let query: HashMap<String, String> = req.url.query_pairs().into_owned().collect();
         let method = req.method.as_str();
-        match (method, rest) {
-            ("GET", "") => ResponseTemplate::new(200).set_body_json(json!({
+        let me = format!("/{}", st.name);
+        let sub = rest.strip_prefix(me.as_str()).map(str::to_string);
+        match (method, rest, sub.as_deref()) {
+            ("GET", "", _) => ResponseTemplate::new(200).set_body_json(json!({
                 "roots": [st.root_json()],
-                "personal": "~tester",
             })),
-            ("POST", "") => {
+            ("POST", "", _) => {
                 let body: Value = serde_json::from_slice(&req.body).unwrap();
-                assert_eq!(body["kind"], "personal");
-                st.personal_posts += 1;
-                ResponseTemplate::new(200)
-                    .set_body_json(json!({ "root": st.root_json(), "created": false }))
+                st.create_bodies.push(body.clone());
+                st.name = format!("~{}", body["name"].as_str().unwrap());
+                st.owner_group = body["owner_group"].as_str().map(str::to_string);
+                st.write_mode = body["write_mode"].as_str().unwrap_or("direct").to_string();
+                ResponseTemplate::new(201).set_body_json(json!({ "root": st.root_json() }))
             }
-            ("GET", "/~tester") => ResponseTemplate::new(200).set_body_json(st.root_json()),
-            ("DELETE", "/~tester") => {
+            ("GET", _, Some("")) => ResponseTemplate::new(200).set_body_json(st.root_json()),
+            ("DELETE", _, Some("")) => {
                 st.archived = true;
                 ResponseTemplate::new(200).set_body_json(st.root_json())
             }
-            ("POST", "/~tester/push") if st.archived => refusal(404, "not_found", "Not found"),
-            ("POST", "/~tester/push") => {
+            ("POST", _, Some("/push")) if st.archived => refusal(404, "not_found", "Not found"),
+            ("POST", _, Some("/push")) => {
                 let body: Value = serde_json::from_slice(&req.body).unwrap();
                 let expected = body["expected_head"].as_str().map(str::to_string);
                 if expected != st.head {
@@ -128,7 +220,7 @@ impl Respond for FakeRoots {
                 }
                 let mut parent = expected;
                 for c in body["commits"].as_array().unwrap() {
-                    assert_eq!(c["branch_name"], "~tester");
+                    assert_eq!(c["branch_name"], st.name.as_str());
                     let cd: oak_core::protocol::CommitData =
                         serde_json::from_value(c.clone()).unwrap();
                     let commit = oak_core::protocol::commit_data_to_core(&cd).unwrap();
@@ -149,16 +241,21 @@ impl Respond for FakeRoots {
                 let previous = st.head.clone();
                 st.head = parent.clone();
                 ResponseTemplate::new(200).set_body_json(json!({
-                    "root": "~tester",
+                    "root": st.name,
                     "head": parent,
                     "previous_head": previous,
                     "commits": body["commits"].as_array().unwrap().len(),
                 }))
             }
-            ("GET", "/~tester/pull") => {
+            ("GET", _, Some("/pull")) if st.access == "metadata" => refusal(
+                403,
+                "forbidden",
+                "this root started from main and holds every file there, so reading it takes being able to read every path of the repo",
+            ),
+            ("GET", _, Some("/pull")) => {
                 let Some(head) = st.head.clone() else {
                     return ResponseTemplate::new(200).set_body_json(json!({
-                        "root": "~tester", "commits": [], "trees": [], "blobs": [], "complete": true
+                        "root": st.name, "commits": [], "trees": [], "blobs": [], "complete": true
                     }));
                 };
                 let since = query.get("since").cloned();
@@ -185,17 +282,23 @@ impl Respond for FakeRoots {
                         .collect();
                     (vec![st.commits[&head].2.clone()], trees)
                 };
+                // Like the server with `limit=1`: only the head commit, so a
+                // longer history is never complete; a root from main is
+                // complete once the walk reaches its base commit.
+                let complete = commits.is_empty()
+                    || st.base_commit.as_deref() == Some(head.as_str())
+                    || st.commits[&head].0.is_none();
                 ResponseTemplate::new(200).set_body_json(json!({
-                    "root": "~tester",
+                    "root": st.name,
                     "head": head,
                     "commits": commits,
                     "trees": trees,
                     "blobs": [],
-                    "complete": true,
+                    "complete": complete,
                 }))
             }
-            ("GET", blob) if blob.starts_with("/~tester/blobs/") => {
-                let hash = blob.trim_start_matches("/~tester/blobs/");
+            ("GET", _, Some(blob)) if blob.starts_with("/blobs/") => {
+                let hash = blob.trim_start_matches("/blobs/");
                 match st.blobs.get(hash) {
                     Some(bytes) => ResponseTemplate::new(200).set_body_bytes(bytes.clone()),
                     None if hash == Blob::new(Vec::new()).hash.as_str() => {
@@ -248,7 +351,7 @@ struct Fixture {
 /// Two linked acme/web checkouts against one fake roots server.
 async fn fixture() -> Fixture {
     let server = MockServer::start().await;
-    let state = Arc::new(Mutex::new(RootsState::default()));
+    let state = Arc::new(Mutex::new(RootsState::new()));
     Mock::given(path_regex(r"^/api/acme/web/roots"))
         .respond_with(FakeRoots(state.clone()))
         .mount(&server)
@@ -289,63 +392,65 @@ async fn fixture() -> Fixture {
 async fn push_then_pull_round_trips_and_sends_only_new_content() {
     let f = fixture().await;
 
-    // First pull of an empty personal root: me/ appears and is ignored.
-    let doc = ok_json(&oak(&f.a, &f.home, &["root", "pull", "--json"]));
-    assert_eq!(doc["root"], "~tester");
-    assert_eq!(doc["ignored_by_checkout"], "me");
+    // First pull of an empty root: roots/ops/ appears and is ignored.
+    let doc = ok_json(&oak(&f.a, &f.home, &["root", "pull", "ops", "--json"]));
+    assert_eq!(doc["root"], "~ops");
+    assert_eq!(doc["ignored_by_checkout"], "roots/ops");
     assert!(doc["head"].is_null());
-    assert!(f.a.join("me/.oakroot").is_file());
+    assert!(f.a.join("roots/ops/.oakroot").is_file());
     assert_eq!(
         std::fs::read_to_string(f.a.join(".oak/root-dirs")).unwrap(),
-        "me\n"
+        "roots/ops\n"
     );
 
-    std::fs::create_dir_all(f.a.join("me/bin")).unwrap();
-    std::fs::write(f.a.join("me/notes.md"), "# notes\n").unwrap();
-    std::fs::write(f.a.join("me/bin/run.sh"), "#!/bin/sh\necho hi\n").unwrap();
-    std::fs::write(f.a.join("me/empty.txt"), "").unwrap();
+    let ops = f.a.join("roots/ops");
+    std::fs::create_dir_all(ops.join("bin")).unwrap();
+    std::fs::write(ops.join("notes.md"), "# notes\n").unwrap();
+    std::fs::write(ops.join("bin/run.sh"), "#!/bin/sh\necho hi\n").unwrap();
+    std::fs::write(ops.join("empty.txt"), "").unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(
-            f.a.join("me/bin/run.sh"),
+            ops.join("bin/run.sh"),
             std::fs::Permissions::from_mode(0o755),
         )
         .unwrap();
     }
 
-    let doc = ok_json(&oak(&f.a, &f.home, &["root", "push", "--json"]));
+    let doc = ok_json(&oak(&f.a, &f.home, &["root", "push", "ops", "--json"]));
     assert_eq!(doc["pushed"], true);
     assert_eq!(doc["blobs_sent"], 2, "the empty file's blob is never sent");
     let head = doc["head"].as_str().unwrap().to_string();
     assert_eq!(f.state.lock().unwrap().head.as_deref(), Some(head.as_str()));
 
-    // The checkout never sees me/.
+    // The checkout never sees roots/ops/.
     let status = ok_json(&oak(&f.a, &f.home, &["status", "--json"]));
     let changes = status["changes"].as_array().unwrap();
     assert!(
         changes
             .iter()
-            .all(|c| !c["path"].as_str().unwrap().starts_with("me")),
-        "me/ leaked into the checkout: {changes:?}"
+            .all(|c| !c["path"].as_str().unwrap().starts_with("roots")),
+        "roots/ops leaked into the checkout: {changes:?}"
     );
 
-    // Nothing changed: nothing to push.
-    let doc = ok_json(&oak(&f.a, &f.home, &["root", "push", "--json"]));
+    // Nothing changed: nothing to push (from inside the directory, no name).
+    let doc = ok_json(&oak(&ops, &f.home, &["root", "push", "--json"]));
     assert_eq!(doc["pushed"], false);
 
     // Another checkout pulls the same files.
-    let doc = ok_json(&oak(&f.b, &f.home, &["root", "pull", "--json"]));
+    let doc = ok_json(&oak(&f.b, &f.home, &["root", "pull", "~ops", "--json"]));
     assert_eq!(doc["head"], head.as_str());
+    let b_ops = f.b.join("roots/ops");
     assert_eq!(
-        std::fs::read_to_string(f.b.join("me/notes.md")).unwrap(),
+        std::fs::read_to_string(b_ops.join("notes.md")).unwrap(),
         "# notes\n"
     );
-    assert_eq!(std::fs::read(f.b.join("me/empty.txt")).unwrap(), b"");
+    assert_eq!(std::fs::read(b_ops.join("empty.txt")).unwrap(), b"");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(f.b.join("me/bin/run.sh"))
+        let mode = std::fs::metadata(b_ops.join("bin/run.sh"))
             .unwrap()
             .permissions()
             .mode();
@@ -353,46 +458,165 @@ async fn push_then_pull_round_trips_and_sends_only_new_content() {
     }
 
     // Edit one file from inside the root directory: only its blob is sent.
-    std::fs::write(f.b.join("me/notes.md"), "# notes\nmore\n").unwrap();
-    let doc = ok_json(&oak(&f.b.join("me"), &f.home, &["root", "push", "--json"]));
+    std::fs::write(b_ops.join("notes.md"), "# notes\nmore\n").unwrap();
+    let doc = ok_json(&oak(&b_ops, &f.home, &["root", "push", "--json"]));
     assert_eq!(doc["pushed"], true);
     assert_eq!(doc["blobs_sent"], 1);
     assert_eq!(doc["changed_files"], 1);
 
-    // A deletes nothing locally and pulls the edit; a file removed upstream
-    // is removed here.
-    std::fs::remove_file(f.b.join("me/bin/run.sh")).unwrap();
-    ok_json(&oak(&f.b, &f.home, &["root", "push", "--json"]));
-    let doc = ok_json(&oak(&f.a, &f.home, &["root", "pull", "--json"]));
+    // A file removed upstream is removed here.
+    std::fs::remove_file(b_ops.join("bin/run.sh")).unwrap();
+    ok_json(&oak(&b_ops, &f.home, &["root", "push", "--json"]));
+    let doc = ok_json(&oak(&f.a, &f.home, &["root", "pull", "ops", "--json"]));
     assert_eq!(doc["written"], json!(["notes.md"]));
     assert_eq!(doc["deleted"], json!(["bin/run.sh"]));
-    assert!(
-        !f.a.join("me/bin").exists(),
-        "emptied directories are pruned"
-    );
+    assert!(!ops.join("bin").exists(), "emptied directories are pruned");
     assert_eq!(
-        std::fs::read_to_string(f.a.join("me/notes.md")).unwrap(),
+        std::fs::read_to_string(ops.join("notes.md")).unwrap(),
         "# notes\nmore\n"
     );
     assert_eq!(f.state.lock().unwrap().pushed_blobs.len(), 3);
 }
 
 #[tokio::test]
+async fn pull_and_push_need_a_root_name_outside_a_root_directory() {
+    let f = fixture().await;
+    for verb in ["pull", "push"] {
+        let out = oak(&f.a, &f.home, &["root", verb, "--json"]);
+        assert_eq!(out.status.code(), Some(2), "{verb}");
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["error"]["code"], "invalid_argument");
+        assert!(doc["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("oak root list"));
+    }
+    assert_eq!(f.state.lock().unwrap().requests, 0);
+}
+
+#[tokio::test]
+async fn a_root_started_from_main_pulls_its_base_and_pushes_only_new_content() {
+    let f = fixture().await;
+    let base = {
+        let mut st = f.state.lock().unwrap();
+        st.name = "~stable".to_string();
+        st.owner_group = Some("release".to_string());
+        st.start_from_main(&[
+            ("README.md", b"# web\n"),
+            ("src/lib.rs", b"pub fn hi() {}\n"),
+            (".oak/workflows/ci.yml", b"on: [push]\n"),
+        ])
+    };
+
+    // Its first commit is main's, whose parent is outside the root: that is
+    // where the root's history starts.
+    let doc = ok_json(&oak(&f.a, &f.home, &["root", "pull", "stable", "--json"]));
+    assert_eq!(doc["head"], base.as_str());
+    let dir = f.a.join("roots/stable");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("src/lib.rs")).unwrap(),
+        "pub fn hi() {}\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join(".oak/workflows/ci.yml")).unwrap(),
+        "on: [push]\n"
+    );
+
+    // The checkout ignores it, `.oak/` inside it included.
+    let status = ok_json(&oak(&f.a, &f.home, &["status", "--json"]));
+    assert!(
+        status["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| !c["path"].as_str().unwrap().starts_with("roots")),
+        "{status}"
+    );
+
+    // A patch on the line: one new blob, main's files aren't sent again, and
+    // the workflow file stays in the root's tree.
+    std::fs::write(dir.join("src/lib.rs"), "pub fn hi() { fix() }\n").unwrap();
+    let doc = ok_json(&oak(&dir, &f.home, &["root", "push", "--json"]));
+    assert_eq!(doc["pushed"], true);
+    assert_eq!(doc["previous_head"], base.as_str());
+    assert_eq!(doc["blobs_sent"], 1);
+    assert_eq!(doc["changed_files"], 1);
+    let head = doc["head"].as_str().unwrap().to_string();
+    {
+        let st = f.state.lock().unwrap();
+        let (parent, manifest, _) = &st.commits[&head];
+        assert_eq!(parent.as_deref(), Some(base.as_str()));
+        assert_eq!(st.blobs_of(manifest).len(), 3);
+    }
+
+    // Pulling again only moves forward from the base.
+    let doc = ok_json(&oak(&f.b, &f.home, &["root", "pull", "stable", "--json"]));
+    assert_eq!(doc["head"], head.as_str());
+    assert_eq!(
+        std::fs::read_to_string(f.b.join("roots/stable/src/lib.rs")).unwrap(),
+        "pub fn hi() { fix() }\n"
+    );
+
+    // A directory that never pulled can't push onto main's files.
+    let fresh = f.b.join("elsewhere");
+    std::fs::create_dir_all(&fresh).unwrap();
+    std::fs::write(fresh.join("a.txt"), "a\n").unwrap();
+    let out = oak(
+        &f.b,
+        &f.home,
+        &[
+            "root",
+            "push",
+            "stable",
+            "--dir",
+            fresh.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(5));
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["error"]["code"], "pull_required");
+}
+
+#[tokio::test]
+async fn a_root_from_main_you_cant_fully_read_shows_but_wont_pull() {
+    let f = fixture().await;
+    {
+        let mut st = f.state.lock().unwrap();
+        st.name = "~stable".to_string();
+        st.start_from_main(&[("README.md", b"# web\n")]);
+        st.access = "metadata".to_string();
+    }
+    let out = oak(&f.a, &f.home, &["root", "show", "stable"]);
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("from main at"), "{text}");
+    assert!(text.contains("(can't read)"), "{text}");
+
+    let out = oak(&f.a, &f.home, &["root", "pull", "stable"]);
+    assert_eq!(out.status.code(), Some(6));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("every path of the repo"));
+    assert!(!f.a.join("roots/stable").exists());
+}
+
+#[tokio::test]
 async fn a_stale_push_says_pull_and_pull_keeps_local_edits() {
     let f = fixture().await;
-    std::fs::create_dir_all(f.a.join("me")).unwrap();
-    std::fs::write(f.a.join("me/a.txt"), "a1\n").unwrap();
-    std::fs::write(f.a.join("me/b.txt"), "b1\n").unwrap();
-    ok_json(&oak(&f.a, &f.home, &["root", "push", "--json"]));
-    ok_json(&oak(&f.b, &f.home, &["root", "pull", "--json"]));
+    let a_ops = f.a.join("roots/ops");
+    let b_ops = f.b.join("roots/ops");
+    std::fs::create_dir_all(&a_ops).unwrap();
+    std::fs::write(a_ops.join("a.txt"), "a1\n").unwrap();
+    std::fs::write(a_ops.join("b.txt"), "b1\n").unwrap();
+    ok_json(&oak(&f.a, &f.home, &["root", "push", "ops", "--json"]));
+    ok_json(&oak(&f.b, &f.home, &["root", "pull", "ops", "--json"]));
 
     // B moves the root.
-    std::fs::write(f.b.join("me/a.txt"), "a2\n").unwrap();
-    ok_json(&oak(&f.b, &f.home, &["root", "push", "--json"]));
+    std::fs::write(b_ops.join("a.txt"), "a2\n").unwrap();
+    ok_json(&oak(&b_ops, &f.home, &["root", "push", "--json"]));
 
     // A edits a different file and pushes: head_moved, exit 5.
-    std::fs::write(f.a.join("me/b.txt"), "b2\n").unwrap();
-    let out = oak(&f.a, &f.home, &["root", "push", "--json"]);
+    std::fs::write(a_ops.join("b.txt"), "b2\n").unwrap();
+    let out = oak(&a_ops, &f.home, &["root", "push", "--json"]);
     assert_eq!(out.status.code(), Some(5));
     let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(doc["error"]["code"], "head_moved");
@@ -402,46 +626,52 @@ async fn a_stale_push_says_pull_and_pull_keeps_local_edits() {
         .starts_with("oak root pull"));
 
     // Pull takes B's a.txt and keeps A's b.txt; then the push lands.
-    let doc = ok_json(&oak(&f.a, &f.home, &["root", "pull", "--json"]));
+    let doc = ok_json(&oak(&a_ops, &f.home, &["root", "pull", "--json"]));
     assert_eq!(doc["written"], json!(["a.txt"]));
     assert_eq!(doc["kept_local"], json!(["b.txt"]));
     assert_eq!(
-        std::fs::read_to_string(f.a.join("me/a.txt")).unwrap(),
+        std::fs::read_to_string(a_ops.join("a.txt")).unwrap(),
         "a2\n"
     );
     assert_eq!(
-        std::fs::read_to_string(f.a.join("me/b.txt")).unwrap(),
+        std::fs::read_to_string(a_ops.join("b.txt")).unwrap(),
         "b2\n"
     );
-    let doc = ok_json(&oak(&f.a, &f.home, &["root", "push", "--json"]));
+    let doc = ok_json(&oak(&a_ops, &f.home, &["root", "push", "--json"]));
     assert_eq!(doc["pushed"], true);
 }
 
 #[tokio::test]
 async fn a_file_changed_on_both_sides_refuses_the_pull_until_forced() {
     let f = fixture().await;
-    std::fs::create_dir_all(f.a.join("me")).unwrap();
-    std::fs::write(f.a.join("me/a.txt"), "base\n").unwrap();
-    ok_json(&oak(&f.a, &f.home, &["root", "push", "--json"]));
-    ok_json(&oak(&f.b, &f.home, &["root", "pull", "--json"]));
-    std::fs::write(f.b.join("me/a.txt"), "theirs\n").unwrap();
-    ok_json(&oak(&f.b, &f.home, &["root", "push", "--json"]));
+    let a_ops = f.a.join("roots/ops");
+    let b_ops = f.b.join("roots/ops");
+    std::fs::create_dir_all(&a_ops).unwrap();
+    std::fs::write(a_ops.join("a.txt"), "base\n").unwrap();
+    ok_json(&oak(&f.a, &f.home, &["root", "push", "ops", "--json"]));
+    ok_json(&oak(&f.b, &f.home, &["root", "pull", "ops", "--json"]));
+    std::fs::write(b_ops.join("a.txt"), "theirs\n").unwrap();
+    ok_json(&oak(&b_ops, &f.home, &["root", "push", "--json"]));
 
-    std::fs::write(f.a.join("me/a.txt"), "mine\n").unwrap();
-    let out = oak(&f.a, &f.home, &["root", "pull", "--json"]);
+    std::fs::write(a_ops.join("a.txt"), "mine\n").unwrap();
+    let out = oak(&a_ops, &f.home, &["root", "pull", "--json"]);
     assert_eq!(out.status.code(), Some(5));
     let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(doc["error"]["code"], "root_conflict");
     assert_eq!(doc["error"]["conflict_paths"], json!(["a.txt"]));
     assert_eq!(
-        std::fs::read_to_string(f.a.join("me/a.txt")).unwrap(),
+        std::fs::read_to_string(a_ops.join("a.txt")).unwrap(),
         "mine\n"
     );
 
-    let doc = ok_json(&oak(&f.a, &f.home, &["root", "pull", "--force", "--json"]));
+    let doc = ok_json(&oak(
+        &a_ops,
+        &f.home,
+        &["root", "pull", "--force", "--json"],
+    ));
     assert_eq!(doc["overwritten_conflicts"], json!(["a.txt"]));
     assert_eq!(
-        std::fs::read_to_string(f.a.join("me/a.txt")).unwrap(),
+        std::fs::read_to_string(a_ops.join("a.txt")).unwrap(),
         "theirs\n"
     );
 }
@@ -449,13 +679,13 @@ async fn a_file_changed_on_both_sides_refuses_the_pull_until_forced() {
 #[tokio::test]
 async fn pushing_without_state_to_a_root_with_history_asks_for_a_pull() {
     let f = fixture().await;
-    std::fs::create_dir_all(f.a.join("me")).unwrap();
-    std::fs::write(f.a.join("me/a.txt"), "a\n").unwrap();
-    ok_json(&oak(&f.a, &f.home, &["root", "push", "--json"]));
+    std::fs::create_dir_all(f.a.join("roots/ops")).unwrap();
+    std::fs::write(f.a.join("roots/ops/a.txt"), "a\n").unwrap();
+    ok_json(&oak(&f.a, &f.home, &["root", "push", "ops", "--json"]));
 
-    std::fs::create_dir_all(f.b.join("me")).unwrap();
-    std::fs::write(f.b.join("me/a.txt"), "other\n").unwrap();
-    let out = oak(&f.b, &f.home, &["root", "push", "--json"]);
+    std::fs::create_dir_all(f.b.join("roots/ops")).unwrap();
+    std::fs::write(f.b.join("roots/ops/a.txt"), "other\n").unwrap();
+    let out = oak(&f.b, &f.home, &["root", "push", "ops", "--json"]);
     assert_eq!(out.status.code(), Some(5));
     let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(doc["error"]["code"], "pull_required");
@@ -466,22 +696,67 @@ async fn list_show_create_and_archive_wrap_the_api() {
     let f = fixture().await;
 
     let doc = ok_json(&oak(&f.a, &f.home, &["root", "list", "--json"]));
-    assert_eq!(doc["personal"], "~tester");
-    assert_eq!(doc["roots"][0]["name"], "~tester");
+    assert_eq!(doc["roots"][0]["name"], "~ops");
 
     let out = oak(&f.a, &f.home, &["root", "list"]);
     assert!(out.status.success());
-    assert!(String::from_utf8_lossy(&out.stdout).contains("* ~tester"));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("~ops"), "{text}");
+    assert!(text.contains("@group/ops"), "{text}");
 
-    let doc = ok_json(&oak(&f.a, &f.home, &["root", "create", "--json"]));
-    assert_eq!(doc["created"], false);
-    assert_eq!(doc["root"]["kind"], "personal");
+    // Create sends the general shape: a name, and only what was asked for.
+    let doc = ok_json(&oak(
+        &f.a,
+        &f.home,
+        &[
+            "root",
+            "create",
+            "stable",
+            "--from",
+            "main",
+            "--owner-group",
+            "release",
+            "--json",
+        ],
+    ));
+    assert_eq!(doc["root"]["name"], "~stable");
+    let full = "ab".repeat(32);
+    ok_json(&oak(
+        &f.a,
+        &f.home,
+        &["root", "create", "~scratch", "--sync", "--json"],
+    ));
+    ok_json(&oak(
+        &f.a,
+        &f.home,
+        &["root", "create", "hotfix", "--from", &full, "--json"],
+    ));
+    assert_eq!(
+        f.state.lock().unwrap().create_bodies,
+        vec![
+            json!({ "name": "stable", "base_commit": "main", "owner_group": "release" }),
+            json!({ "name": "scratch", "write_mode": "sync" }),
+            json!({ "name": "hotfix", "base_commit": full }),
+        ]
+    );
 
-    let doc = ok_json(&oak(&f.a, &f.home, &["root", "show", "tester", "--json"]));
+    // A bad --from never reaches the server.
+    let before = f.state.lock().unwrap().requests;
+    let out = oak(
+        &f.a,
+        &f.home,
+        &["root", "create", "x", "--from", "abc123", "--json"],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    let out = oak(&f.a, &f.home, &["root", "create", "--json"]);
+    assert_eq!(out.status.code(), Some(2), "a name is required");
+    assert_eq!(f.state.lock().unwrap().requests, before);
+
+    let doc = ok_json(&oak(&f.a, &f.home, &["root", "show", "hotfix", "--json"]));
     assert_eq!(doc["write_mode"], "direct");
 
     // Archiving needs --yes off a terminal, and never calls the server first.
-    let out = oak(&f.a, &f.home, &["root", "archive", "~tester"]);
+    let out = oak(&f.a, &f.home, &["root", "archive", "~hotfix"]);
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("--yes"));
     assert!(!f.state.lock().unwrap().archived);
@@ -489,7 +764,7 @@ async fn list_show_create_and_archive_wrap_the_api() {
     let doc = ok_json(&oak(
         &f.a,
         &f.home,
-        &["root", "archive", "~tester", "--yes", "--json"],
+        &["root", "archive", "~hotfix", "--yes", "--json"],
     ));
     assert!(doc["archived_at"].is_string());
 
@@ -499,21 +774,17 @@ async fn list_show_create_and_archive_wrap_the_api() {
 }
 
 #[tokio::test]
-async fn pushing_an_archived_root_fails_instead_of_minting_a_new_one() {
+async fn pushing_an_archived_root_fails() {
     let f = fixture().await;
-    std::fs::create_dir_all(f.a.join("me")).unwrap();
-    std::fs::write(f.a.join("me/a.txt"), "a\n").unwrap();
-    ok_json(&oak(&f.a, &f.home, &["root", "push", "--json"]));
-    let posts = f.state.lock().unwrap().personal_posts;
+    let ops = f.a.join("roots/ops");
+    std::fs::create_dir_all(&ops).unwrap();
+    std::fs::write(ops.join("a.txt"), "a\n").unwrap();
+    ok_json(&oak(&f.a, &f.home, &["root", "push", "ops", "--json"]));
     f.state.lock().unwrap().archived = true;
 
-    std::fs::write(f.a.join("me/a.txt"), "b\n").unwrap();
-    let out = oak(&f.a, &f.home, &["root", "push"]);
+    std::fs::write(ops.join("a.txt"), "b\n").unwrap();
+    let out = oak(&ops, &f.home, &["root", "push"]);
     assert_eq!(out.status.code(), Some(6));
     assert!(String::from_utf8_lossy(&out.stderr).contains("archived"));
-    assert_eq!(
-        f.state.lock().unwrap().personal_posts,
-        posts,
-        "a directory that already holds the root never asks for a personal root"
-    );
+    assert_eq!(f.state.lock().unwrap().create_bodies, Vec::<Value>::new());
 }

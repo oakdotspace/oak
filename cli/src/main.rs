@@ -681,9 +681,11 @@ enum Commands {
         action: SiteCommands,
     },
 
-    /// Roots: separate timelines in this repo (your personal `~you`, team,
-    /// artifact and release-line roots). `oak root pull` puts your personal
-    /// root in `me/`, which the checkout ignores; `oak root push` saves it
+    /// Roots: separate timelines in this repo, each with its own history. A
+    /// root starts empty or from a commit on main, which is how you keep a
+    /// release line that takes patches apart from main. `oak root pull NAME`
+    /// puts a root's files in `roots/NAME/`, which the checkout ignores, and
+    /// `oak root push` saves them back
     Root {
         #[command(subcommand)]
         action: RootCommands,
@@ -2989,7 +2991,7 @@ struct RootTargetArgs {
 
 #[derive(Subcommand)]
 enum RootCommands {
-    /// List the roots you can see (* marks your personal root)
+    /// List the roots you can see
     #[command(alias = "ls")]
     List {
         /// Include archived roots
@@ -3000,7 +3002,8 @@ enum RootCommands {
         target: RootTargetArgs,
     },
 
-    /// Show one root: kind, owner, write mode, head and your access
+    /// Show one root: its owner group, write mode, where it started, its head
+    /// and your access
     Show {
         /// Root name (`~name` or `name`)
         root: String,
@@ -3009,27 +3012,26 @@ enum RootCommands {
         target: RootTargetArgs,
     },
 
-    /// Create a root. With no arguments, makes (or returns) your personal root
+    /// Create a root. It starts empty, or with --from at a commit on main
+    /// (`main` for main's current head), which is how you start a release
+    /// line
     Create {
-        /// Root name; required for group, artifact and line roots
-        name: Option<String>,
+        /// Root name (`~name` or `name`)
+        name: String,
 
-        /// personal, group, artifact or line
-        #[arg(long, default_value = "personal")]
-        kind: String,
+        /// The group that writes it. Without one, only the org's owners and
+        /// admins can push to it
+        #[arg(long = "owner-group", value_name = "GROUP")]
+        owner_group: Option<String>,
 
-        /// Owning group (group, artifact and line roots; `--owner-team`
-        /// still works)
-        #[arg(long = "owner-group", alias = "owner-team", value_name = "GROUP")]
-        owner_team: Option<String>,
+        /// Start from this commit on main's first-parent history: `main`, or
+        /// a full 64-character commit hash
+        #[arg(long, value_name = "main|HASH")]
+        from: Option<String>,
 
-        /// direct or sync (default by kind); lines always use branch
-        #[arg(long, value_name = "MODE")]
-        write_mode: Option<String>,
-
-        /// For a line: the full main commit hash it starts from
-        #[arg(long, value_name = "HASH")]
-        base_commit: Option<String>,
+        /// Make it a sync root instead of a direct one
+        #[arg(long)]
+        sync: bool,
 
         #[command(flatten)]
         target: RootTargetArgs,
@@ -3048,13 +3050,11 @@ enum RootCommands {
         target: RootTargetArgs,
     },
 
-    /// Bring a root's files into a local directory (default: your personal
-    /// root into `me/` at the checkout root, other roots into `roots/NAME/`).
-    /// Files you changed locally are kept; a file changed on both sides
-    /// refuses the pull (exit 5) unless --force
+    /// Bring a root's files into a local directory (default `roots/NAME/` at
+    /// the checkout root). Files you changed locally are kept; a file changed
+    /// on both sides refuses the pull (exit 5) unless --force
     Pull {
-        /// Root name (default: the root of the directory you're in, else your
-        /// personal root)
+        /// Root name (default: the root of the directory you're in)
         root: Option<String>,
 
         /// Directory to hold the root
@@ -3073,8 +3073,7 @@ enum RootCommands {
     /// content is sent). If the root moved since your last pull, exits 5:
     /// pull, then push again
     Push {
-        /// Root name (default: the root of the directory you're in, else your
-        /// personal root)
+        /// Root name (default: the root of the directory you're in)
         root: Option<String>,
 
         /// Directory holding the root
@@ -3098,19 +3097,17 @@ impl RootCommands {
             RootCommands::Show { root, target } => (target, RootAction::Show { root }, true),
             RootCommands::Create {
                 name,
-                kind,
-                owner_team,
-                write_mode,
-                base_commit,
+                owner_group,
+                from,
+                sync,
                 target,
             } => (
                 target,
                 RootAction::Create {
-                    kind,
                     name,
-                    owner_team,
-                    write_mode,
-                    base_commit,
+                    owner_group,
+                    from,
+                    sync,
                 },
                 true,
             ),
@@ -7605,16 +7602,20 @@ fn print_help() {
     print_cmd(
         "root",
         "list|show|create|archive|pull|push [ROOT] [--json]",
-        "Separate timelines in this repo (your personal root, group roots)",
+        "Separate timelines in this repo, started empty or from main",
         BLUE,
     );
     print_sub(
+        "create NAME [--from main|HASH] [--owner-group G] [--sync]",
+        "Start a root, empty or at a commit on main (a release line)",
+    );
+    print_sub(
         "pull [ROOT] [--dir PATH] [--force]",
-        "Bring a root's files into me/ (ignored by the checkout)",
+        "Bring a root's files into roots/NAME/ (ignored by the checkout)",
     );
     print_sub(
         "push [ROOT] [--dir PATH]",
-        "Save me/ as a commit on your root (exit 5: pull first)",
+        "Save that directory as a commit on the root (exit 5: pull first)",
     );
 
     print_group("Groups & access", BLUE);

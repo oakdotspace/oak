@@ -14,7 +14,7 @@ First compiled from `oak <command> --help` at v0.101 and updated incrementally s
 - [Account & repos](#account--repos): login/logout/whoami, repo visibility
 - [Groups and path rules](#groups-and-path-rules): groups, group, access, owners, approve, partial checkouts, repo move/adopt
 - [Releases and tags](#releases-and-tags): release (alias tag) list, view, create, edit, delete, upload, download, push
-- [Roots](#roots): root list, show, create, archive, pull, push (personal scratch in `me/`)
+- [Roots](#roots): root list, show, create, archive, pull, push (separate timelines, release lines)
 - [Sites](#sites): Oak Pages
 - [Retention](#retention): retention list, set, remove; expired history versions
 - [Repo health](#repo-health): doctor, blob info
@@ -858,38 +858,49 @@ oak release delete v1.2.0 --yes
 ## Roots
 
 A root is a separate timeline inside the same repo, with its own head and no
-branches, CI or queue: your personal root `~you` (only you can read it, not
-even org admins), group roots, artifact roots and release lines. It needs the
-server's repo-scoped `roots` flag. Root commits never show up on `main` or
-its branches.
+branches or CI. It starts empty, or from a commit on `main`'s first-parent
+history, which is how you keep a release line that takes patches apart from
+`main`. A root has an optional owner group (without one, only the org's owners
+and admins push to it) and a write mode (`direct` or `sync`). It needs the
+server's repo-scoped `roots` flag. Root commits never show up on `main` or its
+branches.
 
 ### oak root SUBCOMMAND [--repo ORG/REPO] [-r URL] [--json]
 ```bash
-oak root list [--archived] --json        # roots you can see; `personal` names yours
-oak root show ~ops --json                # kind, owner, write_mode, head, access
-oak root create                          # make (or get) your personal root
-oak root create ops --kind group --owner-group ops
-oak root archive ~ops --yes              # read-only from now on
-oak root pull [--json]                   # your root into me/ at the checkout root
-oak root pull ~ops [--dir PATH]          # another root (default roots/ops/)
-oak root push [--json]                   # me/ as one commit on your root
+oak root list [--archived] --json        # roots you can see
+oak root show ~stable --json             # owner_group, write_mode, base_commit, head, access
+oak root create notes                    # an empty root
+oak root create stable --from main --owner-group release   # start at main's head
+oak root create hotfix --from FULL_HASH  # start at an older main commit
+oak root create scratch --sync           # a sync root instead of a direct one
+oak root archive ~stable --yes           # read-only from now on
+oak root pull stable [--dir PATH] [--json]   # its files into roots/stable/
+oak root push stable [--json]            # that directory as one commit on the root
 ```
 `list`/`show`/`create`/`archive` print the server's JSON unchanged with
 `--json`. Inside a root directory (it has a `.oakroot` file) `pull` and `push`
-need no arguments.
+need no root name; elsewhere they need one (exit `2` without it).
 
+- `--from` takes `main` or a full 64-character hash; the server refuses a
+  commit that isn't on `main`'s first-parent history (`invalid_base_commit`).
+- A root started from `main` begins with that commit, whose parent is on
+  `main`, outside the root; pull treats it as the start of the root's history.
+  The root holds `main`'s whole tree at that commit, so reading it takes being
+  able to read every path of the repo: others see it with `access:
+  "metadata"`, no `head`, and get a 403 on pull.
 - The checkout ignores every directory a root was pulled into (listed in
-  `.oak/root-dirs`), so `me/` is never committed to `main`.
+  `.oak/root-dirs`), so `roots/NAME/` is never committed to `main`.
 - `pull` is three-way per file: files you didn't touch take the root's
   version, files only you changed are kept, and a file changed on both sides
   refuses the whole pull (exit `5`, `error.code: "root_conflict"`,
   `conflict_paths`) until you move your copy aside or pass `--force` to take
   the root's.
 - `push` sends only blobs the root's head doesn't have (4 MiB per file,
-  64 MiB per push for now). If someone pushed since your last pull it exits
-  `5` with `error.code: "head_moved"`: run `oak root pull` (your edits are
-  kept), then push again. A directory never pulled can't push to a root that
-  already has commits (`pull_required`, exit `5`).
+  64 MiB per push for now), so a patch on a release line doesn't send
+  `main`'s files again. If someone pushed since your last pull it exits `5`
+  with `error.code: "head_moved"`: run `oak root pull` (your edits are kept),
+  then push again. A directory never pulled can't push to a root that already
+  has commits, a root from `main` included (`pull_required`, exit `5`).
 - Server errors exit `6` with the server's message; a root you can't see is
   a 404.
 

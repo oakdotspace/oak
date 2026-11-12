@@ -55,7 +55,8 @@ oak desc --append "more" --json    # append after a blank line; refuses (descrip
 oak open --print                   # print the branch (or repo) web URL without launching a browser
 oak repo list --json               # repositories visible to you on the remote (owner, name, full_name)
 oak repo visibility [public|private] # show or change whether this repo is public (--repo ORG/REPO for another)
-oak root pull|push [--json]        # your personal root (a separate timeline) in me/, ignored by the checkout (list|show|create|archive)
+oak root create stable --from main # a root: a separate timeline, empty or started at a commit on main (a release line)
+oak root pull|push stable [--json]  # its files in roots/stable/, ignored by the checkout (list|show|archive)
 oak site create NAME --dir public  # Oak Pages: serve a folder of main at https://NAME.oak.page/ (list|show|set|rename|rm|deploys|redeploy|rollback|check)
 oak site domain add NAME example.com # serve the site on your own domain too (verify|primary|rm|list)
 oak release create v1.2.0 dist/* --title T --notes-file F --json # tag main + attach assets (`oak tag` is an alias)

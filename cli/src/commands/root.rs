@@ -1,11 +1,12 @@
-//! `oak root`: roots, the separate timelines inside one repo (personal
-//! scratch space, group roots, artifact roots and release lines).
+//! `oak root`: roots, the separate timelines inside one repo. A root starts
+//! empty or from a commit on `main` (how a release line that takes patches
+//! apart from `main` is made).
 //!
 //! - `list | show | create | archive` wrap `/api/{owner}/{repo}/roots`.
 //!   `--json` prints the server's document unchanged.
-//! - `pull` materializes a root into a local directory (your personal root
-//!   goes to `me/` at the checkout root, any other to `roots/<name>/`), and
-//!   `push` snapshots that directory into one commit on the root.
+//! - `pull` materializes a root into a local directory (`roots/<name>/` at the
+//!   checkout root by default), and `push` snapshots that directory into one
+//!   commit on the root.
 //!
 //! A root directory carries a [`ROOT_STATE_FILE`] (`.oakroot`) recording which
 //! server, repo and root it holds, the head it was last synced to, and that
@@ -21,6 +22,12 @@
 //! `--force` takes the root's version. Push is a head compare-and-swap: if the
 //! root moved since the last pull, the server answers `head_moved` and push
 //! exits 5, telling you to pull.
+//!
+//! A root started from `main` begins with that `main` commit: its parent is on
+//! `main`, outside the root, and the root owns its whole tree. Pull only ever
+//! asks for the head commit, so that parent is never followed; to the root it
+//! is the start of history. Pushing on top of it sends only content the head's
+//! tree doesn't already hold, so `main`'s files aren't uploaded again.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -42,9 +49,7 @@ pub const MAX_ROOT_BLOB_BYTES: usize = 4 * 1024 * 1024;
 /// Most file content one root push carries.
 pub const MAX_ROOT_PUSH_BYTES: usize = 64 * 1024 * 1024;
 
-/// Where a personal root lands in a checkout.
-pub const PERSONAL_ROOT_DIR: &str = "me";
-/// Where other roots land: `roots/<name>/`.
+/// Where roots land in a checkout: `roots/<name>/`.
 pub const ROOTS_DIR: &str = "roots";
 
 /// What `oak root` was asked to do.
@@ -57,11 +62,11 @@ pub enum RootAction {
         root: String,
     },
     Create {
-        kind: String,
-        name: Option<String>,
-        owner_team: Option<String>,
-        write_mode: Option<String>,
-        base_commit: Option<String>,
+        name: String,
+        owner_group: Option<String>,
+        /// `main` or a full commit hash on main; `None` starts empty.
+        from: Option<String>,
+        sync: bool,
     },
     Archive {
         root: String,
@@ -103,6 +108,18 @@ fn validate_root_arg(raw: &str) -> Result<()> {
     Ok(())
 }
 
+/// `--from` takes `main` or a full commit hash; the server checks that the
+/// commit is on main's first-parent history.
+fn validate_from_arg(raw: &str) -> Result<String> {
+    let raw = raw.trim();
+    if raw == "main" || (raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return Ok(raw.to_ascii_lowercase());
+    }
+    Err(OakError::InvalidArgument(format!(
+        "--from takes `main` or a full 64-character commit hash on main, not {raw:?}"
+    )))
+}
+
 // ---------------------------------------------------------------------------
 // Wire types (lenient).
 
@@ -110,46 +127,30 @@ fn validate_root_arg(raw: &str) -> Result<()> {
 #[serde(default)]
 struct RootWire {
     name: String,
-    kind: String,
-    owner: Option<OwnerWire>,
+    /// The owner group's slug; absent when only the org's owners and admins
+    /// write it.
+    owner_group: Option<String>,
     write_mode: String,
+    /// The `main` commit it started from; absent for a root that started
+    /// empty.
     base_commit: Option<String>,
     head: Option<String>,
     archived_at: Option<String>,
+    /// `metadata`, `read` or `write`.
     access: String,
     can_archive: bool,
-}
-
-#[derive(Deserialize, Default, Clone)]
-#[serde(default)]
-struct OwnerWire {
-    #[serde(rename = "type")]
-    kind: String,
-    username: Option<String>,
-    slug: Option<String>,
-}
-
-impl OwnerWire {
-    fn label(&self) -> String {
-        match self.kind.as_str() {
-            "user" => format!("@{}", self.username.as_deref().unwrap_or("?")),
-            _ => format!("@group/{}", self.slug.as_deref().unwrap_or("?")),
-        }
-    }
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct ListWire {
     roots: Vec<RootWire>,
-    personal: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct CreateWire {
     root: RootWire,
-    created: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -309,21 +310,6 @@ impl Api {
         self.json(reqwest::Method::GET, path, None)
             .await
             .map_err(Failure::into_oak)
-    }
-
-    /// `POST roots {"kind":"personal"}`: the caller's personal root, created
-    /// on first use.
-    async fn personal(&self) -> Result<(Value, CreateWire)> {
-        let value = self
-            .json(
-                reqwest::Method::POST,
-                &self.base,
-                Some(&json!({ "kind": "personal" })),
-            )
-            .await
-            .map_err(Failure::into_oak)?;
-        let wire = decode(&value)?;
-        Ok((value, wire))
     }
 
     async fn show(&self, root: &str) -> Result<RootWire> {
@@ -618,19 +604,15 @@ async fn locate(
         (None, Some(_)) => true,
         (_, None) => false,
     };
-    // An explicit --dir, the root directory we're standing in, or a default
-    // directory of this checkout that already holds the root. Local state
-    // wins over asking the server, so a root archived since the last pull
-    // fails plainly instead of `kind: personal` minting a new one.
+    // An explicit --dir, the root directory we're standing in, or the
+    // default directory of this checkout when it already holds the root.
+    // Local state wins over asking the server.
     let found = match dir_arg {
         Some(dir) => Some(absolute(cwd, dir)),
         None => find_root_dir(cwd).filter(|d| holds(d)).or_else(|| {
             let work_tree = crate::resolve::resolve(cwd).ok()?.work_tree;
-            let mut candidates = vec![work_tree.join(PERSONAL_ROOT_DIR)];
-            if let Some(root) = root_arg {
-                candidates.push(work_tree.join(ROOTS_DIR).join(bare_name(root)));
-            }
-            candidates.into_iter().find(|d| holds(d))
+            let dir = work_tree.join(ROOTS_DIR).join(bare_name(root_arg?));
+            holds(&dir).then_some(dir)
         }),
     };
     let state = match &found {
@@ -686,6 +668,17 @@ async fn locate(
         });
     }
 
+    let Some(root_arg) = root_arg else {
+        return Err(OakError::InvalidArgument(match found {
+            Some(dir) => format!(
+                "{} isn't a root directory yet; name the root (`oak root list` shows them)",
+                dir.display()
+            ),
+            None => "name the root, or run this inside a root directory \
+                     (`oak root list` shows the roots)"
+                .to_string(),
+        }));
+    };
     let target = checkout_target(cwd, repo_arg, remote_arg)?;
     let api = Api::new(
         &target.remote,
@@ -693,10 +686,7 @@ async fn locate(
         &target.owner,
         &target.repo,
     );
-    let wire = match root_arg {
-        None => api.personal().await?.1.root,
-        Some(root) => api.show(root).await?,
-    };
+    let wire = api.show(root_arg).await?;
     let root = display_name(&wire.name);
     let dir = match found {
         Some(dir) => dir,
@@ -707,11 +697,7 @@ async fn locate(
                         .to_string(),
                 )
             })?;
-            if wire.kind == "personal" {
-                ctx.work_tree.join(PERSONAL_ROOT_DIR)
-            } else {
-                ctx.work_tree.join(ROOTS_DIR).join(bare_name(&root))
-            }
+            ctx.work_tree.join(ROOTS_DIR).join(bare_name(&root))
         }
     };
     // The default directory may already hold this root from an earlier pull.
@@ -838,30 +824,25 @@ pub async fn run(
             Ok(0)
         }
         RootAction::Create {
-            kind,
             name,
-            owner_team,
-            write_mode,
-            base_commit,
+            owner_group,
+            from,
+            sync,
         } => {
-            if let Some(name) = &name {
-                validate_root_arg(name)?;
-            }
+            validate_root_arg(&name)?;
+            let from = from.as_deref().map(validate_from_arg).transpose()?;
             let target = target_for(cwd, repo_arg, remote_arg)?;
             let api = Api::new(&target.remote, target.token, &target.owner, &target.repo);
             let mut body = serde_json::Map::new();
-            body.insert("kind".into(), Value::from(kind));
-            if let Some(name) = name {
-                body.insert("name".into(), Value::from(bare_name(&name).to_string()));
+            body.insert("name".into(), Value::from(bare_name(&name).to_string()));
+            if let Some(group) = owner_group {
+                body.insert("owner_group".into(), Value::from(group));
             }
-            if let Some(team) = owner_team {
-                body.insert("owner_team".into(), Value::from(team));
+            if sync {
+                body.insert("write_mode".into(), Value::from("sync"));
             }
-            if let Some(mode) = write_mode {
-                body.insert("write_mode".into(), Value::from(mode));
-            }
-            if let Some(base) = base_commit {
-                body.insert("base_commit".into(), Value::from(base));
+            if let Some(from) = from {
+                body.insert("base_commit".into(), Value::from(from));
             }
             let value = api
                 .json(Method::POST, &api.base, Some(&Value::Object(body)))
@@ -871,15 +852,13 @@ pub async fn run(
                 output::print_json(&value)?;
             } else {
                 let created: CreateWire = decode(&value)?;
-                if created.created {
-                    output::success(&format!("Created {}", display_name(&created.root.name)));
-                } else {
-                    output::info(&format!(
-                        "{} already exists",
-                        display_name(&created.root.name)
-                    ));
-                }
+                let name = display_name(&created.root.name);
+                output::success(&format!("Created {name}"));
                 print_root(&created.root);
+                output::info(&format!(
+                    "`oak root pull {name}` brings its files into roots/{}/",
+                    bare_name(&name)
+                ));
             }
             Ok(0)
         }
@@ -1010,12 +989,6 @@ async fn pull(cwd: &Path, loc: Located, force: bool, json_out: bool) -> Result<i
         // Our head isn't in the root's history any more: start over.
         Err(Failure::Refused(r)) if r.code == "invalid_since" => {
             fetch_head(&loc, None).await.map_err(Failure::into_oak)?
-        }
-        Err(Failure::Refused(r)) if r.status == 403 => {
-            return Err(OakError::Server(format!(
-                "{} ({} is someone else's personal root)",
-                r.message, loc.root
-            )))
         }
         Err(e) => return Err(e.into_oak()),
     };
@@ -1380,27 +1353,41 @@ async fn push(cwd: &Path, loc: Located, json_out: bool) -> Result<i32> {
 // ---------------------------------------------------------------------------
 // Human output
 
+/// What stands in for a head the caller doesn't get to see.
+fn head_label(root: &RootWire) -> &str {
+    match root.head.as_deref() {
+        Some(h) => &h[..h.len().min(12)],
+        None if root.access == "metadata" => "(can't read)",
+        None => "(empty)",
+    }
+}
+
+fn owner_label(root: &RootWire) -> String {
+    match &root.owner_group {
+        Some(slug) => format!("@group/{slug}"),
+        None => "-".to_string(),
+    }
+}
+
 fn print_list(list: &ListWire) {
     if list.roots.is_empty() {
-        output::info("No roots you can see. `oak root create` makes your personal root.");
+        output::info(
+            "No roots you can see. `oak root create NAME` makes one, \
+             `--from main` to start it at main's head.",
+        );
         return;
     }
     for root in &list.roots {
-        let mine = list.personal.as_deref() == Some(root.name.as_str());
         output::print_line(&format!(
-            "{}{:<24} {:<9} {:<14} {:<7} {}{}",
-            if mine { "* " } else { "  " },
+            "{:<24} {:<20} {:<6} {:<8} {}{}{}",
             display_name(&root.name),
-            root.kind,
-            root.owner
-                .as_ref()
-                .map(OwnerWire::label)
-                .unwrap_or_default(),
+            owner_label(root),
+            root.write_mode,
             root.access,
-            match root.head.as_deref() {
-                Some(h) => &h[..h.len().min(12)],
-                None if root.access == "metadata" => "(owner only)",
-                None => "(empty)",
+            head_label(root),
+            match root.base_commit.as_deref() {
+                Some(base) => format!("  from main {}", &base[..base.len().min(12)]),
+                None => String::new(),
             },
             if root.archived_at.is_some() {
                 "  [archived]"
@@ -1412,25 +1399,29 @@ fn print_list(list: &ListWire) {
 }
 
 fn print_root(root: &RootWire) {
-    output::print_line(&format!("{}  ({})", display_name(&root.name), root.kind));
-    if let Some(owner) = &root.owner {
-        output::print_line(&format!("  owner:      {}", owner.label()));
-    }
-    output::print_line(&format!("  write mode: {}", root.write_mode));
-    output::print_line(&format!("  access:     {}", root.access));
-    if let Some(base) = &root.base_commit {
-        output::print_line(&format!("  base:       {base}"));
-    }
+    output::print_line(&display_name(&root.name));
     output::print_line(&format!(
-        "  head:       {}",
-        root.head
-            .as_deref()
-            .unwrap_or(if root.access == "metadata" {
-                "(owner only)"
-            } else {
-                "(empty)"
-            })
+        "  owner:      {}",
+        match &root.owner_group {
+            Some(slug) => format!("@group/{slug}"),
+            None => "none (the org's owners and admins write it)".to_string(),
+        }
     ));
+    output::print_line(&format!("  write mode: {}", root.write_mode));
+    output::print_line(&format!(
+        "  started:    {}",
+        match &root.base_commit {
+            Some(base) => format!("from main at {base}"),
+            None => "empty".to_string(),
+        }
+    ));
+    output::print_line(&format!("  access:     {}", root.access));
+    output::print_line(&format!("  head:       {}", head_label(root)));
+    if root.access == "metadata" {
+        output::print_line(
+            "  it holds main's whole tree, so reading it takes being able to read every path of the repo",
+        );
+    }
     if let Some(at) = &root.archived_at {
         output::print_line(&format!("  archived:   {at}"));
     }
@@ -1494,6 +1485,16 @@ mod tests {
         assert_eq!(plan.conflicts, vec!["clash".to_string()]);
         assert_eq!(plan.kept, vec!["mine".to_string()]);
         assert_eq!(plan.steps.len(), 1);
+    }
+
+    #[test]
+    fn from_takes_main_or_a_full_hash() {
+        assert_eq!(validate_from_arg("main").unwrap(), "main");
+        let full = "AB".repeat(32);
+        assert_eq!(validate_from_arg(&full).unwrap(), "ab".repeat(32));
+        assert!(validate_from_arg("abc123").is_err());
+        assert!(validate_from_arg("stable").is_err());
+        assert!(validate_from_arg(&"g".repeat(64)).is_err());
     }
 
     #[test]
