@@ -32,13 +32,17 @@ Oak's `--json` output is a stable surface agents may build durable habits on.
   one name but will not respell a file in place (NFC/NFD on case-sensitive
   APFS), an update leaves the tracked file under its old spelling. Any JSON
   document of a command that updated the tree then carries
-  `kept_spellings: [{"on_disk", "tracked"}]`, and `oak status --json` lists
-  the same pairs while they last; those `renamed` (or, once edited,
-  `added` + `deleted`) entries are not your renames. A plain `oak commit`
-  refuses (`dirty_worktree`) rather than record the old spelling back:
-  first respell with two `mv`s via a temporary name (status prints the
-  command). `oak commit <paths>` is safe only for paths outside the kept
-  spelling. Absent means none.
+  `kept_spellings: [{"on_disk", "tracked"}]`, listing only the pairs that
+  update kept; `oak status --json` lists the complete set while they last
+  (those `renamed`, or, once edited, `added` + `deleted`, entries are not your
+  renames). Absent means none, for `status --json` only: an update receipt
+  omits pairs kept by earlier updates. A plain `oak commit` and
+  `oak commit --push` refuse (`dirty_worktree`, with `kept_spellings`) rather
+  than record the old spelling back; `oak finish` reports
+  `error.code: "finish_phase_failed"` with `kept_spellings` at top level.
+  First respell with two `mv`s via a temporary name (the refusal and
+  `oak status` print one per kept entry, up to 20). `oak commit <paths>` is
+  safe only for paths outside the kept spelling.
 - **Comparison identity matters.** Unknown `--against` branches error.
   Missing or disconnected ancestry produces `contribution_unavailable`
   lineage evidence (or an incomplete-data error), never invented additions

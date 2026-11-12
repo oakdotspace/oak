@@ -1117,7 +1117,7 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
             spelled.dedup();
             return Err(OakError::DirtyWorkingTree(format!(
                 "Nothing committed: {} path(s) here would record an older spelling back over \
-                 the tracked one. {hint}, then run `oak commit` again. To commit other work \
+                 the tracked one. {hint}\nThen run `oak commit` again. To commit other work \
                  first, name only paths outside {} with `oak commit <paths>`",
                 kept.len(),
                 spelled
@@ -1855,16 +1855,46 @@ pub(crate) fn kept_spelling_hint(kept: &[(String, String)]) -> Option<String> {
         .collect();
     steps.sort_unstable();
     steps.dedup();
-    let (on_disk, tracked) = *steps.first()?;
-    let more = match steps.len() {
-        1 => String::new(),
-        n => format!(" (likewise for the other {} kept spelling(s))", n - 1),
+    let first = *steps.first()?;
+    let mut out = if steps.len() == 1 {
+        format!(
+            "'{}' is this filesystem's spelling of the tracked '{}', kept by an update, \
+             not a rename you made; to take the tracked spelling run:",
+            first.0, first.1
+        )
+    } else {
+        format!(
+            "{} entries are this filesystem's spelling of the tracked names, kept by an \
+             update, not renames you made; to take the tracked spellings run:",
+            steps.len()
+        )
     };
-    Some(format!(
-        "'{on_disk}' is this filesystem's spelling of the tracked '{tracked}', kept by an update, \
-         not a rename you made; to take the tracked spelling run `mv '{on_disk}' \
-         '{on_disk}.respell' && mv '{on_disk}.respell' '{tracked}'`{more}"
-    ))
+    for (on_disk, tracked) in steps.iter().take(KEPT_SPELLING_HINT_LIMIT) {
+        let tmp = format!("{on_disk}.respell");
+        out.push_str(&format!(
+            "\n  mv -- {} {} && mv -- {} {}",
+            sh_quote(on_disk),
+            sh_quote(&tmp),
+            sh_quote(&tmp),
+            sh_quote(tracked)
+        ));
+    }
+    if steps.len() > KEPT_SPELLING_HINT_LIMIT {
+        out.push_str(&format!(
+            "\n  ...and {} more; run `oak status` for the full list",
+            steps.len() - KEPT_SPELLING_HINT_LIMIT
+        ));
+    }
+    Some(out)
+}
+
+/// Most `mv` lines the kept-spelling hint prints; `oak status --json` lists
+/// every pair.
+const KEPT_SPELLING_HINT_LIMIT: usize = 20;
+
+/// POSIX single-quote a word: `'` becomes `'\''`.
+fn sh_quote(word: &str) -> String {
+    format!("'{}'", word.replace('\'', "'\\''"))
 }
 
 pub fn warn_tracked_now_ignored(changes: &[FileChange], work_tree: &Path, fate: &str) {
@@ -2694,6 +2724,72 @@ fn manifest_in_cone(manifest: &Manifest, cone: Option<&oak_core::SparseCone>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kept_spelling_hint_lists_every_mv_quoted_and_bounded() {
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(kept_spelling_hint(&[]), None);
+
+        let one = kept_spelling_hint(&[pair("d'a/x.txt", "d'b/x.txt")]).unwrap();
+        assert!(one.contains("kept by an update"), "{one}");
+        assert!(
+            one.contains("mv -- 'd'\\''a' 'd'\\''a.respell' && mv -- 'd'\\''a.respell' 'd'\\''b'"),
+            "{one}"
+        );
+        assert!(!one.contains("likewise"), "{one}");
+
+        // Pairs under one kept directory dedupe to a single mv.
+        let dir = kept_spelling_hint(&[pair("A/x", "a/x"), pair("A/y", "a/y")]).unwrap();
+        assert_eq!(dir.matches("mv -- 'A'").count(), 1, "{dir}");
+
+        let many: Vec<_> = (0..23)
+            .map(|i| pair(&format!("F{i:02}.txt"), &format!("f{i:02}.txt")))
+            .collect();
+        let hint = kept_spelling_hint(&many).unwrap();
+        assert_eq!(hint.matches("&& mv").count(), 20, "{hint}");
+        assert!(hint.contains("F19.txt"), "{hint}");
+        assert!(!hint.contains("F20.txt"), "{hint}");
+        assert!(
+            hint.lines()
+                .last()
+                .unwrap()
+                .contains("...and 3 more; run `oak status` for the full list"),
+            "{hint}"
+        );
+    }
+
+    /// Every `mv` line is a complete shell command with nothing after it,
+    /// and running them respells quote- and dash-leading names.
+    #[cfg(unix)]
+    #[test]
+    fn kept_spelling_hint_mv_lines_run_as_shell() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let names = [("-lead.txt", "-Lead.txt"), ("it's", "It's")];
+        let mut kept = Vec::new();
+        for (on_disk, tracked) in names {
+            std::fs::write(temp.path().join(on_disk), b"x").unwrap();
+            kept.push((on_disk.to_string(), tracked.to_string()));
+        }
+        let hint = kept_spelling_hint(&kept).unwrap();
+        let lines: Vec<&str> = hint.lines().filter(|l| l.starts_with("  mv ")).collect();
+        assert_eq!(lines.len(), 2, "{hint}");
+        for line in &lines {
+            assert!(line.ends_with('\''), "trailing prose: {line}");
+            let status = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(line)
+                .current_dir(temp.path())
+                .status()
+                .unwrap();
+            assert!(status.success(), "{line}");
+        }
+        for (_, tracked) in names {
+            assert!(
+                temp.path().join(tracked).exists(),
+                "{tracked} missing after running the hint"
+            );
+        }
+    }
 
     #[test]
     fn capture_scan_returns_a_typed_race_when_an_external_writer_changes_a_file() {
