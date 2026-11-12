@@ -961,6 +961,109 @@ async fn review_3_a_case_only_rename_is_rolled_back() {
     }
 }
 
+/// `s` with its accented letters in NFC (precomposed) form.
+fn nfc(s: &str) -> String {
+    s.replace("e\u{301}", "\u{e9}")
+}
+
+/// `s` with its accented letters in NFD (decomposed) form.
+fn nfd(s: &str) -> String {
+    s.replace('\u{e9}', "e\u{301}")
+}
+
+fn normalization_base(seed: &Path) {
+    write(seed, &nfc("caf\u{e9}.txt"), "caf\u{e9} old\n");
+    write(seed, &nfc("r\u{e9}sum\u{e9}/cv.txt"), "cv old\n");
+    write(seed, "z.txt", "z old\n");
+}
+
+fn normalization_incoming(a: &Path) {
+    for name in ["caf\u{e9}.txt", "r\u{e9}sum\u{e9}"] {
+        std::fs::rename(a.join(nfc(name)), a.join("respell.tmp")).unwrap();
+        std::fs::rename(a.join("respell.tmp"), a.join(nfd(name))).unwrap();
+    }
+    write(a, &nfd("caf\u{e9}.txt"), "caf\u{e9} NEW\n");
+    write(a, "z.txt", "z NEW\n");
+}
+
+/// fb-661, interrupted. Main renames `café.txt` and `résumé/` from NFC to
+/// NFD (the file edited too). Where normalization folds, the incoming
+/// spelling reaches the old file: killed after any write, after the dropped
+/// paths are deleted but before the renamed ones are respelled, or at the
+/// end, the file is never lost — some spelling holds the old or the new
+/// bytes — and both recoveries end exactly right: `--abort` puts back the
+/// old spelling and bytes, a resumed `pull` lands main's (under main's
+/// spelling where the filesystem respells in place; elsewhere under the old
+/// one, every byte present, and no temporary name ever created).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_unicode_normalization_rename_is_never_lost_when_interrupted() {
+    let probe = tempfile::tempdir().unwrap();
+    std::fs::write(probe.path().join(nfc("probe-\u{e9}")), "").unwrap();
+    let folds = probe.path().join(nfd("probe-\u{e9}")).exists();
+    // Where renaming one spelling onto the other is a no-op (case-sensitive
+    // APFS) the file keeps its old spelling, with main's bytes.
+    std::fs::rename(
+        probe.path().join(nfc("probe-\u{e9}")),
+        probe.path().join(nfd("probe-\u{e9}")),
+    )
+    .unwrap();
+    let respells = std::fs::read_dir(probe.path())
+        .unwrap()
+        .any(|e| e.unwrap().file_name() == std::ffi::OsString::from(nfd("probe-\u{e9}")));
+    let points = [
+        "materialize:1",
+        "materialize:2",
+        "materialize:deleted",
+        "materialize:after",
+    ];
+    for point in points {
+        for (recover_with, recovery) in PULL_RECOVERY.iter().enumerate() {
+            let label = format!("{point} {recovery} folds={folds} respells={respells}");
+            let f = fixture_with(normalization_base, normalization_incoming).await;
+            let before = tree(&f.b);
+            let before_head = head(&f.b);
+            oak_killed_at(&f.home, &f.b, &["pull"], point);
+            let torn = tree(&f.b);
+            // Under one spelling or the other, never gone.
+            assert!(
+                torn.values().any(|(bytes, _)| {
+                    bytes == "caf\u{e9} old\n".as_bytes() || bytes == "caf\u{e9} NEW\n".as_bytes()
+                }),
+                "{label}: the only copy was lost: {:?}",
+                torn.keys().collect::<Vec<_>>()
+            );
+            assert_eq!(temp_files(&f.b), Vec::<String>::new(), "{label}");
+            assert_interrupted(&f, &f.b, "pull", &PULL_RECOVERY);
+
+            run_verbatim(&f, &f.b, recovery);
+            assert_recovered(&f, &f.b);
+            if recover_with == 0 {
+                assert_same_tree(&f.b, &before, &format!("{label}: spelling and bytes"));
+                assert_eq!(status_changes(&f.home, &f.b), Vec::new(), "{label}");
+                assert_eq!(head(&f.b), before_head, "{label}");
+                ok(oak(&f.home, &f.b, &["pull"]), "pull after abort");
+            }
+            let mut expected = tree(&f.a);
+            expected.insert("mine.txt".into(), (b"mine\n".to_vec(), "file"));
+            if respells {
+                assert_same_tree(&f.b, &expected, &format!("{label}: main's spelling"));
+                assert_eq!(status_changes(&f.home, &f.b), Vec::new(), "{label}");
+            } else {
+                // Every byte of main's tree, the renamed paths still under
+                // their old (NFC) spelling, which status reports as renamed.
+                let mut held: Vec<_> = tree(&f.b).into_values().collect();
+                let mut wanted: Vec<_> = expected.into_values().collect();
+                held.sort();
+                wanted.sort();
+                assert_eq!(held, wanted, "{label}: main's bytes, old spelling");
+                assert!(tree(&f.b).contains_key(&nfc("caf\u{e9}.txt")), "{label}");
+            }
+            assert_eq!(temp_files(&f.b), Vec::<String>::new(), "{label}");
+            assert_ne!(head(&f.b), before_head, "{label}: main synced in");
+        }
+    }
+}
+
 /// Review 4. A record that cannot be read (empty, truncated, not JSON) or
 /// that a newer oak wrote is never treated as "nothing to recover": every
 /// report still shows it, every command is still refused, `--abort` fails

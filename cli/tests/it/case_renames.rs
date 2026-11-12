@@ -335,3 +335,140 @@ async fn sync_continue_keeps_case_only_renames() {
     assert_stat_cache(temp.path(), &merged);
     assert_clean(temp.path());
 }
+
+// fb-661: the same renames between Unicode normalization forms. APFS and
+// HFS+ fold NFC `café.txt` and NFD `café.txt` into one entry (case-sensitive
+// APFS too), which no lowercasing pairs; elsewhere they are two files.
+
+/// The tracked files before the rename, NFC (precomposed).
+const NFC_OLD: [(&str, &str); 3] = [
+    ("caf\u{e9}.txt", "x\n"),
+    ("na\u{ef}ve.txt", "s\n"),
+    ("r\u{e9}sum\u{e9}/in.txt", "i\n"),
+];
+/// The same files renamed to NFD (decomposed), `café.txt` with new content.
+const NFD_NEW: [(&str, &str); 3] = [
+    ("cafe\u{301}.txt", "y\n"),
+    ("nai\u{308}ve.txt", "s\n"),
+    ("re\u{301}sume\u{301}/in.txt", "i\n"),
+];
+
+/// The tree expected after moving from `old` to `new` (paired by index), as
+/// spelled on this filesystem: `new`, except where it folds NFC and NFD but
+/// would not respell in place (case-sensitive APFS), where each renamed path
+/// keeps its `old` spelling, with `new`'s content.
+fn expected_spelled(
+    dir: &Path,
+    old: &[(&str, &str)],
+    new: &[(&'static str, &'static str)],
+    extra: &[(&'static str, &'static str)],
+) -> Vec<(String, String)> {
+    let probe = dir.join("respell-caf\u{e9}");
+    fs::write(&probe, "").unwrap();
+    let folds = dir.join("respell-cafe\u{301}").exists();
+    let _ = fs::rename(&probe, dir.join("respell-cafe\u{301}"));
+    let respells = fs::read_dir(dir)
+        .unwrap()
+        .any(|e| e.unwrap().file_name() == "respell-cafe\u{301}");
+    for name in ["respell-caf\u{e9}", "respell-cafe\u{301}"] {
+        let _ = fs::remove_file(dir.join(name));
+    }
+    let mut files: Vec<(&str, &str)> = new
+        .iter()
+        .zip(old)
+        .map(|((path, content), (was, _))| {
+            if folds && !respells {
+                (*was, *content)
+            } else {
+                (*path, *content)
+            }
+        })
+        .collect();
+    files.extend_from_slice(extra);
+    expected(&files)
+}
+
+/// `dev` renamed the files from `old` to `new` spelling, and both sides
+/// edited `conflict.txt`, so merging them stops for a resolution.
+fn conflicted_rename(dir: &Path, old: &[(&str, &str)], new: &[(&str, &str)]) {
+    let repo = init_repo(dir);
+    let base = commit(&repo, "dev", None, &with_conflict(old, "base\n"));
+    commit(
+        &repo,
+        "feature",
+        Some(&base),
+        &with_conflict(old, "feature\n"),
+    );
+    commit(&repo, "dev", Some(&base), &with_conflict(new, "dev\n"));
+    check_out_feature(dir, &repo);
+}
+
+#[test]
+fn switch_across_a_normalization_rename_keeps_the_files() {
+    for (old, new) in [(NFC_OLD, NFD_NEW), (NFD_NEW, NFC_OLD)] {
+        let temp = TempDir::new().unwrap();
+        let repo = init_repo(temp.path());
+        let base = commit(&repo, "dev", None, &old);
+        commit(&repo, "feature", Some(&base), &new);
+        check_out_feature(temp.path(), &repo);
+        drop(repo);
+        assert_eq!(on_disk(temp.path()), expected(&new));
+
+        oak_cli::commands::switch::run(temp.path(), Some("dev"), false).unwrap();
+        let want = expected_spelled(temp.path(), &new, &old, &[]);
+        assert_eq!(on_disk(temp.path()), want);
+        if want == expected(&old) {
+            assert_clean(temp.path());
+        }
+        if want != expected(&old) {
+            continue; // the old spelling stays; status reports the renames
+        }
+
+        oak_cli::commands::switch::run(temp.path(), Some("feature"), false).unwrap();
+        assert_eq!(on_disk(temp.path()), expected(&new));
+        assert_clean(temp.path());
+    }
+}
+
+/// `oak merge --continue` and `oak pull --continue` remove the dropped
+/// paths themselves: a conflicted merge with the parent's normalization
+/// rename leaves exactly the merge, under the parent's spelling.
+#[tokio::test(flavor = "current_thread")]
+async fn continue_keeps_normalization_renames() {
+    for (old, new) in [(NFC_OLD, NFD_NEW), (NFD_NEW, NFC_OLD)] {
+        for sync in [false, true] {
+            let temp = TempDir::new().unwrap();
+            conflicted_rename(temp.path(), &old, &new);
+            let err = if sync {
+                oak_cli::commands::sync::sync_from_parent(temp.path())
+                    .await
+                    .unwrap_err()
+            } else {
+                oak_cli::commands::merge::run(temp.path(), false, false, None, false, false)
+                    .await
+                    .unwrap_err()
+            };
+            assert!(matches!(err, OakError::MergeConflict(1)), "got {err}");
+            fs::write(temp.path().join("conflict.txt"), "resolved\n").unwrap();
+            let args: &[&str] = if sync {
+                &["pull", "--continue"]
+            } else {
+                &["merge", "--continue"]
+            };
+            let printed = oak(temp.path(), args);
+
+            let merged = with_conflict(&new, "resolved\n");
+            let want = expected_spelled(temp.path(), &old, &new, &[("conflict.txt", "resolved\n")]);
+            assert_eq!(on_disk(temp.path()), want, "sync={sync}");
+            if want == expected(&merged) {
+                assert!(!printed.contains("local changes unrelated"), "{printed}");
+                assert_stat_cache(temp.path(), &merged);
+                assert_clean(temp.path());
+            } else {
+                // Kept under the old spelling: said so, and reported as
+                // local changes rather than folded into the merge.
+                assert!(printed.contains("keeps its spelling on disk"), "{printed}");
+            }
+        }
+    }
+}

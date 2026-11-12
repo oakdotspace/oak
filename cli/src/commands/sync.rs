@@ -850,7 +850,8 @@ fn scope_sync_commit_to_merge(
     // filesystem keeps the branch's spelling through the conflict write-out)
     // is renamed to the final spelling, whatever its content.
     let mut deleted: HashSet<String> = HashSet::new();
-    let mut case_renames = crate::materialize::CaseRenames::new(&final_manifest);
+    let mut case_renames = crate::materialize::CaseRenames::new(&final_manifest)
+        .within_cone(super::merge::active_cone(repo)?.as_ref());
     if let Some(bh) = branch_head {
         let branch_commit = repo
             .get_commit(bh)?

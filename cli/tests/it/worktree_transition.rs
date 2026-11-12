@@ -1340,3 +1340,336 @@ async fn an_untracked_case_twin_of_a_path_main_adds_is_never_overwritten() {
         assert_no_operation_state(&f.b);
     }
 }
+
+// ---- fb-661: a name differing only in Unicode normalization form ------------
+
+/// `s` with its accented letters in NFC (precomposed) form.
+fn nfc(s: &str) -> String {
+    s.replace("e\u{301}", "\u{e9}")
+        .replace("i\u{308}", "\u{ef}")
+}
+
+/// `s` with its accented letters in NFD (decomposed) form.
+fn nfd(s: &str) -> String {
+    s.replace('\u{e9}', "e\u{301}")
+        .replace('\u{ef}', "i\u{308}")
+}
+
+/// Whether the filesystem under `dir` treats NFC and NFD spellings of a name
+/// as one entry (APFS and HFS+ do, case-sensitive APFS included).
+fn folds_normalization(dir: &Path) -> bool {
+    let probe = dir.join(nfc("probe-caf\u{e9}"));
+    std::fs::write(&probe, "").unwrap();
+    let folds = dir.join(nfd("probe-caf\u{e9}")).exists();
+    std::fs::remove_file(probe).unwrap();
+    folds
+}
+
+/// Whether renaming an entry between its NFC and NFD spellings changes the
+/// listed name (case-insensitive APFS does; case-sensitive APFS keeps the old
+/// one, a successful no-op).
+fn respells_in_place(dir: &Path) -> bool {
+    let probe = dir.join(nfc("respell-caf\u{e9}"));
+    std::fs::write(&probe, "").unwrap();
+    let _ = std::fs::rename(&probe, dir.join(nfd("respell-caf\u{e9}")));
+    let listed = std::fs::read_dir(dir)
+        .unwrap()
+        .any(|e| e.unwrap().file_name() == std::ffi::OsString::from(nfd("respell-caf\u{e9}")));
+    for name in [nfc("respell-caf\u{e9}"), nfd("respell-caf\u{e9}")] {
+        let _ = std::fs::remove_file(dir.join(name));
+    }
+    listed
+}
+
+/// The tracked files a normalization rename moves, in spelling `form`:
+/// a file, an executable, a symlink and a file in a directory, every name
+/// with an accented letter.
+fn accented_files(dir: &Path, form: fn(&str) -> String) {
+    write(dir, &form("caf\u{e9}.txt"), "caf\u{e9} v1\n");
+    write(dir, &form("r\u{e9}sum\u{e9}/cv.txt"), "cv v1\n");
+    write(dir, &form("na\u{ef}ve.sh"), "#!/bin/sh\necho na\u{ef}ve\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let exe = dir.join(form("na\u{ef}ve.sh"));
+        std::fs::set_permissions(exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink("keep.txt", dir.join(form("l\u{ef}nk"))).unwrap();
+    }
+}
+
+/// Rename every accented path `from` -> `to` spelling through a temporary
+/// name (renaming onto an alias directly keeps the old name), and edit the
+/// file when `edit`.
+fn rename_accented(dir: &Path, from: fn(&str) -> String, to: fn(&str) -> String, edit: bool) {
+    let mv = |a: String, b: String| {
+        let tmp = dir.join("rename-tmp");
+        std::fs::rename(dir.join(a), &tmp).unwrap();
+        std::fs::rename(&tmp, dir.join(b)).unwrap();
+    };
+    mv(from("caf\u{e9}.txt"), to("caf\u{e9}.txt"));
+    mv(from("na\u{ef}ve.sh"), to("na\u{ef}ve.sh"));
+    mv(from("l\u{ef}nk"), to("l\u{ef}nk"));
+    mv(from("r\u{e9}sum\u{e9}"), to("r\u{e9}sum\u{e9}"));
+    if edit {
+        write(dir, &to("caf\u{e9}.txt"), "caf\u{e9} v2 from main\n");
+    }
+}
+
+type Form = fn(&str) -> String;
+
+const SWITCH_COMMANDS: [&[&str]; 3] = [
+    &["pull", "--json"],
+    &["switch", "-c", "work", "--json"],
+    &[
+        "start",
+        "work",
+        "--name",
+        "work",
+        "--no-watch",
+        "--no-push",
+        "--json",
+    ],
+];
+
+/// A fixture whose checkout `b` holds the accented files in spelling `from`
+/// (on pushed branch `task` with `own.txt` for `pull`, on branch `pre`
+/// otherwise), then main renames them to spelling `to`. Returns it with the
+/// checkout that landed the rename, whose tree is the oracle.
+async fn normalization_rename_fixture(
+    command: &[&str],
+    from: Form,
+    to: Form,
+    edit: bool,
+) -> (Fixture, PathBuf) {
+    let f = Fixture::new().await;
+    f.land("accented", |a| accented_files(a, from));
+    if command[0] == "pull" {
+        f.start_task();
+    } else {
+        ok(f.run(&f.b, &["switch", "-c", "pre"]), "switch -c pre");
+    }
+    f.land("respell", |a| rename_accented(a, from, to, edit));
+    let lander = f.root.join("lander-respell");
+    (f, lander)
+}
+
+/// fb-661: main renames tracked files between Unicode normalization forms
+/// (NFC `café.txt` -> NFD `café.txt` and back; a file, an executable, a
+/// symlink and a directory). On a filesystem that folds normalization the
+/// two spellings are one entry, and `pull`, `switch -c` and `start` deleted
+/// the dropped spelling after writing the new one into it: exit 0, no file at
+/// either spelling, `oak status` reporting a deletion that the next commit
+/// would land on main. Each now leaves exactly main's tree, under main's
+/// spelling byte for byte, with modes, a clean status, the expected refs,
+/// and nothing but the branch's own work in its contribution.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_unicode_normalization_rename_on_main_keeps_the_files() {
+    let directions: [(Form, Form, &str); 2] = [(nfc, nfd, "NFC->NFD"), (nfd, nfc, "NFD->NFC")];
+    for (from, to, direction) in directions {
+        for command in SWITCH_COMMANDS {
+            // Renamed and edited for `pull` (the parent sync's three-way
+            // path), renamed only otherwise (the ticket's reproduction).
+            let edit = command[0] == "pull";
+            let (f, lander) = normalization_rename_fixture(command, from, to, edit).await;
+            let folds = folds_normalization(&f.b);
+            let respells = respells_in_place(&f.b);
+            let label = format!(
+                "{direction} {} folds={folds} respells={respells}",
+                command.join(" ")
+            );
+            let mut expected = tree(&lander);
+            assert!(
+                expected.contains_key(&to("caf\u{e9}.txt"))
+                    && !expected.contains_key(&from("caf\u{e9}.txt")),
+                "{label}: the oracle holds main's spelling only"
+            );
+            if command[0] == "pull" {
+                expected.insert("own.txt".into(), (b"own\n".to_vec(), "file"));
+            }
+
+            let output = ok(f.run(&f.b, command), &label);
+
+            if folds && !respells {
+                // The filesystem would not respell in place: every file is
+                // there with main's bytes and mode under its old spelling,
+                // the command says so, and status reports the spelling
+                // difference as renames (no `.oak.tmp-*` is ever created).
+                let mut held: Vec<_> = tree(&f.b).into_values().collect();
+                let mut wanted: Vec<_> = expected.into_values().collect();
+                held.sort();
+                wanted.sort();
+                assert_eq!(held, wanted, "{label}: main's bytes, old spelling");
+                assert!(
+                    tree(&f.b).keys().all(|p| !p.contains(".oak.tmp-")),
+                    "{label}"
+                );
+                assert!(
+                    text(&output).contains("keeps its spelling on disk"),
+                    "{label}: warned: {}",
+                    text(&output)
+                );
+                let changes = status_changes(&f.home, &f.b);
+                assert!(
+                    !changes.is_empty() && changes.iter().all(|(_, s)| s == "renamed"),
+                    "{label}: {changes:?}"
+                );
+                assert_no_operation_state(&f.b);
+                continue;
+            }
+            assert_eq!(tree(&f.b), expected, "{label}: names, bytes and modes");
+            assert_eq!(status_changes(&f.home, &f.b), Vec::new(), "{label}");
+            let (branch, head) = refs(&f.b);
+            if command[0] == "pull" {
+                assert_eq!(branch.as_deref(), Some("task"), "{label}");
+                assert_eq!(contribution(&f.home, &f.b), ["own.txt"], "{label}");
+            } else {
+                assert_eq!(branch.as_deref(), Some("work"), "{label}");
+                assert_eq!(head, Some(main_head(&f.b)), "{label}: {}", text(&output));
+                assert_eq!(contribution(&f.home, &f.b), Vec::<String>::new(), "{label}");
+            }
+            assert_no_operation_state(&f.b);
+        }
+    }
+}
+
+/// The renamed file edited locally: the update would overwrite the edit, so
+/// every command refuses before any write, as it already did (fb-661's
+/// control), and the edit survives under its own spelling.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dirty_file_main_renames_between_normalization_forms_is_never_overwritten() {
+    for command in SWITCH_COMMANDS {
+        let (f, _) = normalization_rename_fixture(command, nfc, nfd, false).await;
+        write(&f.b, &nfc("caf\u{e9}.txt"), "my local edit\n");
+        let before = tree(&f.b);
+        let refs_before = refs(&f.b);
+
+        let output = f.run(&f.b, command);
+
+        assert_eq!(output.status.code(), Some(4), "{}", text(&output));
+        assert_eq!(
+            refusal_code_and_path(&output).0,
+            "local_changes_would_be_overwritten"
+        );
+        assert_eq!(tree(&f.b), before, "working tree changed by a refusal");
+        assert_eq!(refs(&f.b), refs_before, "refs changed by a refusal");
+        assert_no_operation_state(&f.b);
+    }
+}
+
+/// An untracked NFD `naïve.txt` where main adds NFC `naïve.txt`: one file
+/// where normalization folds, so the update refuses before any write and the
+/// user's bytes survive; two files elsewhere, and both survive.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_untracked_normalization_twin_of_a_path_main_adds_is_never_overwritten() {
+    for command in SWITCH_COMMANDS {
+        let f = Fixture::new().await;
+        if command[0] == "pull" {
+            f.start_task();
+        }
+        let folds = folds_normalization(&f.b);
+        write(&f.b, &nfd("na\u{ef}ve.txt"), "the user's NFD file\n");
+        f.land("nfc", |a| {
+            write(a, &nfc("na\u{ef}ve.txt"), "main's NFC file\n")
+        });
+        let before = tree(&f.b);
+        let refs_before = refs(&f.b);
+
+        let output = f.run(&f.b, command);
+
+        if folds {
+            assert_refused_in(
+                &f.b,
+                &output,
+                &before,
+                &refs_before,
+                &nfd("na\u{ef}ve.txt"),
+                "untracked file whose name differs only in case or Unicode form from one the update creates",
+            );
+        } else {
+            ok(output, "two files");
+            assert_eq!(
+                read(&f.b, &nfd("na\u{ef}ve.txt")).as_deref(),
+                Some("the user's NFD file\n")
+            );
+            assert_eq!(
+                read(&f.b, &nfc("na\u{ef}ve.txt")).as_deref(),
+                Some("main's NFC file\n")
+            );
+        }
+        assert_no_operation_state(&f.b);
+    }
+}
+
+/// A sparse checkout whose cone is `dir` (one spelling) while main respells
+/// that directory (NFC -> NFD, or case only) and edits a file in it. The new
+/// spelling is outside the cone, so the update never writes it; on a folding
+/// filesystem it still resolves to the in-cone directory. It must not be
+/// taken for a renamed in-cone entry: that renamed the cone's directory out
+/// of the cone, the branch's own `own.txt` read as deleted and the next
+/// commit dropped it (QA H1 on the first fb-661 fix; the case-only variant
+/// already failed before it).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_respelling_outside_a_sparse_cone_never_moves_the_cone() {
+    let renames: [(String, String); 2] = [
+        (nfc("r\u{e9}sum\u{e9}"), nfd("r\u{e9}sum\u{e9}")),
+        ("Docs".to_string(), "docs".to_string()),
+    ];
+    for (old, new) in renames {
+        for pull in [true, false] {
+            let label = format!("{old:?} -> {new:?} pull={pull}");
+            let f = Fixture::new().await;
+            f.land("dir", |a| write(a, &format!("{old}/a.txt"), "old\n"));
+            let b = f.root.join("sparse");
+            ok(
+                f.run(
+                    &f.root,
+                    &[
+                        "clone",
+                        "t/r",
+                        b.to_str().unwrap(),
+                        "-r",
+                        &f.base,
+                        "--path",
+                        &old,
+                    ],
+                ),
+                "sparse clone",
+            );
+            let own = format!("{old}/own.txt");
+            if pull {
+                ok(
+                    f.run(&b, &["start", "task", "--name", "task", "--no-watch"]),
+                    "start",
+                );
+                write(&b, &own, "own\n");
+                ok(f.run(&b, &["commit"]), "commit own");
+                ok(f.run(&b, &["push"]), "push own");
+            }
+            f.land("respell", |a| {
+                std::fs::rename(a.join(&old), a.join("respell-tmp")).unwrap();
+                std::fs::rename(a.join("respell-tmp"), a.join(&new)).unwrap();
+                write(a, &format!("{new}/a.txt"), "main edit\n");
+            });
+
+            let command: &[&str] = if pull {
+                &["pull", "--json"]
+            } else {
+                &["switch", "-c", "work", "--json"]
+            };
+            ok(f.run(&b, command), &label);
+
+            let mut expected = Tree::new();
+            if pull {
+                expected.insert(own.clone(), (b"own\n".to_vec(), "file"));
+            }
+            assert_eq!(tree(&b), expected, "{label}: only the cone's own files");
+            assert_eq!(status_changes(&f.home, &b), Vec::new(), "{label}");
+            let head = refs(&b).1;
+            let _ = f.run(&b, &["commit", "--json"]);
+            assert_eq!(refs(&b).1, head, "{label}: nothing to commit");
+            let expected_contribution = if pull { vec![own.clone()] } else { vec![] };
+            assert_eq!(contribution(&f.home, &b), expected_contribution, "{label}");
+            assert_no_operation_state(&b);
+        }
+    }
+}

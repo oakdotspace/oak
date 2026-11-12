@@ -81,6 +81,11 @@ pub struct ApplyReport {
     /// case-only rename on a case-insensitive filesystem (renamed, not
     /// deleted, since it is the target's file).
     pub deleted: Vec<String>,
+    /// `(on-disk path, tracked path)` for each kept file the filesystem
+    /// treats as the tracked path but would not respell in place: its bytes
+    /// are the tracked file's, under the old spelling (see
+    /// [`CaseRenames::respell`]). Each one is also warned about.
+    pub kept_spellings: Vec<(String, String)>,
 }
 
 /// Make the working dir match `target`. Preserves proved-equal regular files,
@@ -208,6 +213,11 @@ pub(crate) fn apply_manifest_unrecorded(
     // missing file reads as an ordinary deletion again.
     let restricted = crate::commands::restricted::load_restricted_blobs(repo);
     let mut materialized_restricted: Vec<&str> = Vec::new();
+    // Target paths this pass wrote or found already right: the only ones a
+    // dropped path can be another spelling of. An entry outside the cone or
+    // filter, or withheld, is not on disk as this tree's file; on a folding
+    // filesystem its path may still resolve to a dropped in-cone entry.
+    let mut materialized: HashSet<&str> = HashSet::new();
     for entry in &target.entries {
         if !matches(&entry.path) {
             continue;
@@ -253,6 +263,7 @@ pub(crate) fn apply_manifest_unrecorded(
         // symlink above it and can mistake external bytes for this tree's file.
         // Missing/withheld entries have already skipped this work above.
         create_parent_dirs(root, &entry.path)?;
+        materialized.insert(entry.path.as_str());
         if let Some(md) = matching_regular_file(&file_path, entry.mode, &blob.content) {
             // Cache the metadata that was checked with these bytes, not a new
             // path stat that might already describe an external writer's edit.
@@ -293,7 +304,7 @@ pub(crate) fn apply_manifest_unrecorded(
 
     crate::commands::restricted::clear_restricted_blobs(repo, materialized_restricted)?;
 
-    let mut case_renames = CaseRenames::new(target);
+    let mut case_renames = CaseRenames::new(target).only(materialized);
     match opts.delete {
         DeleteScope::Untracked => {
             activity.set_message("Removing files no longer tracked...");
@@ -306,7 +317,10 @@ pub(crate) fn apply_manifest_unrecorded(
                 &mut case_renames,
                 &mut report,
             )?;
-            case_renames.respell(root, &mut cache_upserts);
+            // Killed here, a renamed file is on disk under its old spelling
+            // with the target's bytes: never deleted, only not yet renamed.
+            crash.reached("materialize:deleted");
+            case_renames.respell(root, &mut cache_upserts, &mut report);
             if opts.clean_empty_dirs {
                 activity.set_message("Pruning empty directories...");
                 clean_empty_dirs(root, &ignore)?;
@@ -331,7 +345,7 @@ pub(crate) fn apply_manifest_unrecorded(
                 match fs::symlink_metadata(&file_path) {
                     // lstat: delete the file or symlink itself, never what a
                     // symlink points at — unless it is a target file under
-                    // another case spelling.
+                    // another spelling (case or Unicode form).
                     Ok(md) if !md.is_dir() => {
                         if !case_renames.claims(root, &entry.path) {
                             fs::remove_file(&file_path)?;
@@ -345,7 +359,8 @@ pub(crate) fn apply_manifest_unrecorded(
                 // described no longer exists at this path.
                 report.deleted.push(entry.path.clone());
             }
-            case_renames.respell(root, &mut cache_upserts);
+            crash.reached("materialize:deleted");
+            case_renames.respell(root, &mut cache_upserts, &mut report);
             if opts.clean_empty_dirs {
                 activity.set_message("Pruning empty directories...");
                 prune_emptied_dirs(root, &ignore, &report.deleted)?;
@@ -981,7 +996,7 @@ fn dir_has_entries(path: &Path) -> Result<bool> {
 
 /// Delete files not in the manifest (and matching the caller's filter),
 /// recording what was removed. A file that is a target path under another
-/// case spelling is left for [`CaseRenames::respell`].
+/// spelling (case or Unicode form) is left for [`CaseRenames::respell`].
 fn delete_untracked(
     dir: &Path,
     root: &Path,
@@ -1037,25 +1052,40 @@ fn delete_untracked(
     Ok(())
 }
 
-/// Case-only renames between the working tree and the target.
+/// Renames between the working tree and the target that the filesystem
+/// treats as one name: a different case (`Case.txt` / `case.txt`), a
+/// different Unicode normalization form (NFC `café.txt` / NFD `café.txt`),
+/// or both, of the file or of any parent directory.
 ///
-/// On a case-insensitive filesystem (the macOS default) `Case.txt` and
-/// `case.txt` name one directory entry. Writing the target's `case.txt` lands
-/// in the existing `Case.txt` and keeps that spelling (rename(2) onto an
-/// alias doesn't change its name), and `create_dir_all("dir")` reuses `Dir/`,
-/// so deleting the spelling the target dropped would delete the file the
-/// target just wrote. Before a deletion, [`Self::claims`] checks whether the
-/// path is the very entry a target path differing only in case resolves to;
-/// such a path is kept and [`Self::respell`] renames it, and any parent
-/// directory spelled differently, to the target's spelling. On a
-/// case-sensitive filesystem the two spellings are separate files and the
-/// dropped one is deleted as before. `oak merge --continue` and `oak pull
-/// --continue`, which delete a conflicted merge's dropped paths themselves,
-/// use it the same way through [`Self::rename_kept`].
+/// On a filesystem that folds names (APFS and HFS+, the macOS default, fold
+/// case *and* normalization) the two spellings name one directory entry.
+/// Writing the target's spelling lands in the existing entry and keeps the
+/// old name (rename(2) onto an alias doesn't change it), and
+/// `create_dir_all` reuses the old directory, so deleting the spelling the
+/// target dropped would delete the file the target just wrote (fb-661 for
+/// normalization, after case). Before a deletion, [`Self::claims`] checks
+/// whether the path is the very entry some target path resolves to; such a
+/// path is kept and [`Self::respell`] renames it, and any parent directory
+/// spelled differently, to the target's spelling. On a filesystem that folds
+/// neither, the spellings are separate files and the dropped one is deleted
+/// as before.
+///
+/// Which names alias is the filesystem's decision, not a folding rule's: the
+/// target is indexed by the identity (device and inode) of the entry each of
+/// its paths resolves to on disk, built once, for the first deletion
+/// candidate that exists, with one `lstat` per target path. Every candidate
+/// is then one `lstat` and a lookup, never a scan of the target. `oak merge
+/// --continue` and `oak pull --continue`, which delete a conflicted merge's
+/// dropped paths themselves, use it the same way through
+/// [`Self::rename_kept`].
 pub(crate) struct CaseRenames<'a> {
     target: &'a Manifest,
-    /// Target entries by lowercased path, built for the first deletion.
-    by_folded: Option<HashMap<String, Vec<&'a ManifestEntry>>>,
+    /// Target entries by the on-disk entry they resolve to, built for the
+    /// first deletion candidate.
+    by_identity: Option<HashMap<EntryId, Vec<&'a ManifestEntry>>>,
+    /// When set, the only target paths considered: those actually on disk as
+    /// this tree's files (see [`Self::only`]).
+    eligible: Option<HashSet<&'a str>>,
     /// Dropped paths kept, with the target entry each one is.
     kept: Vec<(String, &'a ManifestEntry)>,
 }
@@ -1064,8 +1094,37 @@ impl<'a> CaseRenames<'a> {
     pub(crate) fn new(target: &'a Manifest) -> Self {
         CaseRenames {
             target,
-            by_folded: None,
+            by_identity: None,
+            eligible: None,
             kept: Vec::new(),
+        }
+    }
+
+    /// Consider only the target paths in `paths`: the ones this pass wrote
+    /// or verified. A target path that was not materialized (outside the
+    /// sparse cone or filter, or withheld) can still resolve, on a folding
+    /// filesystem, to a dropped entry inside the cone; pairing them would
+    /// rename in-cone files out of the cone.
+    pub(crate) fn only(mut self, paths: HashSet<&'a str>) -> Self {
+        self.eligible = Some(paths);
+        self
+    }
+
+    /// Consider only the target paths inside `cone`, the paths a sparse
+    /// checkout holds on disk (no cone: every path).
+    pub(crate) fn within_cone(self, cone: Option<&oak_core::SparseCone>) -> Self {
+        match cone {
+            None => self,
+            Some(cone) => {
+                let paths = self
+                    .target
+                    .entries
+                    .iter()
+                    .filter(|entry| cone.covers(&entry.path))
+                    .map(|entry| entry.path.as_str())
+                    .collect();
+                self.only(paths)
+            }
         }
     }
 
@@ -1073,26 +1132,42 @@ impl<'a> CaseRenames<'a> {
     /// is a target file spelled differently. If so it must not be deleted;
     /// it is remembered for [`Self::respell`] or [`Self::rename_kept`].
     pub(crate) fn claims(&mut self, root: &Path, path: &str) -> bool {
-        let target = self.target;
-        let by_folded = self.by_folded.get_or_insert_with(|| {
-            let mut by_folded: HashMap<String, Vec<&ManifestEntry>> = HashMap::new();
-            for entry in &target.entries {
-                by_folded
-                    .entry(entry.path.to_lowercase())
-                    .or_default()
-                    .push(entry);
-            }
-            by_folded
-        });
-        let Some(candidates) = by_folded.get(&path.to_lowercase()) else {
+        let on_disk = root.join(path);
+        // Nothing there, a directory, or a file with several names: not one
+        // entry that a target spelling could be.
+        let Some(id) = single_entry_id(&on_disk) else {
             return false;
         };
-        let on_disk = root.join(path);
-        let Some(entry) = candidates
-            .iter()
-            .copied()
-            .find(|entry| entry.path != path && same_file_entry(&on_disk, &root.join(&entry.path)))
-        else {
+        let target = self.target;
+        let eligible = self.eligible.as_ref();
+        let by_identity = self.by_identity.get_or_insert_with(|| {
+            let mut by_identity: HashMap<EntryId, Vec<&ManifestEntry>> = HashMap::new();
+            for entry in &target.entries {
+                if eligible.is_some_and(|eligible| !eligible.contains(entry.path.as_str())) {
+                    continue;
+                }
+                if let Some(id) = single_entry_id(&root.join(&entry.path)) {
+                    by_identity.entry(id).or_default().push(entry);
+                }
+            }
+            by_identity
+        });
+        let Some(candidates) = by_identity.get(&id) else {
+            return false;
+        };
+        // Re-check identity now, and that the target path reaches it through
+        // real directories only: a target path not written by this pass may
+        // still sit under a symlink, and one entry reached through a link is
+        // not a second spelling of it.
+        let Some(entry) = candidates.iter().copied().find(|entry| {
+            entry.path != path
+                && same_file_entry(&on_disk, &root.join(&entry.path))
+                && real_directory_chain(
+                    root,
+                    Path::new(&entry.path).parent().unwrap_or(Path::new("")),
+                )
+                .unwrap_or(false)
+        }) else {
             return false;
         };
         self.kept.push((path.to_string(), entry));
@@ -1102,12 +1177,17 @@ impl<'a> CaseRenames<'a> {
     /// Rename every kept path to its target spelling, then re-stat the
     /// stat-cache rows the write loop recorded for those files: a rename
     /// changes ctime.
-    fn respell(self, root: &Path, cache_upserts: &mut [(String, oak_core::StatCacheEntry)]) {
-        let renamed: HashSet<&str> = self
-            .rename_kept(root)
-            .into_iter()
-            .map(|(_, to)| to)
-            .collect();
+    fn respell(
+        self,
+        root: &Path,
+        cache_upserts: &mut [(String, oak_core::StatCacheEntry)],
+        report: &mut ApplyReport,
+    ) {
+        let (renamed, kept) = self.rename_kept_reporting(root);
+        report
+            .kept_spellings
+            .extend(kept.into_iter().map(|(from, to)| (from, to.to_string())));
+        let renamed: HashSet<&str> = renamed.into_iter().map(|(_, to)| to).collect();
         if renamed.is_empty() {
             return;
         }
@@ -1126,22 +1206,46 @@ impl<'a> CaseRenames<'a> {
     }
 
     /// Rename every kept path to its target spelling, returning `(kept path,
-    /// target path)` for each one renamed. A failed rename only warns — the
-    /// content is already right, under the old spelling, which the next
-    /// status reports.
+    /// target path)` for each one renamed. A failed or no-op rename only
+    /// warns — the content is already right, under the old spelling, which
+    /// the next status reports.
     pub(crate) fn rename_kept(self, root: &Path) -> Vec<(String, &'a str)> {
-        let mut renamed_dirs = HashSet::new();
+        self.rename_kept_reporting(root).0
+    }
+
+    /// [`Self::rename_kept`], also returning `(kept path, target path)` for
+    /// each file the filesystem would not respell in place (see
+    /// [`rename_spelling`]): it stays, intact, under the kept spelling.
+    #[allow(clippy::type_complexity)]
+    fn rename_kept_reporting(
+        self,
+        root: &Path,
+    ) -> (Vec<(String, &'a str)>, Vec<(String, &'a str)>) {
+        let mut renamed_dirs = HashMap::new();
         let mut renamed = Vec::new();
+        let mut kept = Vec::new();
         for (from, entry) in self.kept {
             match respell_path(root, &from, &entry.path, &mut renamed_dirs) {
-                Ok(()) => renamed.push((from, entry.path.as_str())),
-                Err(error) => output::warning(&format!(
-                    "could not rename '{from}' to '{}': {error}",
-                    entry.path
-                )),
+                Ok(true) => renamed.push((from, entry.path.as_str())),
+                Ok(false) => {
+                    output::warning(&format!(
+                        "'{from}' keeps its spelling on disk: this filesystem treats it as the \
+                         same name as the tracked '{}' but would not rename it in place; \
+                         `oak status` reports the difference",
+                        entry.path
+                    ));
+                    kept.push((from, entry.path.as_str()));
+                }
+                Err(error) => {
+                    output::warning(&format!(
+                        "could not rename '{from}' to '{}': {error}",
+                        entry.path
+                    ));
+                    kept.push((from, entry.path.as_str()));
+                }
             }
         }
-        renamed
+        (renamed, kept)
     }
 }
 
@@ -1150,43 +1254,93 @@ impl<'a> CaseRenames<'a> {
 /// A component is renamed only when both spellings resolve to the same
 /// directory (or, for the last, the same file); anything else — a symlink,
 /// two distinct directories — ends the walk. `renamed_dirs` holds the target
-/// directory prefixes already renamed by an earlier path.
+/// directory prefixes an earlier path already handled, and whether that
+/// respell took effect. Returns `false` when some component kept its old
+/// spelling because the filesystem would not respell it in place.
 fn respell_path(
     root: &Path,
     from: &str,
     to: &str,
-    renamed_dirs: &mut HashSet<String>,
-) -> std::io::Result<()> {
+    renamed_dirs: &mut HashMap<String, bool>,
+) -> std::io::Result<bool> {
     let from_parts: Vec<&str> = from.split('/').collect();
     let to_parts: Vec<&str> = to.split('/').collect();
     if from_parts.len() != to_parts.len() {
-        return Ok(());
+        return Ok(true);
     }
     let last = to_parts.len() - 1;
+    let mut respelled = true;
     let mut dir = root.to_path_buf();
     for (i, (old, new)) in from_parts.iter().zip(&to_parts).enumerate() {
         let wanted = dir.join(new);
         if old != new {
             let prefix = to_parts[..=i].join("/");
-            if !renamed_dirs.contains(&prefix) {
-                let current = dir.join(old);
-                let same = if i == last {
-                    same_file_entry(&current, &wanted)
-                } else {
-                    same_directory(&current, &wanted)
-                };
-                if !same {
-                    return Ok(());
-                }
-                fs::rename(&current, &wanted)?;
-                if i != last {
-                    renamed_dirs.insert(prefix);
+            match renamed_dirs.get(&prefix) {
+                Some(done) => respelled &= *done,
+                None => {
+                    let current = dir.join(old);
+                    let same = if i == last {
+                        same_file_entry(&current, &wanted)
+                    } else {
+                        same_directory(&current, &wanted)
+                    };
+                    if !same {
+                        return Ok(respelled);
+                    }
+                    let done = rename_spelling(&dir, old, new)?;
+                    respelled &= done;
+                    if i != last {
+                        renamed_dirs.insert(prefix, done);
+                    }
                 }
             }
         }
         dir = wanted;
     }
-    Ok(())
+    Ok(respelled)
+}
+
+/// Rename the entry `old` in `dir` to `new`, another spelling of the same
+/// entry, and report whether `dir` now lists it as `new`.
+///
+/// A case-insensitive APFS or HFS+ volume changes the stored name on such a
+/// rename. Others treat it as a rename of the entry onto itself, a
+/// successful no-op: case-sensitive APFS for an NFC/NFD pair, and volumes
+/// that store every name decomposed (HFS+, ExFAT) for an NFC target. The
+/// entry then keeps its old spelling, intact, and `false` is returned; it is
+/// never moved through a temporary name, which a process killed or an editor
+/// writing in between could strand or overwrite. Both spellings were just
+/// proved to be this one entry, so the rename replaces nothing else.
+fn rename_spelling(dir: &Path, old: &str, new: &str) -> std::io::Result<bool> {
+    fs::rename(dir.join(old), dir.join(new))?;
+    for entry in fs::read_dir(dir)? {
+        if entry?.file_name() == std::ffi::OsStr::new(new) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The identity of the single-named non-directory at `path` (lstat, so a
+/// symlink is itself): what two spellings of one entry share and two
+/// distinct files, hard links included, never do.
+#[cfg(unix)]
+type EntryId = (u64, u64);
+#[cfg(not(unix))]
+type EntryId = ();
+
+#[cfg(unix)]
+fn single_entry_id(path: &Path) -> Option<EntryId> {
+    use std::os::unix::fs::MetadataExt;
+    let md = fs::symlink_metadata(path).ok()?;
+    (!md.is_dir() && md.nlink() == 1).then_some((md.dev(), md.ino()))
+}
+
+// No stable inode identity in std off unix: nothing is claimed, and dropped
+// paths are deleted as they always were there.
+#[cfg(not(unix))]
+fn single_entry_id(_path: &Path) -> Option<EntryId> {
+    None
 }
 
 /// Whether `a` and `b` are one directory entry: the same non-directory inode
@@ -2093,6 +2247,245 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Whether this filesystem treats NFC and NFD spellings of a name as one
+    /// entry (APFS and HFS+ do), probed where the test's files live.
+    #[cfg(unix)]
+    fn folds_unicode_normalization(dir: &Path) -> bool {
+        let probe = dir.join("probe-caf\u{e9}");
+        fs::write(&probe, b"").unwrap();
+        let folds = dir.join("probe-cafe\u{301}").exists();
+        fs::remove_file(probe).unwrap();
+        folds
+    }
+
+    /// Whether renaming an entry between two spellings the filesystem folds
+    /// together changes the listed name (case-insensitive APFS); elsewhere
+    /// (case-sensitive APFS) it is a no-op and the old spelling stays.
+    #[cfg(unix)]
+    fn respells_in_place(dir: &Path) -> bool {
+        let probe = dir.join("respell-caf\u{e9}");
+        fs::write(&probe, b"").unwrap();
+        let _ = fs::rename(&probe, dir.join("respell-cafe\u{301}"));
+        let listed = fs::read_dir(dir)
+            .unwrap()
+            .any(|e| e.unwrap().file_name() == "respell-cafe\u{301}");
+        for name in ["respell-caf\u{e9}", "respell-cafe\u{301}"] {
+            let _ = fs::remove_file(dir.join(name));
+        }
+        listed
+    }
+
+    /// fb-661: renames between Unicode normalization forms, in both
+    /// directions, of a file with new content, an unchanged executable, a
+    /// symlink and a file under a renamed directory, whether the move rewrites
+    /// the whole tree or deletes only the dropped paths. On a filesystem that
+    /// folds normalization (APFS, the macOS default) each pair of spellings is
+    /// one entry and deleting the dropped spelling deleted the target's file;
+    /// it is renamed instead. Where the spellings are distinct the dropped
+    /// files are deleted. Either way the tree, the modes and the stat cache
+    /// end up exactly the target's, byte for byte under its spelling.
+    #[cfg(unix)]
+    #[test]
+    fn apply_manifest_keeps_unicode_normalization_renames() {
+        use std::os::unix::fs::PermissionsExt;
+        // The two forms of the only accented letters used here.
+        fn nfc(s: &str) -> String {
+            s.replace("e\u{301}", "\u{e9}")
+                .replace("i\u{308}", "\u{ef}")
+        }
+        fn nfd(s: &str) -> String {
+            s.replace('\u{e9}', "e\u{301}")
+                .replace('\u{ef}', "i\u{308}")
+        }
+        let files = |spell: fn(&str) -> String, new: bool| {
+            vec![
+                (
+                    spell("caf\u{e9}.txt"),
+                    if new { &b"y\n"[..] } else { &b"x\n"[..] },
+                    FileMode::Regular,
+                ),
+                (
+                    spell("na\u{ef}ve.sh"),
+                    &b"#!/bin/sh\n"[..],
+                    FileMode::Executable,
+                ),
+                (
+                    spell("l\u{ef}nk"),
+                    "caf\u{e9}.txt".as_bytes(),
+                    FileMode::Symlink,
+                ),
+                (
+                    spell("r\u{e9}sum\u{e9}/in.txt"),
+                    &b"i\n"[..],
+                    FileMode::Regular,
+                ),
+                ("plain.txt".to_string(), &b"p\n"[..], FileMode::Regular),
+                // Case and normalization at once: no lowercasing pairs these.
+                (
+                    spell(if new {
+                        "cr\u{e9}me.md"
+                    } else {
+                        "CR\u{e9}ME.md"
+                    }),
+                    &b"c\n"[..],
+                    FileMode::Regular,
+                ),
+            ]
+        };
+        let probe = TempDir::new().unwrap();
+        let folds = folds_unicode_normalization(probe.path());
+        let respells = respells_in_place(probe.path());
+        for (from, to) in [
+            (nfc as fn(&str) -> String, nfd as fn(&str) -> String),
+            (nfd, nfc),
+        ] {
+            for tracked_removed in [false, true] {
+                let label = format!(
+                    "{} -> {}, tracked_removed: {tracked_removed}, folds: {folds}, respells: {respells}",
+                    if from("\u{e9}") == "\u{e9}" {
+                        "NFC"
+                    } else {
+                        "NFD"
+                    },
+                    if to("\u{e9}") == "\u{e9}" {
+                        "NFC"
+                    } else {
+                        "NFD"
+                    },
+                );
+                let temp = TempDir::new().unwrap();
+                let root = temp.path();
+                let oak_dir = root.join(".oak");
+                fs::create_dir(&oak_dir).unwrap();
+                let lock = WorkdirLock::acquire(&oak_dir).unwrap();
+                let repo = SqliteRepository::open(&oak_dir.join("oak.db")).unwrap();
+                let manifest = |files: Vec<(String, &[u8], FileMode)>| {
+                    Manifest::new(
+                        files
+                            .into_iter()
+                            .map(|(path, content, mode)| ManifestEntry {
+                                path,
+                                blob_hash: repo.put_blob(content.to_vec()).unwrap(),
+                                mode,
+                            })
+                            .collect(),
+                    )
+                };
+                let old = manifest(files(from, false));
+                let target = manifest(files(to, true));
+                apply_manifest(&lock, root, &repo, &old, ApplyOpts::default()).unwrap();
+                let delete = if tracked_removed {
+                    DeleteScope::TrackedRemoved { old: &old }
+                } else {
+                    DeleteScope::Untracked
+                };
+                let opts = ApplyOpts {
+                    delete,
+                    ..ApplyOpts::default()
+                };
+                let report = apply_manifest(&lock, root, &repo, &target, opts).unwrap();
+
+                // The names actually listed, byte for byte: the target's,
+                // except where the filesystem folds the two spellings but
+                // would not respell in place — then the old spelling stays
+                // (with the target's bytes) and is reported, never deleted.
+                let keeps = |old: String, new: String| {
+                    if folds && !respells && old != new && nfc(&old) == nfc(&new) {
+                        old
+                    } else {
+                        new
+                    }
+                };
+                let mut expected: Vec<String> = files(from, false)
+                    .into_iter()
+                    .zip(files(to, true))
+                    .map(|((old, _, _), (new, _, _))| keeps(old, new))
+                    .collect();
+                expected.push(keeps(from("r\u{e9}sum\u{e9}/"), to("r\u{e9}sum\u{e9}/")));
+                expected.sort();
+                assert_eq!(on_disk(root), expected, "{label}");
+                let kept = report.kept_spellings.len();
+                assert_eq!(kept > 0, folds && !respells, "{label}: {kept} kept");
+                assert_eq!(fs::read(root.join(to("caf\u{e9}.txt"))).unwrap(), b"y\n");
+                assert_eq!(
+                    fs::read(root.join(to("r\u{e9}sum\u{e9}/in.txt"))).unwrap(),
+                    b"i\n"
+                );
+                let exe = fs::symlink_metadata(root.join(to("na\u{ef}ve.sh"))).unwrap();
+                assert_eq!(exe.permissions().mode() & 0o777, 0o755, "{label}");
+                assert_eq!(
+                    fs::read_link(root.join(to("l\u{ef}nk"))).unwrap(),
+                    Path::new("caf\u{e9}.txt"),
+                    "{label}"
+                );
+                // The stat cache describes the regular files as they now are
+                // (a rename changes ctime), under the target's spelling only.
+                let cache = repo.load_stat_cache().unwrap();
+                let mut cached: Vec<&str> = cache.keys().map(String::as_str).collect();
+                cached.sort_unstable();
+                let mut regular: Vec<&str> = target
+                    .entries
+                    .iter()
+                    .filter(|e| e.mode != FileMode::Symlink)
+                    .map(|e| e.path.as_str())
+                    .collect();
+                regular.sort_unstable();
+                assert_eq!(cached, regular, "{label}");
+                for entry in target
+                    .entries
+                    .iter()
+                    .filter(|e| e.mode != FileMode::Symlink)
+                {
+                    let row = &cache[&entry.path];
+                    assert_eq!(row.blob_hash, entry.blob_hash);
+                    let md = fs::metadata(root.join(&entry.path)).unwrap();
+                    assert_eq!(
+                        (row.size, Some(row.mtime_ns), row.ctime_ns),
+                        crate::commands::commit::file_stat_for_cache(&md),
+                        "{} {label}",
+                        entry.path
+                    );
+                }
+            }
+        }
+    }
+
+    /// The identity check that keeps a renamed file never keeps a distinct
+    /// one: a dropped path that is a second hard link to a target file, or a
+    /// symlink to it, is its own entry and is deleted, while the target file
+    /// survives.
+    #[cfg(unix)]
+    #[test]
+    fn dropped_hard_links_and_symlinks_to_target_files_are_deleted() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        let oak_dir = root.join(".oak");
+        fs::create_dir(&oak_dir).unwrap();
+        let lock = WorkdirLock::acquire(&oak_dir).unwrap();
+        let repo = SqliteRepository::open(&oak_dir.join("oak.db")).unwrap();
+        let entry = |path: &str, content: &[u8], mode| ManifestEntry {
+            path: path.to_string(),
+            blob_hash: repo.put_blob(content.to_vec()).unwrap(),
+            mode,
+        };
+        let old = Manifest::new(vec![
+            entry("kept.txt", b"k\n", FileMode::Regular),
+            entry("hard.txt", b"k\n", FileMode::Regular),
+            entry("soft", b"kept.txt", FileMode::Symlink),
+        ]);
+        let target = Manifest::new(vec![entry("kept.txt", b"k\n", FileMode::Regular)]);
+        apply_manifest(&lock, root, &repo, &old, ApplyOpts::default()).unwrap();
+        fs::remove_file(root.join("hard.txt")).unwrap();
+        fs::hard_link(root.join("kept.txt"), root.join("hard.txt")).unwrap();
+        let opts = ApplyOpts {
+            delete: DeleteScope::TrackedRemoved { old: &old },
+            ..ApplyOpts::default()
+        };
+        apply_manifest(&lock, root, &repo, &target, opts).unwrap();
+        assert_eq!(on_disk(root), ["kept.txt"]);
+        assert_eq!(fs::read(root.join("kept.txt")).unwrap(), b"k\n");
     }
 
     #[cfg(target_os = "linux")]

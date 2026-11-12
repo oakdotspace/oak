@@ -1958,7 +1958,8 @@ fn scope_merge_commit_to_recorded_merge(
         .collect();
 
     let mut deleted: HashSet<String> = HashSet::new();
-    let mut case_renames = CaseRenames::new(&final_manifest);
+    let mut case_renames =
+        CaseRenames::new(&final_manifest).within_cone(active_cone(repo)?.as_ref());
     if let Some(bh) = branch_head {
         let branch_commit = repo
             .get_commit(bh)?
