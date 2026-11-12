@@ -2936,6 +2936,150 @@ fn status_json_in_empty_oak_dir_is_repo_not_found_and_creates_nothing() {
     assert_eq!(std::fs::read_dir(&oak_dir).unwrap().count(), 0);
 }
 
+/// With `HOME` overridden (fixtures, agents, sandboxes, `sudo -E`, CI), a
+/// command run from a non-repo directory under the *real* account home must
+/// not walk up into that home's global `~/.oak` and open its oak.db as a
+/// repository database. The global dir is recognised by entries only global
+/// state ever holds, independent of `$HOME`.
+#[test]
+fn global_state_dir_under_overridden_home_is_never_a_repo() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let fake_home = temp.path().join("fake-home");
+    let real_home = temp.path().join("real-home");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    let global = real_home.join(".oak");
+    std::fs::create_dir_all(global.join("mounts")).unwrap();
+    std::fs::write(global.join("credentials"), "{}\n").unwrap();
+    std::fs::write(global.join("version_check"), "{}\n").unwrap();
+    // A global oak.db that a stray walk-up would open (and migrate).
+    let db_bytes = b"not a repository database\n".to_vec();
+    std::fs::write(global.join("oak.db"), &db_bytes).unwrap();
+    let project = real_home.join("projects/scratch");
+    std::fs::create_dir_all(&project).unwrap();
+    let entries_before = global_entries(&global);
+    let mtime_before = std::fs::metadata(global.join("oak.db"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    let home = fake_home.to_str().unwrap();
+
+    let out = oak_with_env(&project, &["status", "--json"], &[("HOME", home)]);
+
+    assert!(!out.status.success(), "stdout: {}", stdout(&out));
+    let json: Value = serde_json::from_str(&stdout(&out)).expect("stdout should be valid JSON");
+    assert_eq!(json["error"]["code"], "repo_not_found", "{json}");
+    assert_eq!(std::fs::read(global.join("oak.db")).unwrap(), db_bytes);
+    assert_eq!(
+        std::fs::metadata(global.join("oak.db"))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        mtime_before
+    );
+    assert_eq!(
+        global_entries(&global),
+        entries_before,
+        "no -shm/-wal/locks"
+    );
+
+    // A real repository nested under that home still resolves.
+    let nested = real_home.join("code/repo");
+    std::fs::create_dir_all(&nested).unwrap();
+    let init = oak_with_env(&nested, &["init"], &[("HOME", home)]);
+    assert!(init.status.success(), "init: {}", stderr(&init));
+    let status = oak_with_env(&nested, &["status", "--json"], &[("HOME", home)]);
+    assert!(status.status.success(), "status: {}", stderr(&status));
+    let json: Value = serde_json::from_str(&stdout(&status)).unwrap();
+    assert_eq!(
+        json["repository_root"]
+            .as_str()
+            .map(std::path::PathBuf::from),
+        Some(std::fs::canonicalize(&nested).unwrap())
+    );
+    assert_eq!(global_entries(&global), entries_before);
+}
+
+/// `oak init` refuses a directory that discovery would never open as a
+/// repository (its `.oak/` holds global-only state), naming the marker,
+/// instead of writing an oak.db that `oak status` then ignores.
+#[test]
+fn init_refuses_dir_whose_oak_holds_global_only_state() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let home = temp.path().join("fake-home");
+    std::fs::create_dir_all(&home).unwrap();
+    let dir = temp.path().join("other-home");
+    std::fs::create_dir_all(dir.join(".oak")).unwrap();
+    std::fs::write(dir.join(".oak/version_check"), "{}\n").unwrap();
+    let home = home.to_str().unwrap();
+
+    let out = oak_with_env(&dir, &["init"], &[("HOME", home)]);
+
+    assert!(!out.status.success(), "init must refuse: {}", stdout(&out));
+    let text = format!("{}{}", stdout(&out), stderr(&out));
+    assert!(text.contains("version_check"), "names the marker: {text}");
+    assert!(
+        !dir.join(".oak/oak.db").exists(),
+        "init must not write oak.db"
+    );
+    assert_eq!(global_entries(&dir.join(".oak")), vec!["version_check"]);
+}
+
+/// A repository whose `.oak/` picked up a stray global-only file (e.g.
+/// `oak config set --global` run with HOME=<repo>) is not opened; the
+/// repo_not_found error comes with a warning naming the directory, the
+/// marker and the recovery, and the walk never lands in an outer repo.
+#[test]
+fn repo_skipped_for_stray_global_file_explains_recovery() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let home = temp.path().join("fake-home");
+    std::fs::create_dir_all(&home).unwrap();
+    let home = home.to_str().unwrap();
+    let outer = temp.path().join("outer");
+    let repo = outer.join("inner");
+    std::fs::create_dir_all(&repo).unwrap();
+    for dir in [&outer, &repo] {
+        let init = oak_with_env(dir, &["init"], &[("HOME", home)]);
+        assert!(init.status.success(), "init: {}", stderr(&init));
+    }
+    std::fs::write(repo.join(".oak/config.json"), "{}\n").unwrap();
+    let db_before = std::fs::read(repo.join(".oak/oak.db")).unwrap();
+
+    let out = oak_with_env(&repo, &["status", "--json"], &[("HOME", home)]);
+
+    assert!(!out.status.success(), "stdout: {}", stdout(&out));
+    let json: Value = serde_json::from_str(&stdout(&out)).expect("stdout should be valid JSON");
+    assert_eq!(json["error"]["code"], "repo_not_found", "{json}");
+    let err = stderr(&out);
+    let canonical = std::fs::canonicalize(&repo).unwrap();
+    assert!(err.contains(&canonical.display().to_string()), "{err}");
+    assert!(
+        err.contains("config.json") && err.contains("remove"),
+        "{err}"
+    );
+    assert_eq!(std::fs::read(repo.join(".oak/oak.db")).unwrap(), db_before);
+
+    // Recovery: removing the stray file makes the repository resolve again.
+    std::fs::remove_file(repo.join(".oak/config.json")).unwrap();
+    let out = oak_with_env(&repo, &["status", "--json"], &[("HOME", home)]);
+    assert!(out.status.success(), "status: {}", stderr(&out));
+    let json: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(
+        json["repository_root"]
+            .as_str()
+            .map(std::path::PathBuf::from),
+        Some(canonical)
+    );
+}
+
+fn global_entries(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
 #[test]
 fn commit_json_failure_uses_structured_error_envelope() {
     let temp = tempfile::TempDir::new().unwrap();

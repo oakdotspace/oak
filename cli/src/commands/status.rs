@@ -674,6 +674,12 @@ fn print_status(
 /// situation with a quick summary of what's here, then offer to initialize a
 /// repo on the spot (interactive only).
 fn not_a_repo(path: &Path) -> Result<()> {
+    if crate::resolve::global_state_marker_root(path).is_some() {
+        // Discovery already explained (on stderr) which global-only entry
+        // stopped it and how to recover; offering `oak init` here would be
+        // refused for the same reason.
+        return Ok(());
+    }
     if let Some(root) = crate::resolve::incomplete_oak_root(path) {
         // An incomplete `.oak/` (no oak.db) is not a repository, and status
         // must not turn it into one by creating `oak.db`. Its other contents

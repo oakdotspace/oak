@@ -45,13 +45,24 @@ pub fn run(path: &Path, interactive: bool) -> Result<()> {
 pub fn run_reporting(path: &Path, interactive: bool) -> Result<InitOutcome> {
     let oak_dir = path.join(".oak");
 
-    // `$HOME/.oak` is Oak's global state directory (credentials, mounts),
-    // never a repository.
-    if crate::resolve::is_home_dir(path) {
-        return Err(OakError::InvalidArgument(format!(
-            "refusing to initialize a repository in your home directory ({}): its .oak/ is Oak's global state directory. Run `oak init` in a project directory instead.",
-            path.display()
-        )));
+    // `<home>/.oak` is Oak's global state directory (credentials, mounts),
+    // never a repository — the same predicate discovery uses, so init never
+    // creates a repository that `oak status` would then refuse to open.
+    match crate::resolve::global_state_reason(path) {
+        Some(None) => {
+            return Err(OakError::InvalidArgument(format!(
+                "refusing to initialize a repository in your home directory ({}): its .oak/ is Oak's global state directory. Run `oak init` in a project directory instead.",
+                path.display()
+            )));
+        }
+        Some(Some(marker)) => {
+            return Err(OakError::InvalidArgument(format!(
+                "refusing to initialize a repository in {}: its .oak/ contains `{marker}`, which only Oak's per-user global state directory (~/.oak) holds. If this is not a global state directory, remove {} and re-run `oak init`; otherwise run `oak init` in a project directory instead.",
+                path.display(),
+                path.join(".oak").join(marker).display()
+            )));
+        }
+        None => {}
     }
     if oak_dir_holds_repository(&oak_dir) {
         return Err(OakError::RepoAlreadyExists);
