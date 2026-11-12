@@ -4208,6 +4208,10 @@ struct EndpointPushOutcome {
     published: bool,
     current_branch_pushed_head: Option<Hash>,
     transfer: TransferCounts,
+    /// The server repo didn't exist and this push created it. The caller
+    /// offers to land the branch on main once the checkout is linked (see
+    /// [`offer_land_on_main_after_first_push`]).
+    repo_created: bool,
 }
 
 const REMOTE_OVERRIDE_RECONCILIATION_NOTE: &str = "the mutation used a remote override that is not the checkout's configured remote, so `oak branch show --remote` would inspect a different server; `oak info --json` only identifies the configured local context";
@@ -5242,6 +5246,14 @@ async fn run_once(
         repo.set_metadata(MetadataKey::RepoName, &repo_name)?;
         push_success(&format!("Linked to {owner}/{repo_name} on {remote_url}"));
     }
+    // Only now is the link saved, which the merge behind this offer reads.
+    // A remote override that isn't persisted would merge against the stored
+    // remote instead of the one just pushed to, so skip the offer then.
+    if publication.repo_created && persist_remote {
+        if let Some(name) = branch_name.as_deref() {
+            offer_land_on_main_after_first_push(&repo, &work_tree, name).await?;
+        }
+    }
     let branch =
         branch_name.ok_or_else(|| OakError::BranchNotFound("no current branch set".to_string()))?;
     Ok(PushCommandOutcome {
@@ -5736,6 +5748,7 @@ async fn push_async_with_endpoint_outcome(
             published,
             current_branch_pushed_head: head,
             transfer: transfer_session.counts(),
+            repo_created: false,
         }
     };
 
@@ -7151,55 +7164,63 @@ async fn push_async_with_endpoint_outcome(
         return Err(OakError::ConflictDetected);
     }
 
-    // First push to a freshly-created repo: the push lands on the user's
-    // personal/feature branch, but `main` stays empty. The web UI's Code
-    // tab and any Pages site then look empty — which reads like the push
-    // silently failed. Offer to land the work on main right here so the
-    // user doesn't have to discover the squash-merge step on their own.
-    if created_repo {
-        if let Some(name) = branch_name {
-            let parented_on_main = repo
-                .get_branch(name)
-                .ok()
-                .flatten()
-                .and_then(|b| b.parent_branch)
-                .is_some_and(|p| p == "main");
-            if parented_on_main {
-                // The merge resets the working tree, so it needs the workdir
-                // lock. If another oak process already owns it — typically the
-                // `oak merge` that initiated this very push — that process is
-                // about to merge itself, so skip the offer entirely.
-                let lock = crate::resolve::resolve(work_tree).ok().and_then(|ctx| {
-                    crate::workdir_lock::WorkdirLock::try_acquire(&ctx.oak_dir).ok()
-                });
-                if let Some(lock) = lock.filter(|_| is_interactive()) {
-                    let prompt = format!(
-                        "Land '{name}' on main now? Otherwise the repo will look empty in the web UI until you run `oak merge`."
-                    );
-                    let confirm = Confirm::new()
-                        .with_prompt(prompt)
-                        .default(true)
-                        .interact()
-                        .unwrap_or(false);
-                    if confirm {
-                        super::merge::merge_to_main_via_server(
-                            &lock, repo, work_tree, name, None, false, false,
-                        )
-                        .await?;
-                    }
-                } else if !is_interactive() {
-                    output::info(
-                        "Run `oak merge` to land this on main — otherwise the repo will look empty in the web UI.",
-                    );
-                }
-            }
-        }
-    }
+    Ok(EndpointPushOutcome {
+        repo_created: created_repo,
+        ..finish(intended_published_head.is_some(), intended_published_head)
+    })
+}
 
-    Ok(finish(
-        intended_published_head.is_some(),
-        intended_published_head,
-    ))
+/// First push to a freshly-created repo: the push lands on the user's
+/// personal/feature branch, but `main` stays empty. The web UI's Code tab and
+/// any Pages site then look empty — which reads like the push silently
+/// failed. Offer to land the work on main right here so the user doesn't have
+/// to discover the squash-merge step on their own.
+///
+/// Call only after the checkout's remote, owner and repo name are saved: the
+/// merge reads them from local metadata, and a first push saves them only
+/// once it succeeds.
+async fn offer_land_on_main_after_first_push(
+    repo: &SqliteRepository,
+    work_tree: &Path,
+    name: &str,
+) -> Result<()> {
+    let parented_on_main = repo
+        .get_branch(name)
+        .ok()
+        .flatten()
+        .and_then(|b| b.parent_branch)
+        .is_some_and(|p| p == "main");
+    if !parented_on_main {
+        return Ok(());
+    }
+    // The merge resets the working tree, so it needs the workdir lock. If
+    // another oak process already owns it — typically an `oak merge` that
+    // initiated this very push — that process is about to merge itself, so
+    // skip the offer entirely.
+    let lock = crate::resolve::resolve(work_tree)
+        .ok()
+        .and_then(|ctx| crate::workdir_lock::WorkdirLock::try_acquire(&ctx.oak_dir).ok());
+    if let Some(lock) = lock.filter(|_| is_interactive()) {
+        let prompt = format!(
+            "Land '{name}' on main now? Otherwise the repo will look empty in the web UI until you run `oak merge`."
+        );
+        let confirm = Confirm::new()
+            .with_prompt(prompt)
+            .default(true)
+            .interact()
+            .unwrap_or(false);
+        if confirm {
+            super::merge::merge_to_main_via_server(
+                &lock, repo, work_tree, name, None, false, false,
+            )
+            .await?;
+        }
+    } else if !is_interactive() {
+        output::info(
+            "Run `oak merge` to land this on main — otherwise the repo will look empty in the web UI.",
+        );
+    }
+    Ok(())
 }
 
 /// Whether stdin is a TTY — used to skip interactive prompts in scripted

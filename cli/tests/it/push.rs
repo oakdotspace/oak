@@ -3518,8 +3518,15 @@ async fn push_repo_flag_links_and_creates_repo_non_interactively() {
         captured.contains("Run `oak merge` to land this on main"),
         "expected headless next-step guidance after creating a remote repo, got: {captured:?}"
     );
-
+    // The land-on-main offer (interactive: a server merge) reads the remote
+    // from local metadata, so the first push must have saved it.
     let repo = SqliteRepository::open(&temp.path().join(".oak/oak.db")).unwrap();
+    assert_eq!(
+        repo.get_metadata(MetadataKey::RemoteUrl)
+            .unwrap()
+            .as_deref(),
+        Some(server.uri().as_str())
+    );
     assert_eq!(
         repo.get_metadata(MetadataKey::RepoOwner)
             .unwrap()
