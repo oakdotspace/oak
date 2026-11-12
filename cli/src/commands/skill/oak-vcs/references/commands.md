@@ -684,9 +684,17 @@ oak group invite web alice                # adds them to the org first (org owne
 oak group remove web alice
 oak group grant web mono --role write     # org owners/admins; `grant public REPO` makes it public
 oak group revoke web mono                 # `revoke public REPO` makes it private
+oak group agent list --json               # the org's agents (service accounts) and their groups
+oak group agent add web deploy-bot        # the agent reaches what web reaches (maintainers of web may)
+oak group agent remove web deploy-bot
 oak group switch web                      # this checkout works as @group/web (see below)
 oak group switch --clear                  # back to your own access
 ```
+
+An org's **agents** (service accounts, created under the org's Settings →
+Agents) reach what the groups they're on reach, never their creator's
+access. A new agent is on no group, so it reaches only public repos until
+`oak group agent add` puts it on one. Built-in groups don't take agents.
 
 `oak group switch NAME` makes a 30-day key whose grant is that group and
 uses it for this checkout only (the old key is kept in `.oak/` and put back

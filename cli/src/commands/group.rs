@@ -11,6 +11,11 @@
 //! granting it Read makes a repo public) and `members` (everyone in the org:
 //! adding someone to it adds them to the org, removing them takes them out).
 //!
+//! An org's own agents (service accounts) are on groups too: `oak group agent
+//! add web deploy-bot` puts the agent `deploy-bot` on `web`, and its keys then
+//! reach what `web` reaches, never its creator's access. `oak group agent list`
+//! lists the org's agents and their groups.
+//!
 //! `oak groups` lists the groups you're in. `oak group switch NAME` makes the
 //! current checkout work as that group, so you see and change exactly what it
 //! may: it makes a short-lived key whose grant is that group, and uses it for
@@ -58,8 +63,26 @@ pub struct Group {
     pub members: Vec<String>,
     #[serde(default)]
     pub maintainers: Vec<String>,
+    /// The org's agents (service accounts) on this group. Absent from
+    /// servers before agents could be put on groups.
+    #[serde(default)]
+    pub agents: Vec<String>,
     #[serde(default)]
     pub repos: Vec<RepoRole>,
+}
+
+/// One of the org's agents (service accounts), from
+/// `GET /api/orgs/:org/service-accounts`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Agent {
+    pub name: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub disabled: bool,
+    /// The groups it was put on, which are what it can reach.
+    #[serde(default)]
+    pub groups: Vec<String>,
 }
 
 fn custom_kind() -> String {
@@ -121,6 +144,15 @@ pub enum GroupAction {
     Revoke {
         slug: String,
         repo: String,
+    },
+    AgentList,
+    AgentAdd {
+        slug: String,
+        agent: String,
+    },
+    AgentRemove {
+        slug: String,
+        agent: String,
     },
 }
 
@@ -275,6 +307,60 @@ async fn call(
     }
 }
 
+/// Put an agent on a group, or take it off. There's no `/teams` fallback: a
+/// server that predates groups predates agents on them too.
+async fn agent_call(target: &OrgTarget, method: reqwest::Method, tail: &str) -> Result<Value> {
+    let client = crate::http::api_client();
+    match call_with(
+        &target.remote,
+        &target.org,
+        target.token.as_deref(),
+        client.request(method, target.url(tail)),
+    )
+    .await
+    {
+        // No such route: a 404 with no error message of ours, or the 405 an
+        // older server's GET-only catch-all answers.
+        Err(OakError::GroupNotFound(message)) if message.ends_with("(HTTP 404 Not Found)") => {
+            Err(agents_unsupported())
+        }
+        Err(OakError::Server(message)) if message == "HTTP 405 Method Not Allowed" => {
+            Err(agents_unsupported())
+        }
+        // The group exists but the agent doesn't.
+        Err(OakError::GroupNotFound(message)) if message.contains("No agent named") => {
+            Err(OakError::InvalidArgument(
+                message
+                    .split_once(" (")
+                    .map(|(_, rest)| rest.trim_end_matches(')').to_string())
+                    .unwrap_or(message),
+            ))
+        }
+        other => other,
+    }
+}
+
+fn agents_unsupported() -> OakError {
+    OakError::Server("this server can't put agents on groups yet; it needs updating".into())
+}
+
+async fn list_agents(target: &OrgTarget) -> Result<Vec<Agent>> {
+    let client = crate::http::api_client();
+    let url = format!(
+        "{}/api/orgs/{}/service-accounts",
+        target.remote,
+        urlencoding::encode(&target.org)
+    );
+    let value = call_with(
+        &target.remote,
+        &target.org,
+        target.token.as_deref(),
+        client.get(url),
+    )
+    .await?;
+    serde_json::from_value(value).map_err(|_| OakError::Server("invalid agents response".into()))
+}
+
 fn parse_group(value: Value) -> Result<Group> {
     serde_json::from_value(value).map_err(|_| OakError::Server("invalid group response".into()))
 }
@@ -313,12 +399,17 @@ fn summary(group: &Group) -> String {
         "public" => "anyone".to_string(),
         "members" => format!("everyone in the org ({})", group.members.len()),
         _ => format!(
-            "{} {}",
+            "{} {}{}",
             group.members.len(),
             if group.members.len() == 1 {
                 "person"
             } else {
                 "people"
+            },
+            match group.agents.len() {
+                0 => String::new(),
+                1 => ", 1 agent".to_string(),
+                n => format!(", {n} agents"),
             }
         ),
     };
@@ -564,6 +655,85 @@ pub async fn run(remote: String, org: &str, action: GroupAction, json_output: bo
             }
             Ok(())
         }
+        GroupAction::AgentList => {
+            let agents = list_agents(&target).await?;
+            if json_output {
+                return output::print_json(&AgentsJson {
+                    schema_version: SCHEMA_VERSION,
+                    org: &target.org,
+                    agents: &agents,
+                });
+            }
+            if agents.is_empty() {
+                output::print_line(&format!(
+                    "{} has no agents. Org owners and admins create them under the org's \
+                     Settings → Agents.",
+                    target.org
+                ));
+                return Ok(());
+            }
+            let width = agents.iter().map(|a| a.name.len()).max().unwrap_or(0);
+            for agent in &agents {
+                output::print_line(&format!("{:width$}  {}", agent.name, agent_line(agent)));
+            }
+            Ok(())
+        }
+        GroupAction::AgentAdd { slug, agent } => {
+            let slug = validate_slug(&slug, "group name")?;
+            let agent = validate_slug(&agent, "agent name")?;
+            let tail = format!(
+                "{}/agents/{}",
+                urlencoding::encode(&slug),
+                urlencoding::encode(&agent)
+            );
+            let group = parse_group(agent_call(&target, reqwest::Method::PUT, &tail).await?)?;
+            if !json_output {
+                output::success(&format!(
+                    "{agent} is on @group/{slug}: its keys reach what the group reaches"
+                ));
+            }
+            print_group(&target.org, &group, Vec::new(), json_output)
+        }
+        GroupAction::AgentRemove { slug, agent } => {
+            let slug = validate_slug(&slug, "group name")?;
+            let agent = validate_slug(&agent, "agent name")?;
+            let tail = format!(
+                "{}/agents/{}",
+                urlencoding::encode(&slug),
+                urlencoding::encode(&agent)
+            );
+            let group = parse_group(agent_call(&target, reqwest::Method::DELETE, &tail).await?)?;
+            if !json_output {
+                output::success(&format!("Took {agent} off @group/{slug}"));
+            }
+            print_group(&target.org, &group, Vec::new(), json_output)
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct AgentsJson<'a> {
+    schema_version: u32,
+    org: &'a str,
+    agents: &'a [Agent],
+}
+
+/// What `oak group agent list` says after an agent's name.
+fn agent_line(agent: &Agent) -> String {
+    let groups = if agent.groups.is_empty() {
+        "no groups (public repos only)".to_string()
+    } else {
+        agent
+            .groups
+            .iter()
+            .map(|g| format!("@group/{g}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    if agent.disabled {
+        format!("{groups}  disabled")
+    } else {
+        groups
     }
 }
 
@@ -638,6 +808,9 @@ fn print_group(org: &str, group: &Group, ancestors: Vec<String>, json_output: bo
                     group.members.join(", ")
                 }
             ));
+            if !group.agents.is_empty() {
+                output::print_line(&format!("  agents: {}", group.agents.join(", ")));
+            }
         }
     }
     if group.repos.is_empty() {
@@ -1004,8 +1177,31 @@ mod tests {
             kind: "custom".into(),
             members: Vec::new(),
             maintainers: Vec::new(),
+            agents: Vec::new(),
             repos: Vec::new(),
         }
+    }
+
+    #[test]
+    fn an_agent_line_names_its_groups_or_says_it_has_none() {
+        let agent = |groups: &[&str], disabled| Agent {
+            name: "bot".into(),
+            display_name: String::new(),
+            disabled,
+            groups: groups.iter().map(|g| g.to_string()).collect(),
+        };
+        assert_eq!(
+            agent_line(&agent(&["web", "ops"], false)),
+            "@group/web, @group/ops"
+        );
+        assert_eq!(
+            agent_line(&agent(&[], false)),
+            "no groups (public repos only)"
+        );
+        assert_eq!(agent_line(&agent(&["web"], true)), "@group/web  disabled");
+        // A server from before agents were on groups sends no `groups`.
+        let old: Agent = serde_json::from_value(json!({"name": "bot", "disabled": false})).unwrap();
+        assert!(old.groups.is_empty());
     }
 
     #[test]

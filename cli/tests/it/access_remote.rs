@@ -372,3 +372,126 @@ async fn mount_paths_become_a_view_only_where_the_server_serves_one() {
         "{err}"
     );
 }
+
+/// `oak group agent`: the org's agents (service accounts) on groups.
+#[tokio::test]
+async fn group_agent_commands_put_agents_on_groups() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/orgs/acme/service-accounts"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {"name": "deploy-bot", "display_name": "", "disabled": false,
+             "created_at": "2026-11-11T00:00:00Z", "groups": ["web", "ops"]},
+            {"name": "nightly", "display_name": "", "disabled": true,
+             "created_at": "2026-11-11T00:00:00Z", "groups": []},
+        ])))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/api/orgs/acme/groups/web/agents/deploy-bot"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "slug": "web", "parent": null, "description": "", "kind": "custom",
+            "members": ["bob"], "maintainers": ["bob"], "agents": ["deploy-bot"],
+            "repos": [{"repo": "mono", "role": "writer"}],
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/api/orgs/acme/groups/web/agents/ghost"))
+        .respond_with(
+            ResponseTemplate::new(404)
+                .set_body_json(serde_json::json!({"error": "No agent named \"ghost\""})),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/api/orgs/acme/groups/web/agents/deploy-bot"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "slug": "web", "parent": null, "description": "", "kind": "custom",
+            "members": ["bob"], "maintainers": ["bob"], "agents": [], "repos": [],
+        })))
+        .mount(&server)
+        .await;
+    // A server from before agents were on groups: its catch-all only answers GET.
+    Mock::given(method("PUT"))
+        .and(path("/api/orgs/acme/groups/old/agents/deploy-bot"))
+        .respond_with(ResponseTemplate::new(405))
+        .mount(&server)
+        .await;
+    let uri = server.uri();
+    let org = ["--org", "acme", "--remote", uri.as_str()];
+    let cmd = |parts: &[&str]| {
+        let mut all: Vec<&str> = parts.to_vec();
+        all.extend_from_slice(&org);
+        args(&all)
+    };
+
+    let out = oak(cmd(&["group", "agent", "list"])).await;
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("deploy-bot  @group/web, @group/ops"),
+        "{text}"
+    );
+    assert!(
+        text.contains("nightly     no groups (public repos only)  disabled"),
+        "{text}"
+    );
+    let out = oak(cmd(&["group", "agent", "list", "--json"])).await;
+    assert_eq!(
+        json_of(&out)["agents"][0]["groups"],
+        serde_json::json!(["web", "ops"])
+    );
+
+    let out = oak(cmd(&[
+        "group",
+        "agent",
+        "add",
+        "web",
+        "deploy-bot",
+        "--json",
+    ]))
+    .await;
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        json_of(&out)["group"]["agents"],
+        serde_json::json!(["deploy-bot"])
+    );
+    let out = oak(cmd(&["group", "agent", "add", "@group/web", "deploy-bot"])).await;
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("agents: deploy-bot"), "{text}");
+
+    let out = oak(cmd(&[
+        "group",
+        "agent",
+        "remove",
+        "web",
+        "deploy-bot",
+        "--json",
+    ]))
+    .await;
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(json_of(&out)["group"]["agents"], serde_json::json!([]));
+
+    let out = oak(cmd(&["group", "agent", "add", "web", "ghost", "--json"])).await;
+    assert!(!out.status.success());
+    let body = json_of(&out);
+    assert_eq!(body["error"]["code"], "invalid_argument", "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("No agent named"),
+        "{body}"
+    );
+
+    let out = oak(cmd(&["group", "agent", "add", "old", "deploy-bot"])).await;
+    assert!(!out.status.success());
+    let all = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(all.contains("can't put agents on groups yet"), "{all}");
+}

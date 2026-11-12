@@ -71,6 +71,7 @@ oak owners --branch --json          # boundaries the branch touches + approval s
 oak groups --json                   # the groups you're in (* = the one this checkout works as)
 oak group list|show|create|add|remove|invite --json # the org's groups (nested: sub-group members count for the parent)
 oak group grant web mono --role write # give a group access to a repo (`grant public REPO` makes it public)
+oak group agent add web deploy-bot  # put an org agent (service account) on a group (list|add|remove)
 oak group switch web | --clear      # make this checkout work as a group, or go back to your own access
 oak clone acme/mono --path apps/web --path libs/ui # only those directories (a view where the server has boundaries)
 oak ls|cat|grep --remote ... --json # peek at paths outside your checkout (read-only, permission-filtered)

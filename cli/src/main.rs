@@ -3636,6 +3636,12 @@ enum GroupCommands {
         /// The repo, as REPO or ORG/REPO.
         repo: String,
     },
+    /// The org's agents (service accounts) on groups. An agent reaches what
+    /// the groups it's on reach, never its creator's access.
+    Agent {
+        #[command(subcommand)]
+        action: GroupAgentCommands,
+    },
     /// Make this checkout work as a group: you see and change exactly what
     /// the group can, until `--clear`. With no name, says which it is.
     /// Uses a 30-day key whose grant is the group, for this checkout only.
@@ -3645,6 +3651,28 @@ enum GroupCommands {
         /// Go back to your own access.
         #[arg(long, conflicts_with = "slug")]
         clear: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum GroupAgentCommands {
+    /// The org's agents and the groups each is on (org owners and admins).
+    List,
+    /// Put one of the org's agents on a group. It then reaches what the group
+    /// reaches. Takes being a maintainer of the group (or an org owner or
+    /// admin); built-in groups don't take agents.
+    Add {
+        /// Group name (e.g. `web`).
+        slug: String,
+        /// Agent name (e.g. `deploy-bot`).
+        agent: String,
+    },
+    /// Take an agent off a group.
+    Remove {
+        /// Group name.
+        slug: String,
+        /// Agent name.
+        agent: String,
     },
 }
 
@@ -6128,6 +6156,15 @@ fn main() {
                     GroupAction::Grant { slug, repo, role }
                 }
                 GroupCommands::Revoke { slug, repo } => GroupAction::Revoke { slug, repo },
+                GroupCommands::Agent { action } => match action {
+                    GroupAgentCommands::List => GroupAction::AgentList,
+                    GroupAgentCommands::Add { slug, agent } => {
+                        GroupAction::AgentAdd { slug, agent }
+                    }
+                    GroupAgentCommands::Remove { slug, agent } => {
+                        GroupAction::AgentRemove { slug, agent }
+                    }
+                },
                 GroupCommands::Switch { .. } => unreachable!("handled above"),
             };
             rt.block_on(commands::group::run(remote, &org, action, json))
