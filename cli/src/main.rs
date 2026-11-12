@@ -914,7 +914,7 @@ enum Commands {
         #[arg(value_name = "BRANCH", conflicts_with = "branch_flag")]
         branch: Option<String>,
 
-        /// The branch, as `oak queue` takes it.
+        /// The branch, as `--repo` targets take it.
         #[arg(long = "branch", value_name = "NAME")]
         branch_flag: Option<String>,
 
@@ -939,16 +939,6 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-
-    /// The repo's merge queue: queue a branch instead of merging it.
-    ///
-    /// The server tests queued branches together with everything ahead of
-    /// them, as the exact tree main will have (batched, speculatively, and
-    /// bisected on failure), and lands them in order. While the repo requires
-    /// the queue, `oak merge` onto main is refused with merge_queue_required.
-    /// Run from a checkout, or name the target with --repo and --branch.
-    // In its own struct for the same stack-frame reason as `Start`.
-    Queue(QueueArgs),
 
     /// Export this oak repository's history into a fresh git repository
     /// (or, with --tree-only --at HASH, materialize one verified tree).
@@ -1922,61 +1912,6 @@ enum CiCommands {
 
         /// Emit one machine-readable JSON document (preview, authorization,
         /// and with --wait the run's wait summary). Never prompts.
-        #[arg(long)]
-        json: bool,
-    },
-}
-
-#[derive(clap::Args)]
-struct QueueArgs {
-    #[command(subcommand)]
-    action: QueueCommands,
-}
-
-#[derive(Subcommand)]
-enum QueueCommands {
-    /// Queue a branch (default: the current branch) at its pushed head.
-    ///
-    /// From a checkout the server refuses (branch_moved) unless the branch's
-    /// server head is the checkout's head, so push first.
-    Add {
-        /// Branch (default: the current branch).
-        branch: Option<String>,
-        /// Ahead of lower-priority branches not yet being tested (-100..100).
-        #[arg(long, default_value_t = 0, allow_negative_numbers = true)]
-        priority: i32,
-        /// Wait until the branch lands (exit 0) or leaves the queue (exit 1),
-        /// up to N minutes (default 60).
-        #[arg(long, value_name = "MINUTES", num_args = 0..=1, default_missing_value = "60")]
-        wait: Option<u64>,
-        /// Repository as OWNER/NAME, without a checkout (needs a branch).
-        #[arg(long, value_name = "OWNER/NAME")]
-        repo: Option<String>,
-        /// Server URL with --repo (default: OAK_REMOTE, then https://oak.space).
-        #[arg(long, value_name = "URL")]
-        remote: Option<String>,
-        #[arg(long)]
-        json: bool,
-    },
-    /// What's queued, which trains are testing, and recent results.
-    Status {
-        /// Branch to highlight (default: the current branch).
-        #[arg(long, value_name = "NAME")]
-        branch: Option<String>,
-        #[arg(long, value_name = "OWNER/NAME")]
-        repo: Option<String>,
-        #[arg(long, value_name = "URL")]
-        remote: Option<String>,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Take a branch (default: the current branch) out of the queue.
-    Remove {
-        branch: Option<String>,
-        #[arg(long, value_name = "OWNER/NAME")]
-        repo: Option<String>,
-        #[arg(long, value_name = "URL")]
-        remote: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -6287,55 +6222,6 @@ fn main() {
             json,
         )),
 
-        Commands::Queue(QueueArgs { action }) => match action {
-            QueueCommands::Add {
-                branch,
-                priority,
-                wait,
-                repo,
-                remote,
-                json,
-            } => rt.block_on(commands::queue::add(
-                &cwd,
-                &commands::branch_target::TargetArgs {
-                    repo,
-                    branch,
-                    remote,
-                },
-                priority,
-                wait,
-                json,
-            )),
-            QueueCommands::Status {
-                branch,
-                repo,
-                remote,
-                json,
-            } => rt.block_on(commands::queue::status(
-                &cwd,
-                &commands::branch_target::TargetArgs {
-                    repo,
-                    branch,
-                    remote,
-                },
-                json,
-            )),
-            QueueCommands::Remove {
-                branch,
-                repo,
-                remote,
-                json,
-            } => rt.block_on(commands::queue::remove(
-                &cwd,
-                &commands::branch_target::TargetArgs {
-                    repo,
-                    branch,
-                    remote,
-                },
-                json,
-            )),
-        },
-
         Commands::Ci { action } => match action {
             CiCommands::Trigger {
                 expected_commit,
@@ -7610,12 +7496,6 @@ fn print_help() {
         "merge",
         "[BRANCH] [--wait[=MIN]] [--into-parent] [--continue|--abort|--dry-run] [--json]",
         "Server squash-merge onto main (advances main, closes branch)",
-        RED,
-    );
-    print_cmd(
-        "queue",
-        "add|status|remove [BRANCH]",
-        "Use the merge queue instead of merging directly",
         RED,
     );
 

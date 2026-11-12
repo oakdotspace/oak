@@ -26,28 +26,6 @@ If CI concludes failure under `--wait`, the merge errors and names the
 inspecting the failed run (`oak ci logs`) and only when the user has asked to
 land despite CI — never as a first response to a 412.
 
-## Merge queue
-
-A repo can require its **merge queue**: then `oak merge` onto main is refused
-(HTTP 409, code `merge_queue_required`). Queue the branch instead; the server
-tests it together with everything queued ahead of it, as the exact tree main
-will have, and lands it in order (batched, tested speculatively, bisected on
-failure, so only the branch that breaks CI is ejected).
-
-```bash
-oak push                          # the queue tests the server head; push first
-oak queue add --json              # queue the current branch (refuses branch_moved if unpushed)
-oak queue add --wait --json       # ...and wait until it lands (exit 0) or is ejected (exit 1)
-oak queue status --json           # entries, trains testing, recent results, stats
-oak queue remove                  # take it back out
-```
-
-Pushing a queued branch is fine: it is re-tested at the new head, keeping its
-place. Ejection reasons: `ci_failed` (read it with `oak ci logs`, fix, push,
-re-queue), `conflict` (`oak pull`, resolve, push, re-queue), `merge_refused`
-(access, approvals). Queueing is landing: the same agent norm as `oak merge`
-applies.
-
 **Agent norm: don't merge your own branch unless the user explicitly asked
 you to land it.** `oak push` / `oak finish` make work reviewable; `oak merge`
 changes main.

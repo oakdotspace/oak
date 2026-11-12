@@ -1,5 +1,5 @@
 //! The branch an API command points at, and with what credential — shared by
-//! `oak queue` and `oak approve`. Two ways to name the target:
+//! `oak approve` and other repo-scoped commands. Two ways to name the target:
 //!
 //! * from a checkout or mount: the remote, repo, current branch and its head
 //!   come from the workspace;
@@ -134,18 +134,6 @@ impl Target {
     }
 }
 
-pub(crate) fn shell_word(value: &str) -> String {
-    if !value.is_empty()
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_./:@".contains(&b))
-    {
-        value.to_string()
-    } else {
-        format!("'{}'", value.replace('\'', r"'\''"))
-    }
-}
-
 pub(crate) async fn bounded_body(mut response: reqwest::Response) -> Result<Vec<u8>> {
     if response
         .content_length()
@@ -184,12 +172,5 @@ mod tests {
         for bad in ["oak", "/oak", "oak/", "a/b/c"] {
             assert!(parse_repo_slug(bad).is_err(), "{bad}");
         }
-    }
-
-    #[test]
-    fn branch_names_are_quoted_in_recommended_commands() {
-        assert_eq!(shell_word("feature"), "feature");
-        assert_eq!(shell_word("contrib/bob/fix"), "contrib/bob/fix");
-        assert_eq!(shell_word("it's"), r"'it'\''s'");
     }
 }

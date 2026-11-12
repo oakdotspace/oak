@@ -156,7 +156,7 @@ claude mcp add oak -- oak mcp
 ```
 
 The tools are read-only: status, diffs, history, branch triage and review, CI
-runs and logs, findings, and the merge queue. `oak mcp --allow-write` adds
+runs and logs, and findings. `oak mcp --allow-write` adds
 commit, set description, and push. Merging and closing a branch are never
 offered, so they stay a deliberate step.
 

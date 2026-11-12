@@ -92,9 +92,6 @@ open	json
 owners	json	
 pull	json	
 push	json	
-queue add	json	
-queue remove	json	
-queue status	json	
 refs inspect	json	
 release create	json	
 release delete	json	

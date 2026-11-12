@@ -7,7 +7,7 @@
 //! refuses the credentials an agent normally holds (`oak login` tokens,
 //! unscoped keys, service accounts), and this command says what to do instead.
 //!
-//! Targets resolve like `oak queue` (`branch_target`): the checkout's remote, repo and
+//! Targets resolve through `branch_target`: the checkout's remote, repo and
 //! branch, or `--repo OWNER/NAME --branch NAME` from anywhere. From a checkout
 //! the approval names the head this checkout has, so a branch that moved since
 //! is refused rather than approved unseen.

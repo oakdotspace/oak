@@ -385,18 +385,6 @@ const TOOLS: &[Tool] = &[
         },
     },
     Tool {
-        name: "oak_queue_status",
-        description: "The merge queue: queued entries, trains under test, recent results.",
-        params: &[param("branch", "string", "Branch to highlight")],
-        write: false,
-        ok_codes: JSON_OK,
-        shape: None,
-        build: |args| {
-            Ok(Invocation::new(&["queue", "status", "--json"])
-                .option("--branch", string(args, "branch")?))
-        },
-    },
-    Tool {
         name: "oak_commit",
         description: "Checkpoint every change in the working tree locally. Takes no message: \
                       the branch description says what the work is.",
@@ -842,9 +830,9 @@ mod tests {
                 "branch": "x", "run_id": 1, "description": "x",
             }))
             .unwrap();
-            for word in ["merge", "close", "queue add", "reset"] {
+            for word in ["merge", "close", "reset"] {
                 let line = invocation.args.join(" ");
-                let safe = line.contains("--merge-preview") || line.contains("queue status");
+                let safe = line.contains("--merge-preview");
                 assert!(safe || !line.contains(word), "{}: {line}", tool.name);
             }
         }

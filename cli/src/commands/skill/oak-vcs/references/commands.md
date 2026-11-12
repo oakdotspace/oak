@@ -343,7 +343,6 @@ work builds on unmerged work.
   merges it in; the pull receipt reports `restacked_from`.
 - `oak merge --into-parent` folds a stacked branch into its parent locally
   instead.
-- The merge queue only lands branches parented on `main`.
 
 ### oak desc [TEXT] | --file FILE
 Set the current branch description (`-` for stdin). This becomes the
@@ -740,8 +739,7 @@ long as the branch's changes inside that boundary are unchanged.
 
 `oak merge` is refused with exit 1 and code `approvals_required`, carrying
 `missing_approvals` (`path`, `owner_team` (the owner group), `approvers`). `--wait` doesn't
-wait: nothing but an approval clears it. `oak queue add` refuses the same
-way. Who may force past it is a repo setting (Settings → Access): by default
+wait: nothing but an approval clears it. Who may force past it is a repo setting (Settings → Access): by default
 an org admin, on the branch page only, so `oak merge --force` doesn't. It can
 also allow an org admin's own credentials, or no one. A force is audited.
 
