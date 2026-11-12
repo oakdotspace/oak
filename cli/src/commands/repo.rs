@@ -561,8 +561,8 @@ pub async fn clone_repo_with_seed(
     // `--branch` means "switch to this working branch after clone". Main is
     // intentionally server-only, so reject it before credentials, network,
     // destination creation, or personal-branch initialization can happen.
-    // A read-only main snapshot can be added later as an explicit detached
-    // mode without changing this mutation-free preflight contract.
+    // A read-only main snapshot is the explicit detached mode with
+    // `--expected-head`, which selects main on the wire only.
     if branch == Some("main") {
         return Err(OakError::InvalidArgument(
             "`main` only exists on the server — omit `--branch main` to clone its current tree onto a fresh personal branch"
@@ -584,6 +584,11 @@ pub async fn clone_repo_with_seed(
         shallow,
         sparse,
         branch,
+        // Proof and pull selection. A pinned `--detached` clone selects the
+        // default branch on the wire while the local checkout stays detached
+        // (`branch` remains the local working branch: none).
+        selected_branch: branch
+            .or((detached && expected_head.is_some()).then_some(oak_core::DEFAULT_BRANCH)),
         expected_head,
         integrity_policy,
         auth_token: super::integrity::effective_token(remote),
@@ -607,6 +612,7 @@ struct CloneOptions<'a> {
     shallow: bool,
     sparse: Option<SparseCone>,
     branch: Option<&'a str>,
+    selected_branch: Option<&'a str>,
     expected_head: Option<&'a str>,
     integrity_policy: super::integrity::CloneIntegrityPolicy,
     /// One normalized credential is bound to capability, proof, pull, and
@@ -1136,6 +1142,7 @@ async fn get_single_repo(
         shallow,
         sparse,
         branch,
+        selected_branch: selection,
         expected_head,
         integrity_policy,
         auth_token,
@@ -1152,14 +1159,15 @@ async fn get_single_repo(
     // narrows the server-side history root to the selected branch, so its
     // history proof must use the same scope. Capable servers independently
     // bind either shape to the requested selected-branch identity.
-    let preflight_branch = shallow.then_some(branch).flatten();
+    let preflight_branch = shallow.then_some(selection).flatten();
     let mut preflight = super::integrity::preflight_clone_acquisition_with_policy_and_token(
         remote,
         &format!("{owner}/{name}"),
         shallow,
         preflight_branch,
-        branch,
+        selection,
         expected_head,
+        detached,
         sparse.as_ref().map(SparseCone::prefixes),
         integrity_policy,
         auth_token.as_deref(),
@@ -1233,7 +1241,7 @@ async fn get_single_repo(
             owner,
             name,
             shallow,
-            branch,
+            branch: selection,
             selected_branch: preflight
                 .selected_branch
                 .as_ref()
@@ -1269,8 +1277,9 @@ async fn get_single_repo(
             &format!("{owner}/{name}"),
             shallow,
             preflight_branch,
-            branch,
+            selection,
             None,
+            detached,
             sparse.as_ref().map(SparseCone::prefixes),
             integrity_policy,
             auth_token.as_deref(),
@@ -1284,7 +1293,7 @@ async fn get_single_repo(
                 owner,
                 name,
                 shallow,
-                branch,
+                branch: selection,
                 selected_branch: preflight
                     .selected_branch
                     .as_ref()
@@ -1324,7 +1333,8 @@ async fn get_single_repo(
                     &format!("{owner}/{name}"),
                     super::integrity::CloneRetrySelection {
                         shallow,
-                        branch,
+                        branch: selection,
+                        detached,
                         expected_head,
                         paths: sparse.as_ref().map(SparseCone::prefixes),
                     },
@@ -1494,6 +1504,21 @@ async fn get_single_repo(
     // A negotiated selected-branch acquisition publishes that server branch
     // directly. Unselected and legacy clones retain the longstanding local
     // branch behavior.
+    if let Some(expected) = expected_head {
+        // An exact pin must have produced snapshot-bound selected-branch
+        // evidence that names that very head; never fall back to whatever
+        // head the pull happened to serve.
+        let bound = pinned_selection
+            .as_ref()
+            .is_some_and(|(_, head)| head.to_string() == expected);
+        if !bound {
+            cleanup();
+            return Err(OakError::Server(
+                "pull did not prove the pinned --expected-head as the selected branch head; clone was not created"
+                    .to_string(),
+            ));
+        }
+    }
     let chosen_head = if let Some((branch, head)) = pinned_selection {
         if repo.get_commit(&head).inspect_err(|_| cleanup())?.is_none() {
             cleanup();
@@ -1503,8 +1528,15 @@ async fn get_single_repo(
         }
         repo.set_branch_head(&branch, &head)
             .inspect_err(|_| cleanup())?;
-        repo.set_current_branch(&branch)
-            .inspect_err(|_| cleanup())?;
+        if detached {
+            // Pinned detached: the server's default branch is mirrored as a
+            // ref, but HEAD stays detached at the proof's exact head and no
+            // personal or working branch exists.
+            repo.set_current_branch("").inspect_err(|_| cleanup())?;
+        } else {
+            repo.set_current_branch(&branch)
+                .inspect_err(|_| cleanup())?;
+        }
         Some(head)
     } else if let Some(branch) = branch {
         let branch_data = repo.get_branch(branch).inspect_err(|_| cleanup())?;
@@ -1765,7 +1797,7 @@ async fn get_single_repo(
             })
             .transpose()?;
         let initial_pull_snapshot_bound = preflight.snapshot_token.is_some();
-        let selected_branch_snapshot_bound = branch.map(|_| preflight.selected_branch.is_some());
+        let selected_branch_snapshot_bound = selection.map(|_| preflight.selected_branch.is_some());
         let snapshot_bound = initial_pull_snapshot_bound
             && selected_branch_snapshot_bound.is_none_or(std::convert::identity);
         let (acquisition_profile, proof_scope) = if snapshot_bound {
@@ -1804,7 +1836,7 @@ async fn get_single_repo(
                     mode: if shallow { "shallow" } else { "full" },
                     depth: shallow.then_some(1),
                 },
-                selected_branch: branch,
+                selected_branch: selection,
                 expected_head,
                 materialization: CloneMaterializationRequest {
                     mode: if sparse.is_some() { "sparse" } else { "full" },

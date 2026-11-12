@@ -66,6 +66,7 @@ mod mount_lifecycle;
 mod mount_remote;
 mod mount_ungated;
 mod pages_site;
+mod pinned_detached_clone;
 mod piped_output;
 mod pull;
 mod pull_local_commit_preservation;

@@ -8,7 +8,7 @@ fn handwritten_top_level_help_exposes_integrity_workflows() {
     let help = String::from_utf8(output.stdout).expect("utf-8 help");
     for expected in [
         "clone       [ORG/REPO] [--branch NAME",
-        "--branch NAME [--expected-head FULL]",
+        "[--branch NAME | --detached] [--expected-head FULL]",
         "--allow-unverified-integrity] [--allow-legacy-scope",
         "doctor      --repo ORG/REPO",
         "--verify metadata|existence|bytes",

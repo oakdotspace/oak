@@ -22,7 +22,7 @@ oak clone http://oak.internal:8080/acme/app
 
 | Area | Commands |
 |---|---|
-| Sync | `push` (legacy and staged-v1, chunked large files), `pull`, `clone` (`--shallow`, `--path`, `--branch --expected-head`), `mount` |
+| Sync | `push` (legacy and staged-v1, chunked large files), `pull`, `clone` (`--shallow`, `--path`, `--branch --expected-head`, `--detached --expected-head`), `mount` |
 | Branches | `oak branch list --remote`, `branch rename`, `close --remote`, `oak desc` sync, `merge` (server-side squash with three-way text merge, 409 + `conflict_paths` on overlap) |
 | History and review | `oak log --remote`, `oak diff --remote`, `oak branch train`, `oak file --remote` (raw reads) |
 | Integrity | `oak doctor`, `oak blob info`, snapshot-pinned clone preflight |

@@ -1291,3 +1291,83 @@ async fn repo_visibility_round_trips_through_serve() {
     );
     assert!(!missing.status.success());
 }
+
+/// fb-663 / fb-483: pinned detached clones against the real local server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pinned_detached_clone_lands_at_main_pin_without_publishing_a_branch() {
+    let h = Harness::start().await;
+    let seed = seeded_main(&h);
+    let pin = h.api("/api/acme/demo/branches/main").await["head"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let branches_before = h.api("/api/acme/demo/branches").await;
+
+    for (name, extra) in [
+        ("pin-full", vec![]),
+        ("pin-shallow", vec!["--shallow"]),
+        ("pin-path", vec!["--path", "src"]),
+    ] {
+        let mut args = vec!["--detached", "--expected-head", pin.as_str()];
+        args.extend(extra.iter().copied());
+        let peer = h.clone(name, &args);
+        let status = h.json(&peer, &["status", "--json"]);
+        assert_eq!(status["head"], pin.as_str(), "{name}: {status}");
+        assert_eq!(read(&peer, "src/main.rs"), "fn main() {}\n", "{name}");
+        if name != "pin-path" {
+            assert_eq!(read(&peer, "README.md"), "hello\n", "{name}");
+        } else {
+            assert!(!peer.join("README.md").exists(), "{name} sparse");
+        }
+        let listed = h.ok(&peer, &["branch", "list"]);
+        assert!(!listed.contains("mrmrs"), "{name}: {listed}");
+        // Detached: no working branch, commit refuses.
+        write(&peer, "src/main.rs", "fn main() { 1 }\n");
+        let commit = h.oak(&peer, &["commit"]);
+        assert!(!commit.status.success(), "{name}: commit must refuse");
+        assert!(
+            String::from_utf8_lossy(&commit.stderr).contains("oak switch -c")
+                || String::from_utf8_lossy(&commit.stdout).contains("oak switch -c"),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        h.api("/api/acme/demo/branches").await,
+        branches_before,
+        "a clone must not publish a branch"
+    );
+
+    // Named-branch pins are unchanged: they still land on that branch.
+    push_branch(&h, &seed, "feat", &[("f.txt", "f\n")]);
+    let feat = h.api("/api/acme/demo/branches/feat").await["head"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let named = h.clone("pin-named", &["--branch", "feat", "--expected-head", &feat]);
+    assert_eq!(current_branch(&h, &named), "feat");
+
+    // Main advances: the old pin is stale and no destination appears.
+    let writer = h.clone("writer", &["--detached"]);
+    h.ok(&writer, &["switch", "-c", "adv"]);
+    write(&writer, "later.txt", "later\n");
+    h.ok(&writer, &["desc", "advance"]);
+    h.ok(&writer, &["commit"]);
+    h.ok(&writer, &["push", "--json"]);
+    assert_eq!(h.json(&writer, &["merge", "--json"])["merged"], true);
+    let url = format!("{}/acme/demo", h.remote);
+    let stale = h.oak(
+        &h.root,
+        &[
+            "clone",
+            &url,
+            "stale",
+            "--detached",
+            "--expected-head",
+            &pin,
+        ],
+    );
+    assert!(!stale.status.success());
+    let stale_err = String::from_utf8_lossy(&stale.stderr);
+    assert!(stale_err.contains("expected_head"), "{stale_err}");
+    assert!(!h.path("stale").exists());
+}

@@ -183,6 +183,10 @@ pub(crate) enum CloneRetry {
 pub(crate) struct CloneRetrySelection<'a> {
     pub shallow: bool,
     pub branch: Option<&'a str>,
+    /// `--detached`: the retry must stay a detached acquisition. A pinned
+    /// detached clone selects `main` on the wire, but `--branch main` is
+    /// refused by the CLI, so the hint carries `--detached` instead.
+    pub detached: bool,
     pub expected_head: Option<&'a str>,
     pub paths: Option<&'a [String]>,
 }
@@ -199,8 +203,11 @@ pub(crate) fn clone_retry_command(
     if selection.shallow || retry == CloneRetry::Shallow {
         arguments.push("--shallow".to_string());
     }
-    if let Some(branch) = selection.branch {
+    if let Some(branch) = selection.branch.filter(|_| !selection.detached) {
         arguments.extend(["--branch".to_string(), branch.to_string()]);
+    }
+    if selection.detached {
+        arguments.push("--detached".to_string());
     }
     if let Some(head) = selection.expected_head {
         arguments.extend(["--expected-head".to_string(), head.to_string()]);
@@ -924,7 +931,7 @@ pub(crate) async fn preflight_clone_with_policy_and_token(
     auth_token: Option<&str>,
 ) -> Result<ClonePreflightEvidence> {
     preflight_clone_acquisition_with_policy_and_token(
-        remote, repo, shallow, branch, None, None, paths, policy, auth_token,
+        remote, repo, shallow, branch, None, None, false, paths, policy, auth_token,
     )
     .await
 }
@@ -937,6 +944,7 @@ pub(crate) async fn preflight_clone_acquisition_with_policy_and_token(
     branch: Option<&str>,
     selected_branch: Option<&str>,
     expected_head: Option<&str>,
+    detached: bool,
     paths: Option<&[String]>,
     policy: CloneIntegrityPolicy,
     auth_token: Option<&str>,
@@ -1011,6 +1019,7 @@ pub(crate) async fn preflight_clone_acquisition_with_policy_and_token(
             branch,
             selected_branch,
             expected_head,
+            detached,
             paths,
             policy,
             (
@@ -1165,6 +1174,7 @@ async fn preflight_clone_with_policy_and_verification(
     branch: Option<&str>,
     selected_branch: Option<&str>,
     expected_head: Option<&str>,
+    detached: bool,
     paths: Option<&[String]>,
     policy: CloneIntegrityPolicy,
     proof: (Verification, Option<&str>, bool),
@@ -1310,6 +1320,7 @@ async fn preflight_clone_with_policy_and_verification(
             CloneRetrySelection {
                 shallow,
                 branch: selected_branch.or(branch),
+                detached,
                 expected_head,
                 paths,
             },
@@ -1857,6 +1868,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             None,
             CloneIntegrityPolicy {
                 allow_legacy_scope: false,
@@ -1905,6 +1917,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             None,
             CloneIntegrityPolicy {
                 allow_legacy_scope: false,
@@ -1955,6 +1968,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             None,
             CloneIntegrityPolicy::default(),
             (Verification::Metadata, None, false),
@@ -2009,6 +2023,7 @@ mod tests {
             None,
             Some("feature"),
             Some(&expected),
+            false,
             None,
             CloneIntegrityPolicy::default(),
             (Verification::Metadata, None, false),
@@ -2078,6 +2093,7 @@ mod tests {
             Some(selected),
             Some(selected),
             Some(&expected),
+            false,
             Some(std::slice::from_ref(&path_with_quote)),
             CloneIntegrityPolicy::default(),
             (Verification::Metadata, None, false),
@@ -2310,6 +2326,7 @@ mod tests {
             None,
             Some("feature"),
             None,
+            false,
             None,
             CloneIntegrityPolicy::default(),
             (Verification::Metadata, None, false),
@@ -2579,6 +2596,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             None,
             policy,
             (Verification::Metadata, None, false),
@@ -2680,6 +2698,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             None,
             CloneIntegrityPolicy {
                 allow_legacy_scope: false,
@@ -2717,6 +2736,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             None,
             CloneIntegrityPolicy::default(),
             (Verification::Metadata, None, false),
@@ -2748,6 +2768,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             None,
             CloneIntegrityPolicy::default(),
             (Verification::Metadata, None, false),
@@ -3007,6 +3028,44 @@ mod tests {
     }
 
     #[test]
+    fn detached_retry_commands_carry_detached_and_never_branch_main() {
+        let pin = "a".repeat(64);
+        let pinned = clone_retry_command(
+            "https://oak.example",
+            "oak/repo",
+            CloneRetrySelection {
+                shallow: false,
+                // A pinned detached clone selects main on the wire.
+                branch: Some("main"),
+                detached: true,
+                expected_head: Some(&pin),
+                paths: None,
+            },
+            CloneRetry::Shallow,
+        );
+        assert_eq!(
+            pinned,
+            format!(
+                "oak clone oak/repo --shallow --detached --expected-head {pin} --remote https://oak.example"
+            )
+        );
+        assert!(!pinned.contains("--branch"));
+        let unpinned = clone_retry_command(
+            "https://oak.example",
+            "oak/repo",
+            CloneRetrySelection {
+                shallow: false,
+                branch: None,
+                detached: true,
+                expected_head: None,
+                paths: None,
+            },
+            CloneRetry::Waiver,
+        );
+        assert!(unpinned.contains(" --detached "), "{unpinned}");
+    }
+
+    #[test]
     fn clone_retry_commands_redact_remote_credentials() {
         let command = clone_retry_command(
             "https://agent:s3cret@oak.example",
@@ -3014,6 +3073,7 @@ mod tests {
             CloneRetrySelection {
                 shallow: false,
                 branch: None,
+                detached: false,
                 expected_head: None,
                 paths: None,
             },

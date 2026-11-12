@@ -34,7 +34,8 @@ the repo opens an interactive picker — always pass it when unattended.
 - `--branch NAME` — select that open remote branch; capable servers bind it to
   the pull and materialize it directly, while legacy servers retain the
   clone-then-fetch behavior
-- `--expected-head FULL` — with `--branch`, require the server to prove that
+- `--expected-head FULL` — with `--branch` (or with `--detached`, which pins
+  the default branch `main`), require the server to prove that
   exact open branch/head before creating the destination, bind it to the pull,
   and materialize that branch directly. The pin never falls back or retries at
   a different head. It does not narrow history; add `--shallow` independently.
@@ -74,6 +75,11 @@ the repo opens an interactive picker — always pass it when unattended.
 - `--detached` — read-only acquisition: land on a detached HEAD at the default
   branch's head without creating a personal branch (`result.local_branch:
   null`, `result.detached: true`). `oak commit` refuses until `oak switch -c`.
+  With `--expected-head FULL` the default branch must be open at that exact
+  head (stale pin: refused before any file is created) and HEAD lands there;
+  the receipt reports `request.selected_branch: "main"` with
+  `selected_branch_snapshot_bound: true`. `--detached` still cannot be
+  combined with `--branch`, and `--branch main` stays refused.
 - `-r, --remote URL` — server URL
 
 ## Working tree

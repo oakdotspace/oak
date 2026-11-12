@@ -2592,8 +2592,9 @@ struct CloneArgs {
 
     /// Require the selected branch to be open at this exact full Oak
     /// commit hash. The server verifies the pin before any clone files
-    /// are created and revalidates it when serving the snapshot.
-    #[arg(long, value_name = "FULL", requires = "branch")]
+    /// are created and revalidates it when serving the snapshot. Requires
+    /// --branch NAME, or --detached to pin the default branch (main).
+    #[arg(long, value_name = "FULL")]
     expected_head: Option<String>,
 
     /// Clone only the newest commit on the selected branch (the default
@@ -2639,8 +2640,10 @@ struct CloneArgs {
 
     /// Read-only acquisition: land on a detached HEAD at the default
     /// branch's head instead of creating a personal branch. `oak commit`
-    /// refuses until you run `oak switch -c`.
-    #[arg(long, conflicts_with_all = ["branch", "expected_head"])]
+    /// refuses until you run `oak switch -c`. With --expected-head FULL the
+    /// default branch must be open at that exact head, and the clone lands
+    /// there.
+    #[arg(long, conflicts_with = "branch")]
     detached: bool,
 
     /// Seed content from an existing local checkout of the same repository
@@ -5672,7 +5675,7 @@ fn main() {
                 allow_unverified_integrity,
                 allow_legacy_scope,
             )?;
-            validate_expected_clone_head(branch.as_deref(), expected_head.as_deref())?;
+            validate_expected_clone_head(branch.as_deref(), detached, expected_head.as_deref())?;
             match name {
                 None => {
                     if branch.is_some() {
@@ -7359,14 +7362,15 @@ fn validate_clone_integrity_override_target(
 
 fn validate_expected_clone_head(
     branch: Option<&str>,
+    detached: bool,
     expected_head: Option<&str>,
 ) -> oak_core::Result<()> {
     let Some(expected) = expected_head else {
         return Ok(());
     };
-    if branch.is_none() {
+    if branch.is_none() && !detached {
         return Err(oak_core::OakError::InvalidArgument(
-            "clone --expected-head requires --branch NAME".to_string(),
+            "clone --expected-head requires --branch NAME or --detached".to_string(),
         ));
     }
     if expected.len() != 64 || oak_core::Hash::from_hex(expected).is_err() {
@@ -7446,7 +7450,7 @@ fn print_help() {
     );
     print_cmd(
         "clone",
-        "[ORG/REPO] [--branch NAME [--expected-head FULL] | --detached] [--path PREFIX] [--shallow] [--allow-unverified-integrity] [--allow-legacy-scope]",
+        "[ORG/REPO] [--branch NAME | --detached] [--expected-head FULL] [--path PREFIX] [--shallow] [--allow-unverified-integrity] [--allow-legacy-scope]",
         "Clone a repo, or pick one interactively",
         GREEN,
     );
@@ -8336,10 +8340,45 @@ mod tests {
     #[test]
     fn clone_expected_head_is_a_full_hash_bound_to_a_branch() {
         let full = "a".repeat(64);
-        validate_expected_clone_head(Some("feature"), Some(&full)).unwrap();
-        assert!(validate_expected_clone_head(None, Some(&full)).is_err());
-        assert!(validate_expected_clone_head(Some("feature"), Some("abc")).is_err());
-        assert!(validate_expected_clone_head(Some("feature"), Some(&"A".repeat(64))).is_err());
+        validate_expected_clone_head(Some("feature"), false, Some(&full)).unwrap();
+        validate_expected_clone_head(None, true, Some(&full)).unwrap();
+        validate_expected_clone_head(None, false, None).unwrap();
+        assert!(validate_expected_clone_head(None, false, Some(&full)).is_err());
+        assert!(validate_expected_clone_head(Some("feature"), false, Some("abc")).is_err());
+        assert!(validate_expected_clone_head(None, true, Some("abc")).is_err());
+        assert!(
+            validate_expected_clone_head(Some("feature"), false, Some(&"A".repeat(64))).is_err()
+        );
+        assert!(validate_expected_clone_head(None, true, Some(&"A".repeat(64))).is_err());
+    }
+
+    #[test]
+    fn clone_detached_pin_parses_but_never_combines_with_branch() {
+        let full = "a".repeat(64);
+        let ok = Cli::try_parse_from([
+            "oak",
+            "clone",
+            "oak/oak",
+            "--detached",
+            "--expected-head",
+            &full,
+        ]);
+        assert!(ok.is_ok(), "{:?}", ok.err());
+        for argv in [
+            vec!["oak", "clone", "oak/oak", "--detached", "--branch", "x"],
+            vec![
+                "oak",
+                "clone",
+                "oak/oak",
+                "--detached",
+                "--branch",
+                "x",
+                "--expected-head",
+                &full,
+            ],
+        ] {
+            assert!(Cli::try_parse_from(argv).is_err());
+        }
     }
 
     #[test]
