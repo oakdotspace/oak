@@ -681,6 +681,23 @@ impl CiClient {
     /// predate the parameter ignore it and send the logs anyway; servers that
     /// honor it say so with `"logs_omitted": true`.
     async fn get_run_detail(&self, id: u64, redact: bool, with_logs: bool) -> Result<CiRun> {
+        self.poll_run_detail(id, redact, with_logs)
+            .await
+            .map_err(PollFailure::into_error)
+    }
+
+    /// Read-only `GET /ci/runs/:id` that keeps the failure classification:
+    /// [`PollFailure::Transient`] is a condition a later identical read can
+    /// plausibly outlive (connect/timeout/body-read errors, 408, 429, 500,
+    /// 502, 503, 504); everything else (404, 401/403, other 4xx, redirects,
+    /// malformed bodies) is conclusive. Only `wait_exact` acts on the
+    /// distinction; no mutating request ever goes through this method.
+    async fn poll_run_detail(
+        &self,
+        id: u64,
+        redact: bool,
+        with_logs: bool,
+    ) -> std::result::Result<CiRun, PollFailure> {
         let client = crate::http::api_client();
         let url = if with_logs {
             format!("{}/{id}", self.runs_url())
@@ -689,42 +706,79 @@ impl CiClient {
         };
         let req = self.authed(client.get(url));
         let resp = req.send().await.map_err(|e| {
-            if redact {
+            let error = if redact {
                 OakError::Http("CI run request failed; remote details omitted".into())
             } else {
                 OakError::Http(format!("CI run request failed: {e}"))
+            };
+            if e.is_builder() || e.is_redirect() || e.is_decode() {
+                PollFailure::Conclusive(error)
+            } else {
+                let category = if e.is_timeout() {
+                    "transport_timeout"
+                } else if e.is_connect() {
+                    "transport_connect"
+                } else {
+                    "transport_error"
+                };
+                PollFailure::Transient {
+                    category: category.to_string(),
+                    retry_after: None,
+                    error,
+                }
             }
         })?;
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
-            return Err(OakError::Server(format!(
+            return Err(PollFailure::Conclusive(OakError::Server(format!(
                 "CI run {id} not found — list recent runs with `oak ci runs`"
-            )));
+            ))));
         }
         if !resp.status().is_success() {
-            if redact {
-                return Err(OakError::Server(format!(
+            let status = resp.status();
+            let transient = matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504);
+            let retry_after = retry_after_header(&resp);
+            let error = if redact {
+                OakError::Server(format!(
                     "could not fetch CI run {id}: HTTP {}; remote details omitted",
-                    resp.status().as_u16()
-                )));
-            }
-            return Err(OakError::Server(format!(
-                "could not fetch CI run {id}: {}",
-                crate::http::error_text(resp).await
-            )));
+                    status.as_u16()
+                ))
+            } else {
+                OakError::Server(format!(
+                    "could not fetch CI run {id}: {}",
+                    crate::http::error_text(resp).await
+                ))
+            };
+            return Err(if transient {
+                PollFailure::Transient {
+                    category: format!("http_{}", status.as_u16()),
+                    retry_after,
+                    error,
+                }
+            } else {
+                PollFailure::Conclusive(error)
+            });
         }
         let body = resp.text().await.map_err(|e| {
-            if redact {
+            let error = if redact {
                 OakError::Http("CI run body could not be read; remote details omitted".into())
             } else {
                 OakError::Http(e.to_string())
+            };
+            PollFailure::Transient {
+                category: "body_read".to_string(),
+                retry_after: None,
+                error,
             }
         })?;
+        // A body that arrived but does not parse is a contract violation, not
+        // an outage: repeating the same read cannot repair it, so it is
+        // conclusive rather than retried.
         parse_json_lenient(&body).map_err(|error| {
-            if redact {
+            PollFailure::Conclusive(if redact {
                 OakError::Server("CI run response was invalid; parser details omitted".into())
             } else {
                 error
-            }
+            })
         })
     }
 
@@ -2569,6 +2623,136 @@ pub enum ProgressMode {
     Jsonl,
 }
 
+/// Why one read-only poll failed. Only `wait_exact` retries, and only
+/// `Transient` failures, within its original deadline.
+#[derive(Debug)]
+enum PollFailure {
+    Transient {
+        /// Stable, secret-free label (`http_503`, `transport_connect`, ...).
+        category: String,
+        /// Server-requested delay (`Retry-After` seconds), unbounded here.
+        retry_after: Option<std::time::Duration>,
+        error: OakError,
+    },
+    Conclusive(OakError),
+}
+
+impl PollFailure {
+    fn into_error(self) -> OakError {
+        match self {
+            PollFailure::Transient { error, .. } | PollFailure::Conclusive(error) => error,
+        }
+    }
+}
+
+fn retry_after_header(response: &reqwest::Response) -> Option<std::time::Duration> {
+    response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(std::time::Duration::from_secs)
+}
+
+/// Largest `Retry-After` honored; a larger request is clamped to this (and,
+/// always, to the wait deadline).
+const WAIT_RETRY_AFTER_CAP: std::time::Duration = std::time::Duration::from_secs(30);
+/// Ceiling of the exponential backoff between transient read failures.
+const WAIT_BACKOFF_CAP: std::time::Duration = std::time::Duration::from_secs(8);
+const WAIT_BACKOFF_BASE: std::time::Duration = std::time::Duration::from_millis(500);
+const WAIT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Poll and backoff pacing. The debug-build environment overrides exist so
+/// tests need not sleep real seconds; they only shorten pacing and never change what is
+/// retried or the deadline.
+#[derive(Debug, Clone, Copy)]
+struct WaitPacing {
+    poll: std::time::Duration,
+    backoff_base: std::time::Duration,
+}
+
+impl WaitPacing {
+    fn from_env() -> Self {
+        // Test hooks exist only in debug builds (like OAK_TEST_CRASH_AT):
+        // a release binary must never let the environment tighten polling.
+        #[cfg(debug_assertions)]
+        {
+            fn millis(name: &str, default: std::time::Duration) -> std::time::Duration {
+                std::env::var(name)
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .filter(|ms| (1..=60_000).contains(ms))
+                    .map(std::time::Duration::from_millis)
+                    .unwrap_or(default)
+            }
+            Self {
+                poll: millis("OAK_CI_WAIT_POLL_MS", WAIT_POLL_INTERVAL),
+                backoff_base: millis("OAK_CI_WAIT_BACKOFF_BASE_MS", WAIT_BACKOFF_BASE),
+            }
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            Self {
+                poll: WAIT_POLL_INTERVAL,
+                backoff_base: WAIT_BACKOFF_BASE,
+            }
+        }
+    }
+
+    /// Delay before retry number `failures` (1-based) of one run.
+    fn retry_delay(
+        &self,
+        failures: u32,
+        retry_after: Option<std::time::Duration>,
+    ) -> std::time::Duration {
+        let exponent = failures.saturating_sub(1).min(16);
+        let backoff = self
+            .backoff_base
+            .saturating_mul(1u32 << exponent)
+            .min(WAIT_BACKOFF_CAP.max(self.backoff_base));
+        match retry_after {
+            Some(requested) => backoff.max(requested.min(WAIT_RETRY_AFTER_CAP)),
+            None => backoff,
+        }
+    }
+}
+
+/// Latest unresolved transient read failure of one requested run.
+#[derive(Debug)]
+struct ReadFailureState {
+    category: String,
+    consecutive: u32,
+    error: OakError,
+}
+
+/// The typed, secret-safe error a wait reports when a transient read failure
+/// was still unresolved when it had to stop. Carries only the category and
+/// counts: never the response body, URL, or the underlying transport error.
+fn transient_read_failure_error(
+    run_id: u64,
+    state: &ReadFailureState,
+    single_probe: bool,
+    next_command: &str,
+) -> OakError {
+    let detail = if single_probe {
+        "the zero-timeout wait makes a single probe and does not retry".to_string()
+    } else {
+        format!(
+            "it persisted for {} consecutive read(s) until the wait deadline",
+            state.consecutive
+        )
+    };
+    let message = format!(
+        "CI wait could not read run #{run_id}: transient read failure (category={}); {detail}. \
+         Remote details omitted; the run's state is unknown, re-run `{next_command}`",
+        state.category
+    );
+    match state.error {
+        OakError::Http(_) => OakError::Http(message),
+        _ => OakError::Server(message),
+    }
+}
+
 /// Knobs shared by exact-run and current-head waits.
 #[derive(Debug, Clone, Copy)]
 pub struct WaitOptions {
@@ -3323,9 +3507,14 @@ async fn wait_exact(
         };
     let mut observed = std::collections::BTreeMap::<u64, CiRun>::new();
     let mut observed_at = std::collections::BTreeMap::<u64, String>::new();
+    let pacing = WaitPacing::from_env();
+    // Unresolved transient read failures by requested run id, and the delay
+    // the newest failures ask for before the next poll.
+    let mut read_failures = std::collections::BTreeMap::<u64, ReadFailureState>::new();
 
     loop {
         let mut request_timed_out = false;
+        let mut failure_delay: Option<std::time::Duration> = None;
         for requested in requested_run_ids {
             if observed
                 .get(requested)
@@ -3335,11 +3524,44 @@ async fn wait_exact(
             }
             let run = match tokio::time::timeout_at(
                 deadline,
-                api.get_run_detail(*requested, summary, false),
+                api.poll_run_detail(*requested, summary, false),
             )
             .await
             {
-                Ok(result) => result?,
+                Ok(Ok(run)) => {
+                    read_failures.remove(requested);
+                    run
+                }
+                Ok(Err(PollFailure::Conclusive(error))) => return Err(error),
+                Ok(Err(PollFailure::Transient {
+                    category,
+                    retry_after,
+                    error,
+                })) => {
+                    let consecutive = read_failures
+                        .get(requested)
+                        .map_or(0, |state| state.consecutive)
+                        + 1;
+                    read_failures.insert(
+                        *requested,
+                        ReadFailureState {
+                            category,
+                            consecutive,
+                            error,
+                        },
+                    );
+                    if poll_once {
+                        return Err(transient_read_failure_error(
+                            *requested,
+                            &read_failures[requested],
+                            true,
+                            &wait_command(requested_run_ids, expected_commit, json, summary, None),
+                        ));
+                    }
+                    let delay = pacing.retry_delay(consecutive, retry_after);
+                    failure_delay = Some(failure_delay.map_or(delay, |d| d.max(delay)));
+                    continue;
+                }
                 Err(_) => {
                     request_timed_out = true;
                     break;
@@ -3381,6 +3603,26 @@ async fn wait_exact(
         let timed_out = !all_terminal
             && (request_timed_out || poll_once || tokio::time::Instant::now() >= deadline);
         if all_terminal || timed_out {
+            // A deadline reached while a read failure is unresolved is an
+            // unknown outcome, not "still running": report the category.
+            if timed_out {
+                if let Some((id, state)) = requested_run_ids.iter().find_map(|id| {
+                    let unfinished = !observed
+                        .get(id)
+                        .is_some_and(|run| run.gate_state() != CiGateState::Running);
+                    read_failures
+                        .get(id)
+                        .filter(|_| unfinished)
+                        .map(|state| (*id, state))
+                }) {
+                    return Err(transient_read_failure_error(
+                        id,
+                        state,
+                        false,
+                        &wait_command(requested_run_ids, expected_commit, json, summary, None),
+                    ));
+                }
+            }
             if json && !summary {
                 attach_full_logs(api, &mut observed).await;
             }
@@ -3500,10 +3742,8 @@ async fn wait_exact(
         }
 
         progress.heartbeat(&observed);
-        tokio::time::sleep_until(
-            deadline.min(tokio::time::Instant::now() + std::time::Duration::from_secs(1)),
-        )
-        .await;
+        let pause = failure_delay.unwrap_or(pacing.poll);
+        tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + pause)).await;
     }
 }
 

@@ -118,7 +118,12 @@ the byte budget. New retry logic must not infer safe retries from log filtering.
 `oak ci wait` uses `0` for passed, `1` for a completed failure, and `3` for a
 timeout. It never dispatches or re-runs work. An absent requested run, a
 different returned run id, or a head mismatch fails closed as a server error
-(`6`). Its JSON names the requested run ids plus every observed run id and
+(`6`). Transient read failures (connection errors, HTTP 408/429/5xx) are
+retried with bounded backoff inside the original `--timeout`; auth failures,
+a missing run, malformed responses and fence mismatches are never retried.
+`6` with `category=...` means the latest read of a requested run was still
+failing at the deadline, so that run's state is unknown: repeat the printed
+`oak ci wait` command. `--timeout 0` is a single probe. Its JSON names the requested run ids plus every observed run id and
 commit. Legacy (non-summary) JSON success recommends `oak merge` only when
 every observed run is at the checkout's own branch and head, read at decision
 time (after the poll, not before it); otherwise it gives the same read-only

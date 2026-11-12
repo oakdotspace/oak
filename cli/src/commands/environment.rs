@@ -394,6 +394,9 @@ pub(crate) const BUILD_TIME: &[&str] = &["OAK_BUILD_CHANNEL", "OAK_BUILD_ID"];
 /// Read only by Oak's own test suite; never consulted by user commands.
 #[cfg(test)]
 pub(crate) const TEST_ONLY: &[&str] = &[
+    // `oak ci wait` pacing hooks (fb-664): shorten poll/backoff sleeps only.
+    "OAK_CI_WAIT_POLL_MS",
+    "OAK_CI_WAIT_BACKOFF_BASE_MS",
     "OAK_MERGE_BASE_PROPERTY_SEEDS",
     "OAK_WDLOCK_CONTENTION_CHILD",
     "OAK_WDLOCK_CONTENTION_DIR",

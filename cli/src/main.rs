@@ -1733,7 +1733,11 @@ enum CiCommands {
 
     /// Wait for exact CI run ids to reach terminal states without mutating
     /// repository or CI state. Exit codes: 0 success, 1 failure, 3 timeout
-    /// (or, with --current, no run dispatched yet: state `dispatch_pending`).
+    /// (or, with --current, no run dispatched yet: state `dispatch_pending`),
+    /// 6 server/read error. Transient read failures (connection errors, 408,
+    /// 429, 5xx) are retried within --timeout; exit 6 with a `category=` then
+    /// means the latest read of a requested run was still failing at the
+    /// deadline, so its state is unknown.
     Wait {
         /// Run ids to wait for (from `oak ci runs`, `status`, or `rerun`).
         #[arg(required_unless_present = "current", num_args = 1..)]

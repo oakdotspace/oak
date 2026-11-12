@@ -2522,7 +2522,13 @@ async fn ci_wait_summary_redacts_remote_errors() {
         .expect(1)
         .mount(&server)
         .await;
-    let result = ci_command(temp.path(), &["wait", "677", "--summary", "--json"]).await;
+    // `--timeout 0` is the single-probe form: fb-664 makes a longer wait
+    // retry a 503 until its deadline, so this redaction check pins the probe.
+    let result = ci_command(
+        temp.path(),
+        &["wait", "677", "--summary", "--json", "--timeout", "0"],
+    )
+    .await;
     assert_eq!(result.status.code(), Some(6));
     assert!(!String::from_utf8_lossy(&result.stdout).contains("PRIVATE_REMOTE_ERROR"));
     assert!(!String::from_utf8_lossy(&result.stderr).contains("PRIVATE_REMOTE_ERROR"));

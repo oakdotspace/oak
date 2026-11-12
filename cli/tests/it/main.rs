@@ -31,6 +31,7 @@ mod ci_cancel_independent;
 mod ci_deploy;
 mod ci_observation;
 mod ci_wait_current;
+mod ci_wait_resilience;
 mod clean_guards;
 mod clone_admission_token;
 mod clone_receipt;
