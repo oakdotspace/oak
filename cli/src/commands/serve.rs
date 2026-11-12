@@ -5824,36 +5824,51 @@ const CLI_AUTH_HEADERS: [(axum::http::HeaderName, &str); 4] = [
     ),
 ];
 
+/// Styled like oak.space's own sign-in pages (its gallery theme) and the
+/// page `oak login` lands on afterwards: the Oak mark at the top left, then a
+/// narrow centred column of small monospace text, black on white (reversed
+/// in dark mode), with outlines only on what you type in or press. Inline
+/// only, since the CSP allows nothing else.
 const CLI_AUTH_STYLE: &str = r#"<style>
-:root{--bg:255 255 255;--fg:0 0 0}
-@media(prefers-color-scheme:dark){:root{--bg:0 0 0;--fg:255 255 255}}
+:root{color-scheme:light dark;--paper:255 255 255;--ink:10 10 10;--soft:74 74 74;--line:184 184 184;--bad:198 40 40}
+@media(prefers-color-scheme:dark){:root{--paper:0 0 0;--ink:245 245 245;--soft:160 160 160;--line:90 90 90;--bad:240 130 120}}
 *{box-sizing:border-box}
-body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
-  background:rgb(var(--bg));color:rgb(var(--fg));padding:24px;
+body{margin:0;min-height:100vh;background:rgb(var(--paper));color:rgb(var(--ink));
   font-family:'Geist Mono','JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,monospace;
-  font-size:14px;line-height:1.55;-webkit-font-smoothing:antialiased}
-main{width:100%;max-width:420px}
-.brand{font-weight:600;letter-spacing:-.02em;margin-bottom:18px}
-h1{margin:0 0 6px;font-size:16px;font-weight:600;letter-spacing:-.01em}
-p{margin:0 0 14px;color:rgb(var(--fg)/.62)}
-code{font-family:inherit;border:1px solid rgb(var(--fg)/.25);padding:0 5px}
-label{display:block;margin:0 0 12px}
-input{display:block;width:100%;margin-top:4px;padding:7px 9px;font:inherit;color:inherit;
-  background:rgb(var(--bg));border:1px solid rgb(var(--fg)/.35);border-radius:0}
-button{font:inherit;font-weight:600;color:rgb(var(--bg));background:rgb(var(--fg));
-  border:1px solid rgb(var(--fg));padding:6px 14px;cursor:pointer}
-.err{color:rgb(var(--fg));font-weight:600}
-pre{margin:0 0 14px;padding:10px;border:1px solid rgb(var(--fg));white-space:pre-wrap;
-  word-break:break-all;user-select:all}
+  font-size:.8125rem;line-height:1.7;-webkit-font-smoothing:antialiased}
+:focus-visible{outline:2px solid rgb(var(--ink));outline-offset:2px}
+.top,main{width:100%;margin-inline:auto;padding-inline:1.5rem}
+.top{max-width:58rem;display:flex;align-items:center;gap:.6rem;padding-block:clamp(1.25rem,4.5vh,3rem);color:rgb(var(--soft))}
+.top svg{display:block;width:1.25rem;height:1.25rem;color:rgb(var(--ink))}
+main{max-width:25rem;display:flex;flex-direction:column;gap:1.75rem;
+  padding-top:clamp(1rem,9vh,5.5rem);padding-bottom:4rem;text-align:center}
+main>*{margin:0}
+h1{font-size:inherit;font-weight:600}
+p{color:rgb(var(--soft))}
+code{font:inherit;color:rgb(var(--ink))}
+p.err{color:rgb(var(--bad));font-weight:600}
+form{display:flex;flex-direction:column;gap:1.1rem;text-align:left}
+label{display:flex;flex-direction:column;gap:.35rem;color:rgb(var(--soft))}
+input{width:100%;padding:.5rem .65rem;font:inherit;color:rgb(var(--ink));background:rgb(var(--paper));
+  border:1px solid rgb(var(--line));border-radius:0}
+input:focus{border-color:rgb(var(--ink));outline:none}
+button{padding:.5rem .65rem;font:inherit;font-weight:600;color:rgb(var(--ink));background:rgb(var(--paper));
+  border:1px solid rgb(var(--ink));cursor:pointer}
+button:hover{background:rgb(var(--ink));color:rgb(var(--paper))}
+pre{margin:0;padding:.6rem .9rem;border:1px solid rgb(var(--line));font:inherit;color:rgb(var(--ink));
+  text-align:left;white-space:pre-wrap;word-break:break-all;user-select:all}
 </style>"#;
 
 fn cli_auth_page(status: StatusCode, title: &str, body: &str) -> Response {
     let html = format!(
         "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\n\
          <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n\
-         <title>oak serve · {title}</title>\n{CLI_AUTH_STYLE}</head>\n\
-         <body><main><div class=\"brand\">oak serve</div>\n{body}\n</main></body></html>",
+         <title>{title} · oak serve</title>\n{CLI_AUTH_STYLE}</head>\n\
+         <body><div class=\"top\"><svg viewBox=\"0 0 512 512\" fill=\"currentColor\" \
+         role=\"img\" aria-label=\"Oak\"><path d=\"{mark}\"/></svg><span>oak serve</span></div>\n\
+         <main>\n{body}\n</main></body></html>",
         title = html_escape(title),
+        mark = super::login::OAK_MARK_PATH,
     );
     (status, CLI_AUTH_HEADERS, axum::response::Html(html)).into_response()
 }
@@ -5866,55 +5881,70 @@ fn cli_auth_form_page(
     error: Option<&str>,
 ) -> Response {
     let next = if callback.is_empty() {
-        "you'll get a code to paste back into the terminal running <code>oak login</code>."
+        "You'll get a code to paste back into the terminal running <code>oak login</code>."
     } else {
-        "your terminal picks the login up as soon as you authorize."
+        "Your terminal picks the login up as soon as you authorize."
     };
     let error = error
-        .map(|error| format!("<p class=\"err\">{}</p>\n", html_escape(error)))
+        .map(|error| {
+            format!(
+                "<p class=\"err\" role=\"alert\">{}</p>\n",
+                html_escape(error)
+            )
+        })
         .unwrap_or_default();
     let body = format!(
-        "<h1>authorize the oak cli</h1>\n\
-         <p>paste the token this server was started with (<code>--token</code> or \
+        "<h1>Authorize the Oak CLI</h1>\n\
+         <p>Paste the token this server was started with (<code>--token</code> or \
          <code>OAK_SERVE_TOKEN</code>) and pick the name <code>oak whoami</code> \
          shows. {next}</p>\n{error}\
          <form method=\"post\" action=\"{CLI_AUTH_PATH}\">\n\
          <input type=\"hidden\" name=\"callback\" value=\"{callback}\">\n\
          <input type=\"hidden\" name=\"state\" value=\"{state}\">\n\
-         <label>token<input type=\"password\" name=\"token\" required autofocus \
+         <label>Token<input type=\"password\" name=\"token\" required autofocus \
          autocomplete=\"current-password\"></label>\n\
-         <label>username<input type=\"text\" name=\"username\" value=\"{username}\" \
+         <label>Username<input type=\"text\" name=\"username\" value=\"{username}\" \
          maxlength=\"64\" required autocomplete=\"username\"></label>\n\
-         <button type=\"submit\">authorize</button>\n</form>",
+         <button type=\"submit\">Authorize</button>\n</form>",
         callback = html_escape(callback),
         state = html_escape(state),
         username = html_escape(username),
     );
-    cli_auth_page(status, "authorize", &body)
+    cli_auth_page(status, "Authorize", &body)
 }
 
 fn cli_auth_open_page() -> Response {
     cli_auth_page(
         StatusCode::OK,
-        "no login needed",
-        "<h1>no login needed</h1>\n\
-         <p>this server runs without <code>--token</code>, so every <code>oak</code> \
+        "No login needed",
+        "<h1>No login needed</h1>\n\
+         <p>This server runs without <code>--token</code>, so every <code>oak</code> \
          command already works against it, with no <code>oak login</code> and no \
          <code>OAK_API_KEY</code>.</p>\n\
-         <p>stop the waiting <code>oak login</code> with ctrl-c.</p>",
+         <p>Stop the waiting <code>oak login</code> with Ctrl-C.</p>",
     )
 }
 
 fn cli_auth_bad_callback_page(message: &str) -> Response {
     cli_auth_page(
         StatusCode::BAD_REQUEST,
-        "bad login link",
+        "Bad login link",
         &format!(
-            "<h1>bad login link</h1>\n<p>{}.</p>\n\
-             <p>re-run <code>oak login</code> to get a fresh link.</p>",
-            html_escape(message)
+            "<h1>Bad login link</h1>\n<p>{}.</p>\n\
+             <p>Re-run <code>oak login</code> to get a fresh link.</p>",
+            html_escape(&capitalize(message))
         ),
     )
+}
+
+/// `message` with its first letter capitalized, for showing a lowercase
+/// error string as a sentence.
+fn capitalize(message: &str) -> String {
+    let mut chars = message.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
 }
 
 /// `GET /cli-auth` — the login form (or, on an open server, a note that no
@@ -5950,7 +5980,7 @@ async fn cli_auth_submit(
             &form.callback,
             &form.state,
             &form.username,
-            Some("that token doesn't match this server's --token."),
+            Some("That token doesn't match this server's --token."),
         );
     }
     let Some(username) = cli_auth_username(&form.username) else {
@@ -5959,7 +5989,7 @@ async fn cli_auth_submit(
             &form.callback,
             &form.state,
             &form.username,
-            Some("pick a username of 1-64 characters without ':'."),
+            Some("Pick a username of 1-64 characters without ':'."),
         );
     };
     match callback {
@@ -5974,11 +6004,11 @@ async fn cli_auth_submit(
         }
         None => cli_auth_page(
             StatusCode::OK,
-            "authorized",
+            "Authorized",
             &format!(
-                "<h1>authorized</h1>\n\
-                 <p>paste this code into the terminal running <code>oak login</code>:</p>\n\
-                 <pre>{}</pre>\n<p>then close this tab.</p>",
+                "<h1>Authorized</h1>\n\
+                 <p>Paste this code into the terminal running <code>oak login</code>, then close this tab.</p>\n\
+                 <pre>{}</pre>",
                 html_escape(&format!("{username}:{expected}"))
             ),
         ),
@@ -6976,7 +7006,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(page.status(), StatusCode::OK);
-        assert!(page.text().await.unwrap().contains("no login needed"));
+        assert!(page.text().await.unwrap().contains("No login needed"));
         let submitted = cli_auth_post(
             &open,
             &[
@@ -6988,7 +7018,7 @@ mod tests {
         )
         .await;
         assert!(submitted.headers().get("location").is_none());
-        assert!(submitted.text().await.unwrap().contains("no login needed"));
+        assert!(submitted.text().await.unwrap().contains("No login needed"));
     }
 
     /// Seed `oak/oak` with one branch holding one commit, mirroring a repo

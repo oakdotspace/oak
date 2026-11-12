@@ -1229,7 +1229,7 @@ async fn login_through_the_browser_page_replaces_oak_api_key() {
     assert!(location.starts_with(&format!("{callback}/?")), "{location}");
     let landed = browser.get(&location).send().await.unwrap();
     assert_eq!(landed.status(), 200);
-    assert!(landed.text().await.unwrap().contains("signed in"));
+    assert!(landed.text().await.unwrap().contains("Signed in as alice"));
 
     let rest: Vec<String> = lines.collect();
     let status = login.0.wait().unwrap();
