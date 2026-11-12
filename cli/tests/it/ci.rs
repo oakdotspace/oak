@@ -1553,7 +1553,7 @@ async fn ci_status_exact_run_success_binds_merge_advice_to_checkout_identity() {
     assert_eq!(v["checkout_matches_observed"], false);
     assert_eq!(
         v["recommended_next_commands"],
-        serde_json::json!(["oak ci status --json"])
+        serde_json::json!(["oak ci status --head --json"])
     );
 
     // Exact run at the checkout's own branch and head: identity positively
@@ -1574,7 +1574,7 @@ async fn ci_status_exact_run_success_binds_merge_advice_to_checkout_identity() {
     // Text mode: the mismatch is named and no "merge is unblocked" claim is made.
     for (id, expected_next) in [
         (501, "`oak branch show other-branch --remote --json`"),
-        (502, "`oak ci status`"),
+        (502, "`oak ci status --head`"),
     ] {
         oak_cli::output::begin_capture();
         let code = oak_cli::commands::ci::status_with_run(temp.path(), false, Some(id), None)
@@ -1598,10 +1598,9 @@ async fn ci_status_exact_run_success_binds_merge_advice_to_checkout_identity() {
         .await
         .unwrap();
     let captured = oak_cli::output::end_capture();
-    assert!(
-        captured.contains("`oak merge` is unblocked"),
-        "got: {captured}"
-    );
+    // CI never gates a merge, so a pass claims nothing about `oak merge`.
+    assert!(captured.contains("CI passed for"), "got: {captured}");
+    assert!(!captured.contains("unblocked"), "got: {captured}");
 }
 
 /// A server-reported branch name is never interpolated raw into advice: the
@@ -1949,7 +1948,7 @@ async fn ci_wait_reads_checkout_identity_at_decision_time_not_before_polling() {
     // Same branch, older head: the checkout's own gate, never a merge.
     assert_eq!(
         v["recommended_next_commands"],
-        serde_json::json!(["oak ci status --json"]),
+        serde_json::json!(["oak ci status --head --json"]),
         "identity must be read at decision time"
     );
 }

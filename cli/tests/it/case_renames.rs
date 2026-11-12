@@ -230,7 +230,7 @@ async fn merge_landing_on_a_case_only_rename_keeps_the_files() {
     check_out_feature(temp.path(), &repo);
     drop(repo);
 
-    oak_cli::commands::merge::run(temp.path(), false, false, None, None, false, false)
+    oak_cli::commands::merge::run(temp.path(), false, false, None, false, false)
         .await
         .unwrap();
 
@@ -294,7 +294,7 @@ async fn merge_continue_keeps_case_only_renames() {
     let temp = TempDir::new().unwrap();
     conflicted_case_rename(temp.path());
 
-    let err = oak_cli::commands::merge::run(temp.path(), false, false, None, None, false, false)
+    let err = oak_cli::commands::merge::run(temp.path(), false, false, None, false, false)
         .await
         .unwrap_err();
     assert!(matches!(err, OakError::MergeConflict(1)), "got {err}");

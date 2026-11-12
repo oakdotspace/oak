@@ -164,10 +164,10 @@ async fn clean_branch_is_reported_as_clean_and_stays_quiet() {
     let pushed = push(&["push", "--json"], Some(clean.clone())).await;
     let receipt = pushed.receipt();
     assert_eq!(receipt["merge_check"]["status"], "clean");
-    assert_eq!(
-        receipt["recommended_next_commands"][0],
-        "oak ci status --json"
-    );
+    // Branch pushes don't run CI, so CI is never the next step here.
+    let next = receipt["recommended_next_commands"].to_string();
+    assert!(!next.contains("oak ci"), "{next}");
+    assert!(next.contains("--merge-preview"), "{next}");
 
     let pushed = push(&["push"], Some(clean)).await;
     assert!(!pushed.stderr().contains("conflict"), "{}", pushed.stderr());

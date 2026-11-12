@@ -106,7 +106,10 @@ fn merge_help_discloses_server_side_squash_merge() {
     assert!(help.contains("advancing the remote main"), "{help}");
     assert!(help.contains("When the parent is main"), "{help}");
     assert!(help.contains("closing the"), "{help}");
-    assert!(help.contains("oak merge BRANCH --wait"), "{help}");
+    // CI runs on main after the merge; it never gates one.
+    assert!(help.contains("oak ci status"), "{help}");
+    assert!(!help.contains("CI-gated"), "{help}");
+    assert!(!help.contains("--wait"), "{help}");
 }
 
 #[test]

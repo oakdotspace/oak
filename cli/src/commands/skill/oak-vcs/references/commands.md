@@ -402,14 +402,16 @@ segment conflicts and **nothing is written**. Preview with `--dry-run`.
 
 ## Review & merge
 
-Ownership-boundary approvals ([Approvals](#approvals)) and CI gate the
-merge; see [ci-and-merging.md](ci-and-merging.md).
+Ownership-boundary approvals ([Approvals](#approvals)) gate the merge. CI
+doesn't: it runs on main after the merge; see
+[ci-and-merging.md](ci-and-merging.md).
 
 ### oak merge [BRANCH]
-Squash-merge into `main`, server-side, CI-gated. A stacked branch is refused:
+Squash-merge into `main`, server-side. Test locally first: branch pushes don't
+run CI, and CI runs on main after the merge. A stacked branch is refused:
 land the bottom of its stack first (see [Stacked branches](#stacked-branches)),
 or fold it into its parent locally with `--into-parent`. See
-[ci-and-merging.md](ci-and-merging.md) for the gate, `--wait`, `--force`,
+[ci-and-merging.md](ci-and-merging.md) for `--force` (approvals),
 `--dry-run --json`, and `--continue`/`--abort`.
 
 ## History & inspection

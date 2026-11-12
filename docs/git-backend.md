@@ -83,7 +83,7 @@ then `origin`.
 
 - `main` is an ordinary local branch: `oak switch main` works, and `oak pull`
   on main fast-forwards it.
-- `oak merge` doesn't merge (that is a CI-gated, server-side Oak operation).
+- `oak merge` doesn't merge (that is a server-side Oak operation).
   It points you at the host instead: push, then open a pull request (`gh pr create --fill`).
 - `oak pull` conflicts leave git's normal merge state. Resolve, then
   `git add <paths> && git commit --no-edit`, or `git merge --abort`.

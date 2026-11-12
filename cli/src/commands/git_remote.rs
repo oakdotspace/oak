@@ -395,7 +395,7 @@ pub fn pull(ctx: &RepoContext, remote: Option<&str>, json: bool) -> Result<()> {
 }
 
 /// `oak merge` has no git-host equivalent we can drive safely (it's a
-/// CI-gated, server-side squash merge). Point at the host's review flow.
+/// server-side squash merge). Point at the host's review flow.
 pub fn merge(ctx: &RepoContext) -> Result<()> {
     let repo = ctx.open()?;
     let branch = current_branch(repo.as_ref())?;

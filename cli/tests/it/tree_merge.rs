@@ -388,7 +388,7 @@ async fn local_merge_moves_worktree_by_tree_diff() {
     check_out_feature(temp.path(), &repo);
     drop(repo);
 
-    oak_cli::commands::merge::run(temp.path(), false, false, None, None, false, false)
+    oak_cli::commands::merge::run(temp.path(), false, false, None, false, false)
         .await
         .unwrap();
 
@@ -740,7 +740,7 @@ async fn local_merge_guard_proves_clean_without_reading_head() {
     oak_cli::commands::commit::get_status(temp.path())
         .expect_err("status still requires HEAD complete locally");
 
-    oak_cli::commands::merge::run(temp.path(), false, false, None, None, false, false)
+    oak_cli::commands::merge::run(temp.path(), false, false, None, false, false)
         .await
         .unwrap();
 
@@ -780,10 +780,9 @@ async fn local_merge_guard_refuses_untracked_and_edited_files() {
 
     for (path, content) in [("scratch.txt", "untracked\n"), ("d3/f1.txt", "edited\n")] {
         fs::write(temp.path().join(path), content).unwrap();
-        let err =
-            oak_cli::commands::merge::run(temp.path(), false, false, None, None, false, false)
-                .await
-                .expect_err("a dirty tree refuses the merge");
+        let err = oak_cli::commands::merge::run(temp.path(), false, false, None, false, false)
+            .await
+            .expect_err("a dirty tree refuses the merge");
         assert!(matches!(err, OakError::DirtyWorkingTree(_)), "got {err:?}");
         let repo = open_repo(temp.path());
         assert_eq!(

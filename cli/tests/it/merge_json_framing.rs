@@ -84,28 +84,21 @@ async fn merge_with_refresh(
         .await;
     let receipt = serde_json::json!({"message":"merged remotely", "commit_hash":merged_head,
         "manifest_hash":tree.hash.to_string(), "parent_hash":old.to_string(), "merge_parent_hash":old.to_string()});
-    if wait {
-        Mock::given(method("GET"))
-            .and(path("/api/qa/repo/ci/runs"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
-                {"id":42,"event":"push","commit_hash":old.to_string(),"status":"completed","conclusion":"success"}
-            ])))
-            .expect(1)
-            .mount(&server)
-            .await;
-    }
-    let gate_checked = AtomicBool::new(false);
+    // CI never holds a merge back: `--wait` is accepted for older scripts
+    // and changes nothing — no CI polling, one merge POST.
+    Mock::given(method("GET"))
+        .and(path("/api/qa/repo/ci/runs"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .expect(0)
+        .mount(&server)
+        .await;
     Mock::given(method("POST"))
         .and(path(format!("/api/qa/repo/branches/{branch}/merge")))
         .respond_with(move |_: &wiremock::Request| {
-            if wait && !gate_checked.swap(true, Ordering::SeqCst) {
-                return ResponseTemplate::new(412)
-                    .set_body_json(serde_json::json!({"error":"CI pending"}));
-            }
             landed.store(true, Ordering::SeqCst);
             ResponseTemplate::new(200).set_body_json(&receipt)
         })
-        .expect(if wait { 2 } else { 1 })
+        .expect(1)
         .mount(&server)
         .await;
     Mock::given(method("POST"))
@@ -220,7 +213,7 @@ async fn merge_json_refresh_failure_preserves_server_success_and_json_framing() 
 }
 
 #[tokio::test]
-async fn merge_json_wait_keeps_ci_success_off_stdout() {
+async fn merge_json_wait_is_accepted_and_says_nothing_about_ci() {
     let (_temp, output, merged_head) = merge_with_refresh(true, false, true).await;
     assert!(
         output.status.success(),
@@ -235,16 +228,16 @@ async fn merge_json_wait_keeps_ci_success_off_stdout() {
     });
     assert_eq!(receipt["merged"], true);
     assert_eq!(receipt["commit_hash"], merged_head);
-    assert!(String::from_utf8_lossy(&output.stderr).contains("CI passed"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("CI"));
 }
 
 #[tokio::test]
-async fn merge_human_wait_keeps_ci_success_visible() {
+async fn merge_human_wait_is_accepted_and_says_nothing_about_ci() {
     let (_temp, output, _) = merge_with_refresh(false, false, true).await;
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(String::from_utf8_lossy(&output.stdout).contains("CI passed"));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("CI"));
 }

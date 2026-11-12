@@ -110,7 +110,7 @@ Or write the script wherever your shell loads completions from, e.g.
 Oak bundles an agent skill in the open [Agent
 Skills](https://code.claude.com/docs/en/skills) format — a `SKILL.md` plus
 reference files that tell a coding agent how Oak differs from git (branches
-off main that stack on request, messageless commits, branch descriptions, mounts, the CI gate) so it
+off main that stack on request, messageless commits, branch descriptions, mounts, CI on main) so it
 stops reaching for `git status`:
 
 ```bash
@@ -160,23 +160,22 @@ runs and logs, and findings. `oak mcp --allow-write` adds
 commit, set description, and push. Merging and closing a branch are never
 offered, so they stay a deliberate step.
 
-## CI and the merge gate
+## CI on main
 
-An Oak server runs CI natively from workflow files at `.oak/workflows/*.yml`,
-and merges onto `main` are gated on it: the server refuses a squash-merge
-(HTTP 412) while the branch head's CI is red or still in flight. The CLI is the
-visibility and recovery surface for that gate:
+An Oak server runs CI natively from workflow files at `.oak/workflows/*.yml`.
+CI runs on `main`, after a branch merges — never on branch pushes, and it
+never holds a merge back. Test locally, merge once you're up to date with
+main, and fix main if it breaks. Each workflow file is a service that passes
+or fails on its own, and channels publish the newest commit that is good for
+the services they wait for. The CLI is the visibility and recovery surface:
 
 ```bash
-oak ci status              # CI for the current branch head — exit 0 pass, 1 fail, 3 running
+oak ci status              # each service on main: passing / failing since <commit> / running — exit 0, 1, 3
 oak ci runs [--limit N]    # recent runs: id, workflow, branch, commit, status, duration
 oak ci logs <run-id>       # step-by-step logs
 oak ci rerun <run-id>      # re-dispatch at the same commit, for infra flakes
 oak ci cancel RUN_ID --commit HASH --json # exact ordinary push/merge run only
 oak ci approve RUN_ID --commit HASH        # release a run held because path rules restrict its author
-
-oak merge --wait           # ride the gate out instead of polling
-oak merge --force          # override it, after reading the failure
 ```
 
 Cancellation requires an explicit run ID and full lowercase commit hash. It

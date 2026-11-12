@@ -1,14 +1,13 @@
 //! `oak ci` — the CLI surface over the server's native-CI runs API.
 //!
-//! Merges onto main are CI-gated server-side (`oak merge` fails with
-//! `HTTP 412` while CI is running or after it failed), and until this
-//! command group existed the only way to see *why* — or to re-run a run
-//! that died for infra reasons — was to read `~/.oak/credentials` and
-//! curl the API by hand. The subcommands map 1:1 onto the endpoints:
+//! CI runs on `main` after a branch merges, never on branch pushes, and it
+//! never holds a merge back. Each workflow file is a service that passes or
+//! fails on its own. The subcommands map onto the endpoints:
 //!
 //! - `oak ci runs`        → `GET  /api/:owner/:repo/ci/runs?limit=N`
-//! - `oak ci status`      → same list, filtered client-side to the current
-//!   branch head (the commit the merge gate checks)
+//! - `oak ci status`      → the newest page of that list, grouped
+//!   client-side into each service's state on `main`; `--head` filters it
+//!   to the current branch head instead
 //! - `oak ci logs <id>`   → `GET  /api/:owner/:repo/ci/runs/:id` (includes
 //!   per-step logs)
 //! - `oak ci rerun <id>`  → `POST /api/:owner/:repo/ci/runs` with
@@ -231,7 +230,7 @@ pub struct CiStep {
 }
 
 impl CiRun {
-    /// The run's state as the merge gate sees it.
+    /// The run's state: concluded success, concluded failure, or in flight.
     pub fn gate_state(&self) -> CiGateState {
         match self.conclusion.as_deref() {
             Some("success") => CiGateState::Success,
@@ -286,7 +285,7 @@ impl CiRun {
     }
 }
 
-/// What a run means for the merge gate. Ordered so scripts can branch on
+/// What a run (or a set of services) says. Ordered so scripts can branch on
 /// `oak ci status`'s exit code: 0 success, 1 failure (or no runs), 3 still
 /// running (retry later — same "retryable" meaning as the repo-wide code 3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1162,7 +1161,7 @@ fn success_advice(
             // A run without a branch cannot be bound to any subject.
             format!("oak status{json_flag}")
         } else if *branch == checkout_branch {
-            format!("oak ci status{json_flag}")
+            format!("oak ci status --head{json_flag}")
         } else {
             // `oak branch show --remote` requires --json on this binary, and
             // the server-reported name is shell-quoted by the shared builder
@@ -1820,8 +1819,8 @@ pub async fn runs(path: &Path, limit: usize, json: bool) -> Result<()> {
     Ok(())
 }
 
-/// `oak ci status [--json]` — the latest run for the current branch head
-/// (the commit the server's merge gate checks). Returns the process exit
+/// `oak ci status --head [--json]` — the latest run for the current branch
+/// head (branch pushes don't run CI, so usually none). Returns the process exit
 /// code: 0 concluded success, 1 concluded failure (or no runs), 3 still
 /// running — distinct so scripts can branch without parsing.
 pub async fn status(path: &Path, json: bool) -> Result<i32> {
@@ -1946,9 +1945,7 @@ pub async fn status_with_run(
     output::print_line(&run.summary_line());
     match state {
         CiGateState::Success if checkout_matches_observed => {
-            output::success(&format!(
-                "CI passed for {branch}@{short} — `oak merge` is unblocked."
-            ));
+            output::success(&format!("CI passed for {branch}@{short}."));
         }
         CiGateState::Success => {
             output::success(&format!(
@@ -1993,6 +1990,378 @@ pub async fn status_with_run(
             output::info(&format!(
                 "CI is still running for {branch}@{short} — wait read-only with `{}`.",
                 wait_command(&[run.id], Some(&head), false, false, None)
+            ));
+        }
+    }
+    Ok(state.exit_code())
+}
+
+// ---------------------------------------------------------------------------
+// `oak ci status`: services on main
+// ---------------------------------------------------------------------------
+
+/// How many recent runs `oak ci status` reads to find each service's state on
+/// main: the most the runs API returns in one page.
+pub const SERVICES_SCAN_LIMIT: usize = 200;
+
+/// Events that publish rather than test. Runs for them say nothing about a
+/// service (the server leaves them off the Run tab too).
+const PUBLISH_EVENTS: &[&str] = &["tag", "release", "prerelease"];
+
+/// What a settled run says about its service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServiceHealth {
+    Passing,
+    Failing,
+    Cancelled,
+}
+
+impl ServiceHealth {
+    fn of(run: &CiRun) -> Option<Self> {
+        match run.gate_state() {
+            CiGateState::Running => None,
+            CiGateState::Success => Some(Self::Passing),
+            CiGateState::Failure if run.conclusion.as_deref() == Some("cancelled") => {
+                Some(Self::Cancelled)
+            }
+            CiGateState::Failure => Some(Self::Failing),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Passing => "passing",
+            Self::Failing => "failing",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// A completed `skipped` run: every job skipped itself, or a newer commit's
+/// run superseded it before it started. Either way it didn't test its commit,
+/// so it says nothing about the service.
+fn run_skipped(run: &CiRun) -> bool {
+    run.status == "completed" && run.conclusion.as_deref() == Some("skipped")
+}
+
+/// One service (workflow file) on main.
+#[derive(Debug)]
+struct ServiceState<'a> {
+    /// The workflow file, or its name when the server didn't send a path.
+    key: String,
+    name: &'a str,
+    /// The newest run on main.
+    newest: &'a CiRun,
+    /// The newest settled run (the same as `newest` unless that one is still
+    /// queued or running).
+    settled: Option<&'a CiRun>,
+    /// While failing: the oldest failing run since the last pass.
+    failing_since: Option<&'a CiRun>,
+}
+
+impl ServiceState<'_> {
+    fn in_flight(&self) -> bool {
+        self.newest.gate_state() == CiGateState::Running
+    }
+
+    fn health(&self) -> Option<ServiceHealth> {
+        self.settled.and_then(ServiceHealth::of)
+    }
+
+    /// The word for the service now: the newest run's state while it is in
+    /// flight, otherwise what the newest settled run says.
+    fn word(&self) -> &'static str {
+        if self.in_flight() {
+            if self.newest.is_held() {
+                "awaiting_approval"
+            } else if self.newest.status == "queued" {
+                "queued"
+            } else {
+                "running"
+            }
+        } else {
+            self.health().map_or("unknown", ServiceHealth::as_str)
+        }
+    }
+
+    /// Failing first, then in flight, then cancelled, then passing: states,
+    /// not times, decide the order.
+    fn rank(&self) -> u8 {
+        match (self.health(), self.in_flight()) {
+            (Some(ServiceHealth::Failing), false) => 0,
+            (_, true) => 1,
+            (Some(ServiceHealth::Cancelled), _) | (None, false) => 2,
+            (Some(ServiceHealth::Passing), false) => 3,
+        }
+    }
+}
+
+/// Each service's state from a recent-runs page. Only runs on `main` count:
+/// CI runs there, after a merge. Within a service, newer runs (higher ids)
+/// come first.
+fn services_on_main(runs: &[CiRun]) -> Vec<ServiceState<'_>> {
+    let mut by_service: std::collections::BTreeMap<String, Vec<&CiRun>> =
+        std::collections::BTreeMap::new();
+    for run in runs {
+        if run.branch != oak_core::DEFAULT_BRANCH
+            || PUBLISH_EVENTS.contains(&run.event.as_str())
+            || run_skipped(run)
+        {
+            continue;
+        }
+        let key = run
+            .workflow_path
+            .clone()
+            .filter(|path| !path.is_empty())
+            .unwrap_or_else(|| run.workflow_name.clone());
+        by_service.entry(key).or_default().push(run);
+    }
+    let mut services: Vec<ServiceState<'_>> = by_service
+        .into_iter()
+        .map(|(key, mut runs)| {
+            runs.sort_by(|a, b| b.id.cmp(&a.id));
+            let newest = runs[0];
+            let mut rest = runs
+                .iter()
+                .copied()
+                .skip_while(|run| run.gate_state() == CiGateState::Running);
+            let settled = rest.next();
+            let mut failing_since = None;
+            if settled.and_then(ServiceHealth::of) == Some(ServiceHealth::Failing) {
+                failing_since = settled;
+                for run in rest {
+                    match ServiceHealth::of(run) {
+                        Some(ServiceHealth::Failing) => failing_since = Some(run),
+                        Some(ServiceHealth::Passing) => break,
+                        _ => {}
+                    }
+                }
+            }
+            ServiceState {
+                key,
+                name: if newest.workflow_name.is_empty() {
+                    "(unnamed)"
+                } else {
+                    &newest.workflow_name
+                },
+                newest,
+                settled,
+                failing_since,
+            }
+        })
+        .collect();
+    services.sort_by(|a, b| {
+        a.rank()
+            .cmp(&b.rank())
+            .then_with(|| a.name.cmp(b.name))
+            .then_with(|| a.key.cmp(&b.key))
+    });
+    services
+}
+
+/// The exit state for a set of services: failure when one is failing (or
+/// cancelled) and not being re-run, running when one is in flight, success
+/// only when every service passes.
+fn services_state(services: &[ServiceState<'_>]) -> CiGateState {
+    if services.is_empty() {
+        return CiGateState::Failure;
+    }
+    if services
+        .iter()
+        .any(|s| !s.in_flight() && s.health() != Some(ServiceHealth::Passing))
+    {
+        CiGateState::Failure
+    } else if services.iter().any(ServiceState::in_flight) {
+        CiGateState::Running
+    } else {
+        CiGateState::Success
+    }
+}
+
+#[derive(Serialize)]
+struct ServiceJson<'a> {
+    /// The workflow file (or the workflow's name on servers that don't send
+    /// paths).
+    service: &'a str,
+    name: &'a str,
+    /// "passing" | "failing" | "cancelled" | "running" | "queued" |
+    /// "awaiting_approval".
+    state: &'static str,
+    /// While in flight: what the newest settled run said ("passing" |
+    /// "failing" | "cancelled"); omitted when there is none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    was: Option<&'static str>,
+    /// The newest run on main and its commit.
+    run_id: u64,
+    commit: &'a str,
+    run_url: String,
+    /// While failing: the commit and run where it started failing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failing_since: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failing_since_run_id: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct ServicesStatusJson<'a> {
+    schema_version: u32,
+    branch: &'a str,
+    /// "success" (every service passing) | "failure" (one failing or
+    /// cancelled) | "running" (one in flight, none failing) | "no_runs".
+    state: &'a str,
+    /// "main_services": each service's state on main (with no flags).
+    subject: &'a str,
+    services: Vec<ServiceJson<'a>>,
+    /// How many recent runs were read. When it equals the page size, a
+    /// service whose newest run is older than the page is not listed.
+    runs_scanned: usize,
+    recommended_next_commands: Vec<String>,
+}
+
+/// `oak ci status [--json]` with no flags — each service (workflow file) on
+/// main: passing, failing since a commit, or running. Returns the exit code:
+/// 0 every service passing, 1 one failing or cancelled (or no runs on main),
+/// 3 one still running and none failing.
+pub async fn services_status(path: &Path, json: bool) -> Result<i32> {
+    let api = CiClient::from_repo(path)?;
+    let runs = api.list_runs(SERVICES_SCAN_LIMIT).await?;
+    let services = services_on_main(&runs);
+    let state = services_state(&services);
+    let short = |hash: &str| hash[..hash.len().min(8)].to_string();
+
+    let recommended: Vec<String> = {
+        let mut commands = Vec::new();
+        for service in &services {
+            if service.in_flight() {
+                continue;
+            }
+            if let Some(run) = service
+                .settled
+                .filter(|_| service.health() == Some(ServiceHealth::Failing))
+            {
+                commands.push(format!("oak ci logs {}", run.id));
+            }
+        }
+        let in_flight: Vec<u64> = services
+            .iter()
+            .filter(|s| s.in_flight())
+            .map(|s| s.newest.id)
+            .collect();
+        if !in_flight.is_empty() {
+            commands.push(wait_command(&in_flight, None, json, json, None));
+        }
+        if services.is_empty() {
+            commands.push(format!(
+                "oak ci runs{} --limit {SERVICES_SCAN_LIMIT}",
+                if json { " --json" } else { "" }
+            ));
+        }
+        commands
+    };
+
+    if json {
+        let mut rows = Vec::with_capacity(services.len());
+        for service in &services {
+            rows.push(ServiceJson {
+                service: &service.key,
+                name: service.name,
+                state: service.word(),
+                was: service
+                    .in_flight()
+                    .then(|| service.health().map(ServiceHealth::as_str))
+                    .flatten(),
+                run_id: service.newest.id,
+                commit: &service.newest.commit_hash,
+                run_url: api.run_url(service.newest.id)?,
+                failing_since: service.failing_since.map(|run| run.commit_hash.as_str()),
+                failing_since_run_id: service.failing_since.map(|run| run.id),
+            });
+        }
+        output::print_json(&ServicesStatusJson {
+            schema_version: SCHEMA_VERSION,
+            branch: oak_core::DEFAULT_BRANCH,
+            state: if services.is_empty() {
+                "no_runs"
+            } else {
+                state.as_str()
+            },
+            subject: "main_services",
+            services: rows,
+            runs_scanned: runs.len(),
+            recommended_next_commands: recommended,
+        })?;
+        return Ok(state.exit_code());
+    }
+
+    if services.is_empty() {
+        output::warning(&format!(
+            "No CI runs on main in the last {} runs. CI runs on main after a branch merges; each workflow file under .oak/workflows/ is a service. List recent runs with `oak ci runs --limit {SERVICES_SCAN_LIMIT}`.",
+            runs.len()
+        ));
+        return Ok(state.exit_code());
+    }
+
+    output::print_line("Services on main:");
+    let width = services.iter().map(|s| s.name.len()).max().unwrap_or(0);
+    for service in &services {
+        let word = service.word().replace('_', " ");
+        let detail = match (service.in_flight(), service.failing_since) {
+            (true, _) => {
+                let was = service
+                    .health()
+                    .map(|h| format!(" · was {}", h.as_str()))
+                    .unwrap_or_default();
+                format!(
+                    "at {} (run #{}){was}",
+                    short(&service.newest.commit_hash),
+                    service.newest.id
+                )
+            }
+            (false, Some(since)) => format!(
+                "since {} (run #{}) · now run #{}",
+                short(&since.commit_hash),
+                since.id,
+                service.newest.id
+            ),
+            (false, None) => format!(
+                "at {} (run #{})",
+                short(&service.newest.commit_hash),
+                service.newest.id
+            ),
+        };
+        output::print_line(&format!("  {word:<17} {:<width$}  {detail}", service.name));
+    }
+    if runs.len() >= SERVICES_SCAN_LIMIT {
+        output::info(&format!(
+            "Read the newest {SERVICES_SCAN_LIMIT} runs; a service with no run among them isn't listed."
+        ));
+    }
+    match state {
+        CiGateState::Success => output::success("Every service passes on main."),
+        CiGateState::Running => output::info(&format!(
+            "Still running — wait read-only with `{}`.",
+            recommended.last().cloned().unwrap_or_default()
+        )),
+        CiGateState::Failure => {
+            let failing: Vec<&str> = services
+                .iter()
+                .filter(|s| !s.in_flight() && s.health() != Some(ServiceHealth::Passing))
+                .map(|s| s.name)
+                .collect();
+            let logs: Vec<String> = services
+                .iter()
+                .filter(|s| !s.in_flight() && s.health() == Some(ServiceHealth::Failing))
+                .filter_map(|s| s.settled)
+                .map(|run| format!("`oak ci logs {}`", run.id))
+                .collect();
+            output::error(&format!(
+                "Not passing on main: {}.{} Fix it on main: start a task, fix, test locally, merge.",
+                failing.join(", "),
+                if logs.is_empty() {
+                    String::new()
+                } else {
+                    format!(" Read the logs with {}.", logs.join(", "))
+                }
             ));
         }
     }
@@ -3420,5 +3789,105 @@ mod tests {
             span_display(Some("2026-11-08T10:00:05Z"), Some("2026-11-08T10:00:00Z")),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod services_tests {
+    use super::*;
+
+    fn run(id: u64, workflow: &str, branch: &str, status: &str, conclusion: Option<&str>) -> CiRun {
+        CiRun {
+            id,
+            workflow_name: workflow.to_string(),
+            workflow_path: Some(format!(".oak/workflows/{workflow}.yml")),
+            event: "push".to_string(),
+            branch: branch.to_string(),
+            commit_hash: format!("{id:0>64}"),
+            status: status.to_string(),
+            conclusion: conclusion.map(str::to_string),
+            ..CiRun::default()
+        }
+    }
+
+    fn passed(id: u64, workflow: &str) -> CiRun {
+        run(id, workflow, "main", "completed", Some("success"))
+    }
+
+    fn failed(id: u64, workflow: &str) -> CiRun {
+        run(id, workflow, "main", "completed", Some("failure"))
+    }
+
+    #[test]
+    fn each_service_is_judged_on_its_own() {
+        let runs = vec![
+            failed(9, "api"),
+            passed(8, "web"),
+            failed(7, "api"),
+            passed(6, "api"),
+            failed(5, "web"),
+        ];
+        let services = services_on_main(&runs);
+        let words: Vec<(&str, &str)> = services.iter().map(|s| (s.name, s.word())).collect();
+        assert_eq!(words, [("api", "failing"), ("web", "passing")]);
+        // Failing since the oldest failure after the last pass.
+        assert_eq!(services[0].failing_since.map(|r| r.id), Some(7));
+        assert!(services[1].failing_since.is_none());
+        assert_eq!(services_state(&services), CiGateState::Failure);
+    }
+
+    #[test]
+    fn branch_runs_publishes_and_skips_say_nothing() {
+        let mut publish = passed(12, "deploy");
+        publish.event = "release".to_string();
+        let runs = vec![
+            publish,
+            run(11, "api", "main", "completed", Some("skipped")),
+            run(10, "api", "feature", "completed", Some("failure")),
+            passed(4, "api"),
+        ];
+        let services = services_on_main(&runs);
+        assert_eq!(services.len(), 1);
+        assert_eq!(services[0].word(), "passing");
+        assert_eq!(services[0].newest.id, 4);
+        assert_eq!(services_state(&services), CiGateState::Success);
+    }
+
+    #[test]
+    fn a_running_service_remembers_what_it_was() {
+        let runs = vec![
+            run(5, "api", "main", "in_progress", None),
+            failed(4, "api"),
+            passed(3, "web"),
+        ];
+        let services = services_on_main(&runs);
+        assert_eq!(services[0].word(), "running");
+        assert_eq!(services[0].health(), Some(ServiceHealth::Failing));
+        // In flight beats a remembered failure: wait, don't fix yet.
+        assert_eq!(services_state(&services), CiGateState::Running);
+
+        let mut held = run(6, "api", "main", "queued", None);
+        held.awaiting_approval = true;
+        let runs = vec![held, passed(3, "api")];
+        assert_eq!(services_on_main(&runs)[0].word(), "awaiting_approval");
+    }
+
+    #[test]
+    fn no_runs_on_main_is_a_failure() {
+        let runs = vec![run(3, "api", "feature", "completed", Some("success"))];
+        let services = services_on_main(&runs);
+        assert!(services.is_empty());
+        assert_eq!(services_state(&services), CiGateState::Failure);
+    }
+
+    #[test]
+    fn a_cancelled_service_is_not_passing() {
+        let runs = vec![
+            run(5, "api", "main", "completed", Some("cancelled")),
+            passed(4, "api"),
+        ];
+        let services = services_on_main(&runs);
+        assert_eq!(services[0].word(), "cancelled");
+        assert_eq!(services_state(&services), CiGateState::Failure);
     }
 }

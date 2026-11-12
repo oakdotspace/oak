@@ -115,8 +115,10 @@ enum Commands {
     /// current branch), then the Oak server squash-merges it into main,
     /// advancing the remote main and closing the branch; the closed state is
     /// mirrored locally. There is no later `oak push` step. The branch
-    /// description becomes the squash commit message, and the merge is gated
-    /// by server-side CI. A branch stacked on another feature branch can't
+    /// description becomes the squash commit message. CI doesn't hold the
+    /// merge back: it runs on main after the merge (`oak ci status` shows
+    /// each service there). Path rules that need approval can refuse the
+    /// merge until an owner approves. A branch stacked on another feature branch can't
     /// land directly: merge the bottom of the stack first and the server
     /// restacks the rest onto main (`--into-parent` folds it into its parent
     /// locally instead). Use `--dry-run --json` for a read-only prediction,
@@ -157,22 +159,20 @@ enum Commands {
         #[arg(long)]
         json: bool,
 
-        /// Bypass the server-side CI merge gate. Use only after inspecting
-        /// the failed or stuck CI run; this maps to the merge API's
-        /// `?force=1` override. Boundary approvals are separate: only an org
-        /// admin can force those, and by default only on the branch page.
+        /// Merge without the approvals that path rules require (the merge
+        /// API's `?force=1`). Only an org admin can, and only where the
+        /// repo's approval policy lets a credential do it; otherwise the
+        /// refusal says where approvals are forced (often the branch page).
         #[arg(long)]
         force: bool,
 
-        /// Merges onto main are CI-gated; when CI for the branch head is
-        /// still running, wait for it to conclude and then merge (polling
-        /// every ~20s, with a progress line per poll). Takes an optional
-        /// timeout in minutes; a bare `--wait` waits up to 30 minutes. If
-        /// CI concludes failure the merge errors, naming the `oak ci
-        /// logs`/`oak ci rerun` follow-ups. Put BRANCH before `--wait`
-        /// (`oak merge BRANCH --wait`), or use `--wait=N`.
+        /// Accepted so older scripts keep working; it changes nothing. CI
+        /// runs on main after the merge and never holds one back, so there
+        /// is nothing to wait for. (It still takes an optional number of
+        /// minutes: put BRANCH before it, `oak merge BRANCH --wait`.)
         #[arg(
             long,
+            hide = true,
             value_name = "MINUTES",
             num_args = 0..=1,
             default_missing_value = "30",
@@ -888,12 +888,14 @@ enum Commands {
 
     /// Inspect and control server-side CI runs for this repo.
     ///
-    /// Merges onto main are CI-gated: the server refuses `oak merge` (HTTP
-    /// 412) while CI for the branch head is running or after it failed.
-    /// These subcommands are the visibility and recovery surface for that
-    /// gate: list runs, check the gate for the current branch head, read
-    /// step logs, and re-dispatch a run that failed for infra reasons.
-    /// `oak ci publish` authorizes one publish to a channel.
+    /// CI runs on main, after a branch merges, never on branch pushes, and
+    /// it never holds a merge back: test locally, merge once you're up to
+    /// date with main, and fix main if a service breaks. Each workflow file
+    /// is a service that passes or fails on its own; `oak ci status` shows
+    /// each one on main. Channels publish the newest commit that is good
+    /// for the services they wait for (`oak ci publish` authorizes one
+    /// publish by hand). The other subcommands list runs, read step logs,
+    /// and re-dispatch a run that failed for infra reasons.
     Ci {
         #[command(subcommand)]
         action: CiCommands,
@@ -1703,12 +1705,20 @@ enum CiCommands {
         json: bool,
     },
 
-    /// CI state for the current branch head — the commit the merge gate
-    /// checks. Exit codes: 0 CI concluded success; 1 concluded failure (or
-    /// no runs found); 3 still running (retry later) — distinct so scripts
-    /// can branch without parsing output.
+    /// Each service (workflow file) on main: passing, failing since a
+    /// commit, or running. Exit codes: 0 every service passing; 1 a service
+    /// failing (or no runs on main); 3 a service still running and none
+    /// failing (retry later) — distinct so scripts can branch without
+    /// parsing output. `--head` reports the current checkout head instead,
+    /// and `--run` one exact run.
     Status {
-        /// Inspect this exact run instead of the current checkout head.
+        /// Report the newest run for the current checkout head instead of
+        /// the services on main (branch pushes don't run CI, so a branch
+        /// head usually has none).
+        #[arg(long, conflicts_with = "run")]
+        head: bool,
+
+        /// Inspect this exact run instead of the services on main.
         #[arg(long)]
         run: Option<u64>,
 
@@ -1733,8 +1743,7 @@ enum CiCommands {
         /// head once, bind to the newest run per workflow for exactly that
         /// commit on this branch (waiting up to --dispatch-timeout; then
         /// same-commit runs from other branches, labelled), and fence the
-        /// wait with that commit. Never binds to an older head. Not the
-        /// publication-aware merge gate.
+        /// wait with that commit. Never binds to an older head.
         #[arg(long, conflicts_with_all = ["run_ids", "commit"])]
         current: bool,
 
@@ -4421,7 +4430,6 @@ fn main() {
                     r#continue,
                     abort,
                     branch.as_deref(),
-                    wait.map(|minutes| std::time::Duration::from_secs(minutes.max(1) * 60)),
                     force,
                     json,
                     if into_parent {
@@ -6272,12 +6280,21 @@ fn main() {
                 json,
             )),
             CiCommands::Runs { limit, json } => rt.block_on(commands::ci::runs(&cwd, limit, json)),
-            CiCommands::Status { json, run, commit } => match rt.block_on(
-                commands::ci::status_with_run(&cwd, json, run, commit.as_deref()),
-            ) {
-                // `oak ci status` communicates the gate state through its
-                // exit code (0 success / 1 failure / 3 running) so scripts
-                // can branch without parsing output.
+            CiCommands::Status {
+                json,
+                head,
+                run,
+                commit,
+            } => match rt.block_on(async {
+                if head || run.is_some() {
+                    commands::ci::status_with_run(&cwd, json, run, commit.as_deref()).await
+                } else {
+                    commands::ci::services_status(&cwd, json).await
+                }
+            }) {
+                // `oak ci status` communicates its state through its exit
+                // code (0 success / 1 failure / 3 running) so scripts can
+                // branch without parsing output.
                 Ok(0) => Ok(()),
                 // Checked exit: report any recorded stdout loss first.
                 Ok(code) => {
@@ -7528,7 +7545,7 @@ fn print_help() {
     );
     print_cmd(
         "merge",
-        "[BRANCH] [--wait[=MIN]] [--into-parent] [--continue|--abort|--dry-run] [--json]",
+        "[BRANCH] [--into-parent] [--continue|--abort|--dry-run] [--json]",
         "Server squash-merge onto main (advances main, closes branch)",
         RED,
     );
@@ -7693,11 +7710,14 @@ fn print_help() {
     print_cmd(
         "ci",
         "runs|status|wait|logs|trigger|rerun|cancel|approve|publish",
-        "Inspect and re-run server CI (the merge gate)",
+        "Server CI: runs on main after merging, per service",
         BLUE,
     );
     print_sub("runs [--limit N]", "List recent CI runs");
-    print_sub("status", "CI state for the current branch head");
+    print_sub(
+        "status [--head]",
+        "Each service on main (--head: this branch head)",
+    );
     print_sub(
         "wait RUN_ID...|--current",
         "Wait for exact runs or the head's runs",

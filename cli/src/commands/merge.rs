@@ -37,7 +37,6 @@ pub async fn run(
     continue_merge: bool,
     abort_merge: bool,
     branch: Option<&str>,
-    wait: Option<std::time::Duration>,
     force: bool,
     json: bool,
 ) -> Result<()> {
@@ -46,7 +45,6 @@ pub async fn run(
         continue_merge,
         abort_merge,
         branch,
-        wait,
         force,
         json,
         StackedMerge::FoldIntoParent,
@@ -69,7 +67,6 @@ pub async fn run_with_stack_policy(
     continue_merge: bool,
     abort_merge: bool,
     branch: Option<&str>,
-    wait: Option<std::time::Duration>,
     force: bool,
     json: bool,
     stacked: StackedMerge,
@@ -84,7 +81,6 @@ pub async fn run_with_stack_policy(
         continue_merge,
         abort_merge,
         branch,
-        wait,
         force,
         json,
         stacked,
@@ -99,7 +95,6 @@ pub async fn run_with_stack_policy(
                 continue_merge,
                 abort_merge,
                 branch,
-                wait,
                 force,
                 json,
                 stacked,
@@ -137,7 +132,6 @@ async fn run_once(
     continue_merge: bool,
     abort_merge: bool,
     branch: Option<&str>,
-    wait: Option<std::time::Duration>,
     force: bool,
     json: bool,
     stacked: StackedMerge,
@@ -210,16 +204,8 @@ async fn run_once(
         if matches!(ctx.backend, crate::resolve::Backend::Sqlite) {
             push_branch_for_merge(&ctx, &branch_name, json).await?;
         }
-        return merge_to_main_via_server(
-            &lock,
-            repo.as_ref(),
-            root,
-            &branch_name,
-            wait,
-            force,
-            json,
-        )
-        .await;
+        return merge_to_main_via_server(&lock, repo.as_ref(), root, &branch_name, force, json)
+            .await;
     }
 
     if stacked == StackedMerge::Refuse {
@@ -2720,7 +2706,6 @@ pub(crate) async fn merge_to_main_via_server(
     repo: &dyn Repository,
     root: &Path,
     branch_name: &str,
-    wait: Option<std::time::Duration>,
     force: bool,
     json: bool,
 ) -> Result<()> {
@@ -2764,51 +2749,34 @@ pub(crate) async fn merge_to_main_via_server(
     } else {
         None
     };
-    // Merges are CI-gated server-side: while CI for the branch head is
-    // running (or after it failed) the merge endpoint answers 412. Without
-    // `--wait` that's a self-describing error; with it we poll the CI runs
-    // API until the gate resolves and then retry the merge.
-    let deadline = wait.map(|timeout| std::time::Instant::now() + timeout);
-    let resp = loop {
-        let mut req = client.post(&url);
-        if let Some(t) = &token {
-            req = req.header("authorization", format!("Bearer {t}"));
-        }
-        let resp = crate::http::send_publication_request(
-            req,
-            Vec::new(),
-            "merge publication",
-            &reconciliation_commands,
-        )
-        .await?;
-        if resp.status() != reqwest::StatusCode::PRECONDITION_FAILED {
-            break resp;
-        }
-        // A 412 is a gate refusal, not an ambiguous mutation outcome. Only
-        // typed codes are read — never render the remote body: proxies and
-        // custom servers may include private diagnostics in it.
+    // CI runs on main after a merge; it never holds one back, so the merge
+    // is a single POST. Path-rule approvals come back as a typed refusal.
+    let mut req = client.post(&url);
+    if let Some(t) = &token {
+        req = req.header("authorization", format!("Bearer {t}"));
+    }
+    let resp = crate::http::send_publication_request(
+        req,
+        Vec::new(),
+        "merge publication",
+        &reconciliation_commands,
+    )
+    .await?;
+    if resp.status() == reqwest::StatusCode::PRECONDITION_FAILED {
+        // A refusal, not an ambiguous mutation outcome. Only typed codes are
+        // read — never render the remote body: proxies and custom servers
+        // may include private diagnostics in it.
         let body = crate::http::bounded_publication_body(resp)
             .await
             .unwrap_or_default();
         if let Some(refused) = super::approve::merge_refusal(branch_name, &body) {
             return Err(refused);
         }
-        let gate_msg = "HTTP 412 Precondition Failed".to_string();
-        let Some(deadline) = deadline else {
-            return Err(OakError::Server(format!(
-                "Merge failed: {gate_msg}\nCI gates this merge — check it with `oak ci status`, or run `oak merge --wait` to merge automatically when CI concludes."
-            )));
-        };
-        let api = super::ci::CiClient {
-            remote: remote.clone(),
-            owner: owner.clone(),
-            repo: repo_name.clone(),
-            token: token.clone(),
-        };
-        wait_for_ci_gate(repo, &api, branch_name, deadline, &gate_msg).await?;
-        // Recheck the authoritative merge gate after CI success or a paced
-        // NoRuns poll; a no-workflow delivery may have drained meanwhile.
-    };
+        return Err(OakError::Server(format!(
+            "Merge refused by the server: HTTP 412 Precondition Failed. Nothing was merged; \
+             run `oak merge --dry-run --json` to see where '{branch_name}' stands, then retry `oak merge`."
+        )));
+    }
 
     let status = resp.status();
     if crate::http::publication_status_is_unconfirmed(status) {
@@ -2972,120 +2940,6 @@ fn compact_merge_message_subject(message: &str) -> Option<String> {
         end -= 1;
     }
     Some(format!("{}...", &subject[..end]))
-}
-
-/// Poll the CI runs API until CI for `branch_name`'s head commit concludes.
-///
-/// Returns `Ok(())` on a concluded-success run or after a paced no-run poll so
-/// the authoritative merge endpoint can be retried. A concluded failure errors immediately, naming
-/// `oak ci logs <id>` and `oak ci rerun <id>` as the next steps; passing
-/// `deadline` errors with a timeout. Poll failures (a network blip) are
-/// warned about and retried — the deadline still bounds the whole wait.
-async fn wait_for_ci_gate(
-    repo: &dyn Repository,
-    api: &super::ci::CiClient,
-    branch_name: &str,
-    deadline: std::time::Instant,
-    gate_msg: &str,
-) -> Result<()> {
-    #[cfg(not(test))]
-    const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(20);
-    #[cfg(test)]
-    const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1);
-
-    wait_for_ci_gate_with_interval(repo, api, branch_name, deadline, gate_msg, POLL_INTERVAL).await
-}
-
-async fn wait_for_ci_gate_with_interval(
-    repo: &dyn Repository,
-    api: &super::ci::CiClient,
-    branch_name: &str,
-    deadline: std::time::Instant,
-    gate_msg: &str,
-    poll_interval: std::time::Duration,
-) -> Result<()> {
-    use super::ci::CiGateState;
-
-    // The pre-merge push guarantees the server's branch head equals the
-    // local one, so the local head is the commit the merge gate checks.
-    let head = repo
-        .get_branch_head(branch_name)?
-        .ok_or_else(|| OakError::Server(format!("Merge failed: {gate_msg}")))?;
-    let head = head.to_string();
-    let short = &head[..head.len().min(12)];
-
-    let started = std::time::Instant::now();
-    let mut held_run = None;
-    loop {
-        let mut retry_merge_after_poll = false;
-        match api.latest_run_for_commit(&head).await {
-            // Held for approval: only another person can release it, so say
-            // so once instead of reporting a queue that never moves.
-            Ok(Some(run)) if run.is_held() => {
-                if held_run != Some(run.id) {
-                    output::warning(&format!(
-                        "CI run #{id} for {branch_name}@{short} is held for approval: its author can't read every path in this repository. A writer with full read access must approve it (`oak ci approve {id} --commit {head}`, or the run page) — waiting.",
-                        id = run.id,
-                    ));
-                }
-                held_run = Some(run.id);
-            }
-            Ok(Some(run)) => match run.gate_state() {
-                CiGateState::Success => {
-                    output::info(&format!(
-                        "CI passed for {branch_name}@{short} (run #{}) — merging.",
-                        run.id
-                    ));
-                    return Ok(());
-                }
-                CiGateState::Failure => {
-                    let detail = run
-                        .error
-                        .as_deref()
-                        .filter(|e| !e.trim().is_empty())
-                        .map(|e| format!(": {e}"))
-                        .unwrap_or_default();
-                    return Err(OakError::Server(format!(
-                        "CI concluded failure for {branch_name}@{short} (run #{id}){detail}.\nInspect it with `oak ci logs {id}`; if it failed for infra reasons, `oak ci rerun {id}` and then `oak merge --wait` again.",
-                        id = run.id,
-                    )));
-                }
-                CiGateState::Running => {
-                    output::info(&format!(
-                        "CI run #{} is {} for {branch_name}@{short} — waiting ({}s elapsed)",
-                        run.id,
-                        run.status,
-                        started.elapsed().as_secs(),
-                    ));
-                }
-            },
-            Ok(None) => {
-                output::info(&format!(
-                    "No CI run visible for {branch_name}@{short} — retrying the merge gate after a paced poll ({}s elapsed)",
-                    started.elapsed().as_secs(),
-                ));
-                retry_merge_after_poll = true;
-            }
-            Err(e) => {
-                output::warning(&format!("Couldn't poll CI runs ({e}) — retrying"));
-            }
-        }
-
-        if std::time::Instant::now() + poll_interval > deadline {
-            if let Some(id) = held_run {
-                return Err(OakError::Server(format!(
-                    "Timed out waiting for CI on {branch_name}@{short}: run #{id} is still held for approval.\nAsk a writer with full read access to run `oak ci approve {id} --commit {head}` (or approve it on the run page), then retry `oak merge --wait`."
-                )));
-            }
-            return Err(OakError::Server(format!(
-                "Timed out waiting for CI on {branch_name}@{short} ({gate_msg}).\nCheck `oak ci status`, then retry `oak merge --wait`."
-            )));
-        }
-        tokio::time::sleep(poll_interval).await;
-        if retry_merge_after_poll {
-            return Ok(());
-        }
-    }
 }
 
 /// Retire `branch_name` and move the user onto a fresh personal branch
@@ -3857,126 +3711,11 @@ mod tests {
 
     use super::*;
     use oak_core::FileChange;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[tokio::test(flavor = "current_thread")]
-    async fn no_visible_ci_run_yields_to_the_authoritative_merge_retry() {
-        let temp = tempfile::TempDir::new().unwrap();
-        let repo = oak_core::SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
-        repo.store_branch(&oak_core::Branch::new(
-            "feature".to_string(),
-            None,
-            Some("main".to_string()),
-        ))
-        .unwrap();
-        let commit = oak_core::Commit::new(
-            "feature".to_string(),
-            None,
-            None,
-            oak_core::Tree::empty_hash(),
-            "tester".to_string(),
-            None,
-            Vec::new(),
-        )
-        .unwrap();
-        repo.store_commit(&commit).unwrap();
-        repo.set_branch_head("feature", &commit.hash).unwrap();
-
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/api/oak/oak/ci/runs"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let api = super::super::ci::CiClient {
-            remote: server.uri(),
-            owner: "oak".to_string(),
-            repo: "oak".to_string(),
-            token: None,
-        };
-
-        wait_for_ci_gate_with_interval(
-            &repo,
-            &api,
-            "feature",
-            std::time::Instant::now() + std::time::Duration::from_secs(1),
-            "delivery pending",
-            std::time::Duration::from_millis(1),
-        )
-        .await
-        .expect("NoRuns must return control so the merge endpoint is retried");
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn held_run_times_out_naming_the_approval_it_needs() {
-        let temp = tempfile::TempDir::new().unwrap();
-        let repo = oak_core::SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
-        repo.store_branch(&oak_core::Branch::new(
-            "feature".to_string(),
-            None,
-            Some("main".to_string()),
-        ))
-        .unwrap();
-        let commit = oak_core::Commit::new(
-            "feature".to_string(),
-            None,
-            None,
-            oak_core::Tree::empty_hash(),
-            "tester".to_string(),
-            None,
-            Vec::new(),
-        )
-        .unwrap();
-        repo.store_commit(&commit).unwrap();
-        repo.set_branch_head("feature", &commit.hash).unwrap();
-
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/api/oak/oak/ci/runs"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(serde_json::json!([{
-                    "id": 77,
-                    "workflow_name": "ci",
-                    "event": "push",
-                    "branch": "feature",
-                    "commit_hash": commit.hash.to_string(),
-                    "status": "queued",
-                    "awaiting_approval": true,
-                }])),
-            )
-            .mount(&server)
-            .await;
-        let api = super::super::ci::CiClient {
-            remote: server.uri(),
-            owner: "oak".to_string(),
-            repo: "oak".to_string(),
-            token: None,
-        };
-
-        let error = wait_for_ci_gate_with_interval(
-            &repo,
-            &api,
-            "feature",
-            std::time::Instant::now() + std::time::Duration::from_millis(50),
-            "HTTP 412 Precondition Failed",
-            std::time::Duration::from_millis(20),
-        )
-        .await
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("still held for approval"), "{error}");
-        assert!(
-            error.contains(&format!("oak ci approve 77 --commit {}", commit.hash)),
-            "{error}"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn merge_wait_retries_after_no_workflow_delivery_drains() {
+    async fn a_412_is_one_refusal_and_never_polls_ci() {
         let temp = tempfile::TempDir::new().unwrap();
         let oak_dir = temp.path().join(".oak");
         std::fs::create_dir_all(&oak_dir).unwrap();
@@ -4022,71 +3761,35 @@ mod tests {
             .unwrap();
         repo.set_metadata(MetadataKey::RepoOwner, "oak").unwrap();
         repo.set_metadata(MetadataKey::RepoName, "oak").unwrap();
+        // CI never holds a merge back: a 412 is one refusal, with no CI
+        // polling and no second POST.
         Mock::given(method("GET"))
             .and(path("/api/oak/oak/ci/runs"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .expect(0)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/oak/oak/branches/feature/merge"))
+            .respond_with(
+                ResponseTemplate::new(412).set_body_string("CI delivery is still in flight"),
+            )
             .expect(1)
             .mount(&server)
             .await;
 
-        // The fast path stores main's new head only once `/commits/info`
-        // proves it, so the server mints a real squash commit.
-        let squash = oak_core::Commit::with_timestamp(
-            "main".to_string(),
-            Some(main.hash.clone()),
-            Some(feature.hash.clone()),
-            manifest.clone(),
-            "zach".to_string(),
-            Some("feature".to_string()),
-            Vec::new(),
-            chrono::DateTime::from_timestamp(1_700_000_300, 0).unwrap(),
-        )
-        .unwrap();
-        mount_commit_info(&server, &squash, "zach").await;
-
-        let merge_calls = Arc::new(AtomicUsize::new(0));
-        let responder_calls = merge_calls.clone();
-        let merged_head = squash.hash.to_string();
-        let response_head = merged_head.clone();
-        let response_manifest = manifest.to_string();
-        let response_parent = main.hash.to_string();
-        let response_feature = feature.hash.to_string();
-        Mock::given(method("POST"))
-            .and(path("/api/oak/oak/branches/feature/merge"))
-            .respond_with(move |_request: &wiremock::Request| {
-                if responder_calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                    ResponseTemplate::new(412).set_body_string("CI delivery is still in flight")
-                } else {
-                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                        "message": "feature",
-                        "commit_hash": response_head,
-                        "manifest_hash": response_manifest,
-                        "parent_hash": response_parent,
-                        "merge_parent_hash": response_feature
-                    }))
-                }
-            })
-            .expect(2)
-            .mount(&server)
-            .await;
-
         let lock = crate::workdir_lock::WorkdirLock::acquire(&oak_dir).unwrap();
-        merge_to_main_via_server(
-            &lock,
-            &repo,
-            temp.path(),
-            "feature",
-            Some(std::time::Duration::from_secs(1)),
-            false,
-            false,
-        )
-        .await
-        .expect("NoRuns must yield to a second authoritative merge POST");
-
-        assert_eq!(merge_calls.load(Ordering::SeqCst), 2);
+        let error = merge_to_main_via_server(&lock, &repo, temp.path(), "feature", false, false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("HTTP 412"), "{error}");
+        assert!(!error.contains("CI"), "{error}");
+        assert!(!error.contains("still in flight"), "{error}");
+        assert!(!error.contains("--wait"), "{error}");
         assert_eq!(
             repo.get_branch_head("main").unwrap(),
-            Some(Hash(merged_head))
+            Some(main.hash.clone())
         );
     }
 
@@ -4109,7 +3812,7 @@ mod tests {
     }
 
     #[test]
-    fn approvals_412_never_waits_for_ci() {
+    fn only_typed_approval_refusals_are_rendered() {
         let typed = br#"{"error":"remote text","code":"approvals_required","retryable":false,
             "missing_approvals":[{"path":"apps/web","owner_team":"web","approvers":["@group/web"]},
                                  {"path":"lab","owner_team":"lab","approvers":[]}],
@@ -4132,7 +3835,7 @@ mod tests {
         };
         assert_eq!((missing.len(), hidden), (2, 2));
 
-        // Everything else stays with the CI gate's handling.
+        // Everything else is an untyped refusal.
         for body in [
             &br#"{"error":"CI is running"}"#[..],
             br#"{"code":"findings_open"}"#,

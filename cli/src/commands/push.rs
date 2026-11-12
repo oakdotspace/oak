@@ -4619,20 +4619,17 @@ fn print_push_receipt(
     merge_check: Option<MergeCheckJson>,
 ) -> Result<()> {
     let review_url = super::branch_web_url(&outcome.remote, &outcome.repo, &outcome.branch);
-    // Conflicts come first: CI on a branch that cannot merge is not the
-    // next thing to look at.
+    // Conflicts come first. Branch pushes don't run CI (it runs on main
+    // after the merge), so there is no CI step to point at here.
     let mut recommended_next_commands = merge_check
         .as_ref()
         .filter(|check| check.has_conflicts())
         .map(|check| check.recommended_next_commands.clone())
         .unwrap_or_default();
-    recommended_next_commands.extend([
-        "oak ci status --json".to_string(),
-        format!(
-            "oak branch review {} --remote --merge-preview --json",
-            outcome.branch
-        ),
-    ]);
+    recommended_next_commands.push(format!(
+        "oak branch review {} --remote --merge-preview --json",
+        outcome.branch
+    ));
 
     output::print_json(&PushJson {
         schema_version: crate::work_state::SCHEMA_VERSION,
@@ -7210,10 +7207,8 @@ async fn offer_land_on_main_after_first_push(
             .interact()
             .unwrap_or(false);
         if confirm {
-            super::merge::merge_to_main_via_server(
-                &lock, repo, work_tree, name, None, false, false,
-            )
-            .await?;
+            super::merge::merge_to_main_via_server(&lock, repo, work_tree, name, false, false)
+                .await?;
         }
     } else if !is_interactive() {
         output::info(

@@ -343,7 +343,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "oak_ci_status",
-        description: "CI for the current branch head, which is what the merge gate checks.",
+        description: "Each CI service (workflow file) on main: passing, failing since a commit, or running. CI runs on main after merges.",
         params: &[],
         write: false,
         // 1 is failed or no runs, 3 is still running: both are the answer.

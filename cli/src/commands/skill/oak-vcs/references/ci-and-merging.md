@@ -1,30 +1,39 @@
 # CI and merging
 
 Merging in Oak is a server-side squash of the current branch into its parent
-(normally `main`). The branch description becomes the merge message. Merges
-onto main are **CI-gated**: the server refuses the merge (HTTP 412) while CI
-for the branch head is still running or after it failed.
+(normally `main`). The branch description becomes the merge message.
+
+**CI runs on `main`, after merging — never on branch pushes, and it never
+holds a merge back.** The flow:
+
+1. Test locally (the project's own test commands).
+2. Merge as soon as the branch is up to date with main (`oak pull`, then
+   `oak merge`).
+3. CI runs each service on main. A **service** is one workflow file under
+   `.oak/workflows/`; services pass and fail on their own.
+4. If a service breaks on main, an agent fixes it on main: start a new task,
+   fix, test locally, merge.
+5. Channels publish the newest commit that is good for the services they
+   wait for, so a broken main doesn't ship.
 
 ## oak merge
 
 ```bash
 oak merge [BRANCH]        # merge (defaults to current branch) into its parent
-oak merge --wait          # if CI is still running, poll (~20s) up to 30 min, then merge
-oak merge --wait=90       # same, custom timeout in minutes
 oak merge --dry-run --json  # merge prediction certified against remote main; no push or file changes
                             # (one head request; fetches main only if it moved; --offline: no request, exit 7)
 oak merge --json          # machine-readable server merge result
 oak merge --continue      # after resolving conflicts
 oak merge --abort         # abandon an in-progress merge
-oak merge --force         # bypass the CI gate (maps to ?force=1)
+oak merge --force         # org admins: merge without required path-rule approvals (?force=1)
 ```
 
-If CI concludes failure under `--wait`, the merge errors and names the
-`oak ci logs` / `oak ci rerun` follow-ups.
-
-`--force` bypasses a failed or stuck gate. Only use it after actually
-inspecting the failed run (`oak ci logs`) and only when the user has asked to
-land despite CI — never as a first response to a 412.
+Path rules that need approval refuse the merge until an owner approves (see
+[Approvals](commands.md#approvals)). `--force` gets past that only for an org
+admin, and only where the repo's approval policy lets a credential do it;
+the refusal says when it doesn't. Use it only when the user asked to land
+without the approval. `--wait` is still accepted so older scripts keep
+working, but it does nothing: there is no CI to wait for before a merge.
 
 **Agent norm: don't merge your own branch unless the user explicitly asked
 you to land it.** `oak push` / `oak finish` make work reviewable; `oak merge`
@@ -33,7 +42,8 @@ changes main.
 ## oak ci — the visibility and recovery surface
 
 ```bash
-oak ci status             # CI state for the current branch head (what the gate checks)
+oak ci status             # each service on main: passing / failing since <commit> / running
+oak ci status --head      # the newest run for the current checkout head (branch pushes usually have none)
 oak ci status --run RUN_ID --commit HASH --json # inspect an exact run, independent of checkout head
 oak ci wait RUN_ID...     # wait read-only for those exact runs to finish
 oak ci wait RUN_ID --commit HASH --json  # also fail closed on head mismatch
@@ -57,27 +67,37 @@ oak ci publish -e CHANNEL --commit HASH --pause-auto-publish --yes  # republish 
 
 All take `--json`.
 
+`oak ci status` with no flags reads the newest page of runs (200) and groups
+the runs on `main` by workflow file. Each service's state is its newest run:
+`running`, `queued` or `awaiting_approval` while in flight (with `was`, what
+the run before it said), otherwise `passing`, `failing` (with
+`failing_since`, the commit and run where it started failing since its last
+pass) or `cancelled`. Publish runs and skipped runs say nothing about a
+service. Its JSON has `subject: "main_services"`, `branch: "main"`,
+`state` (`success` / `failure` / `running` / `no_runs`), `services`, and
+`runs_scanned`; a service with no run in that page isn't listed.
+
 Status and logs JSON include the canonical `run_url`. Exact-run status rejects
 a mismatched returned run identity or supplied commit; it reports the observed
 run's branch/commit, not the checkout's. `--commit` requires `--run`.
 
-Status JSON names its subject: `subject` is `current_head` (the checkout head
-the merge gate checks) or `exact_run` (the `--run` argument, which may be
+`--head` and `--run` status JSON names its subject: `subject` is
+`current_head` (the checkout head) or `exact_run` (the `--run` argument, which may be
 another branch or an older head). `checkout_branch`/`checkout_head` are the
 local checkout identity when it resolves, and `checkout_matches_observed` is
 true only when the observed branch and commit equal them. Bare `oak merge`
 acts on the current checkout, so success recommends it only when that flag is
 true. A successful run elsewhere is an observation about that run, not a merge
 prediction or authorization: success on an older head of the current branch
-recommends `oak ci status --json` (the checkout head's own gate); success on
+recommends `oak ci status --head --json` (the checkout head's own run); success on
 another branch recommends `oak branch show BRANCH --remote --json` (always
 with `--json`, which that command requires; a name that is not a plain token
 is shell-quoted after `--`, never interpolated raw); an unresolved checkout
 recommends `oak status --json`, as does a run the server reports without a
 branch. Text-mode status prints the same follow-ups
 and never claims `oak merge` is unblocked for a non-checkout subject. Failure
-and running advice stay bound to the run id in every case. The server gate
-still decides every merge; this flag is client-side identity, not approval.
+and running advice stay bound to the run id in every case. This flag is
+client-side identity, not approval.
 
 Log projections are opt-in: plain logs retains its full legacy payload.
 `--summary` omits logs, script bodies, and unknown fields; `--failed` selects
@@ -91,9 +111,9 @@ complete diagnostic archive. For the full context use the run URL or increase
 the byte budget. New retry logic must not infer safe retries from log filtering.
 
 `oak ci status` exit codes are script-friendly without parsing:
-- `0` — CI concluded success (merge gate open)
-- `1` — concluded failure, or no runs found
-- `3` — still running (retry later)
+- `0` — every service passing (`--head`/`--run`: the run concluded success)
+- `1` — a service failing or cancelled, or no runs found
+- `3` — a service still running and none failing (retry later)
 
 `oak ci wait` uses `0` for passed, `1` for a completed failure, and `3` for a
 timeout. It never dispatches or re-runs work. An absent requested run, a
@@ -121,14 +141,13 @@ after `--dispatch-timeout` are they bound, labelled
 `binding: "other_branch_same_commit"` with `bound_branches`. Otherwise
 `binding` is `latest_run_per_workflow_for_exact_commit_on_current_branch`.
 
-Limits: this is **not** the server merge gate. The gate is publication-aware
-(it knows when a republished head's CI delivery is still pending) and the
-client cannot see that, so a republish of the same commit on this branch may
-bind the earlier publication's run. The server exposes no expected-workflow
-set, so with several workflows the command binds whichever runs exist at
-binding time; a workflow dispatched later is not included and success can be
-reported early. Success is an observation about the bound runs, not landing
-authority — the merge gate still decides.
+Limits: the server knows when a republished head's CI delivery is still
+pending and the client cannot see that, so a republish of the same commit on
+this branch may bind the earlier publication's run. The server exposes no
+expected-workflow set, so with several workflows the command binds whichever
+runs exist at binding time; a workflow dispatched later is not included and
+success can be reported early. Success is an observation about the bound
+runs, nothing more.
 
 If no run for the head appears within `--dispatch-timeout SECS` (default 120,
 bounded by `--timeout`), it reports state `dispatch_pending` with exit `3`
@@ -214,7 +233,7 @@ the one follow-up is `oak ci wait ID --commit HASH --json --summary`. Otherwise
 `oak ci wait ID... --json --timeout 0` for immediate inspection of what
 actually ran, then the same wait without `--timeout 0`; `--summary` is not
 advised there because it fails closed on runs that omit a full hash. It does
-not recommend branch-latest `oak ci status` (the checkout head may not be
+not recommend branch-latest `oak ci status --head` (the checkout head may not be
 what was re-run), eager `oak ci logs` for runs that have only just been
 queued, or another dispatch.
 
@@ -250,11 +269,11 @@ In a repo whose ownership boundaries restrict paths, CI checks out the whole tre
 repo's secrets. So when a run's author (the pusher, or whoever triggered it)
 can't read every path, the server creates the run but **holds** it: no
 snapshot, no runner, no secrets. The run reads `queued` with
-`"awaiting_approval": true`, and it counts as running to the merge gate. So
-`oak ci status` exits `3`, and `oak merge` answers 412 until the run is
-approved and passes.
+`"awaiting_approval": true`, and it counts as running: `oak ci status` shows
+the service as `awaiting_approval` and exits `3` until the run is approved and
+passes.
 
-`oak ci status` and `oak merge --wait` say when a run is held. `oak ci wait`
+`oak ci status` says when a run is held. `oak ci wait`
 progress reports it too. Neither can make it move: a writer who can read the
 whole repository has to release it, with
 `oak ci approve RUN_ID --commit HASH` or the run page's "Approve and run"
@@ -322,15 +341,18 @@ release.** Use `--dry-run --json` to report what would ship.
 ## Typical landing sequence (when asked to land)
 
 ```bash
+# test locally first: CI won't run on the branch
 oak finish --desc-file /tmp/desc.txt --json   # describe + publish
-oak ci status                                  # 0 open, 3 running, 1 failed
-oak merge --wait --json                        # rides out a running gate
+oak pull                                       # up to date with main
+oak merge --json                               # land it; nothing waits on CI
+oak ci status                                  # afterwards: each service on main (0 passing, 3 running, 1 failing)
 ```
 
-On a confirmed CI failure: `oak ci logs <run-id>` → fix → `oak commit` →
-`oak push`, or `oak ci rerun <run-id>` if the failure was infrastructure. If
-push or merge reports an unconfirmed publication, inspect the exact remote
-branch with the emitted read-only command before deciding whether to retry.
+When a service fails on main: `oak ci logs <run-id>` → start a task → fix →
+test locally → merge; or `oak ci rerun <run-id>` if the failure was
+infrastructure. If push or merge reports an unconfirmed publication, inspect
+the exact remote branch with the emitted read-only command before deciding
+whether to retry.
 
 ## Did this branch land?
 
@@ -400,7 +422,7 @@ server is busy — retry after `Retry-After`.
 Single-branch review reads `checks` from the server's exact current-publication
 CI gate when supported (`source: "server_exact_publication_gate"`). The receipt
 is bound to the requested branch and commit, includes pending CI dispatch and
-all workflows that the merge gate considers, and avoids a bounded recent-runs
+every workflow, and avoids a bounded recent-runs
 scan. `no_runs` does not set `known_passed`: it does not prove tests ran. A moved
 head, invalid receipt, or server failure leaves checks unavailable. Older
 servers (404) fall back to the conservative recent-runs window; batch triage

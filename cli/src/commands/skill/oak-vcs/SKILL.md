@@ -43,10 +43,13 @@ repo creates a second, conflicting source of truth; `git status` just fails.)
    begun with `oak start`, the watch daemon pushes each new commit within
    seconds. Without watch, publishing is explicit: `oak push`,
    `oak commit --push`, or `oak finish`.
-5. **Merging is server-side and CI-gated.** `oak merge` squash-merges the
-   current branch into its parent on the server. If CI for the branch head is
-   running or failed, the server refuses (HTTP 412). Use `oak merge --wait`
-   to ride out a running CI.
+5. **Merging is server-side; CI runs on main after it.** `oak merge`
+   squash-merges the current branch into its parent on the server. Branch
+   pushes don't run CI and nothing waits on it: test locally, then merge as
+   soon as you're up to date with main. CI then runs each service (workflow
+   file) on main; `oak ci status` shows them. If a service breaks on main,
+   fix it on main with a new task. Path rules that need approval can still
+   refuse a merge until an owner approves.
    Details: [references/ci-and-merging.md](references/ci-and-merging.md).
    To answer whether a branch already landed, use that reference's "Did this
    branch land?" recipe: remote closure plus squash provenance, never stale
@@ -99,7 +102,8 @@ oak push                          # publish the branch to the server
 oak push --json                   # publish with exact branch/head receipt; merge_check reports conflicts with main
 oak push --plan --json            # read-only preview of what push would send (no mutation); `transport` says how,
                                   # `publication_blocked` says push would refuse (exit 6 push_capability_unavailable)
-oak merge --wait                  # squash-merge into main once CI passes
+oak merge                         # squash-merge into main (test locally first; CI runs on main after)
+oak ci status                     # each service on main: passing / failing since <commit> / running
 ```
 
 Starting work — **begin every task with `oak start`**:
@@ -223,7 +227,7 @@ Watch only runs in regular checkouts linked to a remote, never in mounts.
 | `git push` | `oak push` (first push of a new repo: `oak push --repo ORG/REPO`) |
 | `git pull` | `oak pull` |
 | `git fetch` | `oak fetch` |
-| merge a PR | `oak merge` (CI-gated, squash, server-side) |
+| merge a PR | `oak merge` (squash, server-side; CI runs on main after) |
 | `git restore <p>` / `git reset --hard` | `oak restore <p>` / `oak reset -f` |
 | `git stash` | not needed — `oak switch -c` carries dirty files that main didn't change (refuses, exit 4, when main changed one) |
 | `git rebase -i` (reorder/drop/split) | `oak split --plan <file>` |
