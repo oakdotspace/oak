@@ -49,8 +49,10 @@ xcuserdata/
 .DS_Store
 Thumbs.db
 
-# Oak repository metadata
-.oak/
+# Oak repository metadata. The workflows under the root one are tracked, and
+# git snapshots of the repo (CI checkouts, the GitHub mirror) need them.
+**/.oak/*
+!/.oak/workflows/
 
 # Environment
 .env
