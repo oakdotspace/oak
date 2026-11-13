@@ -744,6 +744,7 @@ publish_without_cli() {
     warn() { echo "warning: $*" >&2; }
     oak_release() { echo "oak_release called" >&2; }
     eval "$(sed -n '/^publish_nightly_release() {$/,/^}$/p' scripts/release-oak-ci.sh)"
+    eval "$(sed -n '/^oak_release_into() {$/,/^}$/p' scripts/release-oak-ci.sh)"
     OAK_API_KEY=key OAK_BIN="$TMP/absent" EXPECTED=()
     publish_nightly_release 20261105.aaaaaaaa
     echo "kept going" >&2
@@ -778,6 +779,7 @@ publish_and_prune() {
       esac
     }
     eval "$(sed -n '/^publish_nightly_release() {$/,/^}$/p' scripts/release-oak-ci.sh)"
+    eval "$(sed -n '/^oak_release_into() {$/,/^}$/p' scripts/release-oak-ci.sh)"
     set +u # bash 3.2 treats an empty EXPECTED[@] as unbound
     printf '#!/bin/sh\n' > "$TMP/oak-stub" && chmod +x "$TMP/oak-stub"
     OAK_API_KEY=key OAK_BIN="$TMP/oak-stub" EXPECTED=() STATE_DIR="$TMP" NIGHTLY_KEEP=2
@@ -792,6 +794,38 @@ if [ "$rc" -eq 0 ] && [[ "$out" == *"deleted nightly-20261101.aaaaaaaa"* ]] \
   ok "publish_nightly_release prunes old nightlies with --yes"
 else
   bad "publish_nightly_release prune (rc=$rc): $out"
+fi
+
+# A refused create used to leave only "details above" in the log, with the
+# refusal written to a file. It's printed now.
+publish_refused() {
+  (
+    die() { echo "error: $*" >&2; exit 1; }
+    warn() { echo "warning: $*" >&2; }
+    oak_release_state() { echo absent; }
+    state_get() { echo cccccccc; }
+    oak_release() {
+      case "$1" in
+        create) echo '{"schema_version":1,"error":{"code":"forbidden","message":"this key may not create tags"}}'; return 6 ;;
+        *) echo "unexpected oak_release $*" >&2; return 1 ;;
+      esac
+    }
+    eval "$(sed -n '/^publish_nightly_release() {$/,/^}$/p' scripts/release-oak-ci.sh)"
+    eval "$(sed -n '/^oak_release_into() {$/,/^}$/p' scripts/release-oak-ci.sh)"
+    set +u
+    mkdir -p "$TMP/target/releases"
+    printf '#!/bin/sh\n' > "$TMP/oak-stub" && chmod +x "$TMP/oak-stub"
+    cd "$TMP"
+    OAK_API_KEY=key OAK_BIN="$TMP/oak-stub" EXPECTED=() STATE_DIR="$TMP" NIGHTLY_KEEP=2
+    publish_nightly_release 20261104.dddddddd
+  ) 2>&1
+}
+out=$(publish_refused); rc=$?
+if [ "$rc" -eq 1 ] && [[ "$out" == *"this key may not create tags"* ]] \
+  && [[ "$out" == *"can't create the prerelease nightly-20261104.dddddddd"* ]]; then
+  ok "a refused create prints the server's refusal"
+else
+  bad "refused create (rc=$rc): $out"
 fi
 
 echo

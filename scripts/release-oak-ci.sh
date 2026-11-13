@@ -251,6 +251,18 @@ oak_release() {
   "$OAK_BIN" release "$@" --repo "$OAK_REPO" --remote "$OAK_URL"
 }
 
+# `oak release ARGS --json` with its JSON in FILE. On failure that JSON holds
+# the server's refusal, so print it: the callers' "details above" points here.
+oak_release_into() {
+  local out="$1"
+  shift
+  oak_release "$@" > "$out" && return 0
+  local status=$?
+  echo "oak release $1 failed (exit $status):" >&2
+  cat "$out" >&2 2>/dev/null || true
+  return "$status"
+}
+
 # Prints absent | draft | published for the Oak release $1. A CLI or API
 # error is never read as "absent" (that would route a live release into
 # fresh mode).
@@ -846,11 +858,12 @@ publish_nightly_release() {
         echo "Deleting the draft prerelease $tag an earlier run left."
         oak_release delete "$tag" --yes --json >&2 || die "can't delete the draft prerelease $tag (details above)."
       fi
-      (cd target/releases && oak_release create "$tag" --draft --prerelease --commit "$(state_get commit)" \
-        --title "Nightly $build" --notes "Build of \`main\` at $(state_get commit). Rolling; deleted after $NIGHTLY_KEEP newer nightlies." \
-        "${assets[@]}" --json) > "$STATE_DIR/nightly-draft.json" \
+      (cd target/releases && oak_release_into "$STATE_DIR/nightly-draft.json" create "$tag" --draft --prerelease \
+        --commit "$(state_get commit)" --title "Nightly $build" \
+        --notes "Build of \`main\` at $(state_get commit). Rolling; deleted after $NIGHTLY_KEEP newer nightlies." \
+        "${assets[@]}" --json) \
         || die "can't create the prerelease $tag (details above)."
-      oak_release edit "$tag" --publish --finalize --json > "$STATE_DIR/nightly-release.json" \
+      oak_release_into "$STATE_DIR/nightly-release.json" edit "$tag" --publish --finalize --json \
         || die "can't publish the prerelease $tag (details above)."
       jq -e '.tag.draft == false and .tag.finalized == true' "$STATE_DIR/nightly-release.json" >/dev/null \
         || die "prerelease $tag is still a draft or not finalized after publishing."
@@ -858,7 +871,7 @@ publish_nightly_release() {
       ;;
   esac
 
-  oak_release list --limit 1000 --json > "$STATE_DIR/nightly-tags.json" || die "oak release list failed (details above)."
+  oak_release_into "$STATE_DIR/nightly-tags.json" list --limit 1000 --json || die "oak release list failed (details above)."
   nightly_tags_to_prune "$STATE_DIR/nightly-tags.json" "$NIGHTLY_KEEP" > "$STATE_DIR/nightly-prune" \
     || die "can't read the nightly prereleases (details above)."
   while IFS= read -r name; do
@@ -893,8 +906,8 @@ publish_draft() {
   else
     printf '**Full Changelog**: %s/%s\n' "$OAK_URL" "$OAK_REPO" > "$notes"
   fi
-  (cd target/releases && oak_release create "$version" --draft --commit "$commit" --title "$version" \
-    --notes-file "$notes" "${EXPECTED[@]}" --json) > "$STATE_DIR/release-draft.json" \
+  (cd target/releases && oak_release_into "$STATE_DIR/release-draft.json" create "$version" --draft \
+    --commit "$commit" --title "$version" --notes-file "$notes" "${EXPECTED[@]}" --json) \
     || die "can't create the draft release $version (details above)."
   echo "Draft release $version is on $OAK_REPO (invisible until the final step)."
 }
@@ -928,7 +941,7 @@ publish_verify() {
   rm -rf "$rel_dir" "$dl"
   mkdir -p "$rel_dir" "$dl"
 
-  oak_release view "$version" --json > "$STATE_DIR/release-view.json" || die "can't read release $version (details above)."
+  oak_release_into "$STATE_DIR/release-view.json" view "$version" --json || die "can't read release $version (details above)."
   published=$(jq -r '.tag.assets[].name' "$STATE_DIR/release-view.json" | sort)
   expected=$(printf '%s\n' "${EXPECTED[@]}" | sort)
   if [ "$published" != "$expected" ]; then
