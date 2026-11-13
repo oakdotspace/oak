@@ -1,19 +1,30 @@
 #!/usr/bin/env bash
 # Capture real `oak ... --json` output for `cli.parse`.
 #
-#   engine/fixtures/capture/capture.sh OUT_DIR [REAL_CHECKOUT]
+#   OAK_REMOTE=URL OAK_API_KEY=KEY engine/fixtures/capture/capture.sh OUT_DIR [REAL_CHECKOUT]
 #   engine/fixtures/capture/gen_fixtures.py OUT_DIR
 #   UPDATE_ENGINE_FIXTURES=1 cargo test -p oakvcs-engine --test conformance
 #
-# Drives a throwaway repo against a throwaway loopback `oak serve`, with its own
-# HOME so nothing touches real credentials. Each step writes
-# OUT_DIR/<name>.{argv,exit,stdout,stderr}. `oak serve` has no CI, so with
-# REAL_CHECKOUT (a checkout logged in to oak.space) the CI reads run there too;
-# they are all read-only, and `ci publish` only ever with --dry-run.
+# Drives a throwaway repo against the Oak server at OAK_REMOTE (a local or
+# staging server, never oak.space), with its own HOME so nothing touches real
+# credentials. OAK_API_KEY must be a credential for that server that can
+# create repos under OAK_CAPTURE_OWNER (default `acme`); the repo is
+# OAK_CAPTURE_REPO (default `game`) and must not exist yet. Each step writes
+# OUT_DIR/<name>.{argv,exit,stdout,stderr}. With REAL_CHECKOUT (a checkout
+# logged in to oak.space) the CI reads run there too; they are all read-only,
+# and `ci publish` only ever with --dry-run.
 set -uo pipefail
 
-out="${1:?usage: capture.sh OUT_DIR [REAL_CHECKOUT]}"
+out="${1:?usage: OAK_REMOTE=URL OAK_API_KEY=KEY capture.sh OUT_DIR [REAL_CHECKOUT]}"
 real="${2:-}"
+remote="${OAK_REMOTE:?set OAK_REMOTE to the server to capture against}"
+remote="${remote%/}"
+: "${OAK_API_KEY:?set OAK_API_KEY to a credential for $remote}"
+owner="${OAK_CAPTURE_OWNER:-acme}"
+repo="${OAK_CAPTURE_REPO:-game}"
+# OAK_REMOTE would override every checkout's stored remote; the steps below
+# pass the server explicitly instead.
+unset OAK_REMOTE
 oak="${OAK_BIN:-$(command -v oak)}"
 mkdir -p "$out"
 out="$(cd "$out" && pwd)"
@@ -22,16 +33,15 @@ real_home="$HOME"
 export HOME="$work/home" OAK_NO_UPDATE_CHECK=1 NO_COLOR=1
 mkdir -p "$HOME"
 printf '%s\n' "$work" >"$out/.work"
-port=$((20000 + RANDOM % 20000))
-printf '%s\n' "$port" >"$out/.port"
-"$oak" serve -d "$work/data" -p "$port" >"$work/serve.log" 2>&1 &
-serve=$!
-trap 'kill $serve 2>/dev/null; rm -rf "$work"' EXIT
-for _ in $(seq 1 50); do
-  curl -fsS -o /dev/null "http://127.0.0.1:$port/" 2>/dev/null && break
-  curl -sS -o /dev/null "http://127.0.0.1:$port/" 2>/dev/null && break
-  perl -e 'select(undef,undef,undef,0.1)'
-done
+printf '%s\n' "$remote" >"$out/.remote"
+# A loopback port with nothing listening, for the offline failures at the end.
+dead="http://127.0.0.1:9"
+printf '%s\n' "$dead" >"$out/.dead_remote"
+trap 'rm -rf "$work"' EXIT
+curl -sS -o /dev/null "$remote/" || {
+  echo "capture.sh: no server answering at $remote" >&2
+  exit 1
+}
 
 cap() { # name cmd...
   local name="$1"
@@ -46,6 +56,7 @@ if [ -n "$real" ]; then
   (
     cd "$real" || exit 1
     export HOME="$real_home"
+    unset OAK_API_KEY # the capture server's key; oak.space uses the stored login
     cap real_ci_status ci status --json
     cap real_ci_runs ci runs --json --limit 5
     run="$("$oak" ci runs --json --limit 1 | sed -nE 's/.*"id":([0-9]+).*/\1/p' | head -1)"
@@ -66,7 +77,7 @@ cap status_clean_unborn status --json
 cap commit_first commit --json --quiet
 first="$("$oak" hash)"
 cap push_not_linked push --json
-cap push_first push -r "http://127.0.0.1:$port" --repo acme/game --json
+cap push_first push -r "$remote" --repo "$owner/$repo" --json
 cap status_clean status --json
 cap info info --json
 cap whoami_text whoami
@@ -104,7 +115,7 @@ cap branch_switch_main switch main
 cap pull_main pull --json
 
 # A pull that conflicts, then its status.
-"$oak" clone "http://127.0.0.1:$port/acme/game" "$work/b" >/dev/null 2>&1
+"$oak" clone "$remote/$owner/$repo" "$work/b" >/dev/null 2>&1
 cd "$work/b" || exit 1
 "$oak" switch -c other >/dev/null 2>&1
 echo theirs >a.txt
@@ -131,12 +142,10 @@ cap ci_logs ci logs 1 --json
 cap ci_publish_preview ci publish -e production --dry-run --json
 
 # Failures with no server or outside a repo.
-kill $serve 2>/dev/null
-wait $serve 2>/dev/null
 echo offline >>a.txt
-cap push_offline push --json
-cap fetch_offline fetch
-cap pull_offline pull --json
+OAK_REMOTE="$dead" cap push_offline push --json
+OAK_REMOTE="$dead" cap fetch_offline fetch
+OAK_REMOTE="$dead" cap pull_offline pull --json
 cd "$work" || exit 1
 cap status_not_repo status --json
 cap info_not_repo info --json

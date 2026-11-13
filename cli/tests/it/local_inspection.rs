@@ -806,21 +806,6 @@ fn environment_redacts_proxy_and_trusted_remote_credentials() {
 }
 
 #[test]
-fn serve_help_never_prints_the_token_value() {
-    let dir = tempfile::TempDir::new().unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_oak"))
-        .current_dir(dir.path())
-        .env("OAK_SERVE_TOKEN", "supersecret123")
-        .args(["serve", "--help"])
-        .output()
-        .unwrap();
-    let text =
-        String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
-    assert!(text.contains("OAK_SERVE_TOKEN"), "{text}");
-    assert!(!text.contains("supersecret123"), "{text}");
-}
-
-#[test]
 fn clone_detached_rejects_branch_selection_before_network() {
     let dir = tempfile::TempDir::new().unwrap();
     let out = oak(

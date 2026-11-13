@@ -122,7 +122,6 @@ root list	json
 root pull	json	
 root push	json	
 root show	json	
-serve	exempt	long-running server; logs, not a document
 site check	json	
 site create	json	
 site deploys	json	

@@ -7,10 +7,9 @@
 //!   that feature would answer.
 //! * [`serve`] answers with whatever the test's handler says and logs every
 //!   request line, for fault injection and "made no request" assertions.
-//! * [`stall`] accepts connections and never answers.
 
 use std::io::{BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -91,18 +90,5 @@ pub fn serve_local_main_as_remote(dir: &Path) -> String {
         }
     });
     link(dir, &url);
-    url
-}
-
-/// A remote that accepts connections and never sends a byte back.
-pub fn stall() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    std::thread::spawn(move || {
-        let mut held: Vec<TcpStream> = Vec::new();
-        for stream in listener.incoming().flatten() {
-            held.push(stream);
-        }
-    });
     url
 }

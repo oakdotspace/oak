@@ -56,7 +56,7 @@ pub fn env_remote_override() -> Option<String> {
 }
 
 // Wire protocol types live in `oak_core::protocol` (the single source of truth
-// shared by the CLI, the hosted server, and `oak serve`). They're aliased back
+// shared by the CLI and the hosted server). They're aliased back
 // to the names this module has always used so the call sites below are
 // unchanged. `BranchPushData`'s wire shape is identical to the old local
 // `BranchData`, and `ChunkCheckServerResponse` to the old `ChunkCheckResponse`.
@@ -7627,10 +7627,7 @@ mod tests {
     use oak_core::OakError;
     use oak_core::{
         hash_bytes,
-        protocol::{
-            tree_to_wire, BlobCheckResponse, BlobData, BranchPushData, PushResponse,
-            StagedPushRequest,
-        },
+        protocol::{tree_to_wire, BlobCheckResponse, BlobData, PushResponse},
         Blob, Branch, ChunkInfo, Commit, FileMode, Hash, ManifestEntry, MetadataKey, Repository,
         SqliteRepository, Tree, TreeEntry, TreeEntryKind,
     };
@@ -9878,10 +9875,9 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn one_commit_over_tree_batch_cap_stages_objects_then_finalizes() {
-        let bytes = b"bounded object staging".to_vec();
-        let blob_hash = hash_bytes(&bytes);
+    #[test]
+    fn trees_over_the_batch_cap_split_into_batches() {
+        let blob_hash = hash_bytes(b"bounded object staging");
         let leaf = Tree::new(vec![TreeEntry {
             name: "file.txt".to_string(),
             kind: TreeEntryKind::Blob,
@@ -9903,17 +9899,6 @@ mod tests {
             mode: FileMode::Regular,
         }])
         .unwrap();
-        let commit = Commit::with_timestamp(
-            "main".to_string(),
-            None,
-            None,
-            root.hash.clone(),
-            "tester".to_string(),
-            None,
-            Vec::new(),
-            chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
-        )
-        .unwrap();
         let tree_batches = split_staged_tree_batches_with_limits(
             vec![
                 tree_to_wire(&leaf),
@@ -9930,95 +9915,5 @@ mod tests {
             2,
             "three trees exceed the test cap of two"
         );
-
-        let served = tempfile::tempdir().unwrap();
-        let base = crate::commands::serve::spawn_loopback(served.path().to_path_buf())
-            .await
-            .unwrap();
-        let endpoint = format!("{base}/api/oak/oak/push/staged-v1");
-        let request = |commits, trees, blobs| StagedPushRequest {
-            stage_id: "0123456789abcdef0123456789abcdef".to_string(),
-            expected_branch_head: None,
-            branch: BranchPushData {
-                name: "main".to_string(),
-                description: None,
-                parent_branch: None,
-                status: "open".to_string(),
-                created_at: "2026-08-31T00:00:00Z".to_string(),
-                close_reason: None,
-            },
-            finalize: false,
-            force: false,
-            target_head: None,
-            commits,
-            blobs,
-            trees,
-        };
-        let client = crate::http::api_client();
-        let response = client
-            .post(format!("{base}/api/repos"))
-            .json(&serde_json::json!({
-                "name": "oak",
-                "description": null,
-                "organization_slug": "oak"
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert!(response.status().is_success());
-        let response = client
-            .post(&endpoint)
-            .json(&request(
-                vec![],
-                vec![],
-                vec![BlobData {
-                    hash: blob_hash.to_string(),
-                    content: bytes.clone(),
-                    size: bytes.len() as u64,
-                    chunks: vec![],
-                    mapping_proof_token: None,
-                }],
-            ))
-            .send()
-            .await
-            .unwrap();
-        assert!(response.status().is_success());
-        for batch in tree_batches {
-            let response = client
-                .post(&endpoint)
-                .json(&request(vec![], batch.trees, vec![]))
-                .send()
-                .await
-                .unwrap();
-            assert!(response.status().is_success());
-        }
-        let response = client
-            .post(&endpoint)
-            .json(&request(vec![commit_to_wire(&commit)], vec![], vec![]))
-            .send()
-            .await
-            .unwrap();
-        assert!(response.status().is_success());
-        let mut final_request = request(vec![], vec![], vec![]);
-        final_request.finalize = true;
-        final_request.target_head = Some(commit.hash.to_string());
-        let response = client
-            .post(&endpoint)
-            .json(&final_request)
-            .send()
-            .await
-            .unwrap();
-        assert!(response.status().is_success());
-        let published: serde_json::Value = client
-            .get(format!("{base}/api/oak/oak/branches/main"))
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(published["head"], commit.hash.as_str());
     }
 }

@@ -2,7 +2,6 @@ use oak_cli::commands;
 use oak_cli::output;
 
 use std::io::Read;
-use std::net::IpAddr;
 use std::path::PathBuf;
 
 use clap::builder::styling::{AnsiColor, Styles};
@@ -457,34 +456,6 @@ enum Commands {
     /// every binding
     // Args in their own struct, like `Diff` (debug stack frame).
     Log(LogArgs),
-
-    /// Run a minimal self-hosted Oak server backed by SQLite.
-    ///
-    /// Serves clone/push/pull, merge onto main, branch and repo listings,
-    /// rename, and integrity checks from a local data directory (one SQLite
-    /// file per repo) with no organizations, accounts, or CI. Point a CLI at it
-    /// with `oak clone http://<host>:<port>/<owner>/<name>`.
-    Serve {
-        /// Directory to store repositories in (one `<owner>/<name>.oakdb` each)
-        #[arg(short, long, default_value = "./oak-data")]
-        dir: PathBuf,
-
-        /// Port to listen on
-        #[arg(short, long, default_value_t = 8080)]
-        port: u16,
-
-        /// Host/IP address to bind. Defaults to loopback; binding a non-loopback
-        /// address requires --token.
-        #[arg(long, default_value = "127.0.0.1")]
-        host: IpAddr,
-
-        /// Optional shared bearer token required on every request. When unset,
-        /// the server is open only on loopback. Clients present it per command
-        /// with OAK_API_KEY, or once via `oak login -r <url>` (pasting it in
-        /// the browser page that opens).
-        #[arg(long, env = "OAK_SERVE_TOKEN", hide_env_values = true)]
-        token: Option<String>,
-    },
 
     /// Push commits to remote server
     Push {
@@ -5461,20 +5432,6 @@ fn main() {
             }
         }
 
-        Commands::Serve {
-            dir,
-            port,
-            host,
-            token,
-        } => {
-            let target = if dir.is_absolute() {
-                dir
-            } else {
-                cwd.join(dir)
-            };
-            rt.block_on(commands::serve::run(target, host, port, token))
-        }
-
         Commands::Push {
             remote,
             force,
@@ -5760,22 +5717,49 @@ fn main() {
                         // checkouts of this repo: a view, which leaves the
                         // other directories out of the tree entirely rather
                         // than only withholding their content.
-                        let view = sparse.as_ref().and_then(|cone| {
-                            let target = commands::access::RepoTarget::for_spec(&remote, &name)?;
-                            if !rt.block_on(commands::access::serves_views(&target)) {
-                                return None;
-                            }
-                            let spec = oak_core::ViewSpec::new(
-                                cone.prefixes(),
-                                [] as [&str; 0],
-                                oak_core::view::DEFAULT_SPINE_FILES,
-                            )
-                            .ok()?;
-                            Some(oak_cli::http::ActiveView {
-                                repo: target.slug(),
-                                spec: spec.to_canonical(),
-                            })
-                        });
+                        let view = match sparse.as_ref() {
+                            Some(cone) => (|| {
+                                let target =
+                                    commands::access::RepoTarget::for_spec(&remote, &name)?;
+                                if !rt.block_on(commands::access::serves_views(&target)) {
+                                    return None;
+                                }
+                                let spec = oak_core::ViewSpec::new(
+                                    cone.prefixes(),
+                                    [] as [&str; 0],
+                                    oak_core::view::DEFAULT_SPINE_FILES,
+                                )
+                                .ok()?;
+                                Some(oak_cli::http::ActiveView {
+                                    repo: target.slug(),
+                                    spec: spec.to_canonical(),
+                                })
+                            })(),
+                            // No `--path`, but the repo has directories this
+                            // caller can't read: the server serves them `main`
+                            // only as a view, so clone the whole repo as one
+                            // and the server leaves those directories out.
+                            None => (|| {
+                                let target =
+                                    commands::access::RepoTarget::for_spec(&remote, &name)?;
+                                let hidden = rt
+                                    .block_on(commands::access::hidden_directories(&target))
+                                    .ok()??;
+                                if hidden == 0 {
+                                    return None;
+                                }
+                                let spec = oak_core::ViewSpec::new(
+                                    [""],
+                                    [] as [&str; 0],
+                                    oak_core::view::DEFAULT_SPINE_FILES,
+                                )
+                                .ok()?;
+                                Some(oak_cli::http::ActiveView {
+                                    repo: target.slug(),
+                                    spec: spec.to_canonical(),
+                                })
+                            })(),
+                        };
                         match view {
                             Some(view) => {
                                 oak_cli::http::set_active_view(Some(view.clone()));
@@ -7836,12 +7820,6 @@ fn print_help() {
     );
     print_cmd("archive", "[-o OUTPUT]", "Create a zip archive", WHITE);
     print_cmd(
-        "serve",
-        "[-d DIR] [-p PORT] [--host HOST]",
-        "Run a minimal self-hosted Oak server",
-        WHITE,
-    );
-    print_cmd(
         "environment",
         "[--json]",
         "Env vars Oak reads and background network behaviour",
@@ -7966,7 +7944,7 @@ mod tests {
     use clap::Parser;
 
     #[test]
-    fn clone_accepts_the_full_repo_url_that_oak_serve_prints() {
+    fn clone_accepts_a_full_repo_url() {
         let split = |s: &str| split_oak_repo_url(s).unwrap();
         assert_eq!(
             split("http://127.0.0.1:8080/acme/demo"),

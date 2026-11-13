@@ -6,8 +6,9 @@ Two families of workloads:
 * local  -- client-side commands on real public corpora (import, status,
             diff, commit, log, branch).
 * forge  -- ForgeMark's workload shapes (https://github.com/entireio/forgemark)
-            replayed with the real CLIs against local servers: `oak serve`
-            versus `git daemon`. Strategies: `branch` (N agents push their own
+            replayed with the real CLIs: an Oak server you run and pass as
+            --oak-remote (credential in OAK_API_KEY) versus a local
+            `git daemon`. Strategies: `branch` (N agents push their own
             branch in a loop), `clone` (shallow clone in a loop) and `session`
             (shallow clone, push K checkpoints, abandon).
 
@@ -19,6 +20,11 @@ runs `oak`/`git` processes so client-side cost is included, as agents see it.
 Usage:
   bench.py --oak PATH --corpus DIR [--corpus DIR...] --out results.json
            [--lanes local,forge] [--runs N] [--duration S] [--concurrency 1,4,8]
+           [--oak-remote URL] [--oak-repo OWNER/NAME]
+
+The oak forge lane needs --oak-remote: a local, non-production Oak server.
+OAK_API_KEY must be a credential there that can create OWNER/NAME (default
+bench/vs-git-<timestamp>, a fresh repo per run).
 """
 
 import argparse
@@ -244,35 +250,30 @@ def local_lane(tools, corpus, runs, tmp):
 
 
 class OakServer:
+    """An Oak server the caller runs; the harness only creates one repo on it."""
+
     name = "oak"
 
-    def __init__(self, oak, tmp):
+    def __init__(self, oak, url, repo):
         self.oak = oak
-        self.port = free_port()
-        self.data = os.path.join(tmp, "oak-data")
-        self.proc = subprocess.Popen(
-            [oak, "serve", "-d", self.data, "-p", str(self.port)],
-            env=ENV,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        self.url = "http://127.0.0.1:%d" % self.port
-        wait_port(self.port)
+        self.url = url.rstrip("/")
+        self.repo = repo
 
     def seed(self, corpus, tmp):
         work = os.path.join(tmp, "seed-oak")
         copy_corpus(corpus, work)
         o = self.oak
         sh("%s init >/dev/null && %s commit >/dev/null" % (o, o), work)
-        dt, _ = sh("%s push -r %s --repo bench/repo" % (o, self.url), work)
+        dt, _ = sh("%s push -r %s --repo %s" % (o, self.url, self.repo), work)
         sh("%s merge" % o, work)
         shutil.rmtree(work, ignore_errors=True)
         return dt * 1000
 
     def clone(self, dest, shallow=True):
-        return "%s clone %s/bench/repo %s %s" % (
+        return "%s clone %s/%s %s %s" % (
             self.oak,
             self.url,
+            self.repo,
             dest,
             "--shallow" if shallow else "",
         )
@@ -287,8 +288,7 @@ class OakServer:
         )
 
     def stop(self):
-        self.proc.terminate()
-        self.proc.wait()
+        pass
 
 
 class GitServer:
@@ -477,9 +477,13 @@ def main():
     ap.add_argument("--concurrency", default="1,4,8")
     ap.add_argument("--session-commits", type=int, default=5)
     ap.add_argument("--tools", default="git,oak")
+    ap.add_argument("--oak-remote", help="Oak server for the oak forge lane")
+    ap.add_argument("--oak-repo", default="bench/vs-git-%d" % int(time.time()))
     a = ap.parse_args()
 
     lanes = a.lanes.split(",")
+    if "forge" in lanes and "oak" in a.tools.split(",") and not a.oak_remote:
+        ap.error("the oak forge lane needs --oak-remote URL (and OAK_API_KEY)")
     tools = [t for t in (Git(a.oak), Oak(a.oak)) if t.name in a.tools.split(",")]
     report = {
         "meta": {
@@ -508,7 +512,10 @@ def main():
             for tname in a.tools.split(","):
                 ftmp = os.path.join(tmp, "forge-" + tname)
                 os.makedirs(ftmp)
-                server = OakServer(a.oak, ftmp) if tname == "oak" else GitServer(ftmp)
+                if tname == "oak":
+                    server = OakServer(a.oak, a.oak_remote, a.oak_repo)
+                else:
+                    server = GitServer(ftmp)
                 try:
                     print("forge:", tname, flush=True)
                     report["forge"][tname] = forge_lane(

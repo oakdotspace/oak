@@ -205,11 +205,16 @@ capability negotiation the server-head proof makes unnecessary).
 ## Reproduce
 
 ```bash
-python3 scripts/bench-vs-git/bench.py --oak target/release/oak \
+OAK_API_KEY=... python3 scripts/bench-vs-git/bench.py --oak target/release/oak \
   --corpus /path/to/ripgrep --corpus /path/to/vscode --corpus /path/to/linux \
   --lanes local,forge --runs 7 --concurrency 1,4,8 --duration 15 \
-  --out results.json
+  --oak-remote http://127.0.0.1:PORT --out results.json
 ```
+
+The numbers above were taken against `oak serve`, which has since been removed
+from the CLI. The oak forge lane now runs against an Oak server you start
+yourself and pass as `--oak-remote` (never oak.space), so new forge numbers are
+not directly comparable with these.
 
 On macOS copy a rebuilt `oak` to a new path (or `rm` first): overwriting a
 signed binary in place gets the next exec SIGKILLed.

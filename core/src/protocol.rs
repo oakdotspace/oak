@@ -4,11 +4,10 @@
 //! client (the `oak` CLI) and an Oak server. They are the **single source of
 //! truth** for the wire format, shared by every party that speaks it:
 //!
-//!   * the `oak` CLI (client),
-//!   * the hosted `oak-server` (the oak.space product), and
-//!   * `oak serve` (the self-hosted, SQLite-backed minimal server).
+//!   * the `oak` CLI (client), and
+//!   * the hosted `oak-server` (the oak.space product).
 //!
-//! Keeping them here — rather than copied into each crate — means the three
+//! Keeping them here — rather than copied into each crate — means the
 //! implementations cannot silently drift apart, which is the failure mode this
 //! module exists to prevent.
 //!
@@ -16,7 +15,7 @@
 //!
 //! 1. **Every type derives both `Serialize` and `Deserialize`.** A given party
 //!    only ever serializes one direction (the client serializes requests and
-//!    deserializes responses; a server does the reverse), but because all three
+//!    deserializes responses; a server does the reverse), but because the
 //!    parties live in different crates we derive both on everything so each can
 //!    use a type in whichever direction it needs.
 //! 2. **Preserve the serde attributes exactly.** `#[serde(default)]` and
@@ -870,7 +869,7 @@ pub struct ErrorResponse {
 ///
 /// Crucially, this also **verifies the tree's content-address**: blobs are
 /// hash-checked before storage, but trees were not — so a malicious or buggy
-/// peer (`oak serve`, the pull endpoint) could store a tree under a hash whose
+/// peer (the pull endpoint) could store a tree under a hash whose
 /// entries point at arbitrary blobs, silently breaking the content-addressing
 /// invariant. We rebuild the tree through [`Tree::new`] (which canonicalizes
 /// entry order and recomputes the hash) and reject any payload whose claimed

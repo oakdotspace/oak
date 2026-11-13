@@ -49,10 +49,6 @@ reqwest.workspace = true
 # Cargo.toml for why we avoid the default aws-lc-rs backend.
 rustls.workspace = true
 futures-util.workspace = true
-axum.workspace = true
-# `oak serve` gzips large JSON responses (pull, blobs/info) for clients that
-# accept it — reqwest's `gzip` feature decodes transparently.
-tower-http = { version = "0.6", default-features = false, features = ["compression-gzip"] }
 chrono.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

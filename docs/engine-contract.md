@@ -182,7 +182,9 @@ Rules worth knowing, each read off real output:
 Send each `request` through the binding and compare the parsed response to
 `response` as JSON values: key order doesn't matter. `source` is `captured` (real
 CLI output, including four read-only CI calls against oak.space), `derived`
-(written from the CLI source because `oak serve` can't produce it) or `spec`. `engine/fixtures/capture/` regenerates them.
+(written from the CLI source because a capture run can't produce it) or `spec`.
+`engine/fixtures/capture/` regenerates them against a non-production Oak
+server given as `OAK_REMOTE`.
 
 ## Asset rules
 
@@ -224,7 +226,8 @@ Every extension also has:
 
 - a conformance job that replays `engine/fixtures/conformance/*.json` through its
   own binding
-- a real-CLI integration test against a temporary `oak serve`
+- a real-CLI integration test against a non-production Oak server, given as
+  `OAK_REMOTE` (never oak.space)
 
 A job that needs a missing runner must not sit in the merge gate. Unverified code
 must be listed as unverified in the branch description, never implied as passing.

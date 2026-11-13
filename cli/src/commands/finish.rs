@@ -426,9 +426,10 @@ fn require_finish_remote_preconditions(
             &["oak info --json"],
         )
     })?;
-    // Credentials are checked (async) in `preflight_finish_remote_status`,
-    // before any local mutation or server write: see
-    // `credentialless_remote_is_open_loopback`.
+    // Credentials are checked in `preflight_finish_remote_status`, before any
+    // local mutation or server write. A credential-free finish is refused: a
+    // server may answer anonymous reads of a public repo, so a read proves
+    // nothing about write access (fb-64 / D2).
     Ok(FinishRemotePreflight {
         remote: remote_url,
         owner,
@@ -446,50 +447,6 @@ fn finish_auth_missing_error(remote: &str) -> OakError {
         Some(format!("oak login -r {remote}")),
         &["oak status --json"],
     )
-}
-
-/// Whether finalizing against `remote` without any credential is safe to
-/// attempt (fb-64 / D2). A hosted server may answer anonymous reads of a
-/// public repo with 200 and of a private one with 404, so a successful
-/// read-only probe proves nothing about write access; finishing on that basis
-/// would edit the description, commit, and even `POST /api/repos` before the
-/// first 401. The only credential-free remote accepted is therefore an open
-/// loopback `oak serve`:
-///
-/// 1. the host is a loopback address or `localhost` (Serve refuses to bind a
-///    non-loopback address without `--token`), and
-/// 2. an anonymous `GET /api/whoami` is not rejected with 401/403. A hosted
-///    Oak server and a `--token` Serve both reject anonymous identity
-///    requests; an open Serve has no auth layer and does not.
-///
-/// Any other outcome (non-loopback, 401/403, network error) keeps the
-/// pre-mutation `auth_missing` refusal.
-pub(crate) async fn credentialless_remote_is_open_loopback(
-    client: &reqwest::Client,
-    remote: &str,
-) -> bool {
-    if !remote_host_is_loopback(remote) {
-        return false;
-    }
-    let remote = remote.trim_end_matches('/');
-    match client.get(format!("{remote}/api/whoami")).send().await {
-        Ok(response) => !matches!(response.status().as_u16(), 401 | 403),
-        Err(_) => false,
-    }
-}
-
-fn remote_host_is_loopback(remote: &str) -> bool {
-    let Ok(url) = reqwest::Url::parse(remote) else {
-        return false;
-    };
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
 }
 
 fn finish_missing_remote_repo_error(remote: &str, endpoint: &str) -> OakError {
@@ -512,9 +469,7 @@ async fn preflight_finish_remote_status(
     let client = crate::http::api_client();
     let endpoint = format!("{}/{}", remote_preflight.owner, remote_preflight.repo_name);
     let token = finish_auth_token(repo, &remote_preflight.remote);
-    if token.is_none()
-        && !credentialless_remote_is_open_loopback(&client, &remote_preflight.remote).await
-    {
+    if token.is_none() {
         return Err(finish_auth_missing_error(&remote_preflight.remote));
     }
     match crate::commands::push::preflight_remote_repo(
@@ -545,9 +500,7 @@ async fn preflight_finish_remote_status(
             }
             remote_preflight.remote = origin.trim_end_matches('/').to_string();
             let token = finish_auth_token(repo, &remote_preflight.remote);
-            if token.is_none()
-                && !credentialless_remote_is_open_loopback(&client, &remote_preflight.remote).await
-            {
+            if token.is_none() {
                 return Err(finish_auth_missing_error(&remote_preflight.remote));
             }
             match crate::commands::push::preflight_remote_repo(
@@ -724,29 +677,4 @@ fn branch_web_url(repo: &dyn Repository, branch_name: &str) -> Result<Option<Str
         &format!("{owner}/{repo_name}"),
         branch_name,
     )))
-}
-
-#[cfg(test)]
-mod credentialless_remote_tests {
-    use super::remote_host_is_loopback;
-
-    #[test]
-    fn only_loopback_hosts_qualify() {
-        for remote in [
-            "http://127.0.0.1:8193",
-            "http://127.9.9.9",
-            "http://localhost:1",
-            "http://[::1]:9",
-        ] {
-            assert!(remote_host_is_loopback(remote), "{remote}");
-        }
-        for remote in [
-            "https://oak.space",
-            "http://10.0.0.1:8193",
-            "http://localhost.example.com",
-            "not a url",
-        ] {
-            assert!(!remote_host_is_loopback(remote), "{remote}");
-        }
-    }
 }

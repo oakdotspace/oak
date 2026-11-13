@@ -211,22 +211,6 @@ pub trait Repository: Send + Sync {
             op: "set_branch_parent",
         })
     }
-    /// Restack every *open* branch parented on `from` onto `onto`, returning
-    /// the restacked names sorted. Used when `from` lands or closes.
-    fn restack_children(&self, from: &str, onto: &str) -> Result<Vec<String>> {
-        let mut moved = Vec::new();
-        for branch in self.list_branches()? {
-            if branch.status == BranchStatus::Open
-                && branch.parent_branch.as_deref() == Some(from)
-                && branch.name != onto
-            {
-                self.set_branch_parent(&branch.name, Some(onto))?;
-                moved.push(branch.name);
-            }
-        }
-        moved.sort();
-        Ok(moved)
-    }
     /// Record user-authored text separately from server/import metadata updates.
     fn edit_branch_description(&self, name: &str, description: &str) -> Result<()> {
         self.update_branch_description(name, description)

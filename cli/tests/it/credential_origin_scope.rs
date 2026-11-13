@@ -279,13 +279,24 @@ async fn persisted_foreign_remote_never_receives_repository_key_from_any_family(
             .set_metadata(MetadataKey::RemoteUrl, &other.uri())
             .unwrap();
         let output = run(oak_command(fx.home.path(), &fx.checkout).args(fx.args(args))).await;
-        // finish has no credential for the effective remote (the key does
-        // not count). Because the mock is loopback and does not answer 401,
-        // finish's open-loopback-Serve exception lets it proceed anonymously;
-        // either way it must never present the key.
-        assert_contacted_without_auth(&other, label, &output).await;
         if *label == "finish" {
+            // finish has no credential for the effective remote (the key does
+            // not count), so it refuses before contacting anyone.
             assert!(!output.status.success(), "finish succeeded anonymously");
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("auth_missing"),
+                "finish: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            assert_never_contacted(&other, label).await;
+            let transcript = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(!transcript.contains(REPO_TOKEN), "{label}: key echoed");
+        } else {
+            assert_contacted_without_auth(&other, label, &output).await;
         }
     }
     assert_eq!(authorizations(&origin_a).await.0, 0);

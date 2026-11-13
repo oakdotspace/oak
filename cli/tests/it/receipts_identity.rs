@@ -261,59 +261,6 @@ fn desc_json_without_remote_is_local_only_not_synced() {
     assert!(value.get("retry_command").is_none());
 }
 
-#[tokio::test]
-async fn desc_json_file_reports_synced_against_loopback_serve() {
-    let fixture = Fixture::new();
-    let data = tempfile::TempDir::new().unwrap();
-    std::fs::write(fixture.repo_dir.path().join("kept.txt"), b"work\n").unwrap();
-    oak_cli::commands::commit::run(fixture.repo_dir.path()).unwrap();
-    let server = oak_cli::commands::serve::spawn_loopback(data.path().join("data"))
-        .await
-        .unwrap();
-    oak_cli::commands::push::run(
-        fixture.repo_dir.path(),
-        Some(&server),
-        false,
-        Some("qa/widget"),
-    )
-    .await
-    .unwrap();
-    let branch = fixture.branch();
-    let desc_file = fixture.home.path().join("desc.txt");
-    std::fs::write(&desc_file, "narrative from a file\n").unwrap();
-    let desc_arg = desc_file.display().to_string();
-
-    let dir = fixture.repo_dir.path().to_path_buf();
-    let home = fixture.home.path().to_path_buf();
-    let output = tokio::task::spawn_blocking(move || {
-        oak_env(&dir, &home, &["desc", "--file", &desc_arg, "--json"], None)
-    })
-    .await
-    .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    let value = json(&output);
-    assert_eq!(value["branch"], branch.as_str());
-    assert_eq!(value["description"], "narrative from a file\n");
-    assert_eq!(value["local_saved"], true);
-    assert_eq!(value["remote_synced"], true);
-    assert_eq!(value["remote_state"], "synced");
-    assert!(value.get("retry_command").is_none());
-
-    let remote: serde_json::Value = reqwest::get(format!("{server}/api/qa/widget/pull"))
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(remote["branches"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(
-            |row| row["name"] == branch.as_str() && row["description"] == "narrative from a file\n"
-        ));
-}
-
 async fn desc_against_status(status: u16) -> (Fixture, Output, String) {
     let fixture = Fixture::new();
     let server = MockServer::builder().start().await;

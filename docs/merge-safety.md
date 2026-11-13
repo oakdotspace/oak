@@ -574,6 +574,4 @@ its target concurrency checks.
 available. It is separate from `checks.known_passed`: `no_runs` can satisfy the
 server's gate while `known_passed` remains false. Running, failed, malformed,
 unavailable, or mismatched-head responses do not allow a merge. Legacy run
-listings do not acquire this new authority. SQLite `oak serve` has no CI engine;
-its authenticated, exact-current-head `/ci/checks` response reports `no_runs`,
-never a fabricated successful test run.
+listings do not acquire this new authority.

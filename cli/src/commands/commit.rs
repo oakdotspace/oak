@@ -1545,9 +1545,8 @@ fn preflight_push_after_commit(work_tree: &Path, repo: &dyn Repository) -> Resul
     }
 
     // Authentication belongs to the same push path used by `oak push`.
-    // A configured remote may intentionally allow anonymous publication (e.g.
-    // loopback `oak serve`). Rejected publication retains the local checkpoint
-    // and returns the existing push-phase failure receipt for retry.
+    // Rejected publication retains the local checkpoint and returns the
+    // existing push-phase failure receipt for retry.
     Ok(())
 }
 

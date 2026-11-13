@@ -146,11 +146,10 @@ Local checkpoint of the whole tree, or only the given paths. Does not push by
 itself, but a running `oak watch` pushes each new commit within seconds.
 - No `-m` — commits are messageless; the branch description is the narrative
 - `--push` — checkpoint, then publish pending branch commits
-- `--push` uses the same optional credentials and server authorization as
-  `oak push`, including open loopback servers. The local checkpoint survives a
-  publication error. An explicit rejection may report a retry command; an
-  unconfirmed acknowledgement reports no retry and supplies read-only
-  reconciliation commands instead. Covered branch-head publications persist a
+- `--push` uses the same credentials and server authorization as `oak push`.
+  The local checkpoint survives a publication error. An explicit rejection may
+  report a retry command; an unconfirmed acknowledgement reports no retry and
+  supplies read-only reconciliation commands instead. Covered branch-head publications persist a
   bounded local operation record; inspect it after restart with `oak agent
   state --refresh --json --compact`.
 - `--no-verify` — skip pre-/post-commit hooks
@@ -614,8 +613,8 @@ Refresh local `main` only; never touches the working tree or merges.
 ### oak watch [start|stop|status] [--foreground] [--json]
 A per-checkout background daemon (state and log in `.oak/watch/`) that keeps
 the current task branch live:
-- when main moves (server event stream, or a 30s poll on servers without it,
-  e.g. `oak serve`; `OAK_WATCH_POLL_SECS` tunes it) it checkpoints dirty work
+- when main moves (server event stream, or a 30s poll on servers without it;
+  `OAK_WATCH_POLL_SECS` tunes it) it checkpoints dirty work
   (`oak commit --no-verify`) and runs `oak pull`; a conflict is an ordinary
   pull conflict (`.oak/SYNC_HEAD`) and pauses auto-pull until `oak pull
   --continue` / `--abort` (after an abort it waits for main to move again)

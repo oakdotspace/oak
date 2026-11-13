@@ -98,7 +98,9 @@ async fn run(args: &[&str], preview: Option<ResponseTemplate>, dirty: bool) -> P
             .args(args)
             .current_dir(root)
             .env("OAK_NO_UPDATE_CHECK", "1")
-            .env_remove("OAK_API_KEY")
+            // `oak finish` refuses to publish without a credential; the mock
+            // ignores it.
+            .env("OAK_API_KEY", "test-key")
             .output()
             .unwrap()
     })

@@ -2,12 +2,11 @@
 //! that advertises `ordinary_bootstrap_protocol: headless_preload_v1` but
 //! not `staged_v1` (fb-550).
 //!
-//! `oak serve` always advertises the complete staged capability set, so the
-//! preload transport is never selected against it. These tests therefore run
-//! the real client against a stateful stand-in for the hosted server's
-//! ordinary `/push` handler: a request without branch metadata and without
-//! commits stores verified content-addressed blobs and nothing else, guarded
-//! by the repository head; a request with commits is one branch-head CAS.
+//! These tests run the real client against a stateful stand-in for the
+//! hosted server's ordinary `/push` handler: a request without branch metadata
+//! and without commits stores verified content-addressed blobs and nothing
+//! else, guarded by the repository head; a request with commits is one
+//! branch-head CAS.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;

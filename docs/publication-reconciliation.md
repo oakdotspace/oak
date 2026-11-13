@@ -77,7 +77,6 @@ uses credentials only when they are bound to the recorded normalized
 destination and repository identity, never follows redirects, and bounds the
 response. Missing required branch fields remain insufficient evidence. The
 live producer's omitted `close_reason` is the defined `None` representation.
-Self-hosted `oak serve` returns the same branch fields for a known branch.
 A server that returns only the branch head lets refresh report that head as an
 observation, but it classifies a metadata-bearing attempt as
 `target_head_current_insufficient_branch_fields`; it does not fabricate the

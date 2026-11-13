@@ -9,7 +9,7 @@ pub mod hash_format;
 pub mod ignore;
 pub mod merge;
 /// Wire protocol DTOs for the push/pull/clone sync protocol (shared by the
-/// CLI client, the hosted server, and `oak serve`). Not gated behind
+/// CLI client and the hosted server). Not gated behind
 /// `local-repo` — server-side consumers need it with `default-features = false`.
 pub mod protocol;
 /// Sparse-checkout cone matching (Perforce-style partial clones). Pure path
@@ -80,8 +80,8 @@ pub use view::{
 pub use git::GitRepository;
 #[cfg(feature = "local-repo")]
 pub use sqlite::{
-    BulkImporter, ChangeCaptureProvenance, CompactStats, ServeMappingProofRecord, SqliteRepository,
-    StoredBlobReader, StoredChangeCapture,
+    BulkImporter, ChangeCaptureProvenance, CompactStats, SqliteRepository, StoredBlobReader,
+    StoredChangeCapture,
 };
 #[cfg(feature = "local-repo")]
 pub use traits::{BlobSource, Repository, StatCacheEntry};
@@ -1501,24 +1501,6 @@ pub enum MetadataKey {
     /// permanently unavailable legacy content. Kept separate from access
     /// restrictions so the repository remains visibly degraded.
     KnownLostBlobs,
-    /// Internal `oak serve` receipt set for commits published through the
-    /// headless staged-v1 bootstrap protocol. Never exposed as branch state.
-    StagedPushV1Sessions,
-    /// Durable paged async-v1 mapping proof jobs used by `oak serve`.
-    ServeMappingProofJobs,
-    /// Monotonic cache of immutable objects that have been made reachable by
-    /// an `oak serve` branch head. A superset is safe because hashes are
-    /// immutable; it avoids rescanning all published history on every stage.
-    ServePublishedClosure,
-    /// Marker that `oak serve`'s `serve_published_objects` table holds the
-    /// full published closure (backfilled from history or from the legacy
-    /// `ServePublishedClosure` JSON value).
-    ServePublishedIndex,
-    /// `oak serve`'s repo-level settings, JSON `{"description","is_public"}`.
-    ServeRepoInfo,
-    /// `oak serve`'s append-only branch rename log (JSON array of
-    /// `BranchRenameData`), replayed to other clones through pull.
-    ServeBranchRenames,
     /// JSON marker `{"branch","parent","deferred_at"}` written by
     /// `oak pull --branch-only`: the named branch was refreshed from its
     /// remote without converging with its parent. Cleared (set empty) by the
@@ -1553,12 +1535,6 @@ impl MetadataKey {
             MetadataKey::ViewSpec => "view_spec",
             MetadataKey::RestrictedBlobs => "restricted_blobs",
             MetadataKey::KnownLostBlobs => "known_lost_blobs",
-            MetadataKey::StagedPushV1Sessions => "staged_push_v1_sessions",
-            MetadataKey::ServeMappingProofJobs => "serve_mapping_proof_jobs",
-            MetadataKey::ServePublishedClosure => "serve_published_closure",
-            MetadataKey::ServePublishedIndex => "serve_published_index",
-            MetadataKey::ServeRepoInfo => "serve_repo_info",
-            MetadataKey::ServeBranchRenames => "serve_branch_renames",
             MetadataKey::ParentSyncDeferred => "parent_sync_deferred",
             MetadataKey::WatchConfig => "watch_config",
         }

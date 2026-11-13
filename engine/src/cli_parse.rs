@@ -1,6 +1,7 @@
 //! `cli.parse`: what an `oak` run meant. Every mapping here was read off real
-//! CLI output (`engine/fixtures/capture/capture.sh`) or, where `oak serve` can't
-//! produce a case, the CLI source; `engine/fixtures/conformance/` replays them.
+//! CLI output (`engine/fixtures/capture/capture.sh`) or, where a capture run
+//! can't produce a case, the CLI source; `engine/fixtures/conformance/` replays
+//! them.
 //!
 //! The order is: a JSON `error` envelope first (it carries Oak's own code),
 //! then the handful of commands that report a state through a non-zero exit

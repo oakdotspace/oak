@@ -1,8 +1,8 @@
 use chrono::Utc;
 use oak_cli::output;
 use oak_core::{
-    Branch, ChangeType, ChunkInfo, Commit, FileChange, FileMode, ManifestEntry, MetadataKey,
-    OakError, Repository, SqliteRepository,
+    Branch, ChangeType, Commit, FileChange, FileMode, ManifestEntry, MetadataKey, OakError,
+    Repository, SqliteRepository,
 };
 use tempfile::TempDir;
 use wiremock::matchers::{body_json, method, path, query_param};
@@ -2145,113 +2145,7 @@ async fn forced_merge_dag_crossing_500_carries_force_through_every_staged_reques
     assert!(mixed_requests
         .iter()
         .all(|request| request.url.path() != "/api/oak/oak/push"));
-
-    // Drive the same 503-commit diamond through the real `oak serve` router,
-    // storage, admission, staging, and final CAS. The wire assertions above
-    // prove the 500+3+final request shape; this proves that shape is accepted
-    // end to end and exposes only the intended merge tip.
-    let serve_root = TempDir::new().unwrap();
-    let serve_url = oak_cli::commands::serve::spawn_loopback(serve_root.path().to_path_buf())
-        .await
-        .unwrap();
-    output::begin_capture();
-    oak_cli::commands::push::push_async(
-        &repo,
-        temp.path(),
-        &serve_url,
-        "oak",
-        "oak",
-        Some(feature),
-        false,
-        None,
-    )
-    .await
-    .expect("real oak serve must finalize the staged diamond");
-    output::end_capture();
-    let published: serde_json::Value = reqwest::Client::new()
-        .get(format!("{serve_url}/api/oak/oak/branches/main"))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(published["head"], merge_tip.hash.as_str());
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn staged_push_pages_129_chunked_blobs_through_real_client_and_serve() {
-    let temp = TempDir::new().unwrap();
-    let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
-    let branch = "feature-proof-pages";
-    repo.store_branch(&Branch::new(
-        branch.to_string(),
-        Some("proof page boundary".to_string()),
-        Some("main".to_string()),
-    ))
-    .unwrap();
-    repo.set_current_branch(branch).unwrap();
-    let mut entries = Vec::new();
-    for index in 0u32..129 {
-        let bytes = index.to_be_bytes().to_vec();
-        let hash = repo.put_blob(bytes.clone()).unwrap();
-        repo.store_chunk(&hash, &bytes).unwrap();
-        repo.store_blob_chunks(
-            &hash,
-            &[ChunkInfo {
-                hash: hash.clone(),
-                offset: 0,
-                length: bytes.len() as u32,
-            }],
-        )
-        .unwrap();
-        entries.push(ManifestEntry {
-            path: format!("objects/{index:03}.bin"),
-            blob_hash: hash,
-            mode: FileMode::Regular,
-        });
-    }
-    let root = repo.put_manifest(entries).unwrap();
-    let time = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
-    let mut parent = None;
-    for index in 0..501 {
-        let commit = Commit::with_timestamp(
-            branch.to_string(),
-            parent,
-            None,
-            root.clone(),
-            "tester".to_string(),
-            None,
-            Vec::new(),
-            time + chrono::Duration::seconds(index),
-        )
-        .unwrap();
-        parent = Some(commit.hash.clone());
-        repo.store_commit(&commit).unwrap();
-    }
-    repo.set_branch_head(branch, parent.as_ref().unwrap())
-        .unwrap();
-
-    let serve_root = TempDir::new().unwrap();
-    let serve_url = oak_cli::commands::serve::spawn_loopback(serve_root.path().to_path_buf())
-        .await
-        .unwrap();
-    output::begin_capture();
-    oak_cli::commands::push::push_async(
-        &repo,
-        temp.path(),
-        &serve_url,
-        "oak",
-        "oak",
-        Some(branch),
-        false,
-        None,
-    )
-    .await
-    .expect("129 chunked blobs must split into two proof sets before publication");
-    output::end_capture();
+    // The same diamond is also pushed end to end through the real server.
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -2864,87 +2758,7 @@ async fn oversized_feature_push_uses_one_isolated_session_and_final_cas() {
     assert!(pushes
         .iter()
         .all(|request| request["stage_id"] == pushes[0]["stage_id"]));
-
-    // Exercise the same branch-general operation against the real local
-    // server contract: seed only the proven boundary with an ordinary push,
-    // then stage 1,001 descendants and atomically expose the planned tip.
-    let serve_root = TempDir::new().unwrap();
-    let serve_url = oak_cli::commands::serve::spawn_loopback(serve_root.path().to_path_buf())
-        .await
-        .unwrap();
-    let client = reqwest::Client::new();
-    client
-        .post(format!("{serve_url}/api/repos"))
-        .json(&serde_json::json!({
-            "name": "oak",
-            "organization_slug": "oak",
-            "description": null,
-            "is_public": false
-        }))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap();
-    client
-        .post(format!("{serve_url}/api/oak/oak/push"))
-        .json(&serde_json::json!({
-            "expected_head": null,
-            "expected_branch_head": null,
-            "force": false,
-            "branch": {
-                "name": branch,
-                "description": "large feature",
-                "parent_branch": "main",
-                "status": "open",
-                "created_at": time.to_rfc3339(),
-                "close_reason": null
-            },
-            "commits": [{
-                "hash": boundary.hash.as_str(),
-                "branch_name": branch,
-                "parent_hash": null,
-                "merge_parent_hash": null,
-                "manifest_hash": boundary.manifest_hash.as_str(),
-                "author": boundary.author,
-                "message": boundary.message,
-                "timestamp": boundary.timestamp.to_rfc3339(),
-                "files": []
-            }],
-            "blobs": [],
-            "trees": []
-        }))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap();
-
-    output::begin_capture();
-    oak_cli::commands::push::push_async(
-        &repo,
-        temp.path(),
-        &serve_url,
-        "oak",
-        "oak",
-        Some(branch),
-        false,
-        None,
-    )
-    .await
-    .expect("real oak serve must finalize a 1,001-commit feature session");
-    output::end_capture();
-    let published: serde_json::Value = client
-        .get(format!("{serve_url}/api/oak/oak/branches/{branch}"))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(published["head"], parent.as_str());
+    // The same session is also finalized end to end by the real server.
 }
 
 #[tokio::test(flavor = "current_thread")]

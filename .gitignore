@@ -1,5 +1,18 @@
 # Rust
 /target/
+# Build output, dependencies and local dev state in nested workspaces.
+target/
+node_modules/
+*.profraw
+*.profdata
+**/assets/tailwind.css
+**/.wrangler/
+.oak-local-chunks/
+.oak-postgres-data/
+.pgdata/
+.oak-dev.mk
+.env
+.env.local
 # Cross-target dir used by oakspace-ci's workers/oak-ci/build-oak.sh to build a
 # linux `oak` for the CI sandbox image (CARGO_TARGET_DIR).
 /target-linux-ci/
@@ -17,7 +30,8 @@
 # IDE
 .idea/
 .vscode/
-.claude/
+/.claude/
+**/.claude/settings.local.json
 *.swp
 *.swo
 *~

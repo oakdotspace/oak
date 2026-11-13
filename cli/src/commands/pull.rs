@@ -300,7 +300,7 @@ pub(crate) fn validate_fetched_chunk(
 }
 
 // Wire protocol types come from `oak_core::protocol` (the single source of
-// truth shared with the hosted server and `oak serve`), aliased to the names
+// truth shared with the hosted server), aliased to the names
 // this module has always used. `BlobData` is re-exported because `repo.rs`'s
 // clone path imports it via `super::pull::BlobData` and shares
 // `fetch_and_store_blobs`.

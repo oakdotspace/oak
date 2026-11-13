@@ -59,13 +59,6 @@ pub(crate) const REGISTRY: &[EnvVar] = &[
     },
     EnvVar {
         read_by: "oak",
-        name: "OAK_SERVE_TOKEN",
-        category: "credential",
-        policy: ValuePolicy::PresenceOnly,
-        description: "Bearer token for `oak serve` (same as --token).",
-    },
-    EnvVar {
-        read_by: "oak",
         name: "OAK_AUTHOR",
         category: "identity",
         policy: ValuePolicy::Shown,

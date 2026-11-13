@@ -8,8 +8,7 @@
 #   engine/ → oakvcs-engine (the C library the editor extensions load; never
 #                         published, see docs/engine-contract.md)
 #
-# The closed-source server lives in a separate private repo (`oakspace`) and
-# consumes `oakvcs-core` from crates.io, so nothing here depends on it.
+# The server isn't a member of this workspace, and nothing here depends on it.
 [workspace]
 members = ["core", "cli", "engine"]
 # A plain `cargo build` leaves the engine library out. It must build on its own
@@ -42,7 +41,6 @@ tokio = { version = "1.54", features = ["full"] }
 futures-util = "0.3"
 
 # HTTP
-axum = { version = "0.8", features = ["multipart"] }
 # `rustls-no-provider` (not `rustls`) keeps reqwest off the default aws-lc-rs
 # crypto backend, which pulls aws-lc-sys — a C/asm library needing NASM + CMake
 # + a C toolchain to build. That's a hard blocker for `cargo install oakvcs-cli`

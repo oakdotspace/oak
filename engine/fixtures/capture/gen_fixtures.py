@@ -14,14 +14,24 @@ import sys
 cap = pathlib.Path(sys.argv[1])
 out = pathlib.Path(__file__).resolve().parent.parent / "conformance"
 work = (cap / ".work").read_text().strip()
-port = (cap / ".port").read_text().strip()
+remote = (cap / ".remote").read_text().strip()
+dead_remote = (cap / ".dead_remote").read_text().strip()
+# Fixtures name one stable server, whichever one the capture ran against.
+FIXTURE_REMOTE = "http://127.0.0.1:8765"
+
+
+def host(url):
+    return url.split("://", 1)[-1]
 
 
 def scrub(text):
     for old, new in [
         ("/private" + work, "/tmp/oak-capture"),
         (work, "/tmp/oak-capture"),
-        (f"127.0.0.1:{port}", "127.0.0.1:8765"),
+        (remote, FIXTURE_REMOTE),
+        (dead_remote, FIXTURE_REMOTE),
+        (host(remote), host(FIXTURE_REMOTE)),
+        (host(dead_remote), host(FIXTURE_REMOTE)),
         ("zdgeier-", "dev-"),
     ]:
         text = text.replace(old, new)

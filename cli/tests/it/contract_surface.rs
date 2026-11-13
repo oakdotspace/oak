@@ -206,7 +206,6 @@ const EXEMPT: &[&str] = &[
     "mount worktree-create",
     "mount worktree-remove",
     "rev-parse",
-    "serve",
     "skill install",
     "upgrade",
     "watch hook",

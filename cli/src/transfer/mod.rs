@@ -49,7 +49,7 @@ fn max_concurrent_transfers() -> usize {
 /// The size-aware ceiling for transferring `declared_bytes`.
 pub(crate) fn size_aware_timeout(declared_bytes: u64) -> std::time::Duration {
     // One MiB/s is deliberately conservative enough for a congested agent or
-    // local Serve process, while the 23-hour ceiling leaves an hour to abort or
+    // busy server, while the 23-hour ceiling leaves an hour to abort or
     // finalize before the staged session's 24-hour expiry.
     let transfer_seconds = declared_bytes.div_ceil(1024 * 1024);
     std::time::Duration::from_secs((15 * 60 + transfer_seconds).clamp(60 * 60, 23 * 60 * 60))
@@ -571,16 +571,10 @@ mod tests {
             "/chunks/{",
         ];
         // (file, reason it may contain these paths)
-        const ALLOWED: [(&str, &str); 2] = [
-            (
-                "commands/serve.rs",
-                "`oak serve` implements the server side of these routes; it never calls them",
-            ),
-            (
-                "commands/pull.rs",
-                "chunk download: the CDN object path `ws/{org}/chunks/{hash}` is a GET, not an upload",
-            ),
-        ];
+        const ALLOWED: [(&str, &str); 1] = [(
+            "commands/pull.rs",
+            "chunk download: the CDN object path `ws/{org}/chunks/{hash}` is a GET, not an upload",
+        )];
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let offenders: Vec<String> = source_lines(&src)
             .into_iter()

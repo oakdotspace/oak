@@ -323,7 +323,7 @@ These are interactive without flags and will hang or fail unattended:
   (`always`/`never`/auto), `OAK_SPINNER`, `NO_COLOR`, `CLICOLOR_FORCE`, `CI`.
 - `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` / `NO_PROXY` (and lowercase
   forms) are honored by Oak's HTTP client for every remote request.
-- `OAK_SERVE_TOKEN` (`oak serve` token), `OAK_MOUNTS_ROOT`, `OAK_URL` (release
+- `OAK_MOUNTS_ROOT`, `OAK_URL` (release
   API base for `oak upgrade`, the update check and the macOS mounter
   download), `OAK_TRUSTED_REMOTES` (tests).
 

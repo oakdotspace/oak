@@ -3543,13 +3543,9 @@ async fn preflight_mount_finish_remote_status(
 ) -> Result<()> {
     let client = crate::http::api_client();
     let endpoint = format!("{}/{}", cfg.owner, cfg.repo);
-    // Without a credential only an open loopback `oak serve` is accepted
-    // (fb-64 / D2); anything else keeps the pre-mutation `auth_missing`
-    // refusal. See `finish::credentialless_remote_is_open_loopback`.
+    // Without a credential, refuse before any mutation (fb-64 / D2).
     let token = token_for_mount(cfg, state_dir);
-    if token.is_none()
-        && !super::finish::credentialless_remote_is_open_loopback(&client, &cfg.remote_url).await
-    {
+    if token.is_none() {
         return Err(mount_finish_auth_missing_error(
             &cfg.remote_url,
             pending_phases,
@@ -3581,10 +3577,7 @@ async fn preflight_mount_finish_remote_status(
                 ));
             }
             let token = token_for_mount_remote(&cfg.remote_url, state_dir);
-            if token.is_none()
-                && !super::finish::credentialless_remote_is_open_loopback(&client, &cfg.remote_url)
-                    .await
-            {
+            if token.is_none() {
                 return Err(mount_finish_auth_missing_error(
                     &cfg.remote_url,
                     pending_phases,
