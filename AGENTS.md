@@ -100,7 +100,7 @@ oak ci cancel --superseded [--yes] --json
                                    # dry-run list (or cancel with --yes) older in-flight push runs on this branch
 oak ci approve RUN_ID --commit HASH --json
                                    # release a run held because its author can't read every path
-oak ci publish -e CHANNEL [--commit HASH] [--yes|--dry-run] [--wait[=MIN]] --json # preview, then authorize a publish (`deploy` is an alias)
+oak ci publish WORKFLOW [--commit HASH] [--yes|--dry-run] [--wait[=MIN]] --json # preview, then authorize a publish (`deploy` is an alias)
 
 oak feedback show fb-165 --json    # admin-only redacted detail; revision is optional on older servers
 oak feedback transition fb-165 --expected-revision TOKEN --status in_progress --json

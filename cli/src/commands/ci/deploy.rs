@@ -1,25 +1,27 @@
-//! `oak ci publish` (also `oak ci deploy`) — authorize one run of a channel's
-//! publish workflow. A channel is what the API calls a protected environment.
+//! `oak ci publish WORKFLOW` (also `oak ci deploy`) — authorize one run of a
+//! publish workflow: a workflow file the repo has set up to publish (its
+//! secrets, runners, reviewers and mode live on the server, in Settings →
+//! CI). The API still calls those settings an environment, and older CLIs
+//! pass `-e NAME`, which still works.
 //!
-//! `--commit HASH` republishes an older commit instead of the head: the server
-//! requires it to be on `main` with a passing Verify, and
-//! `--pause-auto-publish` also pauses the channel, so the next merge or timer
-//! doesn't replace it.
+//! `--commit HASH` republishes an older commit instead of `main`'s head: the
+//! server requires it to be on `main` with a passing Verify, and
+//! `--pause-auto-publish` also pauses the workflow's auto-publish, so the
+//! next merge or timer doesn't replace it.
 //!
-//! A protected environment (configured on the server: the branches that may
-//! deploy, pinned workflows, reviewers, bound runners) only ever runs a
-//! workflow through an explicit *release authorization*, never on a push.
-//! This command is the CLI half of that flow:
+//! A publish workflow only ever runs through an explicit *release
+//! authorization*, never on a push. This command is the CLI half of that
+//! flow:
 //!
-//! 1. `GET /api/:owner/:repo/ci/environments/:env/release-preview
-//!    ?workflow=&branch=` — the exact values an authorization must carry (the
-//!    branch head commit, the workflow path and blob hash, the event, the
-//!    environment's policy version), who may approve it, whether a bound
-//!    runner is online, and every problem that would stop it.
+//! 1. `GET /api/:owner/:repo/ci/environments/:workflow/release-preview` —
+//!    the exact values an authorization must carry (`main`'s head commit, the
+//!    workflow path and blob hash, the event, the settings' policy version),
+//!    who may approve it, whether a bound runner is online, and every
+//!    problem that would stop it.
 //! 2. After confirmation (`--yes`, or an interactive `[y/N]`),
 //!    `POST /api/:owner/:repo/ci/release-authorizations` with those values
 //!    copied verbatim. The server re-checks each one and refuses (HTTP 409)
-//!    if the branch head, the workflow source, or the policy moved after the
+//!    if `main`, the workflow source, or the settings moved after the
 //!    preview, so what was shown is exactly what runs.
 //!
 //! `--wait` then waits on the created run through the same exact-run wait as
@@ -40,8 +42,8 @@
 //! - `1` — the preview is not `ready` (its `problems` say why), the prompt
 //!   was declined, or (with `--wait`) the run failed. "Not ready" is the
 //!   generic code on purpose, not `6`: the server answered and understood
-//!   the request; what blocks the release is environment state (an offline
-//!   runner, a disabled environment, a stale workflow pin) that someone has
+//!   the request; what blocks the release is the workflow's state (an
+//!   offline runner, publishing switched off, a stale pin) that someone has
 //!   to fix. `6` would point scripts at retrying or re-authenticating, which
 //!   cannot help.
 //! - `2` — a confirmation was needed but cannot be asked: no `--yes` under
@@ -50,7 +52,7 @@
 //! - `3` — `--wait` timed out with the run still in flight.
 //! - `6` — network, server, or authorization failure. That includes a server
 //!   refusal of the authorization (409/403/503) and a preview saying the
-//!   caller cannot approve this environment (`can_authorize: false`): the
+//!   caller cannot approve this workflow (`can_authorize: false`): the
 //!   latter is the same refusal the POST would return as an HTTP error,
 //!   which the CLI maps to `6` everywhere, so detecting it early must not
 //!   change the code.
@@ -198,10 +200,10 @@ impl ReleasePreview {
         if self.policy_version <= 0 {
             return Err(malformed("policy_version must be positive"));
         }
-        if !self.environment.eq_ignore_ascii_case(environment) {
+        if !self.answers(environment) {
             return Err(malformed(&format!(
-                "it is for environment '{}', not '{environment}'",
-                display(&self.environment)
+                "it is for workflow '{}', not '{environment}'",
+                display(&self.workflow_path)
             )));
         }
         if branch.is_some_and(|branch| branch != self.branch) {
@@ -227,6 +229,15 @@ impl ReleasePreview {
             republish: false,
             pause_auto_publish: false,
         })
+    }
+
+    /// Whether this preview is for what the caller named: the settings'
+    /// name, or the workflow's name or path.
+    fn answers(&self, requested: &str) -> bool {
+        self.environment.eq_ignore_ascii_case(requested)
+            || self.workflow == requested
+            || self.workflow_path == requested
+            || publish_key(&self.workflow_path) == requested
     }
 
     /// The workflow's display name: its name, else its path.
@@ -286,13 +297,12 @@ impl CiClient {
         let status = response.status();
         if !status.is_success() {
             let hint = match status.as_u16() {
-                404 => " (check the environment, --workflow, and --branch; a server without protected environments also answers 404)",
-                409 => " (pass --workflow NAME to pick one)",
+                404 => " (is that workflow set up to publish, in the repo's Settings → CI?)",
                 401 | 403 => " (check the credential with `oak auth status`)",
                 _ => "",
             };
             return Err(OakError::Server(format!(
-                "Release preview for environment '{environment}' failed: {}{hint}",
+                "Release preview for '{environment}' failed: {}{hint}",
                 crate::http::error_text(response).await
             )));
         }
@@ -332,7 +342,7 @@ impl CiClient {
                 return Err(unconfirmed(&message));
             }
             let hint = if status == reqwest::StatusCode::CONFLICT {
-                ". Something changed since the preview (branch head, workflow source, or environment policy) or you cannot approve it; run `oak ci publish` again to review the current values"
+                ". Something changed since the preview (main's head, the workflow file, or its publish settings) or you cannot approve it; run `oak ci publish` again to review the current values"
             } else {
                 ""
             };
@@ -366,9 +376,22 @@ impl CiClient {
 // Command
 // ---------------------------------------------------------------------------
 
-/// `oak ci deploy` flags.
+/// What `oak ci publish` sends for WORKFLOW: `release`, `release.yml` and
+/// `.oak/workflows/release.yml` all become `release`, which the server
+/// matches against a publish workflow's name or file.
+pub fn publish_key(raw: &str) -> String {
+    let raw = raw.trim();
+    let file = raw.strip_prefix(".oak/workflows/").unwrap_or(raw);
+    file.strip_suffix(".yml")
+        .or_else(|| file.strip_suffix(".yaml"))
+        .unwrap_or(file)
+        .to_string()
+}
+
+/// `oak ci publish` flags.
 #[derive(Debug, Clone, Default)]
 pub struct DeployOptions {
+    /// The publish workflow's name ([`publish_key`] of WORKFLOW).
     pub environment: String,
     pub workflow: Option<String>,
     pub branch: Option<String>,
@@ -416,7 +439,7 @@ impl Outcome {
 }
 
 /// What stops this preview from being authorized at all, checked in order:
-/// environment readiness first (it blocks everyone), then the caller.
+/// the workflow's readiness first (it blocks everyone), then the caller.
 fn blocker(preview: &ReleasePreview) -> Option<Outcome> {
     if !preview.ready {
         Some(Outcome::NotReady)
@@ -457,9 +480,8 @@ struct DeployJson<'a> {
     recommended_next_commands: Vec<String>,
 }
 
-/// `oak ci deploy` pinned to exactly what `preview` shows (environment,
-/// workflow path, branch), plus `flags`. A later run still re-previews: the
-/// branch head may move in between.
+/// `oak ci publish` for exactly the workflow `preview` shows, plus `flags`.
+/// A later run still re-previews: `main` may move in between.
 fn deploy_command(preview: &ReleasePreview, flags: &str) -> String {
     let commit = if preview.republish {
         format!(" --commit {}", output::shell_quote(&preview.commit))
@@ -467,17 +489,17 @@ fn deploy_command(preview: &ReleasePreview, flags: &str) -> String {
         String::new()
     };
     format!(
-        "oak ci publish -e {} --workflow {} --branch {}{commit}{flags}",
+        "oak ci publish {}{commit}{flags}",
         output::shell_quote(&preview.environment),
-        output::shell_quote(&preview.workflow_path),
-        output::shell_quote(&preview.branch),
     )
 }
 
 fn validate_options(options: &DeployOptions) -> Result<()> {
     let bad = |what: &str| OakError::InvalidArgument(format!("oak ci publish: invalid {what}"));
     if !plain_name(&options.environment) || options.environment.contains('/') {
-        return Err(bad("--environment"));
+        return Err(bad(
+            "WORKFLOW (name it like release, release.yml or .oak/workflows/release.yml)",
+        ));
     }
     if options.workflow.as_deref().is_some_and(|w| !plain_name(w)) {
         return Err(bad("--workflow"));
@@ -507,8 +529,8 @@ fn validate_options(options: &DeployOptions) -> Result<()> {
 
 fn print_preview(preview: &ReleasePreview) {
     output::header(&format!(
-        "Release preview for environment {}",
-        display(&preview.environment)
+        "Release preview for {}",
+        display(&preview.workflow_path)
     ));
     output::detail(
         "branch   ",
@@ -584,20 +606,19 @@ fn cannot_authorize_message(preview: &ReleasePreview) -> String {
         }
     };
     format!(
-        "You cannot approve releases to '{}': {who}. Nothing was authorized; check which account you are using with `oak auth status`",
-        display(&preview.environment)
+        "You cannot approve publishes of '{}': {who}. Nothing was authorized; check which account you are using with `oak auth status`",
+        display(&preview.workflow_path)
     )
 }
 
-/// Ask `Deploy <workflow> at <branch>@<short> to <env>? [y/N]`. Only called
-/// after [`output::can_prompt`] confirmed both streams are a terminal.
+/// Ask `Publish <workflow> at <branch>@<short>? [y/N]`. Only called after
+/// [`output::can_prompt`] confirmed both streams are a terminal.
 fn confirm(preview: &ReleasePreview) -> Result<bool> {
     output::print_raw(&format!(
-        "Deploy {} at {}@{} to {}? [y/N] ",
+        "Publish {} at {}@{}? [y/N] ",
         display(preview.workflow_label()),
         display(&preview.branch),
         short(&preview.commit),
-        display(&preview.environment),
     ));
     let mut answer = String::new();
     std::io::stdin().read_line(&mut answer)?;
@@ -928,10 +949,34 @@ mod tests {
         let mut p = preview();
         assert_eq!(
             deploy_command(&p, " --yes --json"),
-            "oak ci publish -e production --workflow .oak/workflows/release-macos.yml --branch main --yes --json"
+            "oak ci publish production --yes --json"
         );
-        p.branch = "feature x".into();
-        assert!(deploy_command(&p, "").ends_with("--branch 'feature x'"));
+        p.environment = "odd name".into();
+        assert_eq!(deploy_command(&p, ""), "oak ci publish 'odd name'");
+    }
+
+    #[test]
+    fn workflow_names_files_and_paths_mean_the_same_workflow() {
+        for raw in [
+            "release",
+            "release.yml",
+            ".oak/workflows/release.yml",
+            " release.yaml ",
+        ] {
+            assert_eq!(publish_key(raw), "release", "{raw}");
+        }
+        let mut p = preview();
+        p.environment = "production".into();
+        p.workflow = "release-macos".into();
+        p.workflow_path = ".oak/workflows/release-macos.yml".into();
+        for asked in [
+            "production",
+            "release-macos",
+            ".oak/workflows/release-macos.yml",
+        ] {
+            assert!(p.answers(asked), "{asked}");
+        }
+        assert!(!p.answers("nightly"));
     }
 
     #[test]

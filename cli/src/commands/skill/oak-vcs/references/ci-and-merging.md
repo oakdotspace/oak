@@ -13,8 +13,8 @@ holds a merge back.** The flow:
    `.oak/workflows/`; services pass and fail on their own.
 4. If a service breaks on main, an agent fixes it on main: start a new task,
    fix, test locally, merge.
-5. Channels publish the newest commit that is good for the services they
-   wait for, so a broken main doesn't ship.
+5. Publish workflows publish the newest commit that is good for the
+   services they wait for, so a broken main doesn't ship.
 
 ## oak merge
 
@@ -60,9 +60,9 @@ oak ci cancel RUN_ID --commit HASH --json # exact ordinary push/merge run only
 oak ci cancel --superseded --json      # dry run: older in-flight push runs on this branch
 oak ci cancel --superseded --yes --json # cancel those, each via the exact-run path
 oak ci approve RUN_ID --commit HASH --json # release a run held for approval (path permissions)
-oak ci publish -e CHANNEL --dry-run --json  # preview a publish; never authorizes
-oak ci publish -e CHANNEL --yes --json      # authorize exactly the previewed values (add --wait[=MIN])
-oak ci publish -e CHANNEL --commit HASH --pause-auto-publish --yes  # republish an older verified commit
+oak ci publish WORKFLOW --dry-run --json  # preview a publish; never authorizes
+oak ci publish WORKFLOW --yes --json      # authorize exactly the previewed values (add --wait[=MIN])
+oak ci publish WORKFLOW --commit HASH --pause-auto-publish --yes  # republish an older verified commit
 ```
 
 All take `--json`.
@@ -302,22 +302,24 @@ not blindly retried. Network errors, HTTP 408, 5xx, redirects, and malformed suc
 responses are likewise unconfirmed. Diagnostics never echo response bodies or
 redirect targets because those can contain credentials or private logs.
 
-## oak ci publish — publishing to a channel
+## oak ci publish — publishing with a workflow
 
 ```bash
-oak ci publish -e CHANNEL [--workflow NAME] [--branch BRANCH] [--commit HASH [--pause-auto-publish]] [--yes|--dry-run] [--wait[=MIN]] [--json]
+oak ci publish WORKFLOW [--commit HASH [--pause-auto-publish]] [--yes|--dry-run] [--wait[=MIN]] [--json]
 ```
 
-A channel (e.g. `production`; the API calls it an environment) runs its publish
-workflow only through a release authorization, never on a push. A channel can
-also auto-publish on its own, after each verified commit or on a daily timer;
-this command is for manual-publish and for rollback. `oak ci deploy` is an
-alias. `oak ci publish` first fetches the server's release preview — the branch head commit
-(`--branch`, default `main`), the workflow path and blob hash (`--workflow`,
-default: the one workflow that publishes to CHANNEL), the event, the channel's
-policy version, its reviewers, whether a bound runner is online, and any
-`problems` — then, after confirmation, POSTs those exact values. The server
-refuses (409) if the head, workflow source, or policy moved since the
+A publish workflow is a workflow file the repo has set up to publish (Settings
+→ CI): its secrets, runners, reviewers and mode belong to the file, on the
+server. It runs only through a release authorization, never on a push, and
+only from `main`. It can also auto-publish on its own, after each verified
+commit or on a daily timer; this command is for manual-publish and for
+rollback. WORKFLOW is its name, file name or path (`release`, `release.yml`,
+`.oak/workflows/release.yml`); the older `-e NAME` still works. `oak ci
+deploy` is an alias. `oak ci publish` first fetches the server's release
+preview — `main`'s head commit, the workflow's blob hash, the event, the
+settings' policy version, its reviewers, whether a bound runner is online,
+and any `problems` — then, after confirmation, POSTs those exact values. The
+server refuses (409) if the head, the file, or the settings moved since the
 preview, so what was shown is what runs. API keys need the explicit `release`
 scope (the server's refusal is surfaced as-is).
 

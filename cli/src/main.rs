@@ -1913,30 +1913,42 @@ enum CiCommands {
         json: bool,
     },
 
-    /// Authorize one release to a protected environment
+    /// Publish main's head with one publish workflow
     ///
-    /// Previews the exact values the server would authorize (branch head,
-    /// workflow path and hash, policy version), its reviewers, runner
-    /// state, and any problems; asks for confirmation (or --yes); then
-    /// authorizes exactly those values. The server refuses if any of them
-    /// moved since the preview. Exit codes: 0 authorized (or --dry-run would
-    /// proceed); 1 not ready, declined, or with --wait the run failed; 2
-    /// confirmation needed but no --yes (no TTY, or --json); 3 --wait timed
-    /// out; 6 server/auth refusal, including a caller who cannot approve
-    /// this environment.
+    /// WORKFLOW is a workflow file set up to publish in the repo's Settings
+    /// → CI: its name (`release`), file name (`release.yml`) or path.
+    /// Previews the exact values the server would authorize (main's head,
+    /// the workflow's blob hash, its settings version), its reviewers,
+    /// runner state, and any problems; asks for confirmation (or --yes);
+    /// then authorizes exactly those values. The server refuses if any of
+    /// them moved since the preview. Exit codes: 0 authorized (or --dry-run
+    /// would proceed); 1 not ready, declined, or with --wait the run
+    /// failed; 2 confirmation needed but no --yes (no TTY, or --json); 3
+    /// --wait timed out; 6 server/auth refusal, including a caller who
+    /// cannot approve this workflow.
     #[command(name = "publish", visible_alias = "deploy")]
     Deploy {
-        /// Channel to publish to (e.g. production, nightly).
-        #[arg(short = 'e', long, visible_alias = "channel", value_name = "CHANNEL")]
-        environment: String,
+        /// The publish workflow: name, file name or path.
+        #[arg(value_name = "WORKFLOW", required_unless_present = "environment")]
+        target: Option<String>,
 
-        /// Release workflow name or path (default: the one workflow that
-        /// deploys to ENV).
-        #[arg(long, value_name = "NAME")]
+        /// Older spelling of WORKFLOW (also --channel).
+        #[arg(
+            short = 'e',
+            long,
+            alias = "channel",
+            value_name = "NAME",
+            conflicts_with = "target",
+            hide = true
+        )]
+        environment: Option<String>,
+
+        /// Older scripts name the workflow here too.
+        #[arg(long, value_name = "NAME", hide = true)]
         workflow: Option<String>,
 
-        /// Branch whose head to release (server default: main).
-        #[arg(long)]
+        /// Publishes are from main; kept for older scripts.
+        #[arg(long, hide = true)]
         branch: Option<String>,
 
         /// Republish this older commit (full hash) instead of the head. It
@@ -1944,8 +1956,8 @@ enum CiCommands {
         #[arg(long, value_name = "HASH")]
         commit: Option<String>,
 
-        /// With --commit, also pause the channel's auto-publish, so the next
-        /// merge or timer doesn't replace the commit you just republished.
+        /// With --commit, also pause the workflow's auto-publish, so the
+        /// next merge or timer doesn't replace the commit you republished.
         #[arg(long, requires = "commit")]
         pause_auto_publish: bool,
 
@@ -6331,6 +6343,7 @@ fn main() {
                 json,
             } => rt.block_on(commands::ci::approve(&cwd, run_id, &commit, json)),
             CiCommands::Deploy {
+                target,
                 environment,
                 workflow,
                 branch,
@@ -6343,7 +6356,9 @@ fn main() {
             } => match rt.block_on(commands::ci::deploy::deploy(
                 &cwd,
                 &commands::ci::deploy::DeployOptions {
-                    environment,
+                    environment: commands::ci::deploy::publish_key(
+                        target.or(environment).as_deref().unwrap_or_default(),
+                    ),
                     workflow,
                     branch,
                     commit,

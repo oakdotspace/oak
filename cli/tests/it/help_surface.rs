@@ -73,7 +73,7 @@ fn integrity_workflow_flags_are_in_command_help() {
             &["--commit <HASH>", "--superseded"],
         ),
         (&["ci", "approve", "--help"], &["--commit <HASH>"]),
-        (&["ci", "publish", "--help"], &["--environment"]),
+        (&["ci", "publish", "--help"], &["[WORKFLOW]", "--commit"]),
         (&["mount", "forget", "--help"], &["--orphaned"]),
         (&["file", "inspect", "--help"], &["--at <", "--json"]),
         (&["root", "pull", "--help"], &["--dir", "--force"]),

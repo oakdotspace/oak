@@ -324,7 +324,7 @@ async fn deploy_dry_run_never_authorizes() {
     assert!(doc.get("authorization").is_none());
     assert_eq!(
         doc["recommended_next_commands"],
-        json!(["oak ci publish -e production --workflow .oak/workflows/release-macos.yml --branch main --yes --json"])
+        json!(["oak ci publish production --yes --json"])
     );
 }
 
@@ -403,7 +403,7 @@ async fn deploy_preview_errors_surface_the_server_message() {
     Mock::given(method("GET"))
         .and(path(PREVIEW_PATH))
         .respond_with(ResponseTemplate::new(409).set_body_json(json!({
-            "error": "Several workflows deploy to 'production' (a, b); name one"
+            "error": "'production' publishes .oak/workflows/release.yml, not 'nightly'"
         })))
         .expect(1)
         .mount(&server)
@@ -413,8 +413,10 @@ async fn deploy_preview_errors_surface_the_server_message() {
     let output = deploy(temp.path(), &["-e", "production", "--yes"]).await;
     assert_eq!(output.status.code(), Some(6));
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("Several workflows deploy"), "{stderr}");
-    assert!(stderr.contains("--workflow"), "{stderr}");
+    assert!(
+        stderr.contains("publishes .oak/workflows/release.yml"),
+        "{stderr}"
+    );
 }
 
 #[tokio::test]
