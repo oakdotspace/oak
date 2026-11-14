@@ -35,7 +35,9 @@ oak-core = { workspace = true }
 # auto-generated `oak <cmd> --help`, matching the hand-rolled `oak --help`
 # banner. oak-cli is the only crate that depends on clap, so this stays
 # scoped here and doesn't pull anstream into the server/web builds.
-clap = { workspace = true, features = ["color"] }
+# `wrap_help` wraps help text to the terminal width (capped by
+# `max_term_width` on `Cli`) instead of letting long lines run on.
+clap = { workspace = true, features = ["color", "wrap_help"] }
 # Generates the shell-completion scripts emitted by `oak completions <shell>`.
 clap_complete = { workspace = true }
 thiserror.workspace = true

@@ -123,7 +123,8 @@ is isolated until you `oak push`, `oak commit --push`, or `oak merge`. `oak
 start` and `oak switch -c` ask the remote for `main`'s head every time (one
 request; `main` is fetched only when it moved) and fall back to local `main`,
 saying so, if the remote is unavailable; `oak start --json` reports
-`base_head` and `base_head_source`. Run `oak --help` for the full command reference.
+`base_head` and `base_head_source`. Run `oak --help` for the command list and
+`oak <command> --help` for any command's flags.
 
 > Claude Code reads `CLAUDE.md`, which is just a one-line `@AGENTS.md` import
 > pointing here — so this file is the single source of truth.

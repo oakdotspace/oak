@@ -46,6 +46,9 @@ Partial clones:
 #[command(about = "Oak: version control built for you and your agents")]
 #[command(version = commands::update_channel::version_line())]
 #[command(styles = help_styles())]
+// Wrap help to the terminal, but no wider than this: long lines are hard to
+// read on a wide terminal. clap propagates it to every subcommand.
+#[command(max_term_width = 100)]
 #[command(after_help = EXIT_CODE_HELP)]
 struct Cli {
     /// Print verbose timing info for each phase (also via `OAK_VERBOSE=1`).
@@ -59,7 +62,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Initialize a new local repository in the current or specified directory
+    /// Create a repository in the current or given directory
     Init {
         /// Directory to initialize (defaults to current directory)
         path: Option<PathBuf>,
@@ -107,7 +110,10 @@ enum Commands {
         quiet: bool,
     },
 
-    /// Squash-merge a branch into main on the server (stacks land bottom-up)
+    /// Squash-merge a branch into main on the server
+    ///
+    /// Stacks land bottom-up: merge the bottom branch, and the server restacks
+    /// the rest onto main.
     ///
     /// When the parent is main (the normal case) this is a remote mutation,
     /// not a local-only merge: `oak merge` first pushes BRANCH (default: the
@@ -180,8 +186,9 @@ enum Commands {
         wait: Option<u64>,
     },
 
-    /// Switch to a branch or detach HEAD at a commit. With no name, pick a
-    /// branch interactively.
+    /// Switch to a branch, or detach HEAD at a commit
+    ///
+    /// With no name, pick a branch interactively.
     Switch {
         /// Branch name or commit hash. Omit to pick a branch interactively.
         name: Option<String>,
@@ -282,9 +289,11 @@ enum Commands {
         append: bool,
     },
 
-    /// Start a task: create a branch named after SUMMARY from latest main
-    /// (`oak switch -c` semantics: dirty files are carried over), set its
-    /// description to SUMMARY, push it, and start `oak watch`.
+    /// Start a task: a new branch, described, pushed, watched
+    ///
+    /// Creates a branch named after SUMMARY from latest main (`oak switch -c`
+    /// semantics: dirty files are carried over), sets its description to
+    /// SUMMARY, pushes it, and starts `oak watch`.
     ///
     /// Push is skipped by `--no-push` or `watch.auto_push = false`, and watch
     /// by `--no-watch` or `watch.enabled = false` (see `oak config`).
@@ -293,6 +302,8 @@ enum Commands {
     // debug builds, and the parse tests run on 2 MiB test threads.
     Start(StartArgs),
 
+    /// Keep this branch merged with main and pushed
+    ///
     /// Keep this checkout's task branch live: a background daemon merges main
     /// in as it moves (checkpointing dirty work first; conflicts are ordinary
     /// `oak pull` conflicts and pause it), pushes every new commit, and marks
@@ -311,17 +322,20 @@ enum Commands {
         json: bool,
     },
 
+    /// Read or change agent-sync settings (watch.*)
+    ///
     /// Read or change agent-sync settings (watch.enabled, watch.auto_pull,
-    /// watch.auto_push, watch.share_working). Precedence: env (OAK_WATCH, OAK_WATCH_AUTO_PULL,
-    /// OAK_WATCH_AUTO_PUSH) > repo config > global ~/.oak/config.json >
-    /// your oak.space preference > default (true; watch.share_working is off
-    /// by default, and sends uncommitted text files to the branch page).
+    /// watch.auto_push, watch.share_working). Precedence: env (OAK_WATCH,
+    /// OAK_WATCH_AUTO_PULL, OAK_WATCH_AUTO_PUSH) > repo config > global
+    /// ~/.oak/config.json > your oak.space preference > default (true;
+    /// watch.share_working is off by default, and sends uncommitted text files
+    /// to the branch page).
     Config {
         #[command(subcommand)]
         action: ConfigCommands,
     },
 
-    /// Finalize a branch with preflight, push, and description sync.
+    /// Finalize a branch: preflight, push, description sync
     Finish {
         /// Branch description to save before finishing.
         #[arg(long, conflicts_with = "desc_file")]
@@ -362,7 +376,7 @@ enum Commands {
         action: ConflictCommands,
     },
 
-    /// Detach HEAD at a specific commit (full hash or unique prefix)
+    /// Detach HEAD at a commit (full hash or unique prefix)
     Checkout {
         /// Commit hash, or a unique short prefix (≥ 4 hex chars)
         reference: String,
@@ -387,7 +401,8 @@ enum Commands {
         json: bool,
     },
 
-    /// Browse changes between the working directory, branches, or commits.
+    /// Browse changes vs HEAD, a branch, or a commit
+    ///
     /// On a terminal this opens the full-screen browser: arrow keys, vi/less
     /// keys (j/k, Space, f/b, d/u, g/G) and emacs keys (^N/^P, ^V/M-v, M-</M->)
     /// all navigate; `?` lists every binding
@@ -431,7 +446,7 @@ enum Commands {
         json: bool,
     },
 
-    /// Print the current HEAD commit hash (bare, for scripting/piping)
+    /// Print the current HEAD commit hash, bare, for scripts
     Hash,
 
     /// Compatibility alias for `oak hash`.
@@ -450,10 +465,11 @@ enum Commands {
         action: MaintenanceCommands,
     },
 
-    /// Show commit history. On a terminal this opens the full-screen viewer:
-    /// arrow keys, vi/less keys (j/k, Space, f/b, d/u, g/G) and emacs keys
-    /// (^N/^P, ^V/M-v, M-</M->, ^S search, ^G cancel) all navigate; `?` lists
-    /// every binding
+    /// Show commit history
+    ///
+    /// On a terminal this opens the full-screen viewer: arrow keys, vi/less
+    /// keys (j/k, Space, f/b, d/u, g/G) and emacs keys (^N/^P, ^V/M-v, M-</M->,
+    /// ^S search, ^G cancel) all navigate; `?` lists every binding
     // Args in their own struct, like `Diff` (debug stack frame).
     Log(LogArgs),
 
@@ -491,9 +507,11 @@ enum Commands {
         plan: bool,
     },
 
-    /// Bring the local clone fully up to date: fetch new commits on the
-    /// current branch from the remote, then merge in any changes from the
-    /// parent branch.
+    /// Update this branch, then merge in its parent
+    ///
+    /// Bring the local clone fully up to date: fetch new commits on the current
+    /// branch from the remote, then merge in any changes from the parent
+    /// branch.
     ///
     /// Also the recovery for a working-tree update that was killed part-way
     /// (`oak status --json` reports `progress_state.kind:
@@ -535,9 +553,10 @@ enum Commands {
         branch_only: bool,
     },
 
-    /// Refresh local copy of `main` from the remote without touching the
-    /// working tree or running a merge. Useful for previewing what's new on
-    /// main before deciding to `oak pull` or `oak merge`.
+    /// Refresh the local copy of main
+    ///
+    /// Doesn't touch the working tree or merge anything. Useful for previewing
+    /// what's new on main before deciding to `oak pull` or `oak merge`
     Fetch {
         /// Remote server URL. If omitted, OAK_REMOTE overrides the stored remote for this invocation.
         #[arg(short, long)]
@@ -549,7 +568,7 @@ enum Commands {
         json: bool,
     },
 
-    /// Reset working directory to HEAD (discard uncommitted changes)
+    /// Discard uncommitted changes (reset to HEAD)
     Reset {
         /// Specific path to reset (file or directory). If omitted, resets entire working directory.
         path: Option<PathBuf>,
@@ -564,12 +583,13 @@ enum Commands {
         json: bool,
     },
 
-    /// Clone a repository from the server. With no repository argument,
-    /// opens an interactive repo picker.
+    /// Clone a repository from the server
+    ///
+    /// With no repository argument, opens an interactive repo picker.
     // Args in their own struct, like `Diff` (debug stack frame).
     Clone(CloneArgs),
 
-    /// Diagnose remote repository content from reachable commits to bytes.
+    /// Check remote content integrity, commits to bytes
     ///
     /// Exits 0 when verified, 6 when the proof found a problem, and 8 when
     /// the proof ran out of budget (inconclusive — narrow it with --depth).
@@ -606,7 +626,7 @@ enum Commands {
         json: bool,
     },
 
-    /// Inspect bounded local committed-file evidence without hydration
+    /// Inspect committed files without hydrating them
     File {
         #[command(subcommand)]
         action: FileCommands,
@@ -618,12 +638,14 @@ enum Commands {
         action: RefsCommands,
     },
 
-    /// Inspect one pinned commit's whole tree (read-only, bounded)
+    /// Inspect a commit's whole tree (read-only)
     Tree {
         #[command(subcommand)]
         action: TreeCommands,
     },
 
+    /// List the environment variables Oak reads
+    ///
     /// List the environment variables Oak itself reads plus known
     /// dependency-honored ones (proxies, HOME, TMPDIR), their effective values
     /// (secrets as presence only), and background network behaviour
@@ -633,7 +655,7 @@ enum Commands {
         json: bool,
     },
 
-    /// Capture immutable local objects for uncommitted changes without committing
+    /// Capture uncommitted changes without committing
     Change {
         #[command(subcommand)]
         action: ChangeCommands,
@@ -645,13 +667,17 @@ enum Commands {
         action: BlobCommands,
     },
 
-    /// Oak Pages: static sites served at https://NAME.oak.page/ from a
-    /// folder of a repo's main branch
+    /// Manage Oak Pages sites (https://NAME.oak.page/)
+    ///
+    /// Oak Pages: static sites served at https://NAME.oak.page/ from a folder
+    /// of a repo's main branch
     Site {
         #[command(subcommand)]
         action: SiteCommands,
     },
 
+    /// Manage roots: separate timelines in this repo
+    ///
     /// Roots: separate timelines in this repo, each with its own history. A
     /// root starts empty or from a commit on main, which is how you keep a
     /// release line that takes patches apart from main. `oak root pull NAME`
@@ -677,9 +703,10 @@ enum Commands {
         json: bool,
     },
 
-    /// Keep only the newest versions of files under a directory. Older
-    /// versions keep their commits and history, but the server stops serving
-    /// their content and reclaims the storage. Content a branch head, a
+    /// Keep only the newest versions of files in a directory
+    ///
+    /// Older versions keep their commits and history, but the server stops
+    /// serving their content and reclaims the storage. Content a branch head, a
     /// release, or a file outside the rule still uses is always kept. Rules
     /// live on the server; changing one needs an organization owner or admin.
     Retention {
@@ -699,8 +726,10 @@ enum Commands {
         json: bool,
     },
 
-    /// List a repo's ownership boundaries: each directory with its owner
-    /// team, whether a change there needs that team's approval (`required`,
+    /// List a repo's path rules and the groups that own them
+    ///
+    /// List a repo's ownership boundaries: each directory with its owner team,
+    /// whether a change there needs that team's approval (`required`,
     /// `advisory` or `off`), and who may read and write it. Boundaries live on
     /// the server; ones over directories you can't read aren't listed.
     Access {
@@ -717,6 +746,8 @@ enum Commands {
         json: bool,
     },
 
+    /// Show who owns a path, or what this branch touches
+    ///
     /// Who owns a path: the deepest ownership boundary covering it. With
     /// --branch, the boundaries the current branch touches, with their owner
     /// teams, approval settings and approval state (the same block rides on
@@ -747,6 +778,8 @@ enum Commands {
         json: bool,
     },
 
+    /// List the groups you're in
+    ///
     /// The groups you're in, across your orgs (or in --org). The one this
     /// checkout works as (`oak group switch`) is marked with `*`.
     Groups {
@@ -763,12 +796,14 @@ enum Commands {
         json: bool,
     },
 
+    /// Manage an org's groups and their repo access
+    ///
     /// An org's groups: who can reach which repos, and who path rules name
-    /// (`@group/web`). Give a group Read or Write on a repo and everyone in
-    /// it gets that. A member of a sub-group counts as a member of every
-    /// group above it; a group's maintainers run it and every group below
-    /// it. Every org has the built-in `public` (anyone) and `members`
-    /// (everyone in the org). `oak team` is the old name.
+    /// (`@group/web`). Give a group Read or Write on a repo and everyone in it
+    /// gets that. A member of a sub-group counts as a member of every group
+    /// above it; a group's maintainers run it and every group below it. Every
+    /// org has the built-in `public` (anyone) and `members` (everyone in the
+    /// org). `oak team` is the old name.
     #[command(alias = "team")]
     Group {
         #[command(subcommand)]
@@ -787,9 +822,11 @@ enum Commands {
         json: bool,
     },
 
-    /// List a directory on the remote without a clone or checkout change
-    /// (e.g. a directory outside a partial checkout). Permission-filtered by
-    /// the server; never changes refs or the working tree.
+    /// List a directory on the remote
+    ///
+    /// List a directory on the remote without a clone or checkout change (e.g.
+    /// a directory outside a partial checkout). Permission-filtered by the
+    /// server; never changes refs or the working tree.
     Ls {
         /// Repo-relative directory (default: the repo root).
         #[arg(default_value = "")]
@@ -807,8 +844,10 @@ enum Commands {
         json: bool,
     },
 
-    /// Print one file from the remote, hash-verified against the pinned
-    /// commit (same as `oak file inspect --remote`). Read-only.
+    /// Print one file from the remote
+    ///
+    /// Print one file from the remote, hash-verified against the pinned commit
+    /// (same as `oak file inspect --remote`). Read-only.
     Cat {
         /// Repo-relative file path.
         path: String,
@@ -825,6 +864,8 @@ enum Commands {
         json: bool,
     },
 
+    /// Search the remote's main tree
+    ///
     /// Search the remote's `main` tree server-side, limited to paths you can
     /// read and optionally to path prefixes after `--`. Exit 1 when nothing
     /// matches.
@@ -872,7 +913,7 @@ enum Commands {
         action: CiCommands,
     },
 
-    /// Approve a branch's changes inside ownership boundaries your team owns.
+    /// Approve a branch's changes in paths your groups own
     ///
     /// Where a boundary's approval setting is `required`, `oak merge` is
     /// refused (HTTP 409, `approvals_required`) until someone in its owner
@@ -915,8 +956,10 @@ enum Commands {
         json: bool,
     },
 
-    /// Export this oak repository's history into a fresh git repository
-    /// (or, with --tree-only --at HASH, materialize one verified tree).
+    /// Export history into a git repository
+    ///
+    /// Export this oak repository's history into a fresh git repository (or,
+    /// with --tree-only --at HASH, materialize one verified tree).
     ///
     /// Replays the current branch's linear ancestry as git commits, preserving
     /// original author + timestamp. Useful as the documented escape hatch:
@@ -1005,7 +1048,7 @@ enum Commands {
         remote: Option<String>,
     },
 
-    /// Run an MCP server over stdio, so an agent's MCP client can use Oak
+    /// Run an MCP server over stdio for agents
     ///
     /// Add it to a client as the command `oak mcp`, started in the repo. Tools
     /// are read-only by default. Merging and closing are never exposed.
@@ -1032,6 +1075,8 @@ enum Commands {
         action: RepoCommands,
     },
 
+    /// Manage tags and releases
+    ///
     /// Tags and releases (one concept): immutable tags on main with optional
     /// notes and downloadable assets. `oak tag` is the same command.
     #[command(visible_alias = "tag")]
@@ -1132,7 +1177,9 @@ enum Commands {
         shell: clap_complete::Shell,
     },
 
-    /// Split a branch's commits into independent branches (and reorder/drop).
+    /// Split a branch's commits into independent branches
+    ///
+    /// Commits can also be reordered or dropped.
     ///
     /// Like `git rebase -i` / `sl histedit`, plus a split step. Opens an
     /// interactive editor by default; pass `--plan` to drive it from a
@@ -1176,7 +1223,7 @@ enum Commands {
         json: bool,
     },
 
-    /// Mount remote repositories as virtual filesystems, in the background.
+    /// Mount remote repos as lazy virtual filesystems
     ///
     /// Files are downloaded lazily on access — useful for very large repos
     /// where a full clone is impractical. Writes happen on a virtual branch
@@ -1237,10 +1284,12 @@ enum Commands {
         remote: Option<String>,
     },
 
-    /// Manage the bundled agent skill: Oak ships a `SKILL.md` (plus reference
-    /// files) in the open Agent Skills format that teaches coding agents like
-    /// Claude Code how to drive Oak. The files are baked into this binary, so
-    /// the installed skill always documents the CLI version that wrote it.
+    /// Manage the bundled agent skill
+    ///
+    /// Oak ships a `SKILL.md` (plus reference files) in the open Agent Skills
+    /// format that teaches coding agents like Claude Code how to drive Oak. The
+    /// files are baked into this binary, so the installed skill always
+    /// documents the CLI version that wrote it
     Skill {
         #[command(subcommand)]
         action: SkillCommands,
@@ -1249,8 +1298,11 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum FileCommands {
-    /// Verify one committed file's logical bytes in a pinned local SQLite snapshot
-    /// (or, with --remote, read it from one exact remote commit, hash-verified)
+    /// Verify one committed file's bytes
+    ///
+    /// Verify one committed file's logical bytes in a pinned local SQLite
+    /// snapshot (or, with --remote, read it from one exact remote commit,
+    /// hash-verified)
     Inspect {
         /// HEAD or a full 64-character commit hash (resolved once); with
         /// --remote, a remote branch name (head pinned once) or a full hash
@@ -1280,9 +1332,11 @@ enum FileCommands {
 
 #[derive(Subcommand)]
 enum RefsCommands {
-    /// Read current branch, branch heads, parent inheritance, legacy HEAD
-    /// and the effective HEAD from ONE pinned local SQLite snapshot, and
-    /// flag any disagreement between them. Read-only; no network.
+    /// Check local refs for disagreements (read-only)
+    ///
+    /// Read current branch, branch heads, parent inheritance, legacy HEAD and
+    /// the effective HEAD from ONE pinned local SQLite snapshot, and flag any
+    /// disagreement between them. Read-only; no network.
     Inspect {
         /// List at most this many branches (sorted by name)
         #[arg(long, default_value_t = oak_core::sqlite::refs_inspect::DEFAULT_REFS_MAX_BRANCHES,
@@ -1295,9 +1349,11 @@ enum RefsCommands {
 
 #[derive(Subcommand)]
 enum TreeCommands {
+    /// List a commit's paths, sizes, and hashes
+    ///
     /// Verify and list one pinned commit's complete path set: modes, logical
-    /// sizes, BLAKE3 blob ids and SHA-256 of verified bytes. Bounded; a
-    /// budget stop is reported as explicit truncation. Local only.
+    /// sizes, BLAKE3 blob ids and SHA-256 of verified bytes. Bounded; a budget
+    /// stop is reported as explicit truncation. Local only.
     Inspect {
         /// HEAD or a full 64-character commit hash (resolved once)
         #[arg(long)]
@@ -1317,7 +1373,10 @@ enum TreeCommands {
 
 #[derive(Subcommand)]
 enum ChangeCommands {
-    /// Capture working-tree changes as durable blobs and a tree without changing refs
+    /// Store working-tree changes without committing
+    ///
+    /// Capture working-tree changes as durable blobs and a tree without
+    /// changing refs
     Capture {
         /// Limit the captured result to these repository-relative files or directories
         paths: Vec<PathBuf>,
@@ -1325,7 +1384,7 @@ enum ChangeCommands {
         #[arg(long)]
         json: bool,
     },
-    /// Export one durable local capture as a self-contained archive
+    /// Export one capture as a self-contained archive
     Export {
         /// Durable local capture occurrence identifier
         capture_id: String,
@@ -1340,6 +1399,8 @@ enum ChangeCommands {
 
 #[derive(Subcommand)]
 enum BlobCommands {
+    /// Inspect one blob's metadata, chunks, and paths
+    ///
     /// Prove one blob's metadata, mapping, chunks, objects, and affected paths
     Info {
         /// Blob content hash
@@ -1369,7 +1430,10 @@ enum BlobCommands {
 
 #[derive(Subcommand)]
 enum BranchCommands {
-    /// Preview an ordered train of independent sibling branches without publishing.
+    /// Preview landing several sibling branches in order
+    ///
+    /// Preview an ordered train of independent sibling branches without
+    /// publishing.
     Train {
         /// Explicit source branches, in application order (at most 32).
         #[arg(required = true)]
@@ -1514,7 +1578,7 @@ enum BranchCommands {
         repo: Option<String>,
     },
 
-    /// Batch branch triage over many branches without switching checkout
+    /// Triage many branches without switching
     Triage {
         /// Read branch metadata from the configured remote
         #[arg(long)]
@@ -1554,11 +1618,11 @@ enum BranchCommands {
         new_name: String,
     },
 
-    /// Close a branch, defaulting to the current branch (same as `oak close`)
+    /// Close a branch (same as `oak close`)
     ///
-    /// Takes exactly the arguments of `oak close`, and runs it: see `oak
-    /// close --help` for closing several remote branches pinned to exact
-    /// heads.
+    /// Defaults to the current branch. Takes exactly the arguments of `oak
+    /// close`, and runs it: see `oak close --help` for closing several remote
+    /// branches pinned to exact heads.
     Close {
         /// Branch name, or BRANCH@FULL_HEAD (repeatable with --remote --json)
         #[arg(value_name = "NAME")]
@@ -1607,6 +1671,8 @@ impl Commands {
 
 #[derive(Subcommand)]
 enum AgentCommands {
+    /// Print the repo's state and next actions as JSON
+    ///
     /// Print one compact JSON document with the next useful agent actions.
     State {
         /// Emit machine-readable JSON
@@ -1626,6 +1692,8 @@ enum AgentCommands {
         publication_after: Option<String>,
     },
 
+    /// Manage local records of interrupted publishes
+    ///
     /// Manage local interrupted-publication evidence without remote mutation.
     Publication {
         #[command(subcommand)]
@@ -1635,7 +1703,10 @@ enum AgentCommands {
 
 #[derive(Subcommand)]
 enum AgentPublicationCommands {
-    /// Forget one exact local record after accepting its outcome remains unknown.
+    /// Forget a local publish record whose outcome is unknown
+    ///
+    /// Forget one exact local record after accepting its outcome remains
+    /// unknown.
     Forget {
         operation_id: String,
         #[arg(long)]
@@ -1647,8 +1718,11 @@ enum AgentPublicationCommands {
 
 #[derive(Subcommand)]
 enum CiCommands {
-    /// Atomically trigger ordinary CI at an exact head with a durable retry key.
-    /// Requires server ordinary_trigger_v1 support; never falls back to legacy dispatch.
+    /// Trigger CI at an exact commit, safely retryable
+    ///
+    /// Atomically trigger ordinary CI at an exact head with a durable retry
+    /// key. Requires server ordinary_trigger_v1 support; never falls back to
+    /// legacy dispatch.
     Trigger {
         /// Full lowercase expected commit hash (never inferred from a moving head).
         #[arg(long, value_name = "HASH")]
@@ -1676,12 +1750,13 @@ enum CiCommands {
         json: bool,
     },
 
-    /// Each service (workflow file) on main: passing, failing since a
-    /// commit, or running. Exit codes: 0 every service passing; 1 a service
-    /// failing (or no runs on main); 3 a service still running and none
-    /// failing (retry later) — distinct so scripts can branch without
-    /// parsing output. `--head` reports the current checkout head instead,
-    /// and `--run` one exact run.
+    /// Show each CI service's state on main
+    ///
+    /// Each service (workflow file) on main: passing, failing since a commit,
+    /// or running. Exit codes: 0 every service passing; 1 a service failing (or
+    /// no runs on main); 3 a service still running and none failing (retry
+    /// later) — distinct so scripts can branch without parsing output. `--head`
+    /// reports the current checkout head instead, and `--run` one exact run.
     Status {
         /// Report the newest run for the current checkout head instead of
         /// the services on main (branch pushes don't run CI, so a branch
@@ -1702,14 +1777,16 @@ enum CiCommands {
         json: bool,
     },
 
+    /// Wait for CI runs to finish (read-only)
+    ///
     /// Wait for exact CI run ids to reach terminal states without mutating
-    /// repository or CI state. Exit codes: 0 success, 1 failure, 3 timeout
-    /// (or, with --current, no run dispatched yet: state `dispatch_pending`),
-    /// 6 server/read error. Transient read failures (connection and body-read
-    /// errors, HTTP 408, 429, 500, 502, 503, 504) are retried within
-    /// --timeout; 501 and other statuses are conclusive. Exit 6 with a
-    /// `category=` then means the latest read of a requested run was still
-    /// failing at the deadline, so its state is unknown.
+    /// repository or CI state. Exit codes: 0 success, 1 failure, 3 timeout (or,
+    /// with --current, no run dispatched yet: state `dispatch_pending`), 6
+    /// server/read error. Transient read failures (connection and body-read
+    /// errors, HTTP 408, 429, 500, 502, 503, 504) are retried within --timeout;
+    /// 501 and other statuses are conclusive. Exit 6 with a `category=` then
+    /// means the latest read of a requested run was still failing at the
+    /// deadline, so its state is unknown.
     Wait {
         /// Run ids to wait for (from `oak ci runs`, `status`, or `rerun`).
         #[arg(required_unless_present = "current", num_args = 1..)]
@@ -1780,9 +1857,11 @@ enum CiCommands {
         json: bool,
     },
 
-    /// Request a legacy manual rerun. Older servers may use the current
-    /// branch head; this is not exact-commit or idempotent dispatch.
-    /// Reports every returned run id.
+    /// Rerun a run (legacy; the commit isn't guaranteed)
+    ///
+    /// Request a legacy manual rerun. Older servers may use the current branch
+    /// head; this is not exact-commit or idempotent dispatch. Reports every
+    /// returned run id.
     Rerun {
         /// Run id to re-run (from `oak ci runs` / `oak ci status`).
         run_id: u64,
@@ -1792,10 +1871,12 @@ enum CiCommands {
         json: bool,
     },
 
+    /// Cancel one exact run, or superseded runs
+    ///
     /// Cancel an exact ordinary push/merge run. Manual, protected, release,
-    /// terminal, moved, and unknown runs are rejected before mutation.
-    /// With --superseded, list (dry run) or, with --yes, cancel older
-    /// in-flight push runs on the current branch whose commit is not the head.
+    /// terminal, moved, and unknown runs are rejected before mutation. With
+    /// --superseded, list (dry run) or, with --yes, cancel older in-flight push
+    /// runs on the current branch whose commit is not the head.
     Cancel {
         /// Exact run id to cancel (never inferred from a branch or latest run).
         #[arg(required_unless_present = "superseded")]
@@ -1824,8 +1905,10 @@ enum CiCommands {
         json: bool,
     },
 
-    /// Approve a run the server held because the repo's access boundaries
-    /// keep its author from reading every path. Only a writer with full read access
+    /// Release a run held by path permissions
+    ///
+    /// Approve a run the server held because the repo's access boundaries keep
+    /// its author from reading every path. Only a writer with full read access
     /// can approve, never the run's own author; approvals are audit-logged.
     Approve {
         /// Exact held run id (from `oak ci status` / `oak ci runs`).
@@ -1840,7 +1923,7 @@ enum CiCommands {
         json: bool,
     },
 
-    /// Authorize one run of a protected environment's release workflow.
+    /// Authorize one release to a protected environment
     ///
     /// Previews the exact values the server would authorize (branch head,
     /// workflow path and hash, policy version), its reviewers, runner
@@ -1906,7 +1989,10 @@ enum CiCommands {
 
 #[derive(Subcommand)]
 enum FeedbackCommands {
-    /// Conditionally edit one ticket using an explicitly observed revision (admin-only).
+    /// Change a feedback ticket's status (admin)
+    ///
+    /// Conditionally edit one ticket using an explicitly observed revision
+    /// (admin-only).
     ///
     /// Requires feedback_transition_v1 on the server. Conflicts and UNCONFIRMED
     /// outcomes require refresh and reconciliation; no automatic retry or fallback.
@@ -1932,6 +2018,8 @@ enum FeedbackCommands {
         #[arg(long)]
         json: bool,
     },
+    /// List the feedback queue (admin)
+    ///
     /// Read a bounded platform-admin work queue (reporter metadata omitted).
     List {
         #[arg(long, default_value = "nonterminal")]
@@ -1946,6 +2034,8 @@ enum FeedbackCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Show one feedback report (admin)
+    ///
     /// Read one feedback report, using fb-N, N, or a storage ID (admin-only).
     Show {
         item: String,
@@ -1954,7 +2044,7 @@ enum FeedbackCommands {
         #[arg(long)]
         json: bool,
     },
-    /// Link a feedback item to the branch (or commit) that addresses it.
+    /// Link a feedback item to a branch or commit
     ///
     /// Admin-only: the server answers everyone else with a quiet 404, which
     /// this reports as "not authorized (or unknown item)".
@@ -1986,7 +2076,7 @@ enum FeedbackCommands {
         json: bool,
     },
 
-    /// Remove the link between a feedback item and a branch or commit.
+    /// Unlink a feedback item from a branch or commit
     ///
     /// Name the link one of three ways: --link-id (exact, as printed by
     /// `link --json`), --commit (matches commit-only *and* branch+commit
@@ -2034,6 +2124,8 @@ enum FeedbackCommands {
 
 #[derive(Subcommand)]
 enum ConflictCommands {
+    /// Summarize any in-progress conflict
+    ///
     /// Summarize any in-progress merge, pull sync, or mount pull conflict.
     Status {
         /// Emit machine-readable JSON
@@ -2048,6 +2140,8 @@ enum ConflictCommands {
         json: bool,
     },
 
+    /// Resolve a conflicted file by taking one side
+    ///
     /// Resolve one checkout conflict marker file by taking one side.
     Take {
         /// Repo-relative, cwd-relative, or absolute path to a conflicted file.
@@ -2069,8 +2163,10 @@ enum ConflictCommands {
 
 #[derive(Subcommand)]
 enum RepoCommands {
-    /// List the repositories visible to you on the remote. Without a login
-    /// only public repositories are listed.
+    /// List repositories visible to you
+    ///
+    /// List the repositories visible to you on the remote. Without a login only
+    /// public repositories are listed.
     List {
         /// Only list repositories owned by this org
         #[arg(long, value_name = "ORG")]
@@ -2089,7 +2185,7 @@ enum RepoCommands {
         remote: Option<String>,
     },
 
-    /// Show whether a repository is public or private, or change it.
+    /// Show or change whether a repo is public
     ///
     /// With no argument, prints the current visibility. `public` or
     /// `private` changes it; only owners and admins of the repo's
@@ -2112,10 +2208,12 @@ enum RepoCommands {
         remote: Option<String>,
     },
 
+    /// Move a repo, with history, into another repo
+    ///
     /// Move a repo, with its history, into a directory of another repo. The
-    /// source is archived and records where it went; the directory gets an
-    /// path rule owned by --owner-group. Org owners and admins only;
-    /// with the default force policy the start has to come from the web.
+    /// source is archived and records where it went; the directory gets an path
+    /// rule owned by --owner-group. Org owners and admins only; with the
+    /// default force policy the start has to come from the web.
     Move {
         /// The repo to move, as ORG/REPO.
         #[arg(value_name = "ORG/REPO")]
@@ -2147,9 +2245,11 @@ enum RepoCommands {
         remote: Option<String>,
     },
 
+    /// Follow a moved repo with a new checkout
+    ///
     /// Carry this checkout's work to where its repo moved: a new checkout of
-    /// that directory beside this one, with this branch's commits as one
-    /// commit and dirty files left dirty. This checkout isn't touched.
+    /// that directory beside this one, with this branch's commits as one commit
+    /// and dirty files left dirty. This checkout isn't touched.
     Adopt {
         /// Where to put the new checkout (default: beside this one).
         #[arg(long, value_name = "DIR")]
@@ -2179,6 +2279,8 @@ struct ReleaseTargetArgs {
 
 #[derive(Subcommand)]
 enum ReleaseCommands {
+    /// List tags and releases, newest first
+    ///
     /// List tags and releases (newest first). Reads the server and refreshes
     /// this checkout's cache; `--offline` reads the cache `oak pull` keeps.
     List {
@@ -2207,7 +2309,7 @@ enum ReleaseCommands {
         target: ReleaseTargetArgs,
     },
 
-    /// Create a tag on main, optionally with release notes and assets.
+    /// Tag main, with optional notes and assets
     ///
     /// The tag points at main's head unless --commit names an older commit
     /// on main. Tags never move. Files given after the name are uploaded as
@@ -2302,6 +2404,8 @@ enum ReleaseCommands {
         target: ReleaseTargetArgs,
     },
 
+    /// Delete a tag and its assets
+    ///
     /// Delete a tag and its asset list (the name can then be reused)
     Delete {
         /// Tag name
@@ -2332,8 +2436,10 @@ enum ReleaseCommands {
         target: ReleaseTargetArgs,
     },
 
-    /// Publish local-only tags (kept by `oak clone <git-url>`) to the
-    /// server at their commits, which must already be on main
+    /// Publish local-only tags to the server
+    ///
+    /// Publish local-only tags (kept by `oak clone <git-url>`) to the server at
+    /// their commits, which must already be on main
     Push {
         #[command(flatten)]
         target: ReleaseTargetArgs,
@@ -2351,8 +2457,10 @@ enum ReleaseCommands {
         target: ReleaseTargetArgs,
     },
 
-    /// Download a tag's assets (all of them unless names are given). Each
-    /// file is verified against its content hash before it is written.
+    /// Download a tag's assets, verified by hash
+    ///
+    /// Download a tag's assets (all of them unless names are given). Each file
+    /// is verified against its content hash before it is written.
     Download {
         /// Tag name
         name: String,
@@ -2392,6 +2500,8 @@ impl ReleaseCommands {
 
 #[derive(Subcommand)]
 enum AuthCommands {
+    /// Show which credential is in use and who you are
+    ///
     /// Report the credential source (never the secret), the remote, the
     /// server-resolved identity, and whether feedback-admin routes answer.
     /// Exits 0 whenever a report was produced, even when unauthenticated.
@@ -2744,6 +2854,8 @@ enum WatchCommands {
         json: bool,
     },
 
+    /// Show whether watch is running and its state
+    ///
     /// Whether watch is running, its branch, last pull/push, any pending
     /// conflict, and the effective settings.
     Status {
@@ -2752,6 +2864,8 @@ enum WatchCommands {
         json: bool,
     },
 
+    /// Claude Code hook entrypoint
+    ///
     /// Claude Code hook entrypoint (reads the hook JSON on stdin): EVENT is
     /// SessionStart, UserPromptSubmit, PostToolUse, or SessionEnd.
     Hook {
@@ -2762,6 +2876,8 @@ enum WatchCommands {
 
 #[derive(Subcommand)]
 enum ConfigCommands {
+    /// Print a setting's effective value
+    ///
     /// Print a key's effective value (or, with --global, the global file's).
     Get {
         /// watch.enabled, watch.auto_pull, watch.auto_push, or watch.share_working
@@ -2776,6 +2892,8 @@ enum ConfigCommands {
         json: bool,
     },
 
+    /// Set a key in this repo's config (or --global)
+    ///
     /// Set a key in this checkout's repo config (or, with --global, in
     /// ~/.oak/config.json).
     Set {
@@ -2794,6 +2912,8 @@ enum ConfigCommands {
         json: bool,
     },
 
+    /// Remove a key from the repo config (or --global)
+    ///
     /// Remove a key from the repo config (or, with --global, the global file).
     Unset {
         /// watch.enabled, watch.auto_pull, watch.auto_push, or watch.share_working
@@ -2822,11 +2942,13 @@ enum ConfigCommands {
 
 #[derive(Subcommand)]
 enum SkillCommands {
+    /// Install the agent skill in this repo or globally
+    ///
     /// Install the `oak-vcs` agent skill into the current repo's
     /// `.claude/skills/` (project-level — commit it so every collaborator's
     /// agent picks it up), or with `--global` into `~/.claude/skills/` for
-    /// every project on this machine. Re-running refreshes stale files after
-    /// an `oak upgrade`; up-to-date files are left untouched.
+    /// every project on this machine. Re-running refreshes stale files after an
+    /// `oak upgrade`; up-to-date files are left untouched.
     Install {
         /// Install user-wide (~/.claude/skills) instead of into the current repo.
         #[arg(long)]
@@ -2837,14 +2959,14 @@ enum SkillCommands {
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 #[derive(Subcommand)]
 enum MountCommands {
-    /// List registered mounts, each labeled live, stale, or orphaned
+    /// List mounts: live, stale, or orphaned
     List {
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
     },
 
-    /// Safely finalize a mounted-agent task: set description, commit, push, then end.
+    /// Finish a mounted task: describe, commit, push, end
     Finish {
         /// Mount destination directory. Defaults to the current directory.
         dest: Option<PathBuf>,
@@ -2858,8 +2980,10 @@ enum MountCommands {
         json: bool,
     },
 
-    /// Unmount, drop local state, and remove the mount directory. With no
-    /// DEST, tears down every mount under ~/oaktree.
+    /// Unmount and remove a mount directory
+    ///
+    /// Unmount, drop local state, and remove the mount directory. With no DEST,
+    /// tears down every mount under ~/oaktree.
     End {
         /// Mount destination directory. Omit to end every mount under ~/oaktree.
         dest: Option<PathBuf>,
@@ -2871,9 +2995,11 @@ enum MountCommands {
         force: bool,
     },
 
+    /// Drop a stale mount registration
+    ///
     /// Remove a mount's registry entry without unmounting or touching its
-    /// on-disk state. For stale registrations left behind by a crash or
-    /// reboot; refuses a live mount unless --force is given.
+    /// on-disk state. For stale registrations left behind by a crash or reboot;
+    /// refuses a live mount unless --force is given.
     ///
     /// `--orphaned` instead drops every non-live registration whose mount
     /// directory no longer exists (shown as `[orphaned]` by `oak mount
@@ -2990,6 +3116,8 @@ enum RootCommands {
         target: RootTargetArgs,
     },
 
+    /// Show a root's owner, head, and your access
+    ///
     /// Show one root: its owner group, write mode, where it started, its head
     /// and your access
     Show {
@@ -3000,9 +3128,10 @@ enum RootCommands {
         target: RootTargetArgs,
     },
 
+    /// Create a root, empty or from a commit on main
+    ///
     /// Create a root. It starts empty, or with --from at a commit on main
-    /// (`main` for main's current head), which is how you start a release
-    /// line
+    /// (`main` for main's current head), which is how you start a release line
     Create {
         /// Root name (`~name` or `name`)
         name: String,
@@ -3025,7 +3154,7 @@ enum RootCommands {
         target: RootTargetArgs,
     },
 
-    /// Archive a root: its history stays readable, it takes no more pushes
+    /// Archive a root so it takes no more pushes
     Archive {
         /// Root name (`~name` or `name`)
         root: String,
@@ -3038,6 +3167,8 @@ enum RootCommands {
         target: RootTargetArgs,
     },
 
+    /// Bring a root's files into a local directory
+    ///
     /// Bring a root's files into a local directory (default `roots/NAME/` at
     /// the checkout root). Files you changed locally are kept; a file changed
     /// on both sides refuses the pull (exit 5) unless --force
@@ -3057,9 +3188,11 @@ enum RootCommands {
         target: RootTargetArgs,
     },
 
-    /// Save a root directory as one commit on the root (only new file
-    /// content is sent). If the root moved since your last pull, exits 5:
-    /// pull, then push again
+    /// Save a root's directory as a commit on the root
+    ///
+    /// Save a root directory as one commit on the root (only new file content
+    /// is sent). If the root moved since your last pull, exits 5: pull, then
+    /// push again
     Push {
         /// Root name (default: the root of the directory you're in)
         root: Option<String>,
@@ -3143,6 +3276,8 @@ enum SiteCommands {
         target: SiteTargetArgs,
     },
 
+    /// Create a site from a folder of main
+    ///
     /// Create a site serving a folder of this repo's main branch at
     /// https://NAME.oak.page/
     Create {
@@ -3180,7 +3315,7 @@ enum SiteCommands {
         target: SiteTargetArgs,
     },
 
-    /// Change a site's folder, SPA fallback, or password protection
+    /// Change a site's folder, SPA fallback, or password
     Set {
         name: String,
 
@@ -3251,6 +3386,8 @@ enum SiteCommands {
         target: SiteTargetArgs,
     },
 
+    /// Make an earlier deployment live again
+    ///
     /// Make an earlier deployment live again (default: the previous one)
     Rollback {
         name: String,
@@ -3271,14 +3408,14 @@ enum SiteCommands {
         target: SiteTargetArgs,
     },
 
-    /// Serve a site on your own domains (add, verify, primary, rm, list)
+    /// Serve a site on your own domains
     #[command(subcommand)]
     Domain(SiteDomainCommands),
 }
 
 #[derive(Subcommand)]
 enum SiteDomainCommands {
-    /// List a site's custom domains and the DNS records each one needs
+    /// List a site's domains and their DNS records
     List {
         /// The site
         site: String,
@@ -3299,8 +3436,10 @@ enum SiteDomainCommands {
         target: SiteTargetArgs,
     },
 
-    /// Check a domain's TXT record and start serving the site there (exit 1
-    /// if the record isn't found yet)
+    /// Verify a domain's TXT record and start serving
+    ///
+    /// Check a domain's TXT record and start serving the site there (exit 1 if
+    /// the record isn't found yet)
     Verify {
         /// The site
         site: String,
@@ -3312,8 +3451,9 @@ enum SiteDomainCommands {
         target: SiteTargetArgs,
     },
 
-    /// Make a verified domain the site's main address: its other addresses
-    /// redirect there
+    /// Make a verified domain the site's main address
+    ///
+    /// Its other addresses redirect there
     Primary {
         /// The site
         site: String,
@@ -3479,8 +3619,10 @@ impl SiteCommands {
 enum RetentionCommands {
     /// List the rules and what they have expired (the default).
     List,
-    /// Create or change the rule for a directory (`/` or `""` for the
-    /// whole repo). The deepest matching rule wins.
+    /// Create or change a directory's retention rule
+    ///
+    /// Create or change the rule for a directory (`/` or `""` for the whole
+    /// repo). The deepest matching rule wins.
     Set {
         /// The directory.
         path: String,
@@ -3488,8 +3630,10 @@ enum RetentionCommands {
         #[arg(long, value_name = "N")]
         keep: i64,
     },
-    /// Remove the rule for a directory. Versions it expired come back
-    /// unless their storage has been reclaimed.
+    /// Remove a directory's retention rule
+    ///
+    /// Remove the rule for a directory. Versions it expired come back unless
+    /// their storage has been reclaimed.
     Remove {
         /// The directory.
         path: String,
@@ -3506,6 +3650,8 @@ enum SparseCommands {
         json: bool,
     },
 
+    /// Replace the sparse checkout's paths
+    ///
     /// Replace the cone with exactly these path prefixes, then re-sync the
     /// working tree. Repeatable or comma-separated.
     Set {
@@ -3518,6 +3664,8 @@ enum SparseCommands {
         json: bool,
     },
 
+    /// Add paths to the sparse checkout
+    ///
     /// Add path prefixes to the existing cone, then re-sync the working tree,
     /// downloading the files that enter it. Refuses (changing nothing) while
     /// uncommitted or untracked files sit in the old or new cone.
@@ -3531,6 +3679,8 @@ enum SparseCommands {
         json: bool,
     },
 
+    /// Remove paths from the sparse checkout
+    ///
     /// Remove path prefixes from the cone, then re-sync the working tree,
     /// deleting the files that leave it. Refuses (changing nothing) while
     /// uncommitted or untracked files sit in the old cone.
@@ -3544,8 +3694,10 @@ enum SparseCommands {
         json: bool,
     },
 
-    /// Drop the cone and return to a full checkout, downloading every file
-    /// that was outside it. Refuses (changing nothing) while uncommitted or
+    /// Return to a full checkout
+    ///
+    /// Drop the cone and return to a full checkout, downloading every file that
+    /// was outside it. Refuses (changing nothing) while uncommitted or
     /// untracked files sit anywhere in the working tree.
     Disable {
         /// Emit the resulting checkout scope as JSON (progress on stderr).
@@ -3556,6 +3708,8 @@ enum SparseCommands {
 
 #[derive(Subcommand)]
 enum GroupCommands {
+    /// List the org's groups as a tree
+    ///
     /// Every group in the org, as a tree, with how many people and repos.
     List,
     /// One group: its parent, maintainers, members and repos.
@@ -3563,8 +3717,10 @@ enum GroupCommands {
         /// Group name (e.g. `web`).
         slug: String,
     },
-    /// Create a group. A top-level group needs an org owner or admin; a
-    /// sub-group needs a maintainer of the group above it.
+    /// Create a group
+    ///
+    /// A top-level group needs an org owner or admin; a sub-group needs a
+    /// maintainer of the group above it.
     Create {
         /// Group name (e.g. `web`).
         slug: String,
@@ -3575,6 +3731,8 @@ enum GroupCommands {
         #[arg(long)]
         description: Option<String>,
     },
+    /// Add someone to a group
+    ///
     /// Add someone in the org to a group (or change whether they maintain it).
     /// `oak group add members USER` adds them to the org itself.
     Add {
@@ -3586,16 +3744,20 @@ enum GroupCommands {
         #[arg(long)]
         maintainer: bool,
     },
-    /// Remove someone from a group. `oak group remove members USER` takes them
-    /// out of the org (and every group); anyone may remove themselves.
+    /// Remove someone from a group
+    ///
+    /// `oak group remove members USER` takes them out of the org (and every
+    /// group); anyone may remove themselves.
     Remove {
         /// Group name.
         slug: String,
         /// Username.
         username: String,
     },
-    /// Put someone in a group, adding them to the org first if they aren't
-    /// in it yet (that part takes an org owner or admin).
+    /// Add someone to a group, inviting them to the org
+    ///
+    /// Put someone in a group, adding them to the org first if they aren't in
+    /// it yet (that part takes an org owner or admin).
     Invite {
         /// Group name.
         slug: String,
@@ -3605,8 +3767,10 @@ enum GroupCommands {
         #[arg(long)]
         maintainer: bool,
     },
-    /// Give a group Read or Write on a repo (org owners and admins).
-    /// `oak group grant public REPO` makes the repo public.
+    /// Give a group read or write access to a repo
+    ///
+    /// Give a group Read or Write on a repo (org owners and admins). `oak group
+    /// grant public REPO` makes the repo public.
     Grant {
         /// Group name.
         slug: String,
@@ -3616,23 +3780,28 @@ enum GroupCommands {
         #[arg(long, default_value = "read", value_name = "read|write")]
         role: String,
     },
-    /// Take a group's access to a repo away. `oak group revoke public REPO`
-    /// makes the repo private.
+    /// Take away a group's access to a repo
+    ///
+    /// `oak group revoke public REPO` makes the repo private.
     Revoke {
         /// Group name.
         slug: String,
         /// The repo, as REPO or ORG/REPO.
         repo: String,
     },
-    /// The org's agents (service accounts) on groups. An agent reaches what
-    /// the groups it's on reach, never its creator's access.
+    /// Put the org's agents (service accounts) on groups
+    ///
+    /// The org's agents (service accounts) on groups. An agent reaches what the
+    /// groups it's on reach, never its creator's access.
     Agent {
         #[command(subcommand)]
         action: GroupAgentCommands,
     },
-    /// Make this checkout work as a group: you see and change exactly what
-    /// the group can, until `--clear`. With no name, says which it is.
-    /// Uses a 30-day key whose grant is the group, for this checkout only.
+    /// Work as a group in this checkout
+    ///
+    /// Make this checkout work as a group: you see and change exactly what the
+    /// group can, until `--clear`. With no name, says which it is. Uses a
+    /// 30-day key whose grant is the group, for this checkout only.
     Switch {
         /// Group name. `-` is the same as --clear.
         slug: Option<String>,
@@ -3644,8 +3813,12 @@ enum GroupCommands {
 
 #[derive(Subcommand)]
 enum GroupAgentCommands {
+    /// List the org's agents and their groups
+    ///
     /// The org's agents and the groups each is on (org owners and admins).
     List,
+    /// Put an org agent on a group
+    ///
     /// Put one of the org's agents on a group. It then reaches what the group
     /// reaches. Takes being a maintainer of the group (or an org owner or
     /// admin); built-in groups don't take agents.
@@ -3666,6 +3839,8 @@ enum GroupAgentCommands {
 
 #[derive(Subcommand)]
 enum MaintenanceCommands {
+    /// Compact the local database and reclaim space
+    ///
     /// Compact the local database: convert to the compact tree/blob storage
     /// format, drop the legacy tree_entries table, and VACUUM to reclaim space.
     Compact,
@@ -7386,23 +7561,8 @@ fn print_help() {
     help_line(&format!("{BOLD}Oak VCS{RESET}"));
     help_line(&format!("{DIM}v{version}{RESET}\n"));
     help_line(&format!(
-        "{WHITE}{BOLD}Usage:{RESET} oak {DIM}[--verbose]{RESET} <command> {DIM}[flags] [args]{RESET}\n"
+        "{WHITE}{BOLD}Usage:{RESET} oak {DIM}[--verbose]{RESET} <command> {DIM}[args]{RESET}\n"
     ));
-
-    // Each command group is tinted by the domain it acts on, so related
-    // commands read as a block and the color itself hints at what's affected:
-    //   BRIGHT_GREEN  the day-one happy path
-    //   GREEN         local working tree / repo creation
-    //   YELLOW        branches and tasks (moves HEAD around)
-    //   RED           review and landing on main (gates the merge)
-    //   CYAN          read-only inspection (history, refs, remote peeks)
-    //   BLUE          talks to the server: sync, account, teams, CI, sites
-    //   MAGENTA       mounts & virtual filesystems
-    //   WHITE         misc utilities
-    // The group heading is tinted the same color as its commands.
-    //
-    // Keep this list in sync with the clap `Commands` enum: every
-    // user-facing top-level command should appear in exactly one group.
 
     // The baseline flow — what most people want on day one.
     help_line(&format!("{BRIGHT_GREEN}{BOLD}Getting started{RESET}"));
@@ -7411,510 +7571,222 @@ fn print_help() {
         ("oak clone ORG/REPO", "Or clone an existing one"),
         (
             "oak start \"SUMMARY\"",
-            "Start a task: a live branch, kept merged and pushed",
+            "Start a task: a branch kept merged and pushed",
         ),
         ("oak commit", "Checkpoint your work locally"),
         ("oak merge", "Squash-merge the task onto main"),
-        (
-            "oak push --repo ORG/REPO",
-            "First push of a new repo: link it to an org/repo",
-        ),
+        ("oak push --repo ORG/REPO", "First push of a new repo"),
     ] {
         help_line(&format!("  {BRIGHT_GREEN}{cmd:<26}{RESET}{desc}"));
     }
 
-    // Full command reference, grouped by intent. `print_group` prefixes each
-    // heading with a blank line, so the spacing stays uniform without manual
-    // `println!()`s between groups.
-    print_group("Create or get a repo", GREEN);
-    print_cmd(
-        "init",
-        "[PATH] [--git]",
-        "Initialize a repository (--git: git-backed)",
-        GREEN,
-    );
-    print_cmd(
-        "clone",
-        "[ORG/REPO] [--branch NAME | --detached] [--expected-head FULL] [--path PREFIX] [--shallow] [--allow-unverified-integrity] [--allow-legacy-scope]",
-        "Clone a repo, or pick one interactively",
-        GREEN,
-    );
-
-    print_group("Working tree", GREEN);
-    print_cmd(
-        "status",
-        "[--json|--porcelain|--short]",
-        "Show working tree status",
-        GREEN,
-    );
-    print_cmd(
-        "diff",
-        "[PATHS] [--against REF] [--json|--print|--stat|--name-only]",
-        "Browse changes vs HEAD, a branch, or a commit",
-        GREEN,
-    );
-    print_cmd(
-        "commit",
-        "[PATHS] [--push] [--json --quiet]",
-        "Checkpoint locally; --push publishes explicitly",
-        GREEN,
-    );
-    print_cmd(
-        "restore",
-        "[PATHS] [-s SRC] [-f]",
-        "Restore files from HEAD or a commit",
-        GREEN,
-    );
-    print_cmd("reset", "[PATH] [-f]", "Discard uncommitted changes", GREEN);
-    print_cmd(
-        "conflict",
-        "status|show|take [--json]",
-        "Inspect or resolve in-progress conflicts",
-        GREEN,
-    );
-    print_cmd(
-        "change",
-        "capture [PATHS] | export CAPTURE_ID --output FILE",
-        "Capture uncommitted changes without committing; export one",
-        GREEN,
-    );
-
-    print_group("Branches & tasks", YELLOW);
-    print_cmd(
-        "start",
-        "\"SUMMARY\" [--name NAME] [--no-push] [--no-watch] [--clean]",
-        "Start a task: new branch from main, pushed, watched",
-        YELLOW,
-    );
-    print_cmd(
-        "switch",
-        "[-c [--stack|--parent B]] [NAME] [--clean] [-d]",
-        "Switch, create (optionally stacked), or detach a branch",
-        YELLOW,
-    );
-    print_cmd(
-        "branch",
-        "[list|show|diff|review|triage|train|rename|close] [--json]",
-        "List, inspect, review, or rename branches",
-        YELLOW,
-    );
-    print_cmd(
-        "desc",
-        "[TEXT | --file FILE] [--append] [--json]",
-        "Set the current branch description",
-        YELLOW,
-    );
-    print_cmd(
-        "finish",
-        "[--desc TEXT | --desc-file FILE] [--json]",
-        "Finalize with preflight, push, and description sync",
-        YELLOW,
-    );
-    print_cmd(
-        "close",
-        "[NAME... | --remote B@HEAD...] [--reason R]",
-        "Close a branch (or several, exact-head fenced)",
-        YELLOW,
-    );
-    print_cmd(
-        "split",
-        "[--from BRANCH] [--plan FILE|-] [--dry-run]",
-        "Split a branch's commits into independent branches",
-        YELLOW,
-    );
-    print_cmd(
-        "checkout",
-        "HASH",
-        "Detach HEAD at a commit (full hash or unique prefix)",
-        YELLOW,
-    );
-
-    print_group("Review & merge", RED);
-    print_cmd(
-        "approve",
-        "[BRANCH] [--path DIR] [--json]",
-        "Approve a branch's changes in boundaries your team owns",
-        RED,
-    );
-    print_cmd(
-        "merge",
-        "[BRANCH] [--into-parent] [--continue|--abort|--dry-run] [--json]",
-        "Server squash-merge onto main (advances main, closes branch)",
-        RED,
-    );
-
-    print_group("History & inspection", CYAN);
-    print_cmd(
-        "log",
-        "[PATHS] [-n N] [-v|--oneline] [-S TERM|-G RE] [--json]",
-        "Show commit history",
-        CYAN,
-    );
-    print_cmd("hash", "", "Print the current HEAD commit hash", CYAN);
-    print_cmd("info", "[--json]", "Show repo/branch metadata", CYAN);
-    print_cmd(
-        "agent state",
-        "--json [--compact] [--refresh]",
-        "Agent-oriented preflight state and next actions",
-        CYAN,
-    );
-    print_cmd(
-        "file",
-        "inspect --at HEAD|HASH --json PATH [--remote] [--output FILE]",
-        "Verify one committed file's bytes",
-        CYAN,
-    );
-    print_cmd(
-        "tree",
-        "inspect --at HEAD|HASH [--max-files N --max-bytes B] [--json]",
-        "List a pinned tree's paths, modes, sizes, SHA-256",
-        CYAN,
-    );
-    print_cmd(
-        "refs",
-        "inspect [--json]",
-        "Local refs from one snapshot, disagreements flagged",
-        CYAN,
-    );
-
-    print_group("Partial checkouts", CYAN);
-    print_cmd(
-        "sparse",
-        "[list|set|add|remove|disable] [PATHS]",
-        "Manage a sparse (partial) checkout cone",
-        CYAN,
-    );
-    print_cmd(
-        "ls|cat|grep",
-        "--remote [PATH|PATTERN] [--rev REV] [--json]",
-        "Peek at the remote without widening your checkout",
-        CYAN,
-    );
-
-    print_group("Sync with the server", BLUE);
-    print_cmd(
-        "push",
-        "[-r URL] [-f] [--repo ORG/REPO] [--plan] [--json]",
-        "Push commits to the remote",
-        BLUE,
-    );
-    print_cmd(
-        "pull",
-        "[--continue|--abort] [--branch-only] [-f] [--json]",
-        "Fetch this branch, then merge in its parent",
-        BLUE,
-    );
-    print_cmd("fetch", "[-r URL]", "Refresh the local copy of main", BLUE);
-    print_cmd(
-        "watch",
-        "[start|stop|status] [--foreground] [--json]",
-        "Keep this branch merged with main and pushed",
-        BLUE,
-    );
-
-    print_group("Account & repos", BLUE);
-    print_cmd("login", "[-r URL]", "Log in to an Oak server", BLUE);
-    print_cmd("logout", "[-r URL]", "Log out of an Oak server", BLUE);
-    print_cmd("whoami", "[-r URL]", "Show the logged-in username", BLUE);
-    print_cmd(
-        "auth",
-        "status [-r URL] [--json]",
-        "Credential source, identity, and admin reachability",
-        BLUE,
-    );
-    print_cmd(
-        "repo",
-        "list [--org ORG] [--limit N] [--json]",
-        "List repositories visible to you on the remote",
-        BLUE,
-    );
-    print_sub(
-        "visibility [public|private] [--repo ORG/REPO]",
-        "Show or change whether a repo is public",
-    );
-    print_sub(
-        "move ORG/REPO --into ORG/REPO:PATH --owner-group G",
-        "Move a repo, with history, into another repo's directory",
-    );
-    print_sub(
-        "adopt [--into DIR]",
-        "Follow a moved repo with a new checkout",
-    );
-    print_cmd(
-        "open",
-        "[--site NAME] [--print|--json]",
-        "Open the project in a browser (or just print its URL)",
-        BLUE,
-    );
-    print_cmd(
-        "root",
-        "list|show|create|archive|pull|push [ROOT] [--json]",
-        "Separate timelines in this repo, started empty or from main",
-        BLUE,
-    );
-    print_sub(
-        "create NAME [--from main|HASH] [--owner-group G] [--sync]",
-        "Start a root, empty or at a commit on main (a release line)",
-    );
-    print_sub(
-        "pull [ROOT] [--dir PATH] [--force]",
-        "Bring a root's files into roots/NAME/ (ignored by the checkout)",
-    );
-    print_sub(
-        "push [ROOT] [--dir PATH]",
-        "Save that directory as a commit on the root (exit 5: pull first)",
-    );
-
-    print_group("Groups & access", BLUE);
-    print_cmd(
-        "groups",
-        "[--org ORG] [--json]",
-        "The groups you're in (* marks the one this checkout works as)",
-        BLUE,
-    );
-    print_cmd(
-        "group",
-        "list|show|create|add|remove|invite [--org ORG] [--json]",
-        "An org's groups: who's in them (`members` is the org itself)",
-        BLUE,
-    );
-    print_sub(
-        "grant|revoke GROUP REPO [--role read|write]",
-        "Give a group access to a repo (public = make it public)",
-    );
-    print_sub(
-        "switch [GROUP] [--clear]",
-        "Make this checkout work as a group, seeing what it can",
-    );
-    print_cmd(
-        "access",
-        "[--repo ORG/REPO] [--json]",
-        "List a repo's path rules and the groups that own them",
-        BLUE,
-    );
-    print_cmd(
-        "owners",
-        "[PATH | --branch] [--json]",
-        "Who owns a path, or what the current branch touches",
-        BLUE,
-    );
-
-    print_group("CI, releases & sites", BLUE);
-    print_cmd(
-        "ci",
-        "runs|status|wait|logs|trigger|rerun|cancel|approve|publish",
-        "Server CI: runs on main after merging, per service",
-        BLUE,
-    );
-    print_sub("runs [--limit N]", "List recent CI runs");
-    print_sub(
-        "status [--head]",
-        "Each service on main (--head: this branch head)",
-    );
-    print_sub(
-        "wait RUN_ID...|--current",
-        "Wait for exact runs or the head's runs",
-    );
-    print_sub("logs RUN_ID", "Show a run's step logs");
-    print_sub(
-        "trigger --expected-commit HASH --idempotency-key KEY",
-        "Exact-head ordinary CI (capability required)",
-    );
-    print_sub("rerun RUN_ID", "Legacy rerun; commit is not guaranteed");
-    print_sub(
-        "cancel RUN_ID --commit HASH",
-        "Cancel an exact ordinary push/merge run",
-    );
-    print_sub(
-        "cancel --superseded [--yes]",
-        "List/cancel older in-flight runs on this branch",
-    );
-    print_sub(
-        "approve RUN_ID --commit HASH",
-        "Release a run held by path permissions",
-    );
-    print_sub(
-        "publish -e CHANNEL [--workflow W] [--commit HASH] [--yes|--dry-run]",
-        "Authorize a protected-environment release (alias: deploy)",
-    );
-    print_cmd(
-        "release",
-        "list|view|create|edit|delete|upload|download|push",
-        "Tags and releases (alias `oak tag`)",
-        BLUE,
-    );
-    print_sub(
-        "create NAME [FILE...] [--title T] [--notes N] [--draft]",
-        "Tag main (or --commit HASH on main), attach assets",
-    );
-    print_sub("upload NAME FILE...", "Attach assets via the chunk store");
-    print_sub(
-        "download NAME [ASSET...] [-d DIR]",
-        "Fetch assets, verified by content hash",
-    );
-    print_sub("push", "Publish tags kept by `oak clone <git-url>`");
-    print_cmd(
-        "site",
-        "list|create|show|rename|set|rm|deploys|redeploy|rollback|check",
-        "Oak Pages sites served at https://NAME.oak.page/",
-        BLUE,
-    );
-
-    // Mount (built on macOS, Linux, and Windows). Always advertised — `oak
-    // mount` is no longer behind the `mount` feature flag.
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-    {
-        help_line(&format!(
-            "\n{MAGENTA}{BOLD}Mount{RESET}  {DIM}(virtual filesystem){RESET}"
-        ));
-        print_cmd(
-            "mount",
-            "ORG/REPO [DEST] [-b BRANCH] [--path DIR]",
-            "Mount a repo as a lazy virtual filesystem",
-            MAGENTA,
-        );
-        print_sub("list", "List registered mounts (live/stale/orphaned)");
-        print_sub(
-            "finish [DEST] --desc-file FILE [--json]",
-            "Commit, push, describe, and end",
-        );
-        print_sub("end [DEST] [-f]", "Unmount, drop state, and remove the dir");
-        print_sub(
-            "forget [DEST] [-f] | --orphaned",
-            "Drop stale mount registrations",
-        );
+    // The full command list: names and one-line descriptions only. Flags
+    // live in `oak <command> --help`, so every row fits in 80 columns.
+    for (label, color, commands) in help_groups() {
+        help_line(&format!("\n{color}{BOLD}{label}{RESET}"));
+        for (name, desc) in commands {
+            help_line(&format!("  {color}{name:<HELP_NAME_WIDTH$}{RESET}{desc}"));
+        }
     }
 
-    print_group("Repo storage & health", WHITE);
-    print_cmd(
-        "retention",
-        "[list|set|remove] [PATH] [--keep N] [--json]",
-        "Keep only the newest versions of files under a directory",
-        WHITE,
-    );
-    print_cmd(
-        "doctor",
-        "--repo ORG/REPO [--verify metadata|existence|bytes]",
-        "Inspect bounded remote content integrity",
-        WHITE,
-    );
-    print_cmd(
-        "blob info",
-        "HASH --repo ORG/REPO [--depth N [--branch NAME]]",
-        "Inspect bounded target-blob byte evidence (admin)",
-        WHITE,
-    );
-    print_cmd(
-        "maintenance",
-        "compact",
-        "Compact the local database and reclaim space",
-        WHITE,
-    );
-
-    print_group("More", WHITE);
-    print_cmd(
-        "export",
-        "DEST | --tree-only --at HASH DEST",
-        "Replay history into git, or materialize one verified tree",
-        WHITE,
-    );
-    print_cmd("archive", "[-o OUTPUT]", "Create a zip archive", WHITE);
-    print_cmd(
-        "environment",
-        "[--json]",
-        "Env vars Oak reads and background network behaviour",
-        WHITE,
-    );
-    print_cmd(
-        "config",
-        "get|set|unset|list [--global] [KEY [VALUE]]",
-        "Agent-sync settings (watch.enabled, watch.auto_pull, watch.auto_push, watch.share_working)",
-        WHITE,
-    );
-    print_cmd(
-        "mcp",
-        "[--allow-write]",
-        "Run an MCP server over stdio so agents can use Oak",
-        WHITE,
-    );
-    print_cmd(
-        "skill",
-        "install [--global]",
-        "Install the bundled agent skill (teaches coding agents Oak)",
-        WHITE,
-    );
-    print_cmd(
-        "feedback",
-        "[-m TEXT|--file FILE]",
-        "Send feedback or a feature request to the Oak team",
-        WHITE,
-    );
-    print_cmd(
-        "completions",
-        "SHELL",
-        "Print a shell-completion script (bash, zsh, …)",
-        WHITE,
-    );
-    print_cmd(
-        "upgrade",
-        "[-f] [--channel stable|nightly | --canary]",
-        "Upgrade the Oak CLI",
-        WHITE,
-    );
-
     help_line(&format!(
-        "\nRun {GREEN}oak <command> --help{RESET} for details on any command.\n"
+        "\nRun {GREEN}oak <command> --help{RESET} for a command's flags and details.\n"
     ));
-    help_line(
-        "Exit codes: 0 success; 1 generic; 2 usage; 3 locked; 4 dirty tree; 5 conflicts; 6 network/server/auth; 7 merge prediction uncertified; 8 integrity proof inconclusive.",
-    );
-    help_line(
-        "With --json, any failure (a usage error included) is one JSON document on stdout: {\"schema_version\":1,\"error\":{\"code\",\"message\",\"recommended_next_commands\",...}}.",
-    );
+    for line in HELP_FOOTER {
+        help_line(line);
+    }
     help_line("");
     help_line(&format!(
-        "{WHITE}{BOLD}Docs{RESET}      {GREEN}{UNDERLINE}https://oak.space/docs{RESET}"
+        "{WHITE}{BOLD}Docs{RESET}        {GREEN}{UNDERLINE}https://oak.space/docs{RESET}"
     ));
     help_line(&format!(
-        "{WHITE}{BOLD}Discord{RESET}   {GREEN}{UNDERLINE}https://oak.space/discord{RESET}"
+        "{WHITE}{BOLD}Discord{RESET}     {GREEN}{UNDERLINE}https://oak.space/discord{RESET}"
     ));
 }
 
-/// Bold group heading inside the command list, tinted `color` to match the
-/// commands beneath it, with a leading blank line to separate it from the
-/// previous group.
-fn print_group(label: &str, color: output::colors::Color) {
+/// Width of the command-name column in `oak --help`. With a two-space
+/// indent, a description of up to 62 characters keeps a row within 80.
+const HELP_NAME_WIDTH: usize = 14;
+
+const HELP_FOOTER: &[&str] = &[
+    "Exit codes  0 ok · 1 error · 2 usage · 3 locked · 4 dirty tree · 5 conflicts",
+    "            6 network/server/auth · 7 merge uncertified · 8 integrity unproven",
+    "With --json, any failure is one JSON document on stdout with an \"error\" key.",
+];
+
+type HelpGroup = (
+    &'static str,
+    output::colors::Color,
+    Vec<(&'static str, &'static str)>,
+);
+
+/// The command groups in `oak --help`. Each group is tinted by the domain it
+/// acts on, so related commands read as a block:
+///   GREEN    the local repository and working tree
+///   YELLOW   branches and tasks (moves HEAD around, lands on main)
+///   BLUE     talks to the server: sync, account, groups, CI, sites
+///   CYAN     read-only inspection (history, refs, remote peeks)
+///   MAGENTA  mounts & virtual filesystems
+///   WHITE    storage and misc utilities
+///
+/// Keep this in sync with the clap `Commands` enum: every user-facing
+/// top-level command should appear in exactly one group.
+fn help_groups() -> Vec<HelpGroup> {
     use output::colors::*;
-    help_line(&format!("\n{color}{BOLD}{label}{RESET}"));
-}
+    let mut groups: Vec<HelpGroup> = vec![
+        (
+            "Repository & working tree",
+            GREEN,
+            vec![
+                (
+                    "init",
+                    "Create a repository here (--git for a git-backed one)",
+                ),
+                ("clone", "Clone a repository, or pick one interactively"),
+                ("status", "Show working tree status"),
+                ("diff", "Browse changes vs HEAD, a branch, or a commit"),
+                ("commit", "Checkpoint your changes locally"),
+                ("restore", "Restore files from HEAD or a commit"),
+                ("reset", "Discard uncommitted changes"),
+                ("conflict", "Inspect or resolve in-progress conflicts"),
+                ("change", "Capture uncommitted changes without committing"),
+            ],
+        ),
+        (
+            "Branches & tasks",
+            YELLOW,
+            vec![
+                (
+                    "start",
+                    "Start a task: a new branch, described, pushed, watched",
+                ),
+                ("switch", "Switch to, create, or stack a branch"),
+                ("branch", "List, inspect, review, or rename branches"),
+                ("desc", "Set the branch description (the merge message)"),
+                (
+                    "finish",
+                    "Finalize a branch: preflight, push, description sync",
+                ),
+                (
+                    "approve",
+                    "Approve a branch's changes in paths your groups own",
+                ),
+                ("merge", "Squash-merge a branch into main on the server"),
+                ("close", "Close a branch without merging"),
+                (
+                    "split",
+                    "Split a branch's commits into independent branches",
+                ),
+                ("checkout", "Detach HEAD at a commit"),
+                (
+                    "root",
+                    "Separate timelines in this repo, like release lines",
+                ),
+            ],
+        ),
+        (
+            "Sync with the server",
+            BLUE,
+            vec![
+                ("push", "Publish the current branch"),
+                ("pull", "Update this branch, then merge in its parent"),
+                ("fetch", "Refresh the local copy of main"),
+                ("watch", "Keep this branch merged with main and pushed"),
+            ],
+        ),
+        (
+            "History & inspection",
+            CYAN,
+            vec![
+                ("log", "Show commit history"),
+                ("hash", "Print the current HEAD commit hash"),
+                ("info", "Show repository and branch metadata"),
+                ("agent state", "The repo's state and next actions, as JSON"),
+                ("file", "Verify one committed file's bytes"),
+                ("tree", "List a commit's paths, sizes, and hashes"),
+                ("refs", "Check local refs for disagreements"),
+                (
+                    "ls|cat|grep",
+                    "Peek at the remote without widening your checkout",
+                ),
+                ("sparse", "Manage a partial checkout"),
+            ],
+        ),
+        (
+            "Account, groups & access",
+            BLUE,
+            vec![
+                ("login", "Log in to an Oak server"),
+                ("logout", "Log out of an Oak server"),
+                ("whoami", "Show the logged-in username"),
+                ("auth", "Show which credential is in use and who you are"),
+                ("repo", "List, move, or change the visibility of repos"),
+                ("open", "Open the repo or branch in a browser"),
+                ("groups", "List the groups you're in"),
+                ("group", "Manage an org's groups and their repo access"),
+                ("access", "List a repo's path rules and who owns them"),
+                (
+                    "owners",
+                    "Show who owns a path, or what this branch touches",
+                ),
+            ],
+        ),
+        (
+            "CI, releases & sites",
+            BLUE,
+            vec![
+                ("ci", "CI runs on main, logs, and protected publishes"),
+                ("release", "Tags and releases with downloadable assets"),
+                ("site", "Oak Pages sites served at https://NAME.oak.page/"),
+            ],
+        ),
+    ];
 
-/// Width of the argument-hint column in command rows.
-const HELP_ARGS_WIDTH: usize = 22;
+    // Mount is built on macOS, Linux, and Windows.
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    groups.push((
+        "Mounts",
+        MAGENTA,
+        vec![("mount", "Mount a repo as a lazy virtual filesystem")],
+    ));
 
-/// Print one command row. `color` tints the command name so each group reads
-/// as a distinct block (see the palette in `print_help`); the argument hint
-/// stays dim and the description default. A hint wider than its column gets
-/// the row to itself and the description drops to the next line, aligned
-/// with the other descriptions, so the description column never goes ragged.
-fn print_cmd(name: &str, args: &str, desc: &str, color: output::colors::Color) {
-    use output::colors::*;
-    print_help_row(&format!("  {color}{name:<12}{RESET}"), args, desc);
-}
-
-fn print_sub(args: &str, desc: &str) {
-    print_help_row(&format!("  {:<12}", ""), args, desc);
-}
-
-fn print_help_row(lead: &str, args: &str, desc: &str) {
-    use output::colors::*;
-    if args.chars().count() > HELP_ARGS_WIDTH {
-        help_line(&format!("{lead}{DIM}{args}{RESET}"));
-        help_line(&format!("  {:<12}{:<HELP_ARGS_WIDTH$} {desc}", "", ""));
-    } else {
-        help_line(&format!(
-            "{lead}{DIM}{args:<HELP_ARGS_WIDTH$}{RESET} {desc}"
-        ));
-    }
+    groups.extend([
+        (
+            "Storage & health",
+            WHITE,
+            vec![
+                (
+                    "retention",
+                    "Keep only the newest versions of files in a directory",
+                ),
+                ("doctor", "Check remote content integrity, commits to bytes"),
+                (
+                    "blob info",
+                    "Inspect one blob's metadata, chunks, and paths",
+                ),
+                (
+                    "maintenance",
+                    "Compact the local database and reclaim space",
+                ),
+            ],
+        ),
+        (
+            "More",
+            WHITE,
+            vec![
+                ("export", "Export history into a git repository"),
+                ("archive", "Create a zip archive"),
+                ("environment", "List the environment variables Oak reads"),
+                ("config", "Read or change agent-sync settings"),
+                ("mcp", "Run an MCP server over stdio for agents"),
+                ("skill", "Install the agent skill that teaches agents Oak"),
+                ("feedback", "Send feedback to the Oak team"),
+                ("completions", "Print a shell-completion script"),
+                ("upgrade", "Upgrade the Oak CLI"),
+            ],
+        ),
+    ]);
+    groups
 }
 
 #[cfg(test)]
@@ -7942,6 +7814,47 @@ mod tests {
         oak_cli::contract::classify(err).exit.code()
     }
     use clap::Parser;
+
+    /// Every command's one-line summary stays short enough for a
+    /// `Commands:` list row, and its `--help` wraps within 80 columns. clap
+    /// takes the summary from the first paragraph of the doc comment, so a
+    /// long first paragraph shows up here: give it a short summary line and
+    /// move the detail to a paragraph below. Usage lines are exempt (clap
+    /// doesn't wrap them).
+    #[test]
+    fn command_help_fits_in_80_columns() {
+        use clap::CommandFactory;
+        fn walk(cmd: &clap::Command, path: &str, problems: &mut Vec<String>) {
+            let path = format!("{path} {}", cmd.get_name());
+            if let Some(about) = cmd.get_about() {
+                let about = about.to_string();
+                if about.chars().count() > 60 || about.contains('\n') {
+                    problems.push(format!("{path}: summary over 60 chars: {about:?}"));
+                }
+            }
+            let help = cmd.clone().term_width(80).render_long_help().to_string();
+            for line in help.lines() {
+                if line.chars().count() > 80 && !line.starts_with("Usage:") {
+                    problems.push(format!("{path}: help line over 80 chars: {line:?}"));
+                }
+            }
+            for sub in cmd.get_subcommands().filter(|c| shown(c)) {
+                walk(sub, &path, problems);
+            }
+        }
+        // Hidden commands (hook entrypoints, internals) and clap's generated
+        // `help` tree aren't part of the help a person reads.
+        fn shown(cmd: &clap::Command) -> bool {
+            !cmd.is_hide_set() && cmd.get_name() != "help"
+        }
+        let mut root = Cli::command();
+        root.build();
+        let mut problems = Vec::new();
+        for sub in root.get_subcommands().filter(|c| shown(c)) {
+            walk(sub, "oak", &mut problems);
+        }
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
 
     #[test]
     fn clone_accepts_a_full_repo_url() {

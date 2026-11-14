@@ -100,13 +100,14 @@ fn top_level_help_prefers_file_based_description_flow() {
     );
     let help = stdout(&out);
     assert!(help.contains("desc"));
-    assert!(help.contains("--file FILE"));
     assert!(help.contains("finish"));
-    assert!(help.contains("--desc-file FILE [--json]"));
     assert!(
-        !help.contains("--desc TEXT [--json]"),
+        !help.contains("--desc TEXT"),
         "top-level help should steer agents away from shell-quoted descriptions:\n{help}"
     );
+    // The file-based flags are in the commands' own help.
+    assert!(stdout(&oak(temp.path(), &["desc", "--help"])).contains("--file <FILE>"));
+    assert!(stdout(&oak(temp.path(), &["finish", "--help"])).contains("--desc-file <FILE>"));
 }
 
 /// Subcommand help and `--version` are rendered by clap but re-emitted
