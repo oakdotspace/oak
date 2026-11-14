@@ -9569,8 +9569,7 @@ mod tests {
     /// headless preload, phase-one bootstrap, staged — and a blob held
     /// locally in any earlier shape must put exactly `transfer::map_blob`'s
     /// mapping on the wire. The wire itself is pinned per transport in
-    /// `push_blob_preload::a_large_file_has_one_chunk_mapping_on_every_ordinary_wire_transport`;
-    /// release upload uses `transfer::map_blob_reader` directly.
+    /// `push_blob_preload::a_large_file_has_one_chunk_mapping_on_every_ordinary_wire_transport`.
     #[test]
     fn every_transport_sends_the_one_chunk_mapping_for_the_same_bytes() {
         let large = pseudo_random(

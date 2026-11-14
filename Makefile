@@ -81,7 +81,6 @@ ENGINE_COVERAGE_MIN ?= 90
         release-proof test-release-scripts \
         build-release-all build-release-macos build-release-linux \
         build-release-windows build-release-windows-xwin \
-        package-release-engine \
         sign-release sign-release-macos notarize-mac \
         upload-release promote-release release-preflight-artifacts \
         release-publish release-all
@@ -234,27 +233,10 @@ build-release-macos:
 	@echo "Building darwin-x86_64..."
 	$(CARGO) build --release --target x86_64-apple-darwin
 	cp target/x86_64-apple-darwin/release/oak target/releases/oak-darwin-x86_64
-	@echo "Building the engine library for both darwin arches..."
-	$(CARGO) build --release --package oakvcs-engine --target aarch64-apple-darwin
-	cp target/aarch64-apple-darwin/release/liboak_engine.dylib target/releases/oak-engine-darwin-arm64.dylib
-	install_name_tool -id @rpath/oak-engine-darwin-arm64.dylib target/releases/oak-engine-darwin-arm64.dylib
-	$(CARGO) build --release --package oakvcs-engine --target x86_64-apple-darwin
-	cp target/x86_64-apple-darwin/release/liboak_engine.dylib target/releases/oak-engine-darwin-x86_64.dylib
-	install_name_tool -id @rpath/oak-engine-darwin-x86_64.dylib target/releases/oak-engine-darwin-x86_64.dylib
-	@$(MAKE) --no-print-directory package-release-engine
 	@$(MAKE) --no-print-directory sign-release-macos
 
-# The engine library's platform-independent assets: the C header and a tarball
-# of the conformance fixtures each extension replays through its own binding.
-# gzip -n and the sorted name list keep the tarball's listing stable.
-package-release-engine:
-	@mkdir -p target/releases
-	cp engine/include/oak_engine.h target/releases/oak_engine.h
-	cd engine/fixtures && COPYFILE_DISABLE=1 tar -cf - $$(ls conformance/*.json | sort) \
-		| gzip -n > ../../target/releases/oak-engine-fixtures.tar.gz
-
-# Everything codesigned on darwin: the two CLI binaries and the engine library.
-DARWIN_SIGNED = oak-darwin-arm64 oak-darwin-x86_64 oak-engine-darwin-arm64.dylib oak-engine-darwin-x86_64.dylib
+# Everything codesigned on darwin: the two CLI binaries.
+DARWIN_SIGNED = oak-darwin-arm64 oak-darwin-x86_64
 
 # Developer ID code signing for the darwin artifacts build-release-macos
 # leaves in target/releases/. Its own target so a signing pass can run without
@@ -324,11 +306,6 @@ build-release-linux:
 	@echo "Building linux-arm64 (glibc $(GLIBC_VER))..."
 	ulimit -n 65536 && $(CARGO) zigbuild --release --package oakvcs-cli --target aarch64-unknown-linux-gnu.$(GLIBC_VER)
 	cp target/aarch64-unknown-linux-gnu/release/oak target/releases/oak-linux-arm64
-	@echo "Building the engine library for both linux arches (glibc $(GLIBC_VER))..."
-	ulimit -n 65536 && $(CARGO) zigbuild --release --package oakvcs-engine --target x86_64-unknown-linux-gnu.$(GLIBC_VER)
-	cp target/x86_64-unknown-linux-gnu/release/liboak_engine.so target/releases/oak-engine-linux-x86_64.so
-	ulimit -n 65536 && $(CARGO) zigbuild --release --package oakvcs-engine --target aarch64-unknown-linux-gnu.$(GLIBC_VER)
-	cp target/aarch64-unknown-linux-gnu/release/liboak_engine.so target/releases/oak-engine-linux-arm64.so
 	@echo "Verify the binaries do not hard-link libfuse:  ldd target/releases/oak-linux-x86_64 | grep -i fuse  (expect no output)"
 
 # Windows half of the release: the x86_64 windows-msvc binary. The `oak mount`
@@ -349,8 +326,6 @@ build-release-windows:
 	@rustup target list --installed 2>/dev/null | grep -qx "x86_64-pc-windows-msvc" || { echo "Error: rust target x86_64-pc-windows-msvc not installed. Install with: rustup target add x86_64-pc-windows-msvc"; exit 1; }
 	$(CARGO) build --release --package oakvcs-cli --target x86_64-pc-windows-msvc
 	cp target/x86_64-pc-windows-msvc/release/oak.exe target/releases/oak-windows-x86_64.exe
-	$(CARGO) build --release --package oakvcs-engine --target x86_64-pc-windows-msvc
-	cp target/x86_64-pc-windows-msvc/release/oak_engine.dll target/releases/oak-engine-windows-x86_64.dll
 
 # The same windows-x86_64 binary cross-compiled from macOS (or Linux) with
 # cargo-xwin, which fetches the MSVC CRT + Windows SDK libraries (accepting
@@ -371,8 +346,6 @@ build-release-windows-xwin:
 	@mkdir -p target/releases
 	PATH="$(LLVM_BIN):$$PATH" $(CARGO_XWIN) build --release --locked --package oakvcs-cli --target x86_64-pc-windows-msvc
 	cp target/x86_64-pc-windows-msvc/release/oak.exe target/releases/oak-windows-x86_64.exe
-	PATH="$(LLVM_BIN):$$PATH" $(CARGO_XWIN) build --release --locked --package oakvcs-engine --target x86_64-pc-windows-msvc
-	cp target/x86_64-pc-windows-msvc/release/oak_engine.dll target/releases/oak-engine-windows-x86_64.dll
 
 # minisign-sign every release artifact in target/releases/ that clients verify
 # directly, writing a <artifact>.minisig sidecar next to each. Run automatically

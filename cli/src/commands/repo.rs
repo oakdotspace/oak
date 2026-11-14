@@ -1012,8 +1012,6 @@ async fn request_clone_pull(
     // Retention-expired history is reported, not refused; older servers
     // ignore the parameter.
     req = req.query(&[("retention_protocol", oak_core::protocol::RETENTION_PROTOCOL)]);
-    // Tag/release metadata only (never asset bytes); older servers ignore it.
-    req = req.query(&[("tags", oak_core::protocol::RELEASE_PROTOCOL_V1)]);
     // The request URL carries the server-issued admission token, so it is
     // never echoed: not when it is too large to send, and not in a transport
     // error (the HTTP client would otherwise name the whole URL).
@@ -1495,8 +1493,6 @@ async fn get_single_repo(
     };
     let commit_count = store_pull_response(&repo, &pull_resp)
         .await
-        .inspect_err(|_| cleanup())?;
-    super::release::sync_tag_snapshot(&repo, pull_resp.tags.as_deref())
         .inspect_err(|_| cleanup())?;
     let mut legacy_pull_stats: Option<super::pull::PullAcquisitionStats> = None;
     let mut legacy_additional_fetch_unmeasured = false;

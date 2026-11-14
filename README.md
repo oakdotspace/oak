@@ -32,7 +32,7 @@ Add the default `local-repo` feature when you also want the on-disk
 
 ## Installing the CLI
 
-Oak is in **public beta** (v0.111.0). The quickest way in is the prebuilt
+Oak is in **public beta** (v0.113.0). The quickest way in is the prebuilt
 `oak` binary:
 
 ```bash
@@ -58,8 +58,24 @@ stable and identify themselves in `oak --version`
 (`0.106.0 (nightly 20261027.b8d19ad7)`).
 
 Linux ARM64 binaries are published too, but the installer doesn't select them
-yet; grab `oak-linux-arm64` from the [latest
-release](https://oak.space/oak/oak/releases) for now.
+yet; download the Linux ARM64 build below for now.
+
+### Downloads
+
+Each link serves the latest stable `oak` for that platform:
+
+| Platform | Download |
+|---|---|
+| macOS, Apple Silicon | [oak-darwin-arm64](https://oak.space/api/releases/latest/darwin-arm64) |
+| macOS, Intel | [oak-darwin-x86_64](https://oak.space/api/releases/latest/darwin-x86_64) |
+| Linux x86_64 | [oak-linux-x86_64](https://oak.space/api/releases/latest/linux-x86_64) |
+| Linux ARM64 | [oak-linux-arm64](https://oak.space/api/releases/latest/linux-arm64) |
+| Windows x86_64 | [oak-windows-x86_64.exe](https://oak.space/api/releases/latest/windows-x86_64) |
+
+Add `/sha256` or `/minisig` to a link for its checksum or minisign signature,
+and swap `latest` for a version (`v0.113.0`) to pin one. Make the file
+executable, rename it `oak` (`oak.exe` on Windows) and put it on your `PATH`.
+What changed in each release is in [`docs/`](docs/) as `release-X.Y.Z.md`.
 
 ### Windows (x86_64)
 
@@ -71,10 +87,8 @@ irm https://oak.space/install.ps1 | iex
 ```
 
 It installs `oak.exe` to `%USERPROFILE%\.local\bin` and adds that directory to
-your user `PATH`. You can also grab the prebuilt `oak-windows-x86_64.exe` from
-the [latest
-release](https://oak.space/oak/oak/releases) (rename it to
-`oak.exe` and put it on your `PATH`), or build from crates.io with
+your user `PATH`. You can also take `oak-windows-x86_64.exe` from
+[Downloads](#downloads), or build from crates.io with
 `cargo install oakvcs-cli`. `oak upgrade` then updates it in place.
 
 `oak mount` on Windows uses the **Projected File System (ProjFS)**, an optional

@@ -13,7 +13,6 @@ First compiled from `oak <command> --help` at v0.101 and updated incrementally s
 - [Sync with the server](#sync-with-the-server): push, pull, fetch, watch, config
 - [Account & repos](#account--repos): login/logout/whoami, repo visibility
 - [Groups and path rules](#groups-and-path-rules): groups, group, access, owners, approve, partial checkouts, repo move/adopt
-- [Releases and tags](#releases-and-tags): release (alias tag) list, view, create, edit, delete, upload, download, push
 - [Roots](#roots): root list, show, create, archive, pull, push (separate timelines, release lines)
 - [Sites](#sites): Oak Pages
 - [Retention](#retention): retention list, set, remove; expired history versions
@@ -834,42 +833,6 @@ oak grep --remote "fn verify" --json -- libs/auth  # server-side search of main;
 results are redacted by the server, not hash-verified (`verified: false`);
 `oak cat --remote` bytes are verified.
 
-## Releases and tags
-
-A tag and a release are one object: an immutable name on a commit on
-`main`, with optional title, notes, draft/prerelease, and assets. `oak tag`
-is an alias of `oak release`. `oak pull` / `oak clone` sync every published
-tag and its asset list into the local cache; asset **bytes are never
-downloaded** until `oak release download`. Assets are stored with the same
-content-defined chunking as files, so upload sends only chunks the server
-lacks. Needs a server advertising `release_protocol` with releases enabled
-for the repo.
-
-```bash
-oak release create v1.2.0 dist/*.tar.gz --title "1.2.0" --notes-file NOTES.md --json
-oak tag create checkpoint                     # no title or files, on main's head
-oak release create v1.1.9 --commit 3fa2c1 --draft   # older main commit, draft
-oak release list [--limit N] [--offline] --json
-oak release view v1.2.0 [--offline] --json
-oak release edit v1.2.0 --publish | --finalize | --title T | --clear-notes
-oak release upload v1.2.0 extra.zip [--as NAME] --json
-oak release download v1.2.0 [ASSET...] -d out/ --json   # verified by content hash
-oak release remove-asset v1.2.0 extra.zip
-oak release push                      # publish tags kept by `oak clone <git-url>` (after `oak push`)
-oak release delete v1.2.0 --yes
-```
-
-- Tags never move: `create` of an existing name with a different commit
-  fails (`tag_exists`); delete it first to reuse the name. Recreating an
-  identical tag reports `"outcome": "unchanged"`.
-- `--commit` must be on `main`'s first-parent history (`not_on_main`,
-  exit 2). It defaults to `main`'s head; prefixes resolve locally.
-- Drafts are visible only to writers and are not synced by pull.
-  `--finalize` freezes the asset list.
-- `download` writes through a temp file and refuses to overwrite a
-  different existing file without `--force`; an identical file is reported
-  `already_present`.
-
 ## Roots
 
 A root is a separate timeline inside the same repo, with its own head and no
@@ -1016,9 +979,7 @@ bounded primary-chain scope.
 
 ### oak export DEST [-b BRANCH] [--git-branch NAME] [-f]
 Replay the branch's linear history into a fresh **git** repo, preserving
-author + timestamp, plus every cached tag that points into it (annotated
-when it has a title or notes, otherwise lightweight). The documented
-escape hatch off Oak.
+author + timestamp. The documented escape hatch off Oak.
 
 ### oak export --tree-only --at HEAD|FULL_HASH DEST [--json] [--max-files N] [--max-bytes B]
 Materialize exactly one pinned tree — no history replay, no git, no `.oak`.

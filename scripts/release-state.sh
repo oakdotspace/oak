@@ -156,62 +156,22 @@ release_promotion_state() {
   echo promoted
 }
 
-# release_decide_mode CHANNEL_STATE PROMO_STATE
+# release_decide_mode PROMO_STATE
 #
-# The release-mode decision table, factored out so it is directly testable. CHANNEL_STATE is absent|draft|published: the release
-# page's state (the GitHub release read with gh, or the Oak release read by
-# release_tag_state);
-# PROMO_STATE is promoted|unpromoted (as printed by release_promotion_state —
-# an invalid predicate result never reaches this function; callers fail
-# closed on it first).
-#   stdout "fresh" | "resume-post-promotion" | "already-published"
-#   return 3 — inconsistent/unknown combination (reason on stderr); callers
-#              must fail closed and demand operator action.
+# The release-mode decision, factored out so it is directly testable.
+# PROMO_STATE is promoted|unpromoted, as printed by release_promotion_state (an
+# invalid predicate result never reaches this function; callers fail closed on
+# it first). oak.space's promotion is the only published state a release has:
+# the notes are docs/release-X.Y.Z.md in the repo.
+#   stdout "fresh"             — not promoted yet: build, stage, verify, promote
+#   stdout "already-published" — promoted: confirm, rebuild nothing
+#   return 3 — an unknown state (reason on stderr); callers fail closed.
 release_decide_mode() {
-  local gh="$1" promo="$2"
-  case "$gh/$promo" in
-    absent/unpromoted|draft/unpromoted)
-      echo fresh ;;
-    draft/promoted)
-      echo resume-post-promotion ;;
-    published/promoted)
-      echo already-published ;;
-    published/unpromoted)
-      echo "error: inconsistent state — the release is PUBLISHED but oak.space reports the version unpromoted; the flip only ever runs after promote, so promotion state was lost or the channels diverged" >&2
-      return 3 ;;
-    absent/promoted)
-      echo "error: inconsistent state — the version is promoted on oak.space but has no release page; the draft is created before promote ever runs" >&2
-      return 3 ;;
+  case "$1" in
+    unpromoted) echo fresh ;;
+    promoted) echo already-published ;;
     *)
-      echo "error: unrecognized state combination '$gh/$promo'" >&2
-      return 3 ;;
-  esac
-}
-
-# release_draft_action IS_DRAFT TARGET_COMMITISH CURRENT_SHA
-#
-# What a fresh-mode run may do with an EXISTING GitHub release, factored out
-# for testability. Encodes two invariants: a published release
-# is never demoted, and assets built by this run never publish under a tag
-# that would point at an older commit (tag provenance).
-#   stdout "clobber"                — draft already targets this run's SHA
-#   stdout "retarget-then-clobber"  — draft targets another commit; retarget
-#                                     it to CURRENT_SHA before re-uploading
-#   return 3 — published release or unparseable isDraft; never mutate.
-release_draft_action() {
-  local is_draft="$1" target="$2" sha="$3"
-  case "$is_draft" in
-    true)
-      if [ "$target" = "$sha" ]; then
-        echo clobber
-      else
-        echo retarget-then-clobber
-      fi ;;
-    false)
-      echo "error: release is PUBLISHED — never demote a live release; re-dispatch so preflight routes to already-published mode" >&2
-      return 3 ;;
-    *)
-      echo "error: unexpected isDraft value '$is_draft' — refusing to guess" >&2
+      echo "error: unrecognized promotion state '$1'" >&2
       return 3 ;;
   esac
 }
@@ -285,90 +245,4 @@ release_listing_probe() {
       echo >&2
       return 2 ;;
   esac
-}
-
-# release_tag_state NAME LIST_JSON_FILE
-#
-# The state of the Oak release (repo tag) NAME, read from a saved
-# `oak release list --json` payload (scripts/release-oak-ci.sh). The listing
-# must come from the server and be read with a writer's key, or a draft would
-# be invisible and read as absent.
-#   stdout "absent" | "draft" | "published"
-#   return 1 — the payload isn't a server listing, carries NAME more than
-#              once or with a non-boolean draft flag, or is truncated without
-#              NAME (it might be on a later page). Fail closed: an unreadable
-#              listing must never read as "absent", which routes to fresh mode.
-release_tag_state() {
-  local name="$1" list="$2" n draft
-  if ! jq -e '(.source == "remote") and (.tags | type == "array")' "$list" >/dev/null 2>&1; then
-    echo "error: not a server \`oak release list --json\` payload — failing closed. Raw payload:" >&2
-    cat "$list" >&2 || true
-    echo >&2
-    return 1
-  fi
-  n=$(jq --arg n "$name" '[.tags[] | select(.name == $n)] | length' "$list")
-  case "$n" in
-    0)
-      if jq -e '.truncated == true' "$list" >/dev/null; then
-        echo "error: the tag listing is truncated and doesn't include $name — failing closed" >&2
-        return 1
-      fi
-      echo absent ;;
-    1)
-      draft=$(jq -r --arg n "$name" '.tags[] | select(.name == $n) | .draft' "$list")
-      case "$draft" in
-        true) echo draft ;;
-        false) echo published ;;
-        *)
-          echo "error: tag $name has draft='$draft' (expected true or false) — failing closed" >&2
-          return 1 ;;
-      esac ;;
-    *)
-      echo "error: the tag listing carries $name $n times — failing closed" >&2
-      return 1 ;;
-  esac
-}
-
-# nightly_prerelease_blocker KEY_PRESENT OAK_BIN
-#
-# What stops this run creating the nightly's Oak prerelease. KEY_PRESENT is
-# "true" when OAK_RELEASE_API_KEY has a value; OAK_BIN is the runner's `oak`.
-#   stdout  what's missing, for the caller's message (nothing when ready)
-#   return  0 ready, 1 blocked
-nightly_prerelease_blocker() {
-  local missing=""
-  [ "$1" = true ] || missing="the OAK_RELEASE_API_KEY secret"
-  [ -x "$2" ] || missing="${missing:+$missing and }the oak CLI (looked for '$2' as the runner's user)"
-  [ -n "$missing" ] || return 0
-  echo "$missing"
-  return 1
-}
-
-# nightly_tags_to_prune LIST_JSON_FILE KEEP
-#
-# Prints, one per line, the published nightly prereleases past the newest KEEP
-# in an `oak release list --json` payload. Names are nightly-YYYYMMDD.<hash>,
-# so a day sorts lexically; published_at breaks ties within a day. Fails closed
-# on anything else: a wrong answer here deletes a release. Tags that aren't
-# prereleases named this way, and drafts, are never listed.
-nightly_tags_to_prune() {
-  local file="$1" keep="$2"
-  jq -e 'type == "object" and (.tags | type == "array")' "$file" >/dev/null 2>&1 || {
-    echo "error: not a server \`oak release list --json\` payload — failing closed. Raw payload:" >&2
-    cat "$file" >&2 || true
-    return 1
-  }
-  jq -e '.truncated != true' "$file" >/dev/null || {
-    echo "error: the release listing is truncated — failing closed" >&2
-    return 1
-  }
-  jq -r --argjson keep "$keep" '
-    [ .tags[]
-      | select(.prerelease == true and .draft == false)
-      | select(.name | test("^nightly-[0-9]{8}\\.[0-9a-f]{8}$")) ]
-    | sort_by([.name[8:16], .published_at])
-    | reverse
-    | .[$keep:]
-    | .[].name
-  ' "$file"
 }

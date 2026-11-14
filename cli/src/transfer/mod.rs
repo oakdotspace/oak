@@ -1,8 +1,8 @@
 //! Content transfer: one chunk mapping, one uploader.
 //!
 //! Every path that sends blob content to a server — ordinary push, headless
-//! blob preload, phase-one bootstrap, staged publication and release asset
-//! upload — goes through this module:
+//! blob preload, phase-one bootstrap and staged publication — goes through
+//! this module:
 //!
 //! - [`map_blob`] / [`map_blob_reader`] are the only way the CLI turns blob
 //!   bytes into a chunk mapping. They are thin wire-typed wrappers over
@@ -134,9 +134,9 @@ pub(super) enum Claim {
     Elsewhere,
 }
 
-/// Shared state of one content-transfer operation (one `oak push`, one
-/// release asset upload): the bounded upload resources, the have/want/
-/// in-flight chunk set, the observed counts and the progress line.
+/// Shared state of one content-transfer operation (one `oak push`): the
+/// bounded upload resources, the have/want/in-flight chunk set, the
+/// observed counts and the progress line.
 ///
 /// The chunk set is what makes "a chunk is negotiated, uploaded and
 /// acknowledged at most once per operation" true even when several uploaders

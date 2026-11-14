@@ -59,9 +59,6 @@ oak root create stable --from main # a root: a separate timeline, empty or start
 oak root pull|push stable [--json]  # its files in roots/stable/, ignored by the checkout (list|show|archive)
 oak site create NAME --dir public  # Oak Pages: serve a folder of main at https://NAME.oak.page/ (list|show|set|rename|rm|deploys|redeploy|rollback|check)
 oak site domain add NAME example.com # serve the site on your own domain too (verify|primary|rm|list)
-oak release create v1.2.0 dist/* --title T --notes-file F --json # tag main + attach assets (`oak tag` is an alias)
-oak release list|view NAME [--offline] --json # tags/releases; pull syncs metadata, never asset bytes
-oak release download v1.2.0 [ASSET...] -d DIR --json # fetch assets on demand, verified by content hash
 oak auth status --json             # credential source (never the secret), identity, admin reachability
 oak mcp [--allow-write]             # MCP server over stdio: read-only tools; the flag adds commit, desc, push. Never merges or closes
 oak access --json                   # path rules (server-side): dir, owner group, approval, readers/writers

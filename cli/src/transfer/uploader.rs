@@ -379,7 +379,7 @@ impl Drop for Claims<'_> {
 }
 
 /// Uploads the chunks a server is missing. One per destination repository
-/// and deadline; every transport and `oak release` share it.
+/// and deadline; every transport shares it.
 pub(crate) struct ChunkUploader<'a> {
     pub(crate) remote: &'a str,
     pub(crate) endpoint_path: &'a str,

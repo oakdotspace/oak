@@ -13,13 +13,10 @@
 #   windows  cross-compiled with cargo-xwin (make build-release-windows-xwin)
 #   app      the OakMount app: xcodebuild, signed, notarized, stapled
 #
-# Publishing uses the mode table in scripts/release-state.sh and a fail-closed
-# order, with the repo's own Oak release (`oak release`, the tag vX.Y.Z on
-# oak/oak):
-# draft release -> stage on oak.space -> byte-verify both channels -> promote
-# -> confirm -> publish and finalize the release. The tag points at the Oak
-# commit being released. Release writes use OAK_API_KEY (an API key with write
-# access to the repo), since the job's own task token can't write tags.
+# Publishing goes to oak.space's CLI distribution (/api/releases, what
+# `oak upgrade` and the installers read), in a fail-closed order: stage ->
+# byte-verify what oak.space serves -> promote -> confirm. The release notes
+# are docs/release-X.Y.Z.md in the repo; nothing else is published.
 #
 # Key hygiene on a persistent host (from release-macos.yml, which this
 # replaces): every cargo build runs first, with no secret anywhere on the
@@ -32,11 +29,9 @@
 #   prepare          toolchain + targets; prints KEY=VALUE lines for $GITHUB_ENV
 #   preflight        tools, secrets, version, server capability, release mode
 #                    (state in target/release-ci/)
-#   build-macos      darwin-arm64 + darwin-x86_64, ad-hoc signed, plus the
-#                    engine header and fixtures tarball
+#   build-macos      darwin-arm64 + darwin-x86_64, ad-hoc signed
 #   build-linux      linux-x86_64 + linux-arm64 (container)
 #   build-windows    windows-x86_64 (cargo-xwin)
-#                    (each build phase builds the CLI and the engine library)
 #   sign-macos       signing keychain from the P12; Developer ID codesign
 #   build-app        provisioning profiles; signed OakMount app (xcodebuild)
 #   notarize         notarize + staple the app; OakMount.zip
@@ -44,14 +39,14 @@
 #   verify           architectures, version, signatures of every artifact
 #   sign             minisign everything, check key agreement, SHA256SUMS
 #   deliver          copy the signed bundle to the runner's outbox
-#   publish          draft -> stage -> verify -> promote -> confirm -> flip
+#   publish          stage -> verify -> promote -> confirm
 #
-# Build and signing phases do nothing outside fresh mode: a resumed or
-# already-published release is never rebuilt (minisign signatures are
-# timestamped, so a rebuild never byte-matches the promoted sidecars).
+# Build and signing phases do nothing outside fresh mode: an already-promoted
+# release is never rebuilt (minisign signatures are timestamped, so a rebuild
+# never byte-matches the promoted sidecars).
 #
 # Nightly (RELEASE_CHANNEL=nightly, from .oak/workflows/nightly.yml): the same
-# build, signing and verification phases, with three differences.
+# build, signing and verification phases, with these differences.
 #   * Every binary is stamped OAK_BUILD_CHANNEL=nightly and
 #     OAK_BUILD_ID=YYYYMMDD.<first 8 hex of the Oak commit>, so `oak --version`
 #     reads `oak 0.106.0 (nightly 20261027.b8d19ad7)`.
@@ -64,11 +59,6 @@
 #     /api/releases/latest never moves. The preflight skips the build when
 #     every platform already serves this commit (NIGHTLY_FORCE=true rebuilds
 #     anyway).
-#   * Each nightly is also an Oak prerelease, nightly-<id> on oak/oak, so the
-#     Releases page and GitHub (through the mirror's release sync) carry it.
-#     Only the newest NIGHTLY_KEEP stay; older ones are deleted. oak.space's
-#     `nightly` version stays what `oak upgrade` reads, so a failure here can't
-#     reach clients: it fails the run after the channel has updated.
 #
 # Publishing happens only for a deploy of `main` with RELEASE_DRY_RUN unset.
 # Anything else (a dry run, a deploy from another branch the environment
@@ -76,10 +66,10 @@
 # the signing secrets: it then builds ad-hoc-signed binaries and skips the app.
 #
 # Environment: OAK_CI_* (injected by Oak CI), RELEASE_CHANNEL (stable, the
-# default, or nightly), NIGHTLY_FORCE, NIGHTLY_KEEP, RELEASE_DRY_RUN,
-# RELEASE_VERSION (optional vX.Y.Z check), OAK_URL, OAK_REPO, OAK_BIN,
-# RELEASE_OUTBOX, SIGNING_KEYCHAIN (from prepare), and per-step secrets:
-# OAK_API_KEY, OAK_ADMIN_API_KEY, MINISIGN_SECKEY, MINISIGN_PASSWORD,
+# default, or nightly), NIGHTLY_FORCE, RELEASE_DRY_RUN, RELEASE_VERSION
+# (optional vX.Y.Z check), OAK_URL, RELEASE_OUTBOX, SIGNING_KEYCHAIN (from
+# prepare), and per-step secrets: OAK_ADMIN_API_KEY, MINISIGN_SECKEY,
+# MINISIGN_PASSWORD,
 # MACOS_CERT_P12_BASE64, MACOS_CERT_PASSWORD, MACOS_KEYCHAIN_PASSWORD,
 # MACOS_SIGN_IDENTITY, MACOS_HOST_PROFILE_BASE64, MACOS_EXT_PROFILE_BASE64,
 # MACOS_NOTARY_KEY_BASE64, MACOS_NOTARY_KEY_ID, MACOS_NOTARY_ISSUER_ID.
@@ -89,10 +79,6 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 STATE_DIR="$PWD/target/release-ci"
 OAK_URL="${OAK_URL:-https://oak.space}"
-# The repo whose Oak release (tag) each stable version publishes, and the
-# `oak` CLI that writes it: the runner's own install, not this run's build.
-OAK_REPO="${OAK_REPO:-oak/oak}"
-OAK_BIN="${OAK_BIN:-$(command -v oak || echo "$HOME/.local/bin/oak")}"
 APP="macos/OakFS/build/Build/Products/Release/Oak Mount.app"
 # Profiles are installed under Xcode's own name for them, <UUID>.provisionprofile.
 # A running Xcode signed into the team syncs these directories and deleted
@@ -108,20 +94,8 @@ PROFILE_DIRS=(
 # removes them.
 LEGACY_PROFILE_FILES=(oak-release-mount.provisionprofile oak-release-oakfsext.provisionprofile)
 
-# The editor extensions' library, header and conformance fixtures
-# (docs/engine-contract.md). They ship on the Oak release only: nothing stages
-# them on oak.space, and no client installs them, so they're outside SHA256SUMS
-# and minisign. An extension's oak-engine.lock pins each by content hash, which
-# `oak release download` verifies.
-ENGINE_ASSETS=(
-  oak-engine-darwin-arm64.dylib oak-engine-darwin-x86_64.dylib
-  oak-engine-linux-x86_64.so oak-engine-linux-arm64.so
-  oak-engine-windows-x86_64.dll
-  oak_engine.h oak-engine-fixtures.tar.gz
-)
-
-# Every asset of a stable release, and the client-installed subset that
-# SHA256SUMS covers (the CLI and app sets).
+# Every asset of a release, and the client-installed subset that SHA256SUMS
+# covers (the CLI and app sets).
 EXPECTED=(
   oak-darwin-arm64 oak-darwin-x86_64 oak-linux-x86_64 oak-linux-arm64
   oak-windows-x86_64.exe
@@ -130,7 +104,6 @@ EXPECTED=(
   oak-windows-x86_64.exe.minisig
   OakMount.zip OakMount.zip.minisig
   SHA256SUMS
-  "${ENGINE_ASSETS[@]}"
 )
 SUMMED=(
   oak-darwin-arm64 oak-darwin-x86_64 oak-linux-x86_64 oak-linux-arm64
@@ -148,11 +121,6 @@ case "$CHANNEL" in
 esac
 # The oak.space release version the nightly occupies. Never promoted.
 NIGHTLY_VERSION=nightly
-# Nightly prereleases kept on the release repo, counting the newest.
-NIGHTLY_KEEP="${NIGHTLY_KEEP:-7}"
-case "$NIGHTLY_KEEP" in
-  ''|*[!0-9]*|0) die "NIGHTLY_KEEP must be a positive integer, not '$NIGHTLY_KEEP'." ;;
-esac
 
 is_nightly() { [ "$CHANNEL" = nightly ]; }
 
@@ -245,36 +213,6 @@ fetch_release_listing() {
   fi
 }
 
-# `oak release ...` against the release repo on $OAK_URL, authenticated with
-# OAK_API_KEY from the step's environment.
-oak_release() {
-  "$OAK_BIN" release "$@" --repo "$OAK_REPO" --remote "$OAK_URL"
-}
-
-# `oak release ARGS --json` with its JSON in FILE. On failure that JSON holds
-# the server's refusal, so print it: the callers' "details above" points here.
-oak_release_into() {
-  local out="$1"
-  shift
-  oak_release "$@" > "$out" && return 0
-  local status=$?
-  echo "oak release $1 failed (exit $status):" >&2
-  cat "$out" >&2 2>/dev/null || true
-  return "$status"
-}
-
-# Prints absent | draft | published for the Oak release $1. A CLI or API
-# error is never read as "absent" (that would route a live release into
-# fresh mode).
-oak_release_state() {
-  local version="$1" out="$STATE_DIR/tags-$1.json"
-  oak_release list --limit 1000 --json > "$out" || {
-    echo "oak release list failed (details above)." >&2
-    return 1
-  }
-  release_tag_state "$version" "$out"
-}
-
 # ---------------------------------------------------------------------------
 
 phase_prepare() {
@@ -301,7 +239,6 @@ phase_preflight() {
   for tool in $tools; do
     command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
   done
-  is_nightly || [ -x "$OAK_BIN" ] || missing="$missing oak"
   if ! command -v brew >/dev/null 2>&1 || [ ! -x "$(brew --prefix llvm 2>/dev/null)/bin/llvm-lib" ]; then
     missing="$missing llvm(brew)"
   fi
@@ -331,7 +268,6 @@ phase_preflight() {
   # MINISIGN_PASSWORD is optional: an unencrypted key legitimately has none.
   local name
   missing=""
-  [ -n "${OAK_API_KEY:-}" ] || missing="$missing OAK_RELEASE_API_KEY"
   [ -n "${OAK_ADMIN_API_KEY:-}" ] || missing="$missing OAK_ADMIN_API_KEY"
   for name in MINISIGN_SECKEY MACOS_CERT_P12_BASE64 MACOS_CERT_PASSWORD MACOS_KEYCHAIN_PASSWORD \
               MACOS_HOST_PROFILE_BASE64 MACOS_EXT_PROFILE_BASE64 \
@@ -361,22 +297,13 @@ phase_preflight() {
   esac
   echo "$OAK_URL can stage and promote releases."
 
-  # The release tag points at exactly the Oak commit this run builds. The
-  # server takes only a full hash, and only a commit on main.
-  [[ "${OAK_CI_COMMIT:-}" =~ ^[0-9a-f]{64}$ ]] \
-    || die "OAK_CI_COMMIT is '${OAK_CI_COMMIT:-unset}', not a full Oak commit hash; is this running under Oak CI?"
-  state_put tag_commit "$OAK_CI_COMMIT"
-  echo "Release tag: $version on $OAK_REPO at ${OAK_CI_COMMIT:0:12} ($("$OAK_BIN" --version))"
-
-  # Release mode from the observed state of both channels, before any build.
-  local tag_state promo_state mode
-  tag_state=$(oak_release_state "$version") \
-    || die "can't read $OAK_REPO's releases on $OAK_URL (details above). Check OAK_RELEASE_API_KEY has write access to $OAK_REPO and releases are enabled for it."
+  # Release mode from oak.space's promotion state, before any build.
+  local promo_state mode
   fetch_release_listing "$STATE_DIR/mode-releases.json" || die "can't read $OAK_URL's release listing."
   promo_state=$(release_promotion_state "$version" "$STATE_DIR/mode-releases.json") \
     || die "$version's promotion state on $OAK_URL is invalid or ambiguous (details above). Operator action required."
-  echo "Observed state: release=$tag_state oak.space=$promo_state"
-  mode=$(release_decide_mode "$tag_state" "$promo_state") \
+  echo "Observed state: oak.space=$promo_state"
+  mode=$(release_decide_mode "$promo_state") \
     || die "inconsistent release state for $version (details above). Operator action required; don't deploy again until it's resolved."
   state_put mode "$mode"
   echo "Release mode: $mode"
@@ -407,14 +334,6 @@ preflight_nightly() {
     [ "${!flag:-false}" = "true" ] || missing="$missing $name"
   done
   [ -z "$missing" ] || die "a nightly needs these environment secrets:$missing. Add them in Settings -> Environments -> nightly, or set RELEASE_DRY_RUN=true."
-  # Not checked as a hard requirement here: the update channel shouldn't stop
-  # over a prerelease, so a build still ships, and publish then fails the run.
-  # shellcheck source=scripts/release-state.sh
-  source scripts/release-state.sh
-  local blocker
-  blocker=$(nightly_prerelease_blocker "${HAS_OAK_RELEASE_API_KEY:-false}" "$OAK_BIN") \
-    || warn "missing $blocker: a nightly built by this run updates the channel, then fails because it can't create the Oak prerelease."
-
   local code
   code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$OAK_URL/api/releases/stage" -H 'Content-Type: application/json' -d '{}')
   case "$code" in
@@ -478,8 +397,6 @@ phase_build_linux() {
   mkdir -p target/releases
   docker cp "$cid:/src/target/releases/oak-linux-x86_64" target/releases/oak-linux-x86_64
   docker cp "$cid:/src/target/releases/oak-linux-arm64" target/releases/oak-linux-arm64
-  docker cp "$cid:/src/target/releases/oak-engine-linux-x86_64.so" target/releases/oak-engine-linux-x86_64.so
-  docker cp "$cid:/src/target/releases/oak-engine-linux-arm64.so" target/releases/oak-engine-linux-arm64.so
 }
 
 phase_build_windows() {
@@ -629,18 +546,11 @@ phase_verify() {
   file oak-linux-x86_64 | grep -q 'ELF 64-bit LSB.*x86-64' || die "oak-linux-x86_64 is not an x86-64 ELF."
   file oak-linux-arm64 | grep -q 'ELF 64-bit LSB.*ARM aarch64' || die "oak-linux-arm64 is not an aarch64 ELF."
   file oak-windows-x86_64.exe | grep -q 'PE32+ executable.*x86-64' || die "oak-windows-x86_64.exe is not an x86-64 PE."
-  [ "$(lipo -archs oak-engine-darwin-arm64.dylib)" = arm64 ] || die "oak-engine-darwin-arm64.dylib is not arm64."
-  [ "$(lipo -archs oak-engine-darwin-x86_64.dylib)" = x86_64 ] || die "oak-engine-darwin-x86_64.dylib is not x86_64."
-  file oak-engine-linux-x86_64.so | grep -q 'ELF 64-bit LSB.*x86-64' || die "oak-engine-linux-x86_64.so is not an x86-64 ELF."
-  file oak-engine-linux-arm64.so | grep -q 'ELF 64-bit LSB.*ARM aarch64' || die "oak-engine-linux-arm64.so is not an aarch64 ELF."
-  file oak-engine-windows-x86_64.dll | grep -q 'PE32+ executable.*x86-64' || die "oak-engine-windows-x86_64.dll is not an x86-64 PE."
-  grep -q 'oak_engine_call' oak_engine.h || die "oak_engine.h doesn't declare oak_engine_call."
-  tar -tzf oak-engine-fixtures.tar.gz | grep -q '^conformance/cli_parse.json$' || die "oak-engine-fixtures.tar.gz has no cli_parse.json."
   if [ ! -f "$STATE_DIR/sign_identity" ]; then
     echo "Unsigned dry run: architectures and version check out."
     return 0
   fi
-  for b in oak-darwin-arm64 oak-darwin-x86_64 oak-engine-darwin-arm64.dylib oak-engine-darwin-x86_64.dylib; do
+  for b in oak-darwin-arm64 oak-darwin-x86_64; do
     codesign --verify --strict --verbose=2 "$b"
     info="$(codesign --display --verbose=4 "$b" 2>&1)"
     grep -q '^Authority=Developer ID Application' <<<"$info" || { echo "$info"; die "$b is not Developer ID signed."; }
@@ -772,29 +682,11 @@ phase_publish() {
   echo "Publishing $version (mode: $mode)"
 
   if [ "$mode" = "fresh" ]; then
-    publish_draft "$version" "$(state_get tag_commit)"
     publish_stage "$version"
+    publish_verify "$version"
   fi
-  publish_verify "$version" "$mode"
   publish_promote "$version" "$mode"
-  publish_release "$version"
-  echo "Published $version on $OAK_URL ($OAK_URL/$OAK_REPO/releases/tag/$version)."
-}
-
-# Publish the draft and freeze its asset list. Promotion already made the
-# version what `oak upgrade` installs; this makes the release page public.
-# Both flags are one-way, so an already-published, finalized release is left
-# as it is, and a live release is never demoted.
-publish_release() {
-  local version="$1" out="$STATE_DIR/release-final.json" args=()
-  oak_release view "$version" --json > "$out" || die "can't read release $version (details above)."
-  [ "$(jq -r '.tag.draft' "$out")" = true ] && args+=(--publish)
-  [ "$(jq -r '.tag.finalized' "$out")" = true ] || args+=(--finalize)
-  if [ "${#args[@]}" -gt 0 ]; then
-    oak_release edit "$version" "${args[@]}" --json > "$out" || die "can't publish release $version (details above)."
-  fi
-  jq -e '.tag.draft == false and .tag.finalized == true' "$out" >/dev/null \
-    || die "release $version is still a draft or not finalized after publishing: $(jq -c '.tag | {draft, finalized}' "$out")"
+  echo "Published $version on $OAK_URL (notes: docs/release-${version#v}.md)."
 }
 
 # Stage this run's build as oak.space's `nightly` version, which replaces
@@ -831,85 +723,6 @@ publish_nightly() {
     echo "OK $platform"
   done
   echo "Published nightly $build on $OAK_URL (version '$NIGHTLY_VERSION'; never promoted)."
-  publish_nightly_release "$build"
-}
-
-# Publish this build as the Oak prerelease nightly-<build>: a draft until every
-# asset is up, so the mirror's release sync sees it whole. A rerun of one
-# commit on one day reuses the name, so a leftover draft is replaced and a
-# published one left alone. Then drop nightlies past NIGHTLY_KEEP.
-publish_nightly_release() {
-  local build="$1" tag="nightly-$1" state assets=() f name blocker
-  # shellcheck source=scripts/release-state.sh
-  source scripts/release-state.sh
-  blocker=$(nightly_prerelease_blocker "${OAK_API_KEY:+true}" "$OAK_BIN") \
-    || die "can't create the Oak prerelease $tag: missing $blocker. The channel already serves $build. Fix this (docs/release-on-oak-ci.md), then deploy with NIGHTLY_FORCE=true to publish it."
-  for f in "${EXPECTED[@]}"; do
-    [ -f "target/releases/$f" ] || die "target/releases/$f is missing; a nightly prerelease ships all ${#EXPECTED[@]} assets."
-    assets+=("$f")
-  done
-  state=$(oak_release_state "$tag") || die "can't read release $tag (details above)."
-  case "$state" in
-    published)
-      echo "Oak prerelease $tag is already published."
-      ;;
-    draft|absent)
-      if [ "$state" = draft ]; then
-        echo "Deleting the draft prerelease $tag an earlier run left."
-        oak_release delete "$tag" --yes --json >&2 || die "can't delete the draft prerelease $tag (details above)."
-      fi
-      (cd target/releases && oak_release_into "$STATE_DIR/nightly-draft.json" create "$tag" --draft --prerelease \
-        --commit "$(state_get commit)" --title "Nightly $build" \
-        --notes "Build of \`main\` at $(state_get commit). Rolling; deleted after $NIGHTLY_KEEP newer nightlies." \
-        "${assets[@]}" --json) \
-        || die "can't create the prerelease $tag (details above)."
-      oak_release_into "$STATE_DIR/nightly-release.json" edit "$tag" --publish --finalize --json \
-        || die "can't publish the prerelease $tag (details above)."
-      jq -e '.tag.draft == false and .tag.finalized == true' "$STATE_DIR/nightly-release.json" >/dev/null \
-        || die "prerelease $tag is still a draft or not finalized after publishing."
-      echo "Published Oak prerelease $tag ($OAK_URL/$OAK_REPO/releases/tag/$tag)."
-      ;;
-  esac
-
-  oak_release_into "$STATE_DIR/nightly-tags.json" list --limit 1000 --json || die "oak release list failed (details above)."
-  nightly_tags_to_prune "$STATE_DIR/nightly-tags.json" "$NIGHTLY_KEEP" > "$STATE_DIR/nightly-prune" \
-    || die "can't read the nightly prereleases (details above)."
-  while IFS= read -r name; do
-    echo "Deleting old nightly $name."
-    oak_release delete "$name" --yes --json >&2 || die "can't delete $name (details above)."
-  done < "$STATE_DIR/nightly-prune"
-}
-
-# Create the Oak release as an invisible DRAFT tag on commit $2, with every
-# asset. A draft left by an earlier run is deleted and recreated: its tag
-# can't be repointed and its assets can't be replaced in place, and a draft
-# is visible only to the repo's writers, so nothing public changes. Requires
-# every asset, including the notarized app.
-publish_draft() {
-  local version="$1" commit="$2" f state notes="$STATE_DIR/release-notes.md"
-  for f in "${EXPECTED[@]}"; do
-    [ -f "target/releases/$f" ] || die "target/releases/$f is missing; a stable release ships all ${#EXPECTED[@]} assets."
-  done
-  state_is app_notarized true || die "OakMount.zip wasn't notarized in this run."
-  state=$(oak_release_state "$version") || die "can't read release $version (details above)."
-  case "$state" in
-    absent) ;;
-    draft)
-      echo "Deleting the draft release $version an earlier run left."
-      oak_release delete "$version" --yes --json >&2 || die "can't delete the draft release $version (details above)."
-      ;;
-    *) die "release $version is already $state; fresh mode never changes a live release (published mid-run?). Deploy again so preflight picks the right mode." ;;
-  esac
-  # The version's release notes when docs/ has them, else a pointer to the repo.
-  if [ -f "docs/release-${version#v}.md" ]; then
-    cp "docs/release-${version#v}.md" "$notes"
-  else
-    printf '**Full Changelog**: %s/%s\n' "$OAK_URL" "$OAK_REPO" > "$notes"
-  fi
-  (cd target/releases && oak_release_into "$STATE_DIR/release-draft.json" create "$version" --draft \
-    --commit "$commit" --title "$version" --notes-file "$notes" "${EXPECTED[@]}" --json) \
-    || die "can't create the draft release $version (details above)."
-  echo "Draft release $version is on $OAK_REPO (invisible until the final step)."
 }
 
 # Stage on oak.space (content-addressed, unpromoted, not selectable yet).
@@ -932,46 +745,20 @@ publish_stage() {
   warn "$version is already fully promoted on $OAK_URL; skipping staging and verifying against the promoted assets."
 }
 
-# Byte-level verification of both channels BEFORE promoting. Fresh mode
-# compares everything to this run's build and writes the promote payload;
-# resume/published modes check that the two channels agree.
+# Byte-level verification of what oak.space serves BEFORE promoting: every
+# platform's binary, the /sha256 install.sh reads, and the minisig, against
+# this run's build. Writes the promote payload.
 publish_verify() {
-  local version="$1" mode="$2" rel_dir="$STATE_DIR/release-verify" dl="$STATE_DIR/oakspace-verify"
-  local published expected asset platform file want got served url
-  rm -rf "$rel_dir" "$dl"
-  mkdir -p "$rel_dir" "$dl"
-
-  oak_release_into "$STATE_DIR/release-view.json" view "$version" --json || die "can't read release $version (details above)."
-  published=$(jq -r '.tag.assets[].name' "$STATE_DIR/release-view.json" | sort)
-  expected=$(printf '%s\n' "${EXPECTED[@]}" | sort)
-  if [ "$published" != "$expected" ]; then
-    diff <(printf '%s\n' "$expected") <(printf '%s\n' "$published") || true
-    die "release $version's assets don't exactly match the expected set (diff above: expected vs actual)."
-  fi
-  # `oak release download` checks each file against its content hash.
-  oak_release download "$version" --dir "$rel_dir" --json > /dev/null || die "can't download release $version's assets (details above)."
-  for asset in "${EXPECTED[@]}"; do
-    [ -f "$rel_dir/$asset" ] || die "release asset $asset failed to download."
-  done
+  local version="$1" dl="$STATE_DIR/oakspace-verify" asset platform file want got served url
+  local payload='{"platforms":{}}' minisig_sha
+  rm -rf "$dl"
+  mkdir -p "$dl"
   for asset in "${SUMMED[@]}"; do
-    grep -qE " \*?$asset\$" "$rel_dir/SHA256SUMS" || die "SHA256SUMS doesn't list $asset."
+    grep -qE " \*?$asset\$" target/releases/SHA256SUMS || die "SHA256SUMS doesn't list $asset."
   done
-  (cd "$rel_dir" && shasum -a 256 -c SHA256SUMS) || die "SHA256SUMS doesn't match the release assets."
-
-  if [ "$mode" = "fresh" ]; then
-    for asset in "${EXPECTED[@]}"; do
-      cmp -s "target/releases/$asset" "$rel_dir/$asset" || die "release asset $asset doesn't byte-match this run's build."
-    done
-    echo "Release: all ${#EXPECTED[@]} assets byte-identical to this run's build."
-  fi
-
-  # oak.space, per platform: the binary, the /sha256 install.sh reads, and
-  # the minisig. The reference is this run's build in fresh mode, otherwise
-  # the release's assets.
-  local ref_dir="$rel_dir" payload='{"platforms":{}}' minisig_sha
-  [ "$mode" = "fresh" ] && ref_dir="target/releases"
+  (cd target/releases && shasum -a 256 -c SHA256SUMS) || die "SHA256SUMS doesn't match this run's build."
   for platform in "${PLATFORMS[@]}"; do
-    file="$ref_dir/$(platform_file "$platform")"
+    file="target/releases/$(platform_file "$platform")"
     want=$(shasum -a 256 "$file" | awk '{print $1}')
     url="$OAK_URL/api/releases/$version/$platform"
     curl --fail-with-body -sS -o "$dl/$platform.bin" "$url" || die "$url is not being served."
@@ -990,17 +777,15 @@ publish_verify() {
       '.platforms[$p] = {sha256: $s, minisig_sha256: $m}' <<<"$payload")
     echo "OK $platform"
   done
-  if [ "$mode" = "fresh" ]; then
-    printf '%s\n' "$payload" | jq . > "$STATE_DIR/promote-payload.json"
-    echo "Promote payload:"
-    cat "$STATE_DIR/promote-payload.json"
-  fi
-  echo "Both channels verified for $version."
+  printf '%s\n' "$payload" | jq . > "$STATE_DIR/promote-payload.json"
+  echo "Promote payload:"
+  cat "$STATE_DIR/promote-payload.json"
+  echo "oak.space serves this run's build for $version."
 }
 
 # Promote with the verified hash map (fresh), then require the re-queried
 # server state to say promoted: an HTTP 200 from promote is not the
-# postcondition. The resume/published modes only confirm.
+# postcondition. An already-promoted release only confirms.
 publish_promote() {
   local version="$1" mode="$2" state payload="$STATE_DIR/promote-payload.json"
   if [ "$mode" = "fresh" ]; then

@@ -96,15 +96,6 @@ owners	json
 pull	json	
 push	json	
 refs inspect	json	
-release create	json	
-release delete	json	
-release download	json	
-release edit	json	
-release list	json	
-release push	json	
-release remove-asset	json	
-release upload	json	
-release view	json	
 repo adopt	json	
 repo list	json	
 repo move	json	

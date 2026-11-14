@@ -332,38 +332,19 @@ else
 fi
 stop_stub
 
-# ------------------------------------------- 5. mode-decision matrix
-expect_mode() { # $1 name, $2 gh, $3 promo, $4 want_out, $5 want_rc
+# ------------------------------------------- 5. mode decision
+expect_mode() { # $1 name, $2 promo, $3 want_out, $4 want_rc
   local out rc
-  out=$(release_decide_mode "$2" "$3" 2>/dev/null); rc=$?
-  if [ "$rc" -eq "$5" ] && [ "$out" = "$4" ]; then
+  out=$(release_decide_mode "$2" 2>/dev/null); rc=$?
+  if [ "$rc" -eq "$4" ] && [ "$out" = "$3" ]; then
     ok "mode: $1"
   else
-    bad "mode: $1 (got out='${out}' rc=$rc; want out='$4' rc=$5)"
+    bad "mode: $1 (got out='${out}' rc=$rc; want out='$3' rc=$4)"
   fi
 }
-expect_mode "absent+unpromoted -> fresh"           absent    unpromoted fresh 0
-expect_mode "draft+unpromoted -> fresh"            draft     unpromoted fresh 0
-expect_mode "draft+promoted -> resume"             draft     promoted   resume-post-promotion 0
-expect_mode "published+promoted -> published"      published promoted   already-published 0
-expect_mode "published+unpromoted -> inconsistent" published unpromoted "" 3
-expect_mode "absent+promoted -> inconsistent"      absent    promoted   "" 3
-expect_mode "garbage state -> inconsistent"        banana    promoted   "" 3
-
-# ------------------------------------------- 6. draft-action decision
-expect_draft() { # $1 name, $2 is_draft, $3 target, $4 sha, $5 want_out, $6 want_rc
-  local out rc
-  out=$(release_draft_action "$2" "$3" "$4" 2>/dev/null); rc=$?
-  if [ "$rc" -eq "$6" ] && [ "$out" = "$5" ]; then
-    ok "draft: $1"
-  else
-    bad "draft: $1 (got out='${out}' rc=$rc; want out='$5' rc=$6)"
-  fi
-}
-expect_draft "same-SHA draft -> clobber"            true  sha1 sha1 clobber 0
-expect_draft "stale draft -> retarget-then-clobber" true  sha0 sha1 retarget-then-clobber 0
-expect_draft "published -> refuse"                  false sha1 sha1 "" 3
-expect_draft "garbage isDraft -> refuse"            banana sha1 sha1 "" 3
+expect_mode "unpromoted -> fresh"          unpromoted fresh 0
+expect_mode "promoted -> already-published" promoted   already-published 0
+expect_mode "garbage state -> refused"      banana     "" 3
 
 # ------------------------------------------- 7. post-promote /sha256 spot check
 ATTESTED=target/releases/promote-payload.json  # written by test 3d (six keys)
@@ -643,189 +624,19 @@ fi
 stop_stub
 rm -f target/releases/stage-attestations.json
 
-# ------------------------------------------------- release_tag_state
-# The Oak release's state, from `oak release list --json` (release-oak-ci.sh).
-# Anything unreadable fails closed instead of reading as "absent".
-tags_json() { # $1 = jq expression for the payload
-  jq -n "$1" > "$TMP/tags.json"
-}
-expect_tag() { # NAME EXPECTED_OUT EXPECTED_RC
-  local out rc
-  out=$(release_tag_state "$V" "$TMP/tags.json" 2>"$TMP/err.log"); rc=$?
-  if [ "$rc" -eq "$3" ] && [ "$out" = "$2" ]; then
-    ok "tag: $1"
-  else
-    bad "tag: $1 (rc=$rc out='$out', want rc=$3 out='$2')"; sed 's/^/    /' "$TMP/err.log" >&2
-  fi
-}
-tags_json '{source: "remote", tags: [{name: "v0.1.0", draft: false}]}'
-expect_tag "no such tag -> absent" absent 0
-tags_json '{source: "remote", tags: []}'
-expect_tag "empty listing -> absent" absent 0
-tags_json "{source: \"remote\", tags: [{name: \"$V\", draft: true}]}"
-expect_tag "draft tag -> draft" draft 0
-tags_json "{source: \"remote\", tags: [{name: \"$V\", draft: false}]}"
-expect_tag "published tag -> published" published 0
-tags_json "{source: \"remote\", truncated: true, tags: [{name: \"v0.1.0\", draft: false}]}"
-expect_tag "truncated listing without the tag -> refused" "" 1
-tags_json "{source: \"remote\", truncated: true, tags: [{name: \"$V\", draft: false}]}"
-expect_tag "truncated listing with the tag -> published" published 0
-tags_json "{source: \"local\", tags: []}"
-expect_tag "local cache, not the server -> refused" "" 1
-tags_json "{source: \"remote\", tags: [{name: \"$V\", draft: true}, {name: \"$V\", draft: false}]}"
-expect_tag "duplicate tag -> refused" "" 1
-tags_json "{source: \"remote\", tags: [{name: \"$V\", draft: \"no\"}]}"
-expect_tag "non-boolean draft -> refused" "" 1
-tags_json "{source: \"remote\", tags: [{name: \"$V\"}]}"
-expect_tag "missing draft flag -> refused" "" 1
-printf 'not json' > "$TMP/tags.json"
-expect_tag "unparseable listing -> refused" "" 1
-
-# ------------------------------------------------- nightly_tags_to_prune
-# Decides which releases get deleted, so it refuses anything it can't read and
-# lists only published nightlies. Listing order mustn't matter.
-expect_prune() { # NAME KEEP EXPECTED_OUT EXPECTED_RC
-  local out rc
-  out=$(nightly_tags_to_prune "$TMP/tags.json" "$2" 2>"$TMP/err.log"); rc=$?
-  if [ "$rc" -eq "$4" ] && [ "$out" = "$3" ]; then
-    ok "prune: $1"
-  else
-    bad "prune: $1 (rc=$rc out='$out', want rc=$4 out='$3')"; sed 's/^/    /' "$TMP/err.log" >&2
-  fi
-}
-nightly() { # DATE HASH [PUBLISHED_AT]
-  printf '{name: "nightly-%s.%s", prerelease: true, draft: false, published_at: "%s"}' "$1" "$2" "${3:-$1}"
-}
-N1=$(nightly 20261101 aaaaaaaa); N2=$(nightly 20261102 bbbbbbbb); N3=$(nightly 20261103 cccccccc)
-tags_json "{source: \"remote\", tags: [$N2, $N3, $N1]}"
-expect_prune "drops oldest past keep, however listed" 2 "nightly-20261101.aaaaaaaa" 0
-expect_prune "lists oldest last" 1 $'nightly-20261102.bbbbbbbb\nnightly-20261101.aaaaaaaa' 0
-expect_prune "within keep -> nothing" 3 "" 0
-SAME1=$(nightly 20261103 dddddddd 2026-11-03T01:00:00Z); SAME2=$(nightly 20261103 eeeeeeee 2026-11-03T09:00:00Z)
-tags_json "{source: \"remote\", tags: [$SAME2, $SAME1]}"
-expect_prune "same day -> older publish goes" 1 "nightly-20261103.dddddddd" 0
-tags_json "{source: \"remote\", tags: [
-  {name: \"$V\", prerelease: false, draft: false, published_at: \"x\"},
-  {name: \"nightly-20261101.aaaaaaaa\", prerelease: false, draft: false, published_at: \"x\"},
-  {name: \"nightly-20261101.aaaaaaaa\", prerelease: true, draft: true, published_at: null},
-  {name: \"nightly-notes\", prerelease: true, draft: false, published_at: \"x\"},
-  {name: \"v1.0.0-rc1\", prerelease: true, draft: false, published_at: \"x\"}]}"
-expect_prune "stable, draft and other prereleases are never listed" 1 "" 0
-tags_json '{source: "remote", tags: [], truncated: true}'
-expect_prune "truncated listing -> refused" 1 "" 1
-tags_json '{source: "remote"}'
-expect_prune "no tags array -> refused" 1 "" 1
-printf 'not json' > "$TMP/tags.json"
-expect_prune "unparseable listing -> refused" 1 "" 1
-
-# ---------------------------------------- nightly prerelease requirements
-expect_blocker() { # NAME KEY_PRESENT OAK_BIN WANT_RC WANT_SUBSTRING
-  local out rc
-  out=$(nightly_prerelease_blocker "$2" "$3"); rc=$?
-  if [ "$rc" -eq "$4" ] && [[ "$out" == *"$5"* ]] && { [ "$4" -ne 0 ] || [ -z "$out" ]; }; then
-    ok "blocker: $1"
-  else
-    bad "blocker: $1 (rc=$rc, out='$out')"
-  fi
-}
-FAKE_OAK="$TMP/oak"
-printf '#!/bin/sh\n' > "$FAKE_OAK"
-chmod +x "$FAKE_OAK"
-expect_blocker "key and CLI -> ready" true "$FAKE_OAK" 0 ""
-expect_blocker "no key" "" "$FAKE_OAK" 1 "OAK_RELEASE_API_KEY"
-expect_blocker "no CLI, names the path" true "$TMP/absent" 1 "the oak CLI (looked for '$TMP/absent'"
-expect_blocker "neither names both" false "$TMP/absent" 1 "OAK_RELEASE_API_KEY secret and the oak CLI"
-
-# publish_nightly_release itself must fail the run, not warn and carry on: run
-# the real function with no CLI, and check it stops before touching the server.
-publish_without_cli() {
-  (
-    die() { echo "error: $*" >&2; exit 1; }
-    warn() { echo "warning: $*" >&2; }
-    oak_release() { echo "oak_release called" >&2; }
-    eval "$(sed -n '/^publish_nightly_release() {$/,/^}$/p' scripts/release-oak-ci.sh)"
-    eval "$(sed -n '/^oak_release_into() {$/,/^}$/p' scripts/release-oak-ci.sh)"
-    OAK_API_KEY=key OAK_BIN="$TMP/absent" EXPECTED=()
-    publish_nightly_release 20261105.aaaaaaaa
-    echo "kept going" >&2
-  ) 2>&1
-}
-out=$(publish_without_cli); rc=$?
-if [ "$rc" -eq 1 ] && [[ "$out" == *"can't create the Oak prerelease nightly-20261105.aaaaaaaa"* ]] \
-  && [[ "$out" != *"kept going"* ]] && [[ "$out" != *"oak_release called"* ]]; then
-  ok "publish_nightly_release fails without the CLI"
+# ---------------------------------- the release script publishes to oak.space only
+# Releases are no longer repo releases on oak/oak: nothing calls `oak release`,
+# no engine assets ship, and no publish step needs OAK_RELEASE_API_KEY.
+script=scripts/release-oak-ci.sh
+if ! grep -qE '"\$OAK_BIN" release|oak_release|OAK_RELEASE_API_KEY|OAK_API_KEY' "$script"; then
+  ok "release script: no Oak release calls or release key"
 else
-  bad "publish_nightly_release without the CLI (rc=$rc): $out"
+  bad "release script still calls oak release or reads the release key: $(grep -nE '"\$OAK_BIN" release|oak_release|OAK_RELEASE_API_KEY|OAK_API_KEY' "$script" | head -3)"
 fi
-
-# Pruning old nightlies runs the real CLI, whose `release delete` refuses
-# without --yes. The first prune (nightly #8, 2026-11-08) failed that way and
-# the refusal went to /dev/null. Stub the CLI with the same rule and check the
-# oldest nightly is deleted and the run succeeds.
-publish_and_prune() {
-  (
-    die() { echo "error: $*" >&2; exit 1; }
-    warn() { echo "warning: $*" >&2; }
-    oak_release_state() { echo published; }
-    oak_release() {
-      case "$1" in
-        list) printf '{"source":"remote","tags":[%s]}' "$NIGHTLIES" ;;
-        delete)
-          case " $* " in
-            *" --yes "*) echo "deleted $2" >&2 ;;
-            *) echo '{"error":"re-run with --yes"}'; return 2 ;;
-          esac ;;
-        *) echo "unexpected oak_release $*" >&2; return 1 ;;
-      esac
-    }
-    eval "$(sed -n '/^publish_nightly_release() {$/,/^}$/p' scripts/release-oak-ci.sh)"
-    eval "$(sed -n '/^oak_release_into() {$/,/^}$/p' scripts/release-oak-ci.sh)"
-    set +u # bash 3.2 treats an empty EXPECTED[@] as unbound
-    printf '#!/bin/sh\n' > "$TMP/oak-stub" && chmod +x "$TMP/oak-stub"
-    OAK_API_KEY=key OAK_BIN="$TMP/oak-stub" EXPECTED=() STATE_DIR="$TMP" NIGHTLY_KEEP=2
-    publish_nightly_release 20261103.cccccccc
-  ) 2>&1
-}
-nj() { printf '{"name":"nightly-%s","prerelease":true,"draft":false,"published_at":"%s"}' "$1" "${1:0:8}"; }
-NIGHTLIES="$(nj 20261101.aaaaaaaa),$(nj 20261102.bbbbbbbb),$(nj 20261103.cccccccc)"
-out=$(publish_and_prune); rc=$?
-if [ "$rc" -eq 0 ] && [[ "$out" == *"deleted nightly-20261101.aaaaaaaa"* ]] \
-  && [[ "$out" != *"deleted nightly-20261102"* ]]; then
-  ok "publish_nightly_release prunes old nightlies with --yes"
+if ! grep -qiE 'oak-engine|oak_engine|ENGINE_ASSETS' "$script" Makefile; then
+  ok "release script and Makefile: no engine assets"
 else
-  bad "publish_nightly_release prune (rc=$rc): $out"
-fi
-
-# A refused create used to leave only "details above" in the log, with the
-# refusal written to a file. It's printed now.
-publish_refused() {
-  (
-    die() { echo "error: $*" >&2; exit 1; }
-    warn() { echo "warning: $*" >&2; }
-    oak_release_state() { echo absent; }
-    state_get() { echo cccccccc; }
-    oak_release() {
-      case "$1" in
-        create) echo '{"schema_version":1,"error":{"code":"forbidden","message":"this key may not create tags"}}'; return 6 ;;
-        *) echo "unexpected oak_release $*" >&2; return 1 ;;
-      esac
-    }
-    eval "$(sed -n '/^publish_nightly_release() {$/,/^}$/p' scripts/release-oak-ci.sh)"
-    eval "$(sed -n '/^oak_release_into() {$/,/^}$/p' scripts/release-oak-ci.sh)"
-    set +u
-    mkdir -p "$TMP/target/releases"
-    printf '#!/bin/sh\n' > "$TMP/oak-stub" && chmod +x "$TMP/oak-stub"
-    cd "$TMP"
-    OAK_API_KEY=key OAK_BIN="$TMP/oak-stub" EXPECTED=() STATE_DIR="$TMP" NIGHTLY_KEEP=2
-    publish_nightly_release 20261104.dddddddd
-  ) 2>&1
-}
-out=$(publish_refused); rc=$?
-if [ "$rc" -eq 1 ] && [[ "$out" == *"this key may not create tags"* ]] \
-  && [[ "$out" == *"can't create the prerelease nightly-20261104.dddddddd"* ]]; then
-  ok "a refused create prints the server's refusal"
-else
-  bad "refused create (rc=$rc): $out"
+  bad "engine assets are still built or shipped: $(grep -niE 'oak-engine|oak_engine|ENGINE_ASSETS' "$script" Makefile | head -3)"
 fi
 
 echo
