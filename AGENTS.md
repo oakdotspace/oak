@@ -101,13 +101,13 @@ oak ci publish WORKFLOW [--commit HASH] [--yes|--dry-run] [--wait[=MIN]] --json 
 
 oak feedback show fb-165 --json    # admin-only redacted detail; revision is optional on older servers
 oak feedback transition fb-165 --expected-revision TOKEN --status in_progress --json
-                                   # requires globally enabled feedback_transition_v1; never substitutes a newer token
+                                   # requires server support (feedback_transition_v1); never substitutes a newer token
 ```
 
 For feedback transitions, pass `--notes TEXT` or `--clear-notes` only when that
 edit is intended. A 412 means refresh and reconcile; an UNCONFIRMED outcome may
 have committed. Never automatically retry or overwrite using a refreshed token.
-The CLI neither activates the server feature nor falls back to legacy PATCH.
+The CLI never falls back to legacy PATCH.
 
 Branches parent onto `main` unless stacked: `oak switch -c NAME --stack` (or
 `--parent BRANCH`) builds on unmerged work. Stacks land bottom-up: merge the

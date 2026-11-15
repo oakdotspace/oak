@@ -136,6 +136,11 @@ pub struct IntegrityReport {
     pub shallow_recovery_available: bool,
     #[serde(default)]
     pub recommended_next_commands: Vec<String>,
+    /// The view a view preflight answered from. Its heads (and
+    /// `selected_branch.head`) are then view commits, and `commits` maps each
+    /// back to its full commit. Read only to check `--expected-head`.
+    #[serde(default, skip_serializing)]
+    pub view: Option<oak_core::protocol::ViewResponseData>,
     /// Client-derived doctor classification (`verified`, `inconclusive`, or
     /// `failed`), added only to `oak doctor --json` output. Servers never
     /// send it; it is ignored if one ever does.
@@ -1235,7 +1240,16 @@ async fn preflight_clone_with_policy_and_verification(
     let selected_evidence = match selected_branch {
         Some(name) => {
             if let Some(evidence) = report.selected_branch.as_ref() {
-                let head_matches = expected_head.is_none_or(|head| evidence.head == head);
+                // A view preflight names the view commit; `--expected-head`
+                // may name either it or the full commit it was derived from.
+                let head_matches = expected_head.is_none_or(|head| {
+                    evidence.head == head
+                        || report.view.as_ref().is_some_and(|view| {
+                            view.commits
+                                .iter()
+                                .any(|m| m.view_hash == evidence.head && m.full_hash == head)
+                        })
+                });
                 if evidence.name != name
                     || !head_matches
                     || evidence.status != "open"

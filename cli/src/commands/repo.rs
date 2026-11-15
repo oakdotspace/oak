@@ -1504,9 +1504,17 @@ async fn get_single_repo(
         // An exact pin must have produced snapshot-bound selected-branch
         // evidence that names that very head; never fall back to whatever
         // head the pull happened to serve.
-        let bound = pinned_selection
-            .as_ref()
-            .is_some_and(|(_, head)| head.to_string() == expected);
+        // A view clone holds view commits; its pull maps each to the full
+        // commit it was derived from, which `--expected-head` may name.
+        let bound = pinned_selection.as_ref().is_some_and(|(_, head)| {
+            let head = head.to_string();
+            head == expected
+                || pull_resp.view.as_ref().is_some_and(|view| {
+                    view.commits
+                        .iter()
+                        .any(|m| m.view_hash == head && m.full_hash == expected)
+                })
+        });
         if !bound {
             cleanup();
             return Err(OakError::Server(

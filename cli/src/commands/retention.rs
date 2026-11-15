@@ -1,7 +1,6 @@
 //! `oak retention`: keep only the newest versions of files under a directory.
 //!
-//! Rules live on the server (`/api/:owner/:name/retention`, the `retention`
-//! flag): a directory and how many versions of each file under it keep their
+//! Rules live on the server (`/api/:owner/:name/retention`): a directory and how many versions of each file under it keep their
 //! content. Older versions keep their commits and history, but the server
 //! stops serving their bytes and reclaims the storage after a grace window.
 //! Content a branch head, a release, or a file outside the rule still uses is

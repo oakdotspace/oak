@@ -790,9 +790,8 @@ A root is a separate timeline inside the same repo, with its own head and no
 branches or CI. It starts empty, or from a commit on `main`'s first-parent
 history, which is how you keep a release line that takes patches apart from
 `main`. A root has an optional owner group (without one, only the org's owners
-and admins push to it) and a write mode (`direct` or `sync`). It needs the
-server's repo-scoped `roots` flag. Root commits never show up on `main` or its
-branches.
+and admins push to it) and a write mode (`direct` or `sync`). Root commits
+never show up on `main` or its branches.
 
 ### oak root SUBCOMMAND [--repo ORG/REPO] [-r URL] [--json]
 ```bash
@@ -877,8 +876,8 @@ Server errors exit `6` with the server's message; bad names exit `2`.
 
 ## Retention
 
-A repo can keep only the newest versions of the files under a directory
-(the server's `retention` flag). Older versions keep their commits, trees
+A repo can keep only the newest versions of the files under a directory.
+Older versions keep their commits, trees
 and history, so every hash still verifies, but the server stops serving
 their content and later reclaims the storage. Content that a branch head, a
 release, or a file outside the rule still uses is always kept, so the
