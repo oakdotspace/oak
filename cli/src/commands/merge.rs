@@ -3823,7 +3823,7 @@ mod tests {
         let refused = super::super::approve::merge_refusal("feature", typed).unwrap();
         let message = refused.to_string();
         assert!(!message.contains("--force"), "{message}");
-        assert!(message.contains("apps/web/ (@group/web)"), "{message}");
+        assert!(message.contains("apps/web (@group/web)"), "{message}");
         assert!(message.contains("only an org admin"), "{message}");
         assert!(
             message.contains("2 boundary(ies) you can't see"),
