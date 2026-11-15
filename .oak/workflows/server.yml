@@ -89,21 +89,21 @@ jobs:
       - name: start postgres
         run: bash scripts/ci/setup-postgres.sh
       - name: rollout script contracts
-        run: PATH="$HOME/.bun/bin:$PATH" bash scripts/content-publication-rollout-preflight.sh --self-test && PATH="$HOME/.bun/bin:$PATH" bash scripts/tests/content-publication-rollout-preflight.sh && PATH="$HOME/.bun/bin:$PATH" bash scripts/tests/feedback-lifecycle-canary.sh && PATH="$HOME/.bun/bin:$PATH" bash scripts/tests/server-channel.sh && bash scripts/tests/oak-release.sh
+        run: PATH="$HOME/.bun/bin:$PATH" bash ops/scripts/content-publication-rollout-preflight.sh --self-test && PATH="$HOME/.bun/bin:$PATH" bash ops/scripts/tests/content-publication-rollout-preflight.sh && PATH="$HOME/.bun/bin:$PATH" bash ops/scripts/tests/feedback-lifecycle-canary.sh && PATH="$HOME/.bun/bin:$PATH" bash ops/scripts/tests/server-channel.sh && bash ops/scripts/tests/oak-release.sh
       - name: legacy baseline root source trust
-        run: bash scripts/tests/legacy-baseline.sh --root-source-trust
+        run: bash ops/scripts/tests/legacy-baseline.sh --root-source-trust
       - name: legacy baseline state machine
-        run: setpriv --reuid=65534 --regid=65534 --clear-groups bash scripts/tests/legacy-baseline.sh
+        run: setpriv --reuid=65534 --regid=65534 --clear-groups bash ops/scripts/tests/legacy-baseline.sh
       - name: protected staging security contracts
-        run: bash scripts/tests/protected-staging.sh
+        run: bash ops/scripts/tests/protected-staging.sh
       - name: box setup contract
-        run: bash scripts/tests/oak-box-setup.sh
+        run: bash ops/scripts/tests/oak-box-setup.sh
       - name: warm slot contract
         run: bash scripts/tests/warm-slot.sh
       - name: paths named in workflows and docs exist
         run: bash scripts/tests/repo-paths.sh
       - name: alert triage worker
-        run: PATH="$HOME/.bun/bin:$PATH" bun test infra/alert-triage
+        run: PATH="$HOME/.bun/bin:$PATH" bun test ops/infra/alert-triage
       # Parses every shipped JS asset and inline <script>.
       - name: shipped javascript
         run: PATH="$HOME/.bun/bin:$PATH" bun test crates/oak-web/js-tests
