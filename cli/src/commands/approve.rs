@@ -273,11 +273,12 @@ pub async fn run(
     Ok(())
 }
 
-/// A boundary's directory as people read it: `/` for the repo root.
+/// A boundary's path as people read it: `/` for the repo root, otherwise as
+/// is (a boundary may be a file, so no trailing `/`).
 fn display_path(path: &str) -> String {
     if path.is_empty() {
         "/".to_string()
     } else {
-        format!("{path}/")
+        path.to_string()
     }
 }

@@ -1,11 +1,11 @@
 //! `oak access` and `oak owners`: a repo's ownership boundaries.
 //!
-//! Boundaries live on the server (`/api/:owner/:name/boundaries`): a directory,
-//! the group that owns it, whether a change there needs that group's approval
-//! (`required`, `advisory` or `off`), and who may read and write it. Nothing
-//! about them is in the repo, so these commands always ask the server, with
-//! the caller's own credentials: a boundary over a directory the caller can't
-//! read isn't listed.
+//! Boundaries live on the server (`/api/:owner/:name/boundaries`): a path (a
+//! directory, or a single file), the group that owns it, whether a change
+//! there needs that group's approval (`required`, `advisory` or `off`), and
+//! who may read and write it. Nothing about them is in the repo, so these
+//! commands always ask the server, with the caller's own credentials: a
+//! boundary over a path the caller can't read isn't listed.
 //!
 //! `oak owners --branch` is the impact block: the boundaries the current
 //! branch touches, with their owner group, approval setting and state. The same
@@ -31,7 +31,7 @@ const MAX_BOUNDARIES: usize = 10_000;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Boundary {
     pub id: i64,
-    /// The directory (`""` is the whole repo).
+    /// The directory or file it covers (`""` is the whole repo).
     pub path: String,
     pub owner_team: String,
     /// `required`, `advisory` or `off`.
@@ -41,7 +41,7 @@ pub struct Boundary {
     /// `None`: everyone who can read the repo (and the boundary above).
     #[serde(default)]
     pub readers: Option<Vec<String>>,
-    /// `None`: everyone who can read the directory.
+    /// `None`: everyone who can read the path.
     #[serde(default)]
     pub writers: Option<Vec<String>>,
     #[serde(default)]
@@ -276,11 +276,13 @@ fn normalize(path: &str) -> String {
     path.replace('\\', "/").trim_matches('/').to_string()
 }
 
+/// A path as people read it: `/` for the whole repo, otherwise as is (a
+/// boundary may be a file, so no trailing `/` is added).
 fn display_path(path: &str) -> String {
     if path.is_empty() {
         "/".to_string()
     } else {
-        format!("{path}/")
+        path.to_string()
     }
 }
 
@@ -371,15 +373,15 @@ pub async fn owners(target: RepoTarget, path: &str, json: bool) -> Result<()> {
     }
     match boundary {
         Some(b) => output::print_line(&format!(
-            "{} is in {}, owned by @group/{} (approval: {})",
-            display_path(&path).trim_end_matches('/'),
+            "{} is covered by the boundary on {}, owned by @group/{} (approval: {})",
+            display_path(&path),
             display_path(&b.path),
             b.owner_team,
             b.approval
         )),
         None => output::print_line(&format!(
             "No boundary covers {}: repo access applies, and no approval is needed.",
-            display_path(&path).trim_end_matches('/')
+            display_path(&path)
         )),
     }
     Ok(())

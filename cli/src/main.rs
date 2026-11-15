@@ -692,10 +692,11 @@ enum Commands {
 
     /// List a repo's path rules and the groups that own them
     ///
-    /// List a repo's ownership boundaries: each directory with its owner team,
-    /// whether a change there needs that team's approval (`required`,
-    /// `advisory` or `off`), and who may read and write it. Boundaries live on
-    /// the server; ones over directories you can't read aren't listed.
+    /// List a repo's ownership boundaries: each directory or file with its
+    /// owner team, whether a change there needs that team's approval
+    /// (`required`, `advisory` or `off`), and who may read and write it.
+    /// Boundaries live on the server; ones over paths you can't read aren't
+    /// listed.
     Access {
         /// The repository as OWNER/NAME, instead of this checkout's.
         #[arg(long, value_name = "OWNER/NAME")]
@@ -898,8 +899,8 @@ enum Commands {
         #[arg(long = "branch", value_name = "NAME")]
         branch_flag: Option<String>,
 
-        /// Approve one boundary, named by its directory.
-        #[arg(long = "path", value_name = "DIR")]
+        /// Approve one boundary, named by its path (a directory or file).
+        #[arg(long = "path", value_name = "PATH")]
         boundary: Option<String>,
 
         /// The head you reviewed (defaults to this checkout's); a branch that

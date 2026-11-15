@@ -83,9 +83,9 @@ async fn approve_sends_the_boundary_and_reports_what_is_left() {
 
     let out = run(temp.path(), &server.uri(), &args).await;
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("✓ apps/web/"), "{text}");
+    assert!(text.contains("✓ apps/web\n"), "{text}");
     assert!(
-        text.contains("still needs libs/ui/ (@group/design)"),
+        text.contains("still needs libs/ui (@group/design)"),
         "{text}"
     );
 }

@@ -663,13 +663,13 @@ still works; JSON from `oak group` is `schema_version` 2 (`group`/`groups`
 keys).
 
 A repo's **path rules** live on the server as ownership boundaries: a
-directory, the group that owns it, an approval setting (`required`,
+directory or a single file, the group that owns it, an approval setting (`required`,
 `advisory` or `off`), whether owners may approve their own branch, and who
 may read and write it (`readers`/`writers`; `null` means everyone who can
-read the repo, or the directory). A path belongs to the deepest boundary
+read the repo, or the path). A path belongs to the deepest boundary
 covering it. Access only narrows going down: you read a path only if every
 boundary above it lets you. These commands always ask the server, with your
-credentials, and a boundary over a directory you can't read isn't listed:
+credentials, and a boundary over a path you can't read isn't listed:
 
 ```bash
 oak access --json                         # every boundary you can see (--repo OWNER/NAME: no checkout)
