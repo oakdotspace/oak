@@ -26,7 +26,7 @@ oak diff --exit-code          # exit 1 when differences exist, 0 when none (like
 oak diff --check [--json]     # whitespace errors / conflict markers on added lines; exit 1 when found
 oak diff --json --fingerprint # append read-only change_id (= `oak change capture` id) + base; also on status --json
 oak diff --verify-fingerprint ID # exit 1 unless the working tree still has that change_id
-oak commit          # checkpoint (no message — no -m); `oak watch`, not commit, pushes it
+oak commit          # checkpoint (no message — no -m); never pushes
 oak commit --push   # checkpoint, then publish the branch
 oak commit <paths>  # checkpoint only the changes under the given files/directories
 oak change capture --json [paths...] # store immutable local change objects without committing
@@ -39,10 +39,7 @@ oak pull            # bring the current branch up to date
 oak pull --json     # same, one receipt on stdout: heads, parent heads, description, convergence
 oak pull --branch-only # refresh only this branch + description; skips parent sync (status shows parent_sync_deferred)
 
-oak start "task summary"           # start every task here: branch from main, described, pushed, `oak watch` running
-oak watch status --json            # live-sync daemon: merges main in, pushes commits, reports conflicts via hooks
-oak config set watch.enabled false # turn watch off here (--global: ~/.oak/config.json; env OAK_WATCH=0)
-oak config set watch.share_working true # show uncommitted text files on the branch page (off by default)
+oak start "task summary"           # start every task here: branch from main, described, pushed
 oak init --json                    # create a repository here without prompting; receipt: path, branch
 oak fetch --json                   # refresh local main only; receipt: head_before, head_after, updated
 oak switch -c                      # create a generated branch from latest available main (keeps dirty files that main didn't change; refuses (exit 4) when main changed one)
@@ -237,10 +234,8 @@ This repository *is* the Oak CLI. When changing it:
 
 ### Starting a task
 
-Begin with `oak start "<summary>"`. `oak watch` then merges main in as it
-moves and pushes each commit. This repo ignores `.claude/`, so run
-`oak skill install --global` once to get its hooks; without them, check
-`oak watch status --json` for conflicts between steps.
+Begin with `oak start "<summary>"`. Run `oak pull` when main moves to merge
+it in, and resolve any conflict before going on.
 
 ### Finishing a task
 
@@ -253,11 +248,9 @@ oak commit --json --quiet
 oak finish --desc-file /tmp/oak-branch-desc.txt --json
 ```
 
-`oak commit` does not publish by itself, though a running `oak watch` pushes
-each commit. `oak finish` stops watch unless its preflight refuses; run
-`oak watch start` if work continues after it. `oak finish
---json` preflights before mutating, stages the branch description, publishes
-once, and reports any stopped phase as machine-readable JSON. If publication
+`oak commit` does not publish by itself. `oak finish --json` preflights
+before mutating, stages the branch description, publishes once, and reports
+any stopped phase as machine-readable JSON. If publication
 is unconfirmed, run `oak agent state --refresh --json --compact`; its retained
 operation remains unacknowledged even when the exact desired state is now
 visible remotely. Use

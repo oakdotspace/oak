@@ -697,7 +697,7 @@ impl WorktreeUpdate {
     pub(crate) fn abandon(self, lock: &WorkdirLock, root: &Path, repo: &dyn Repository) {
         let Some(file) = self.file else { return };
         let Some(oak_dir) = file.parent() else { return };
-        let _ = recover(lock, oak_dir, root, repo, false);
+        let _ = recover(lock, oak_dir, root, repo);
     }
 }
 
@@ -998,9 +998,7 @@ impl Pending {
                 // comes second, and only where a pull was what was running
                 // and no paused merge or sync would stop it.
                 let mut next_commands = vec!["oak pull --abort".to_string()];
-                if matches!(operation.as_str(), "pull" | "watch")
-                    && !conflict_state_present(oak_dir)
-                {
+                if operation == "pull" && !conflict_state_present(oak_dir) {
                     next_commands.push("oak pull".to_string());
                 }
                 let effect = match journal.recovery {
@@ -1152,18 +1150,6 @@ impl Recovered {
 /// removed last, so a recovery that is itself killed is recovered by the
 /// next one.
 pub fn recover_at(path: &Path) -> Result<Option<Recovered>> {
-    recover_checkout(path, false)
-}
-
-/// [`recover_at`] for a caller no one is watching (the watch daemon): only a
-/// recovery that leaves nothing for a person to decide. A record that merely
-/// clears, or one with paths that would be left untouched, stays — along
-/// with the refusal it causes — and is returned as the error.
-pub fn recover_unattended(path: &Path) -> Result<Option<Recovered>> {
-    recover_checkout(path, true)
-}
-
-fn recover_checkout(path: &Path, unattended: bool) -> Result<Option<Recovered>> {
     let Ok(ctx) = crate::resolve::resolve(path) else {
         return Ok(None);
     };
@@ -1172,13 +1158,7 @@ fn recover_checkout(path: &Path, unattended: bool) -> Result<Option<Recovered>> 
     }
     let lock = WorkdirLock::acquire_for_update_recovery(&ctx.oak_dir)?;
     let repo = ctx.open()?;
-    recover(
-        &lock,
-        &ctx.oak_dir,
-        &ctx.work_tree,
-        repo.as_ref(),
-        unattended,
-    )
+    recover(&lock, &ctx.oak_dir, &ctx.work_tree, repo.as_ref())
 }
 
 /// The blobs recovery at `path` will write that are not in local storage:
@@ -1214,7 +1194,6 @@ fn recover(
     oak_dir: &Path,
     root: &Path,
     repo: &dyn Repository,
-    unattended: bool,
 ) -> Result<Option<Recovered>> {
     let journal = match read(oak_dir)? {
         None => return Ok(None),
@@ -1247,16 +1226,6 @@ fn recover(
         _ => None,
     };
     let superseded = paused || !(at_before || at_after);
-    if unattended && direction.is_none() && !superseded {
-        return Err(OakError::InterruptedWorktreeUpdate {
-            message: format!(
-                "{} (Not recovered automatically: clearing it is a decision about your \
-                 uncommitted changes.)",
-                Pending::of(oak_dir, &Record::Readable(journal)).message
-            ),
-            next_commands: vec!["oak pull --abort".to_string()],
-        });
-    }
 
     let mut report = Recovered {
         operation: journal.operation.clone(),
@@ -1272,15 +1241,7 @@ fn recover(
         temp_files_removed: 0,
     };
     if let Some(direction) = direction {
-        replay_journal(
-            lock,
-            root,
-            repo,
-            &journal,
-            direction,
-            unattended,
-            &mut report,
-        )?;
+        replay_journal(lock, root, repo, &journal, direction, &mut report)?;
     }
     report.temp_files_removed = remove_temp_files(oak_dir, root, &journal);
     match fs::remove_file(oak_dir.join(FILE)) {
@@ -1450,7 +1411,6 @@ fn replay_journal(
     repo: &dyn Repository,
     journal: &Journal,
     direction: Direction,
-    strict: bool,
     report: &mut Recovered,
 ) -> Result<()> {
     // (path, from, to): `from` is the side being left, `to` the one wanted.
@@ -1546,19 +1506,6 @@ fn replay_journal(
                     journal.operation,
                     paths.len(),
                     if paths.len() > 10 { ", ..." } else { "" }
-                ),
-                next_commands: vec!["oak pull --abort".to_string()],
-            });
-        }
-        if strict && !found.preserved.is_empty() {
-            return Err(OakError::InterruptedWorktreeUpdate {
-                message: format!(
-                    "The interrupted `oak {}` was not recovered automatically: {} path(s) hold \
-                     content the update did not write (first: {}). Run `oak pull --abort` to \
-                     recover; it leaves them in place and lists them.",
-                    journal.operation,
-                    found.preserved.len(),
-                    found.preserved[0].path
                 ),
                 next_commands: vec!["oak pull --abort".to_string()],
             });
@@ -2552,9 +2499,9 @@ mod tests {
         fs::write(&file, serde_json::to_vec(&journal).unwrap()).unwrap();
     }
 
-    fn run_recovery(f: &Fixture, unattended: bool) -> Result<Option<Recovered>> {
+    fn run_recovery(f: &Fixture) -> Result<Option<Recovered>> {
         let lock = WorkdirLock::acquire_for_update_recovery(&f.oak_dir)?;
-        recover(&lock, &f.oak_dir, &f.root, &f.repo, unattended)
+        recover(&lock, &f.oak_dir, &f.root, &f.repo)
     }
 
     /// old -> new, killed after writing `a` (modified) and `dir/added` but
@@ -2624,7 +2571,7 @@ mod tests {
         // Edited after the interruption, at a path the update had not reached.
         write(&f, "b.txt", "edited after the crash\n");
 
-        let recovered = run_recovery(&f, false).unwrap().unwrap();
+        let recovered = run_recovery(&f).unwrap().unwrap();
         assert_eq!(recovered.action, "rolled_back");
         assert_eq!(recovered.written, vec!["a.txt"]);
         assert_eq!(recovered.removed, vec!["dir/added.txt"]);
@@ -2648,7 +2595,7 @@ mod tests {
             "the added file and its directory are gone, nothing else moved"
         );
         assert!(!f.oak_dir.join(FILE).exists());
-        assert!(run_recovery(&f, false).unwrap().is_none(), "idempotent");
+        assert!(run_recovery(&f).unwrap().is_none(), "idempotent");
     }
 
     #[test]
@@ -2666,7 +2613,7 @@ mod tests {
             None,
         );
         fs::remove_file(f.root.join("dropped.txt")).unwrap();
-        run_recovery(&f, false).unwrap().unwrap();
+        run_recovery(&f).unwrap().unwrap();
         assert_eq!(listing(&f), vec!["dropped.txt"]);
     }
 
@@ -2687,7 +2634,7 @@ mod tests {
                 fs::remove_file(f.root.join("x/a.txt")).unwrap();
                 fs::remove_dir(f.root.join("x")).unwrap();
             }
-            let recovered = run_recovery(&f, false).unwrap().unwrap();
+            let recovered = run_recovery(&f).unwrap().unwrap();
             assert_eq!(recovered.written, vec!["x"]);
             assert_eq!(recovered.preserved, Vec::new());
             assert_eq!(listing(&f), vec!["x"]);
@@ -2710,7 +2657,7 @@ mod tests {
         );
         fs::remove_dir_all(f.root.join("d")).unwrap();
         write(&f, "d", "now a file\n");
-        let recovered = run_recovery(&f, false).unwrap().unwrap();
+        let recovered = run_recovery(&f).unwrap().unwrap();
         assert_eq!(recovered.preserved, Vec::new());
         assert_eq!(listing(&f), vec!["d/inner.txt"]);
     }
@@ -2731,7 +2678,7 @@ mod tests {
         fs::remove_file(f.root.join("x")).unwrap();
         write(&f, "x/a.txt", "a\n");
         write(&f, "x/mine.txt", "made after the crash\n");
-        let recovered = run_recovery(&f, false).unwrap().unwrap();
+        let recovered = run_recovery(&f).unwrap().unwrap();
         assert_eq!(
             recovered.preserved,
             vec![Preserved {
@@ -2767,7 +2714,7 @@ mod tests {
                 write(&f, "case.txt", "case NEW\n");
                 fs::rename(f.root.join("Dir"), f.root.join("dir")).unwrap();
             }
-            let recovered = run_recovery(&f, false).unwrap().unwrap();
+            let recovered = run_recovery(&f).unwrap().unwrap();
             assert_eq!(recovered.preserved, Vec::new(), "written={written}");
             assert_eq!(
                 listing(&f),
@@ -2793,7 +2740,7 @@ mod tests {
             None,
         );
         write(&f, "new.txt", "incoming\n");
-        let recovered = run_recovery(&f, false).unwrap().unwrap();
+        let recovered = run_recovery(&f).unwrap().unwrap();
         assert_eq!(recovered.written, vec!["new.txt"]);
         assert_eq!(
             read_file(&f, "new.txt").as_deref(),
@@ -2829,7 +2776,7 @@ mod tests {
         );
         write(&f, "a.txt", "incoming a\n");
         write(&f, "c.txt", "incoming c\n");
-        let recovered = run_recovery(&f, false).unwrap().unwrap();
+        let recovered = run_recovery(&f).unwrap().unwrap();
         assert_eq!(recovered.written, vec!["a.txt", "c.txt"]);
         assert_eq!(read_file(&f, "c.txt").as_deref(), Some("COMMITTED C\n"));
         assert_eq!(
@@ -2866,12 +2813,10 @@ mod tests {
                 WorkdirLock::acquire(&f.oak_dir),
                 Err(OakError::InterruptedWorktreeUpdate { .. })
             ));
-            for unattended in [false, true] {
-                assert!(matches!(
-                    run_recovery(&f, unattended),
-                    Err(OakError::InterruptedWorktreeUpdate { .. })
-                ));
-            }
+            assert!(matches!(
+                run_recovery(&f),
+                Err(OakError::InterruptedWorktreeUpdate { .. })
+            ));
             assert_eq!(fs::read_to_string(f.oak_dir.join(FILE)).unwrap(), damage);
             assert_eq!(listing(&f), before, "no file was touched");
         }
@@ -2888,7 +2833,7 @@ mod tests {
         let reported = pending(&f.oak_dir).unwrap();
         assert_eq!(reported.next_commands, vec!["oak upgrade"]);
         assert!(matches!(
-            run_recovery(&f, false),
+            run_recovery(&f),
             Err(OakError::InterruptedWorktreeUpdate { .. })
         ));
         assert!(f.oak_dir.join(FILE).exists());
@@ -2905,7 +2850,7 @@ mod tests {
             journal["paths"][0]["before"]["file"]["hash"] = serde_json::json!(absent.as_str());
         });
         let before = listing(&f);
-        match run_recovery(&f, false) {
+        match run_recovery(&f) {
             Err(OakError::InterruptedWorktreeUpdate { message, .. }) => {
                 assert!(message.contains("a.txt"), "{message}");
                 assert!(message.contains("not in local storage"), "{message}");
@@ -2924,7 +2869,7 @@ mod tests {
         torn_rollback(&f);
         // Another binary carried on and moved the branch.
         f.repo.set_current_branch("elsewhere").unwrap();
-        let recovered = run_recovery(&f, false).unwrap().unwrap();
+        let recovered = run_recovery(&f).unwrap().unwrap();
         assert!(recovered.superseded);
         assert_eq!(recovered.action, "cleared");
         assert_eq!(read_file(&f, "a.txt").as_deref(), Some("new a\n"));
@@ -2970,7 +2915,7 @@ mod tests {
                 // Edited after the kill: neither side, so it stays.
                 write(&f, "b.txt", "edited after the crash\n");
             }
-            let recovered = run_recovery(&f, false).unwrap().unwrap();
+            let recovered = run_recovery(&f).unwrap().unwrap();
             if refs_moved {
                 assert_eq!(recovered.action, "completed");
                 assert_eq!(recovered.written, vec!["new.txt"]);
@@ -2988,45 +2933,6 @@ mod tests {
                 assert_eq!(read_file(&f, "a.txt").as_deref(), Some("old a\n"));
             }
         }
-    }
-
-    #[test]
-    fn unattended_recovery_only_acts_when_nothing_is_left_to_decide() {
-        // A record that only clears stays, and stays blocking.
-        let f = fixture();
-        let lock = WorkdirLock::acquire(&f.oak_dir).unwrap();
-        std::mem::forget(begin(&lock, &f.repo, &f.root, Recovery::Clear, None).unwrap());
-        drop(lock);
-        edit_record(&f, |journal| {
-            journal["pid"] = serde_json::json!(u32::MAX - 7)
-        });
-        assert!(matches!(
-            run_recovery(&f, true),
-            Err(OakError::InterruptedWorktreeUpdate { .. })
-        ));
-        assert!(f.oak_dir.join(FILE).exists());
-        assert_eq!(run_recovery(&f, false).unwrap().unwrap().action, "cleared");
-
-        // A rollback that would leave a path for the user stays too, with
-        // the tree untouched.
-        let f = fixture();
-        torn_rollback(&f);
-        write(&f, "b.txt", "edited after the crash\n");
-        assert!(matches!(
-            run_recovery(&f, true),
-            Err(OakError::InterruptedWorktreeUpdate { .. })
-        ));
-        assert!(f.oak_dir.join(FILE).exists());
-        assert_eq!(read_file(&f, "a.txt").as_deref(), Some("new a\n"));
-
-        // A clean rollback is taken.
-        let f = fixture();
-        torn_rollback(&f);
-        assert_eq!(
-            run_recovery(&f, true).unwrap().unwrap().action,
-            "rolled_back"
-        );
-        assert_eq!(read_file(&f, "a.txt").as_deref(), Some("old a\n"));
     }
 
     /// Review N1 (and 9). Only what this update itself left is removed: the
@@ -3062,7 +2968,7 @@ mod tests {
                 "a nested repository's",
             );
 
-            let recovered = run_recovery(&f, false).unwrap().unwrap();
+            let recovered = run_recovery(&f).unwrap().unwrap();
             assert_eq!(recovered.temp_files_removed, 1 + usize::from(fallback_used));
             let mut expected = vec![
                 TEMP_NAME.to_string(),

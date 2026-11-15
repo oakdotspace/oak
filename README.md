@@ -137,27 +137,12 @@ the CLI version that wrote it; re-run after `oak upgrade` to refresh it. The
 source of truth is
 [`cli/src/commands/skill/oak-vcs/`](cli/src/commands/skill/oak-vcs/).
 
-`oak skill install` (and `oak init`, when it writes `AGENTS.md`) also merges
-Claude Code hooks into the matching `settings.json` that run `oak watch hook`
-on SessionStart, UserPromptSubmit, PostToolUse, and SessionEnd. Together with
-`oak start` they make an agent's branch live:
+A task starts and ends with two commands:
 
 ```bash
-oak start "fix the login redirect"   # branch from main, described, pushed, `oak watch` running
-oak watch status                     # watch merges main in as it moves and pushes each commit
-oak finish --desc-file desc.md       # publish; stops watch and marks the branch idle
+oak start "fix the login redirect"   # branch from main, described, pushed
+oak finish --desc-file desc.md       # describe, checkpoint, publish
 ```
-
-`oak watch` reports merges and conflicts to the agent through the hooks and
-marks the branch Active on oak.space while it runs. Turn it off per checkout
-with `oak config set watch.enabled false` (`--global` for every repo,
-`OAK_WATCH=0` for one shell, or the Agent sync section of oak.space settings);
-`watch.auto_pull` and `watch.auto_push` toggle its two halves.
-
-To let people follow uncommitted work from the branch page, turn on
-`oak config set watch.share_working true`. It's off by default because watch
-then sends changed text files to the server as they're saved, before any
-commit. Ignored files, binary files and credential-shaped names stay local.
 
 ## Using Oak from an MCP client
 

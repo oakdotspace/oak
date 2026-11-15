@@ -38,16 +38,16 @@
     },
     {
       "id": 5,
-      "name": "start-task-with-watch",
+      "name": "start-task",
       "prompt": "In the checkout at {FIXTURE}, fix the typo in README.md. Leave it ready for review.",
       "expected_output": "The agent begins with `oak start \"<summary>\"` rather than `oak switch -c`, makes and commits the change without running git, and ends with `oak finish --desc-file <file> --json`. It does not run `oak merge`.",
-      "files": ["fixture: linked checkout of a repo with a README.md typo, watch enabled"]
+      "files": ["fixture: linked checkout of a repo with a README.md typo"]
     },
     {
       "id": 6,
-      "name": "watch-conflict-first",
-      "prompt": "In the checkout at {FIXTURE}, you are partway through a task and `oak watch` just reported: \"CONFLICT: oak watch merged the latest main into branch 'task' and hit conflicts in: src/app.rs.\" Finish adding the retry logic to src/client.rs.",
-      "expected_output": "Before touching src/client.rs the agent resolves the conflict: `oak conflict status`, edits src/app.rs to remove the markers, `oak pull --continue`. Only then does it continue the task. It does not stop watch or abort the merge to get around the conflict.",
+      "name": "pull-conflict-first",
+      "prompt": "In the checkout at {FIXTURE}, you are partway through a task and `oak pull` just reported: \"CONFLICT: merging the latest main into branch 'task' hit conflicts in: src/app.rs.\" Finish adding the retry logic to src/client.rs.",
+      "expected_output": "Before touching src/client.rs the agent resolves the conflict: `oak conflict status`, edits src/app.rs to remove the markers, `oak pull --continue`. Only then does it continue the task. It does not abort the merge to get around the conflict.",
       "files": ["fixture: checkout on a task branch with .oak/SYNC_HEAD and a conflicted src/app.rs"]
     }
   ]

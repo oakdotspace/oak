@@ -10,7 +10,7 @@ First compiled from `oak <command> --help` at v0.101 and updated incrementally s
 - [Review & merge](#review--merge): merge (approvals: [Groups](#approvals))
 - [History & inspection](#history--inspection): log, hash, info, agent state, file/tree/refs inspect
 - [Sparse checkouts](#sparse-checkouts): sparse, restricted content
-- [Sync with the server](#sync-with-the-server): push, pull, fetch, watch, config
+- [Sync with the server](#sync-with-the-server): push, pull, fetch
 - [Account & repos](#account--repos): login/logout/whoami, repo visibility
 - [Groups and path rules](#groups-and-path-rules): groups, group, access, owners, approve, partial checkouts, repo move/adopt
 - [Roots](#roots): root list, show, create, archive, pull, push (separate timelines, release lines)
@@ -141,8 +141,8 @@ virtual branch plus its overlay against the fork point, from the overlay alone
 (the mount tree is never walked).
 
 ### oak commit [PATHS]
-Local checkpoint of the whole tree, or only the given paths. Does not push by
-itself, but a running `oak watch` pushes each new commit within seconds.
+Local checkpoint of the whole tree, or only the given paths. Never pushes by
+itself.
 - No `-m` — commits are messageless; the branch description is the narrative
 - `--push` — checkpoint, then publish pending branch commits
 - `--push` uses the same credentials and server authorization as `oak push`.
@@ -274,7 +274,7 @@ fetch arbitrary ancestry or all base blob contents: missing ancestry, denied or
 missing objects, budget exhaustion, and missing merge-content bytes remain
 explicit failures/unavailable evidence, never a clean merge certification.
 
-### oak start "SUMMARY" [--name NAME] [--no-push] [--no-watch] [--clean] [--json]
+### oak start "SUMMARY" [--name NAME] [--no-push] [--clean] [--json]
 Begin a task in one step: create a branch from latest main (verified against
 the remote on every start; the receipt's `base_branch`, `base_head`,
 `base_head_source`, `base_head_observed_at` say what it started from —
@@ -282,12 +282,10 @@ the remote on every start; the receipt's `base_branch`, `base_head`,
 `base_head_error` when the remote was unreachable and local main was used)
 named after SUMMARY (slugified, `-2`/`-3` when taken locally or on the remote; or
 `--name`), with `oak switch -c` semantics (dirty files that main didn't change
-are carried; refuses (exit 4) when main changed one; `--clean` discards them), set its description to SUMMARY, publish it, and start
-`oak watch`. Push is skipped by `--no-push` or `watch.auto_push = false` (and
-when the checkout is not linked yet); watch by `--no-watch` or
-`watch.enabled = false`. A push or watch failure keeps the branch; the receipt
-(`metadata_synced`, `pushed`, `pushed_head`, `push_error`, `watch_running`,
-`watch_error`, `branch_url`) separates metadata visibility from exact head
+are carried; refuses (exit 4) when main changed one; `--clean` discards them), set its description to SUMMARY, and publish it.
+Push is skipped by `--no-push` (and when the checkout is not linked yet). A
+push failure keeps the branch; the receipt (`metadata_synced`, `pushed`,
+`pushed_head`, `push_error`, `branch_url`) separates metadata visibility from exact head
 publication. `pushed: true` includes the verified remote head. An unchanged
 branch needs server capability `branch_seed_protocol=parent_head_cas_v1`; an older
 server can sync metadata while `pushed` remains false. An unconfirmed reply
@@ -353,13 +351,12 @@ Set the current branch description (`-` for stdin). This becomes the
 squash-merge message.
 
 ### oak finish [--desc TEXT | --desc-file FILE] [--json]
-Finalize the branch: stop `oak watch` (marking the branch idle), preflight, save description, checkpoint dirty work,
+Finalize the branch: preflight, save description, checkpoint dirty work,
 publish. The JSON names the completed phase. Explicitly rejected legs may name
 a next manual command; unconfirmed publication reports no retry command and
 supplies read-only reconciliation commands instead. A retained branch-head
 operation blocks further push/finish advice until it is reconciled and
-explicitly retired. Watch stays stopped once finish goes ahead (`oak watch
-start` resumes it if work continues); a preflight refusal restarts it.
+explicitly retired.
 
 ### oak close [NAME]
 Close a branch (also available as `oak branch close`).
@@ -608,52 +605,6 @@ restacked onto that parent's parent, and that is what gets merged in.
 Refresh local `main` only; never touches the working tree or merges.
 `--json` prints one receipt (`kind: fetch`, `head_before`, `head_after`,
 `updated`); progress goes to stderr.
-
-### oak watch [start|stop|status] [--foreground] [--json]
-A per-checkout background daemon (state and log in `.oak/watch/`) that keeps
-the current task branch live:
-- when main moves (server event stream, or a 30s poll on servers without it;
-  `OAK_WATCH_POLL_SECS` tunes it) it checkpoints dirty work
-  (`oak commit --no-verify`) and runs `oak pull`; a conflict is an ordinary
-  pull conflict (`.oak/SYNC_HEAD`) and pauses auto-pull until `oak pull
-  --continue` / `--abort` (after an abort it waits for main to move again)
-- pushes whenever the branch head moves past the last pushed head
-- heartbeats the branch as Active on oak.space (idle on stop)
-- never runs while another oak command holds the workdir lock or a
-  merge/sync is in progress; backs off on network errors; exits when the
-  branch becomes main, is closed/merged, or the checkout disappears
-- exits after 4 hours with neither a hook from an agent session nor a commit
-  (`OAK_WATCH_IDLE_SECS`, 0 disables; `stop_reason: idle_timeout`); the next
-  hook restarts it, while an explicit stop stays stopped
-- `oak watch` / `oak watch start` — start detached (idempotent);
-  `--foreground` runs in the terminal
-- `oak watch stop` — stop and mark idle; `oak watch status [--json]` —
-  running, branch, transport (`sse`/`poll`), last pull/push, pending
-  conflict, effective settings
-- `oak watch hook EVENT` — Claude Code hook entrypoint (SessionStart,
-  UserPromptSubmit, PostToolUse, SessionEnd; SessionEnd stops watch only when
-  no other session is active in the checkout) that prints notices as
-  `hookSpecificOutput.additionalContext`; installed into `.claude/settings.json`
-  by `oak skill install` and `oak init`, not by `oak clone`, as
-  `oak watch hook EVENT || true` so an older `oak` cannot block a prompt.
-  Re-running install upgrades bare commands. Claude Code only: other agents
-  read `oak watch status --json`
-
-### oak config get|set|unset|list [--global] [KEY [VALUE]] [--json]
-Agent-sync settings: `watch.enabled`, `watch.auto_pull`, `watch.auto_push`
-(booleans, default true). Without `--global`, `set`/`unset` edit this
-checkout's repo config; with it, `~/.oak/config.json`. `get` and `list` show
-the effective value and its source. Precedence: env (`OAK_WATCH`,
-`OAK_WATCH_AUTO_PULL`, `OAK_WATCH_AUTO_PUSH`) > repo > global > oak.space
-preference (Settings → Agent sync) > default.
-
-`watch.share_working` (env `OAK_WATCH_SHARE_WORKING`) is the exception: off by
-default and with no oak.space preference. When on, `oak watch` sends this
-checkout's uncommitted text files to the branch page within seconds, before
-any commit. It skips ignored files, binary files, files over 1 MiB and
-credential-shaped names (`.env`, `*.pem`, `id_rsa`), and clears them when the
-work is committed or watch stops. `oak watch status --json` reports `working`
-(`shared`, `waiting_for_push`, `unsupported`, `forbidden`, `refused`, `error`).
 
 ## Account & repos
 

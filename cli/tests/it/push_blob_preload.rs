@@ -1159,7 +1159,7 @@ async fn a_large_file_has_one_chunk_mapping_on_every_ordinary_wire_transport() {
 }
 
 // ---------------------------------------------------------------------------
-// The real binary: exit codes, JSON envelopes, `--plan`, and `oak watch`.
+// The real binary: exit codes, JSON envelopes, and `--plan`.
 // ---------------------------------------------------------------------------
 
 struct Checkout {
@@ -1186,14 +1186,9 @@ impl Checkout {
             .env("OAK_AUTHOR", "tester")
             .env("OAK_PROGRESS", "never")
             .env("NO_COLOR", "1")
-            .env("OAK_WATCH_POLL_SECS", "1")
             .env_remove("OAK_API_KEY")
             .env_remove("OAK_REMOTE")
             .env_remove("OAK_REPO")
-            .env_remove("OAK_WATCH")
-            .env_remove("OAK_WATCH_AUTO_PULL")
-            .env_remove("OAK_WATCH_AUTO_PUSH")
-            .env_remove("OAK_WATCH_BLOCKED_PUSH_SECS")
             .envs(envs.iter().copied())
             .output()
             .expect("oak binary should run")
@@ -1418,156 +1413,6 @@ async fn small_push_plan_reports_the_ordinary_transport_without_a_capability_pro
     assert_eq!(mutating_requests(&server).await, Vec::<String>::new());
 }
 
-async fn wait_for(what: &str, seconds: u64, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(seconds);
-    while !done() {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-}
-
-struct StopWatch(Arc<Checkout>);
-
-impl Drop for StopWatch {
-    fn drop(&mut self) {
-        let _ = self.0.oak(&["watch", "stop", "--json"]);
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn watch_parks_a_capability_refusal_until_the_head_changes() {
-    let (server, state) = hosted(legacy_capabilities(), None).await;
-    let checkout = linked_checkout(&server, &state);
-    checkout.write_files("many", 129);
-    oak_cli::commands::commit::run(checkout.dir()).unwrap();
-    let blocked_head = SqliteRepository::open(&checkout.dir().join(".oak/oak.db"))
-        .unwrap()
-        .get_branch_head(&checkout.branch)
-        .unwrap()
-        .unwrap()
-        .to_string();
-
-    let _stop = StopWatch(checkout.clone());
-    let (code, started, stderr) = checkout.run(&["watch", "start", "--json"]).await;
-    assert_eq!(code, 0, "{started} {stderr}");
-
-    let status = |checkout: &Checkout| -> Value {
-        let out = checkout.oak(&["watch", "status", "--json"]);
-        serde_json::from_slice(&out.stdout).unwrap_or(Value::Null)
-    };
-    let probe = checkout.clone();
-    wait_for("watch to report the blocked push", 40, move || {
-        !status(&probe)["push_blocked"].is_null()
-    })
-    .await;
-    let report = status(&checkout);
-    assert_eq!(report["running"], true);
-    assert_eq!(
-        report["push_blocked"]["code"],
-        "push_capability_unavailable"
-    );
-    assert_eq!(report["push_blocked"]["head"], json!(blocked_head));
-    assert!(report["last_push_error"]
-        .as_str()
-        .unwrap()
-        .contains("129 new blobs > 128"));
-    let (_, agent_state, _) = checkout.run(&["agent", "state", "--json"]).await;
-    assert!(
-        agent_state
-            .to_string()
-            .contains("\"push_blocked\":\"push_capability_unavailable\""),
-        "{agent_state}"
-    );
-
-    // The old daemon retried after 10 s, then 20 s, ... forever. Parked, it
-    // sends nothing more for this head.
-    let probes_when_blocked = state.lock().unwrap().capability_probes;
-    assert_eq!(probes_when_blocked, 1);
-    tokio::time::sleep(Duration::from_secs(13)).await;
-    assert_eq!(
-        state.lock().unwrap().capability_probes,
-        probes_when_blocked,
-        "a deterministic refusal must not be retried while nothing changed"
-    );
-
-    // A new commit is something relevant changing: one new attempt.
-    std::fs::write(checkout.dir().join("another.txt"), "x\n").unwrap();
-    oak_cli::commands::commit::run(checkout.dir()).unwrap();
-    let shared = state.clone();
-    wait_for("watch to retry after the new commit", 40, move || {
-        shared.lock().unwrap().capability_probes > probes_when_blocked
-    })
-    .await;
-    let probe = checkout.clone();
-    let head = blocked_head.clone();
-    wait_for("watch to park the new head", 40, move || {
-        status(&probe)["push_blocked"]["head"]
-            .as_str()
-            .is_some_and(|parked| parked != head)
-    })
-    .await;
-    assert_eq!(mutating_watch_pushes(&server).await, 0);
-
-    // The server gains the bridge and the agent pushes by hand: the parked
-    // state must not outlive the publication.
-    state.lock().unwrap().capabilities = headless_capabilities();
-    let (code, receipt, stderr) = checkout.run(&["push", "--json"]).await;
-    assert_eq!(code, 0, "{receipt} {stderr}");
-    let probe = checkout.clone();
-    wait_for("watch to clear the parked push", 40, move || {
-        let report = status(&probe);
-        report["running"] == true
-            && report["push_blocked"].is_null()
-            && report["last_push_error"].is_null()
-    })
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn watch_backs_off_normally_on_a_transient_preload_conflict_and_never_parks_it() {
-    let (server, state) = hosted(headless_capabilities(), None).await;
-    let checkout = linked_checkout(&server, &state);
-    checkout.write_files("many", 129);
-    oak_cli::commands::commit::run(checkout.dir()).unwrap();
-    state.lock().unwrap().preload_refusal_status = Some(409);
-
-    let _stop = StopWatch(checkout.clone());
-    let (code, started, stderr) = checkout.run(&["watch", "start", "--json"]).await;
-    assert_eq!(code, 0, "{started} {stderr}");
-    let status = |checkout: &Checkout| -> Value {
-        let out = checkout.oak(&["watch", "status", "--json"]);
-        serde_json::from_slice(&out.stdout).unwrap_or(Value::Null)
-    };
-    let probe = checkout.clone();
-    wait_for("watch to report the failed push", 40, move || {
-        status(&probe)["last_push_error"].is_string()
-    })
-    .await;
-    let report = status(&checkout);
-    assert!(
-        report["push_blocked"].is_null(),
-        "a 409 is not parked: {report}"
-    );
-    assert!(
-        report["last_push_error"]
-            .as_str()
-            .unwrap()
-            .contains("HTTP 409"),
-        "{report}"
-    );
-
-    // Ordinary backoff (10 s floor) brings the retry with no new commit.
-    state.lock().unwrap().preload_refusal_status = None;
-    let probe = checkout.clone();
-    wait_for("the backoff retry to publish", 60, move || {
-        let report = status(&probe);
-        report["last_pushed_head"].is_string() && report["last_push_error"].is_null()
-    })
-    .await;
-    assert!(status(&checkout)["push_blocked"].is_null());
-    assert_eq!(state.lock().unwrap().head_moves, 1);
-}
-
 /// A push that must first bootstrap `main` is never a preload-then-publish,
 /// and its plan must not say otherwise.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1613,78 +1458,6 @@ async fn plan_for_a_main_bootstrap_never_reports_the_blob_preload() {
         "an undetermined plan names no transport: {plan}"
     );
     assert_eq!(mutating_requests(&server).await, Vec::<String>::new());
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn watch_rechecks_a_parked_push_on_the_timed_cadence_and_publishes_when_able() {
-    let (server, state) = hosted(legacy_capabilities(), None).await;
-    let checkout = linked_checkout(&server, &state);
-    checkout.write_files("many", 129);
-    oak_cli::commands::commit::run(checkout.dir()).unwrap();
-
-    let _stop = StopWatch(checkout.clone());
-    let starter = checkout.clone();
-    let started = tokio::task::spawn_blocking(move || {
-        starter.oak_env(
-            &["watch", "start", "--json"],
-            &[("OAK_WATCH_BLOCKED_PUSH_SECS", "3")],
-        )
-    })
-    .await
-    .unwrap();
-    assert!(started.status.success(), "{started:?}");
-
-    let status = |checkout: &Checkout| -> Value {
-        let out = checkout.oak(&["watch", "status", "--json"]);
-        serde_json::from_slice(&out.stdout).unwrap_or(Value::Null)
-    };
-    let probe = checkout.clone();
-    wait_for("watch to report the blocked push", 40, move || {
-        !status(&probe)["push_blocked"].is_null()
-    })
-    .await;
-    let parked = status(&checkout)["push_blocked"].clone();
-    assert_eq!(
-        parked["next_retry_at"].as_u64().unwrap() - parked["since"].as_u64().unwrap(),
-        3,
-        "the override sets the recheck cadence: {parked}"
-    );
-
-    // No new commit: only the clock brings the next attempts.
-    let shared = state.clone();
-    wait_for("two timed rechecks of the same head", 60, move || {
-        shared.lock().unwrap().capability_probes >= 3
-    })
-    .await;
-    let again = status(&checkout)["push_blocked"].clone();
-    assert_eq!(again["head"], parked["head"]);
-    assert_eq!(
-        again["since"], parked["since"],
-        "the same blockage, not a new one"
-    );
-    assert_eq!(mutating_watch_pushes(&server).await, 0);
-
-    // Once the server can take it, a recheck publishes and clears the state.
-    state.lock().unwrap().capabilities = headless_capabilities();
-    let probe = checkout.clone();
-    wait_for("the recheck to publish", 60, move || {
-        let report = status(&probe);
-        report["push_blocked"].is_null() && report["last_pushed_head"] == parked["head"]
-    })
-    .await;
-    assert_eq!(state.lock().unwrap().head_moves, 1);
-}
-
-async fn mutating_watch_pushes(server: &MockServer) -> usize {
-    server
-        .received_requests()
-        .await
-        .unwrap()
-        .iter()
-        .filter(|request| {
-            request.method.as_str() == "POST" && request.url.path().ends_with("/push")
-        })
-        .count()
 }
 
 // ---------------------------------------------------------------------------

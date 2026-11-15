@@ -177,16 +177,6 @@ pub fn record_verified(repo: &dyn Repository, head: Option<&Hash>) {
     let _ = repo.set_metadata(MetadataKey::MainLastCheckedAt, &now.to_string());
 }
 
-/// Persist a sighting of the remote `main` head by something that does not
-/// fetch it (the watch daemon's poll). The head may be ahead of local
-/// `main`; such a record simply does not validate for local `main` until a
-/// fetch catches up — which is the truth. The legacy timestamp is not
-/// touched: this binary never tells an older one that a `main` it did not
-/// fetch is fresh.
-pub fn record_seen(repo: &dyn Repository, head: Option<&Hash>) {
-    store_observation(repo, unix_now(), head);
-}
-
 fn store_observation(repo: &dyn Repository, at: u64, head: Option<&Hash>) {
     let _ = repo.set_metadata(
         MetadataKey::MainLastObservedHead,
@@ -469,34 +459,6 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(legacy.parse::<u64>().is_ok());
-    }
-
-    #[test]
-    fn seeing_a_moved_remote_head_does_not_vouch_for_local_main() {
-        // The watch daemon's poll: the remote is at `bb`, local main behind.
-        let (repo, local) = repo_with_main(true);
-        let local = local.unwrap();
-        link(&repo, "http://127.0.0.1:1");
-        record_verified(&*repo, Some(&local));
-        let before = repo.get_metadata(MetadataKey::MainLastCheckedAt).unwrap();
-
-        record_seen(&*repo, Some(&hash("bb")));
-        assert_eq!(
-            on_record(&*repo).unwrap().source,
-            RemoteHeadSource::LocalOnly
-        );
-        assert_eq!(
-            repo.get_metadata(MetadataKey::MainLastCheckedAt).unwrap(),
-            before,
-            "a sighting never touches the legacy freshness timestamp"
-        );
-
-        // Seeing the head local main is at does count.
-        record_seen(&*repo, Some(&local));
-        assert!(matches!(
-            on_record(&*repo).unwrap().source,
-            RemoteHeadSource::Cached { .. }
-        ));
     }
 
     #[tokio::test]

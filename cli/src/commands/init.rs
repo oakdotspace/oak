@@ -210,13 +210,6 @@ pub fn run_reporting(path: &Path, interactive: bool) -> Result<InitOutcome> {
                     "Created AGENTS.md (+ CLAUDE.md import) with Oak context for AI coding agents",
                 );
             }
-            // The same agents get the `oak watch` Claude Code hooks, so
-            // `oak start` work stays merged with main and pushed.
-            let settings_path = path.join(".claude").join("settings.json");
-            crate::commands::skill::report_hooks_install(
-                &settings_path,
-                crate::commands::skill::install_claude_hooks(&settings_path),
-            );
         }
     }
 
@@ -266,18 +259,11 @@ Do not run `git` commands. Use `oak` instead.
 ## Every task
 
 ```bash
-oak start "<one-line task summary>"   # new branch from latest main, pushed, `oak watch` running
-# ...work, `oak commit` as you go (watch pushes each commit)...
-oak finish --desc-file <file> --json  # describe, checkpoint, publish; stops watch
+oak start "<one-line task summary>"   # new branch from latest main, described and pushed
+# ...work, `oak commit` as you go...
+oak pull                              # merge in the latest main; on a CONFLICT: `oak conflict status`, fix, `oak pull --continue`
+oak finish --desc-file <file> --json  # describe, checkpoint, publish
 ```
-
-`oak watch` keeps your branch merged with the latest main while you work and
-tells you (through the Claude Code hooks in `.claude/settings.json`) when main
-was merged in and which files changed. If it reports a **CONFLICT**, resolve it
-immediately: `oak conflict status`, edit the files, `oak pull --continue`.
-Agents without those hooks should check `oak watch status --json` between
-steps instead. Turn it off with `oak config set watch.enabled false` (`--global` for every
-repo).
 
 ## Key commands
 

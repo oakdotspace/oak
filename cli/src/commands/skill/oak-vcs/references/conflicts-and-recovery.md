@@ -58,9 +58,8 @@ pull undoes only the files that pull wrote; unrelated uncommitted edits stay.
 
 ## An oak command was killed mid-update
 
-If a command that rewrites the working tree (`oak pull`, `oak watch`'s pull,
-`oak merge`, `oak reset`, `oak restore`, `oak sparse`, ...) is killed while it
-writes files — a harness timeout, `kill -9` — the tree holds part of two
+If a command that rewrites the working tree (`oak pull`, `oak merge`,
+`oak reset`, `oak restore`, `oak sparse`, ...) is killed while it writes files — a harness timeout, `kill -9` — the tree holds part of two
 snapshots. Oak records that in `.oak/WORKTREE_UPDATE`, and until it is
 recovered:
 
@@ -120,18 +119,13 @@ If recovery cannot proceed it exits 4, changes nothing and keeps the record:
   record is right;
 - the record was written by a newer oak — `oak upgrade`, then recover.
 
-`oak watch` recovers an interrupted update by itself only when nothing would
-be left for you to decide; otherwise it stops syncing, never checkpoints the
-tree, and reports the command to run.
-
 An interrupted `oak switch` is separate (its commands also exit 4): rerun the
 same `oak switch` it names.
 
 ## Resolving conflicts
 
-When `oak merge` or `oak pull` stops on conflicts — including a pull that
-`oak watch` ran for you (it reports "CONFLICT: ..." through the hooks; resolve
-it before continuing your task, since auto-pull stays paused until you do):
+When `oak merge` or `oak pull` stops on conflicts (resolve them before
+continuing your task):
 
 ```bash
 oak conflict status            # which operation, how many paths

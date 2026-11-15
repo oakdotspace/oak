@@ -20,7 +20,6 @@ fn oak(home: &Path, cwd: &Path, args: &[&str]) -> Output {
         .env_remove("OAK_REMOTE")
         .env_remove("OAK_REPO")
         .env("OAK_NO_UPDATE_CHECK", "1")
-        .env("OAK_WATCH", "0")
         .env("OAK_AUTHOR", "tester")
         .args(args)
         .output()
@@ -80,11 +79,7 @@ fn start_on_an_empty_main_reports_the_commit_the_branch_starts_from() {
     drop(store);
 
     let receipt = json(&ok(
-        oak(
-            &home,
-            &repo,
-            &["start", "next", "--name", "next", "--no-watch", "--json"],
-        ),
+        oak(&home, &repo, &["start", "next", "--name", "next", "--json"]),
         "start",
     ));
     assert_eq!(local_head(&repo, "next").as_deref(), Some(head.as_str()));

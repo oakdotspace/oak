@@ -35,10 +35,6 @@ clone	json
 close	json	
 commit	json	
 completions	exempt	prints a shell completion script
-config get	json	
-config list	json	
-config set	json	
-config unset	json	
 conflict show	json	
 conflict status	json	
 conflict take	json	
@@ -141,9 +137,4 @@ status	json
 switch	json	
 tree inspect	json	
 upgrade	exempt	self-update with human progress output
-watch	json	
-watch hook	exempt	hook protocol: stdout is the hook response
-watch start	json	
-watch status	json	
-watch stop	json	
 whoami	json	

@@ -318,7 +318,6 @@ fn oak(dir: &Path, home: &Path, args: &[&str]) -> Output {
         .current_dir(dir)
         .env("OAK_NO_UPDATE_CHECK", "1")
         .env("OAK_AUTHOR", "tester")
-        .env("OAK_WATCH", "0")
         .env("HOME", home)
         .env_remove("OAK_API_KEY")
         .env_remove("OAK_REMOTE")

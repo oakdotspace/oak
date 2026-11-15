@@ -7196,7 +7196,7 @@ async fn offer_land_on_main_after_first_push(
     // skip the offer entirely.
     let lock = crate::resolve::resolve(work_tree)
         .ok()
-        .and_then(|ctx| crate::workdir_lock::WorkdirLock::try_acquire(&ctx.oak_dir).ok());
+        .and_then(|ctx| crate::workdir_lock::WorkdirLock::acquire(&ctx.oak_dir).ok());
     if let Some(lock) = lock.filter(|_| is_interactive()) {
         let prompt = format!(
             "Land '{name}' on main now? Otherwise the repo will look empty in the web UI until you run `oak merge`."

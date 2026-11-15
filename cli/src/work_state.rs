@@ -110,20 +110,6 @@ fn load_checkout_push_receipt(
         })
 }
 
-/// The checkout's local push receipt for `branch`, when it was recorded for
-/// exactly this remote/owner/repo: `(pushed head, receipt source)`. Local
-/// evidence only; it is not a fresh remote observation.
-pub(crate) fn checkout_push_receipt(
-    oak_dir: &Path,
-    remote: &str,
-    owner: &str,
-    repo: &str,
-    branch: &str,
-) -> Option<(Option<String>, String)> {
-    load_checkout_push_receipt(oak_dir, remote, owner, repo, branch)
-        .map(|observation| (observation.head, observation.source))
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkContext {
     Checkout,
@@ -178,14 +164,12 @@ pub struct AgentWorkState {
     pub mount: Option<serde_json::Value>,
     /// `oak pull --branch-only` skipped this branch's parent sync.
     pub parent_sync_deferred: Option<output::ParentSyncDeferredJson>,
-    pub watch: Option<output::AgentWatchJson>,
 }
 
 impl From<AgentWorkState> for output::AgentStateJson {
     fn from(state: AgentWorkState) -> Self {
         output::AgentStateJson {
             parent_sync_deferred: state.parent_sync_deferred,
-            watch: state.watch,
             schema_version: AGENT_STATE_SCHEMA_VERSION,
             context: state.context.as_str().to_string(),
             repo_owner: state.repo_owner,
@@ -539,7 +523,6 @@ pub async fn checkout_agent_state(
     }
     Ok(AgentWorkState {
         parent_sync_deferred,
-        watch: Some(commands::watch::agent_summary(&ctx.oak_dir)),
         context: WorkContext::Checkout,
         repo_owner,
         repo_name,
@@ -699,7 +682,6 @@ pub async fn mount_agent_state(
 
     Ok(AgentWorkState {
         parent_sync_deferred: None,
-        watch: None,
         context: WorkContext::Mount,
         repo_owner: Some(cfg.owner.clone()),
         repo_name: Some(cfg.repo.clone()),

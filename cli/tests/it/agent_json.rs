@@ -1380,7 +1380,6 @@ fn agent_state_json_recommends_start_for_a_branch_with_no_task() {
         "oak start \"<summary>\""
     );
     assert_eq!(json["recommended_action"]["needs_network"], true);
-    assert_eq!(json["watch"]["running"], false, "{json}");
 
     // Once the branch is a described task, finishing it is the next step.
     oak(dir, &["desc", "a task"]);
@@ -2920,7 +2919,7 @@ fn init_refuses_dir_whose_oak_holds_global_only_state() {
 }
 
 /// A repository whose `.oak/` picked up a stray global-only file (e.g.
-/// `oak config set --global` run with HOME=<repo>) is not opened; the
+/// an older oak's `oak config set --global` run with HOME=<repo>) is not opened; the
 /// repo_not_found error comes with a warning naming the directory, the
 /// marker and the recovery, and the walk never lands in an outer repo.
 #[test]

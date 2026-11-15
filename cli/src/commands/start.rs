@@ -6,12 +6,10 @@
 //!    (dirty files carried over; `--clean` discards them).
 //! 3. Set the branch description to the summary.
 //! 4. Push it immediately so the task is visible on the server (skipped by
-//!    `--no-push` or `watch.auto_push = false`, and when the checkout is not
-//!    linked to a remote yet).
-//! 5. Start `oak watch` (skipped by `--no-watch` or `watch.enabled = false`).
+//!    `--no-push`, and when the checkout is not linked to a remote yet).
 //!
-//! Push and watch failures do not undo the branch: the task has started, and
-//! the receipt names what to retry.
+//! A push failure does not undo the branch: the task has started, and the
+//! receipt names what to retry.
 
 use std::path::Path;
 
@@ -29,7 +27,6 @@ const MAX_SLUG_LEN: usize = 48;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StartOptions {
     pub no_push: bool,
-    pub no_watch: bool,
     pub clean: bool,
 }
 
@@ -47,13 +44,6 @@ pub struct StartJson {
     pub push_skipped_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub push_error: Option<String>,
-    pub watch_running: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub watch_pid: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub watch_skipped_reason: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub watch_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch_url: Option<String>,
     /// The branch whose head the new branch starts at: `main`, or — only
@@ -155,7 +145,7 @@ fn linked(repo: &dyn Repository) -> bool {
     .all(|key| repo.get_metadata(*key).ok().flatten().is_some())
 }
 
-/// `oak start "<summary>" [--name NAME] [--no-push] [--no-watch] [--clean] [--json]`.
+/// `oak start "<summary>" [--name NAME] [--no-push] [--clean] [--json]`.
 pub async fn run(
     path: &Path,
     summary: &str,
@@ -242,7 +232,6 @@ pub async fn run(
     repo.edit_branch_description(&branch, summary)?;
 
     let intended_head = repo.get_branch_head(&branch)?.map(|head| head.to_string());
-    let settings = super::config::resolve_for_path(path);
     let is_linked = linked(repo.as_ref());
     let mut receipt = StartJson {
         schema_version: 1,
@@ -254,10 +243,6 @@ pub async fn run(
         pushed_head: None,
         push_skipped_reason: None,
         push_error: None,
-        watch_running: false,
-        watch_pid: None,
-        watch_skipped_reason: None,
-        watch_error: None,
         branch_url: None,
         base_branch,
         base_head,
@@ -282,11 +267,6 @@ pub async fn run(
 
     if options.no_push {
         receipt.push_skipped_reason = Some("--no-push".to_string());
-    } else if !settings.auto_push.value {
-        receipt.push_skipped_reason = Some(format!(
-            "watch.auto_push = false ({})",
-            settings.auto_push.source.describe()
-        ));
     } else if !is_linked {
         receipt.push_skipped_reason = Some("not_linked".to_string());
     } else {
@@ -340,25 +320,6 @@ pub async fn run(
         }
     }
 
-    if options.no_watch {
-        receipt.watch_skipped_reason = Some("--no-watch".to_string());
-    } else if !settings.enabled.value {
-        receipt.watch_skipped_reason = Some(format!(
-            "watch.enabled = false ({})",
-            settings.enabled.source.describe()
-        ));
-    } else if !is_linked {
-        receipt.watch_skipped_reason = Some("not_linked".to_string());
-    } else {
-        match super::watch::target(path).and_then(|t| super::watch::ensure_running(&t, true)) {
-            Ok(report) => {
-                receipt.watch_running = true;
-                receipt.watch_pid = report.pid;
-            }
-            Err(error) => receipt.watch_error = Some(error.to_string()),
-        }
-    }
-
     if receipt.push_error.is_some() && receipt.recommended_next_commands.is_empty() {
         receipt
             .recommended_next_commands
@@ -368,11 +329,6 @@ pub async fn run(
         receipt
             .recommended_next_commands
             .push(super::push::PUSH_REPO_PLACEHOLDER_COMMAND.to_string());
-    }
-    if receipt.watch_error.is_some() {
-        receipt
-            .recommended_next_commands
-            .push("oak watch start".to_string());
     }
     receipt
         .recommended_next_commands
@@ -410,13 +366,6 @@ pub async fn run(
         output::warning(&format!("push not confirmed: {error}"));
     } else if let Some(reason) = &receipt.push_skipped_reason {
         output::item(&format!("Not pushed ({reason})"));
-    }
-    if receipt.watch_running {
-        output::item("oak watch is keeping this branch merged with main and pushing your commits");
-    } else if let Some(error) = &receipt.watch_error {
-        output::warning(&format!("oak watch did not start: {error}"));
-    } else if let Some(reason) = &receipt.watch_skipped_reason {
-        output::item(&format!("oak watch not started ({reason})"));
     }
     Ok(())
 }

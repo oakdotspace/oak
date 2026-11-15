@@ -111,14 +111,13 @@ no branch state was changed and that the blobs already uploaded are
 unreferenced. Transient answers are not that: 409, 423 and 425 (the server's
 "changed during push; retry" family), 408/429, 5xx, and a repository head that
 moves under every attempt are resent within the preload and, when they
-persist, reported as an ordinary retryable server error, which `oak watch`
-retries with its normal backoff. 401 stays `auth_required`.
+persist, reported as an ordinary retryable server error. 401 stays
+`auth_required`.
 
 A push that needs staged-v1 on a server offering neither stops before mutation
 with `push_capability_unavailable` (exit 6), naming each measured total and its
 limit. `oak push --plan --json` reports the selected `transport` and the same
-refusal under `publication_blocked`, and `oak watch` parks that head
-(`push_blocked`) instead of resending it. Routine large working trees with small
+refusal under `publication_blocked`. Routine large working trees with small
 publication deltas remain ordinary; staged planning and upload selection use
 metadata presence. Locally missing ordinary content follows the server's
 explicit `content_receipt_enforcement_required` capability. Once staged-v1 is

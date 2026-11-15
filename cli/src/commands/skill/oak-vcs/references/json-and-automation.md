@@ -161,12 +161,8 @@ without the "Server error:" prefix.
 
 ## oak agent state
 
-Checkouts report the `oak watch` daemon under `watch`: `running`,
-`conflict_paths`, `last_push_error`, `push_blocked` (the error code auto-push
-is parked on, e.g. `push_capability_unavailable`), `stop_reason`,
-`unseen_notices`. A branch
-with no work and no description recommends `oak start "<summary>"`
-(`recommended_action.kind: start`). `oak watch status --json` has the detail.
+A branch with no work and no description recommends `oak start "<summary>"`
+(`recommended_action.kind: start`).
 
 ```bash
 oak agent state --json --compact [--refresh]
@@ -283,14 +279,6 @@ These are interactive without flags and will hang or fail unattended:
   overrides. Only set it for the server you intend to authenticate to.
 - `OAK_REPO` — `ORG/REPO` for `oak push --repo` (first-push linking without
   a TTY).
-- `OAK_WATCH_SHARE_WORKING` — boolean that overrides `watch.share_working`
-  (off by default; sends uncommitted text files to the branch page).
-- `OAK_WATCH`, `OAK_WATCH_AUTO_PULL`, `OAK_WATCH_AUTO_PUSH` — booleans that
-  override `watch.enabled` / `watch.auto_pull` / `watch.auto_push` (see
-  `oak config`); e.g. `OAK_WATCH=0` keeps `oak start` and the hooks from
-  running `oak watch`. `OAK_WATCH_IDLE_SECS` sets how long watch outlives
-  agent activity (default 14400, 0 disables). `OAK_WATCH_POLL_SECS` sets watch's poll interval on
-  servers without the event stream.
 - `OAK_DIFF_TOOL` — replace the interactive diff browser with your own tool
   over two materialized trees. The tool must block until done (the trees are
   temporary), e.g. `OAK_DIFF_TOOL="code --wait --diff"`.

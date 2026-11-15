@@ -109,16 +109,8 @@ const NON_COMMAND_LITERALS: &[(&str, &str)] = &[
         "prefix: `larger_budget_command` appends the pinned commit and budgets",
     ),
     (
-        "oak watch hook",
-        "prefix: the installed hook command is this plus the event name",
-    ),
-    (
         "oak mount finish",
         "command name used in `read_desc_input` messages, not a recommendation",
-    ),
-    (
-        "oak watch runs in regular checkouts; a mount publishes through `oak mount finish` / `oak finish` instead",
-        "error message",
     ),
 ];
 

@@ -12,9 +12,9 @@
 //!
 //! That is only safe with nothing local to lose, so a change refuses while the
 //! working tree has uncommitted or untracked files, or the branch has commits
-//! the server doesn't (push them first). The repo's hooks and watch config
-//! are carried over; everything else local in `.oak` (push receipts, merge
-//! state) speaks the old view's hashes and is left behind with it.
+//! the server doesn't (push them first). The repo's hooks are carried over;
+//! everything else local in `.oak` (push receipts, merge state) speaks the
+//! old view's hashes and is left behind with it.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -337,7 +337,6 @@ fn change(
         )));
     }
     let remote = workspace.remote.remote_url.clone();
-    let watch_config = repo.get_metadata(MetadataKey::WatchConfig)?;
     drop(workspace);
     drop(repo);
 
@@ -390,9 +389,6 @@ fn change(
     let _ = std::fs::remove_dir_all(&staging);
     let (added, removed) = result?;
     let new_repo = SqliteRepository::open(&crate::resolve::resolve(work_tree)?.db_path()?)?;
-    if let Some(config) = watch_config {
-        new_repo.set_metadata(MetadataKey::WatchConfig, &config)?;
-    }
     let new_branch = new_repo.get_current_branch_name()?.unwrap_or(branch);
     show(
         work_tree,

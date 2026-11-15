@@ -23,7 +23,7 @@ pub fn run(path: &Path, reconcile: bool) -> Result<()> {
             repo.as_ref(),
             crate::commands::merge::RemoteMergeReconcileScope::CurrentBranch,
         )? {
-            match crate::workdir_lock::WorkdirLock::try_acquire(&ctx.oak_dir) {
+            match crate::workdir_lock::WorkdirLock::acquire(&ctx.oak_dir) {
                 Ok(lock) => {
                     let (changes, _, _) = crate::commands::commit::compute_changes_for_status(
                         repo.as_ref(),

@@ -99,6 +99,5 @@ mod sparse_restricted;
 mod split;
 mod subdirectory;
 mod tree_merge;
-mod watch;
 mod worktree_moves;
 mod zero_byte_blobs;

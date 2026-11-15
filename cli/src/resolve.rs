@@ -232,9 +232,9 @@ fn warn_skipped_global_state(dir: &Path, oak_dir: &Path, marker: &str) {
 
 /// Files and directories that only Oak's per-user global state directory
 /// (`<home>/.oak`) ever contains. Every one is written exclusively under
-/// `dirs::home_dir()/.oak` (version check, mount registry, global config,
-/// update channel, feedback queue, auto-update log); a repository's `.oak/`
-/// never holds them. (`credentials` is deliberately absent: repositories may
+/// `dirs::home_dir()/.oak` (version check, mount registry, the global config
+/// older versions wrote, update channel, feedback queue, auto-update log); a
+/// repository's `.oak/` never holds them. (`credentials` is deliberately absent: repositories may
 /// carry repo-scoped credentials.)
 const GLOBAL_STATE_ONLY_ENTRIES: &[&str] = &[
     "version_check",
