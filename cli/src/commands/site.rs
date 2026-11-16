@@ -286,7 +286,53 @@ struct SiteWire {
     disabled: bool,
     disabled_reason: Option<String>,
     deployment: Option<DeploymentWire>,
+    bandwidth: Option<BandwidthWire>,
     updated_at: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct BandwidthWire {
+    used_bytes: i64,
+    limit_bytes: i64,
+    stops_at_bytes: i64,
+    organization_used_bytes: i64,
+    organization_limit_bytes: i64,
+    organization_stops_at_bytes: i64,
+    resets_on: String,
+}
+
+/// "1.2 MiB of 50.0 GiB this month", saying when a budget is used up.
+fn bandwidth_line(b: &BandwidthWire) -> String {
+    let mut line = format!(
+        "{} of {} this month",
+        human_bytes(b.used_bytes),
+        human_bytes(b.limit_bytes)
+    );
+    let reached = |used: i64, at: i64| at > 0 && used >= at;
+    if reached(b.used_bytes, b.stops_at_bytes) {
+        line.push_str(&format!(
+            " — stopped; files aren't served until {}",
+            b.resets_on
+        ));
+    } else if reached(b.organization_used_bytes, b.organization_stops_at_bytes) {
+        line.push_str(&format!(
+            " — the organization's sites stopped; files aren't served until {}",
+            b.resets_on
+        ));
+    } else if reached(b.used_bytes, b.limit_bytes) {
+        line.push_str(&format!(
+            " — past the budget; files stop at {}",
+            human_bytes(b.stops_at_bytes)
+        ));
+    } else if reached(b.organization_used_bytes, b.organization_limit_bytes) {
+        line.push_str(&format!(
+            " — the organization is past its {} budget; files stop at {}",
+            human_bytes(b.organization_limit_bytes),
+            human_bytes(b.organization_stops_at_bytes)
+        ));
+    }
+    line
 }
 
 #[derive(Deserialize, Default)]
@@ -870,12 +916,35 @@ fn print_site(site: &SiteWire) {
         Some(d) => output::print_line(&format!("  deployment: {}", deployment_line(d))),
         None => output::print_line("  deployment: none"),
     }
+    if let Some(b) = &site.bandwidth {
+        output::print_line(&format!("  bandwidth:  {}", bandwidth_line(b)));
+    }
     output::print_line(&format!("  updated:    {}", site.updated_at));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bandwidth_lines_say_where_files_stop() {
+        let mut b = BandwidthWire {
+            used_bytes: 1024,
+            limit_bytes: 1024 * 1024,
+            stops_at_bytes: 2 * 1024 * 1024,
+            organization_used_bytes: 1024,
+            organization_limit_bytes: 4 * 1024 * 1024,
+            organization_stops_at_bytes: 8 * 1024 * 1024,
+            resets_on: "2026-12-01".into(),
+        };
+        assert!(!bandwidth_line(&b).contains(" — "));
+        b.organization_used_bytes = b.organization_limit_bytes;
+        assert!(bandwidth_line(&b).contains("organization is past"));
+        b.used_bytes = b.limit_bytes;
+        assert!(bandwidth_line(&b).contains("past the budget; files stop at"));
+        b.used_bytes = b.stops_at_bytes;
+        assert!(bandwidth_line(&b).contains("stopped; files aren't served until 2026-12-01"));
+    }
 
     #[test]
     fn site_names_matching_the_server_rule_are_accepted() {
