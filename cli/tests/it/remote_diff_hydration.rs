@@ -524,9 +524,8 @@ async fn local_review_and_diff_without_a_remote_never_name_remote_commands() {
         }
     }
     oak_cli::output::begin_capture();
-    let review = oak_cli::commands::review::branch_review_json(
-        &fx.root, "feature", true, "main", None, 0, None,
-    );
+    let review =
+        oak_cli::commands::review::branch_review_json(&fx.root, "feature", true, "main", None, 0);
     let diff = oak_cli::commands::review::branch_diff_json(
         &fx.root,
         "feature",

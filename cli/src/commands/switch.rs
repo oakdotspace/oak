@@ -495,8 +495,8 @@ pub enum BranchBase {
         head: Hash,
         main: RemoteHeadObservation,
     },
-    /// An exact commit on `main` the caller asked for (`oak start --good`:
-    /// the newest commit CI passed), not necessarily its head. The branch
+    /// An exact commit on `main` the caller asked for, not necessarily its
+    /// head. The branch
     /// still parents onto `main`.
     Commit {
         head: Hash,

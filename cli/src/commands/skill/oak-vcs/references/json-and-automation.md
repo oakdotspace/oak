@@ -98,7 +98,7 @@ still appear there.)
 - So for the commands above and every envelope, a non-zero exit has
   `error.code`. Three kinds of document are deliberately different:
   - commands that answer through the exit code (`oak diff --exit-code`,
-    `--check`, `--verify-fingerprint`, `oak ci status|wait|publish`,
+    `--check`, `--verify-fingerprint`,
     `oak file|refs|tree inspect`, `oak branch train`, `oak close --remote`
     with several branches): the document has no `error`; the code is the
     answer;
@@ -185,7 +185,6 @@ These are interactive without flags and will hang or fail unattended:
 | `oak clone` (picker) | `oak clone ORG/REPO` (`--json` for one acquisition receipt) |
 | `oak split` (editor) | `oak split --plan FILE` (or `-` for stdin) |
 | `oak reset` / `oak restore` (confirm) | add `-f` (`-f --json` for a receipt) |
-| `oak ci publish` (confirm) | add `--yes` (or `--dry-run` to only preview) |
 | first `oak push` of a new repo (org picker) | `oak push --repo ORG/REPO` |
 
 ## Scripting without parsing
@@ -197,21 +196,6 @@ These are interactive without flags and will hang or fail unattended:
 - `oak diff --verify-fingerprint ID` — exit 0 when the working tree's
   change_id (from `oak diff --json --fingerprint` or `oak change capture`)
   still equals ID, 1 when it changed.
-- `oak ci status` — exit 0 passed / 1 failed-or-none / 3 still running.
-- `oak ci wait RUN_ID... --commit HASH --json` — one bounded, read-only,
-  exact-head wait; exit 0 passed / 1 failed / 3 timed out still running.
-- Add `--summary` for bounded per-run metadata with no embedded logs, explicit
-  omitted-detail counts, and read-only detail commands. Legacy JSON is unchanged
-  without it; older servers still transfer full run details. Full source hashes
-  are required by summary mode. Successful observations are not landing authority.
-- `oak ci wait --current --json [--summary]` — same wait, but it binds once to
-  the checkout head's runs (no run-id lookup). No run yet within
-  `--dispatch-timeout` is state `dispatch_pending`, exit 3. `--events` adds
-  JSONL step transitions on stderr; stdout stays one document. Key on `state`:
-  a `dispatch_pending` document (even with `--summary`) has no observations
-  and omits the summary's `provider`/`execution_backend`/`transfer_scope`.
-  Check `binding`: `other_branch_same_commit` means the runs came from another
-  branch at the same commit. Not publication-aware; not landing authority.
 - Global exit codes: 0 success; 1 generic; 2 usage; 3 locked; 4 dirty tree;
   5 conflicts; 6 network/server/auth; 7 merge prediction uncertified
   (`merge_prediction_uncertified`, embedded in the dry-run document);

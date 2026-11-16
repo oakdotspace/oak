@@ -39,8 +39,8 @@ const SKILL_FILES: &[(&str, &str)] = &[
         include_str!("oak-vcs/references/commands.md"),
     ),
     (
-        "references/ci-and-merging.md",
-        include_str!("oak-vcs/references/ci-and-merging.md"),
+        "references/merging.md",
+        include_str!("oak-vcs/references/merging.md"),
     ),
     (
         "references/json-and-automation.md",

@@ -40,19 +40,16 @@ repo creates a second, conflicting source of truth; `git status` just fails.)
    first. Details: [references/commands.md](references/commands.md#stacked-branches).
 4. **Commits are local until you publish.** `oak commit` never pushes.
    Publishing is explicit: `oak push`, `oak commit --push`, or `oak finish`.
-5. **Merging is server-side; CI runs on main after it.** `oak merge`
-   squash-merges the current branch into its parent on the server. Branch
-   pushes don't run CI and nothing waits on it: test locally, then merge as
-   soon as you're up to date with main. CI then runs each workflow on main;
-   `oak ci status` shows them, and `oak ci last-good` each one's newest
-   passing commit. If a workflow breaks on main, fix it on main with
-   a new task started with `oak start "..." --tip` (from main's head; plain
-   `oak start` begins at the newest commit CI passed, before the break). **Workflows live on the server, not in the
-   repo**: never add `.oak/workflows/` or `.github/workflows/` files (Oak
-   doesn't read them). Read one with `oak workflow show NAME`, save a change
-   with `oak workflow set NAME -f FILE --expected-version N`. Path rules that need approval can still
-   refuse a merge until an owner approves.
-   Details: [references/ci-and-merging.md](references/ci-and-merging.md).
+5. **Merging is server-side, and nothing runs on the server.** `oak merge`
+   squash-merges the current branch into its parent on the server. Oak runs
+   none of your code: test locally, then merge as soon as you're up to date
+   with main. Teams record what passed with **marks** (`oak mark move
+   server-good <commit>`), named pointers on main; a deploy is a mark a
+   machine follows. If something breaks on main, fix it on main with a new
+   task (`oak start "..."` branches from main's head). Path rules that need
+   approval can still refuse a merge until an owner approves. (`oak ci` and
+   `oak workflow` were removed with Oak CI.)
+   Details: [references/merging.md](references/merging.md).
    To answer whether a branch already landed, use that reference's "Did this
    branch land?" recipe: remote closure plus squash provenance, never stale
    local open status or branch/main hash equality.
@@ -105,16 +102,15 @@ oak push                          # publish the branch to the server
 oak push --json                   # publish with exact branch/head receipt; merge_check reports conflicts with main
 oak push --plan --json            # read-only preview of what push would send (no mutation); `transport` says how,
                                   # `publication_blocked` says push would refuse (exit 6 push_capability_unavailable)
-oak merge                         # squash-merge into main (test locally first; CI runs on main after)
-oak ci status                     # each workflow on main: passing / failing since <commit> / running
+oak merge                         # squash-merge into main (test locally first)
+oak mark list                     # marks: what has passed what on main, and what's deployed
 ```
 
 Starting work — **begin every task with `oak start`**:
 
 ```bash
-oak start "fix the auth redirect" # branch from main's newest commit CI passed, named after the task,
+oak start "fix the auth redirect" # branch from main's head, named after the task,
                                   # description set, pushed right away (--json for a receipt)
-oak start "fix main" --tip        # same, from main's head even if CI fails there (to fix a break)
 oak switch -c fix-auth-redirect   # new branch off latest available main (keeps dirty files that main didn't change; refuses (exit 4) when main changed one)
 oak switch -c                     # same, with a generated name
 oak switch -c --clean             # new branch, discard dirty files, fresh main
@@ -187,7 +183,7 @@ When only `oak status --json` is offered, the path must be moved aside first.
 | `git push` | `oak push` (first push of a new repo: `oak push --repo ORG/REPO`) |
 | `git pull` | `oak pull` |
 | `git fetch` | `oak fetch` |
-| merge a PR | `oak merge` (squash, server-side; CI runs on main after) |
+| merge a PR | `oak merge` (squash, server-side) |
 | `git restore <p>` / `git reset --hard` | `oak restore <p>` / `oak reset -f` |
 | `git stash` | not needed — `oak switch -c` carries dirty files that main didn't change (refuses, exit 4, when main changed one) |
 | `git rebase -i` (reorder/drop/split) | `oak split --plan <file>` |
@@ -248,8 +244,8 @@ Details: [references/commands.md](references/commands.md#groups-and-path-rules).
 
 ## Rules for agents
 
-- Prefer `--json` on `status`, `diff`, `log`, `commit`, `push`, `merge`, `ci`,
-  `finish`, `agent state`. Payloads include `recommended_next_commands` with
+- Prefer `--json` on `status`, `diff`, `log`, `commit`, `push`, `merge`,
+  `mark`, `finish`, `agent state`. Payloads include `recommended_next_commands` with
   exact invocations for the natural next step — run one of those instead of
   guessing flags. Full contract: [references/json-and-automation.md](references/json-and-automation.md).
 - Some bare commands are interactive and will hang without a TTY:
@@ -283,12 +279,7 @@ Details: [references/commands.md](references/commands.md#groups-and-path-rules).
 `4` dirty working tree blocked the operation · `5` conflicts ·
 `6` network/server/auth · `7` merge prediction uncertified ·
 `8` integrity proof inconclusive (budget ran out; not evidence of missing
-content). (`oak ci status`: `0` passed, `1` failed or no runs,
-`3` still running. `oak ci wait`: `0` passed, `1` failed, `3` timed out
-(or, with `--current`, no run dispatched yet for the head);
-an absent requested run or a head mismatch fails closed with `6`.
-`oak ci publish`: `0` authorized, `1` not ready/declined/run failed,
-`2` needs `--yes`, `3` wait timed out, `6` refused or caller can't approve.)
+content).
 
 ## Reference files — read when the task needs them
 
@@ -296,10 +287,9 @@ an absent requested run or a head mismatch fails closed with `6`.
   reference for every subcommand, `oak mark` (marks: what has passed what,
   and deploys that follow them) included. Read when you need a flag not shown
   above.
-- [references/ci-and-merging.md](references/ci-and-merging.md) — workflows
-  (`oak workflow`), CI on main, `oak ci` subcommands, protected workflows, `oak merge`
-  and approvals, and checkout-free branch review. Read before merging,
-  changing a workflow, or when a merge is refused.
+- [references/merging.md](references/merging.md) — `oak merge` and
+  approvals, marks, checkout-free branch review, and whether a branch landed.
+  Read before merging, moving a mark, or when a merge is refused.
 - [references/json-and-automation.md](references/json-and-automation.md) —
   the machine-readable output contract, `oak agent state`, porcelain output,
   env vars (`OAK_REMOTE`, `OAK_API_KEY`, `OAK_NO_UPDATE_CHECK`, ...; `oak environment

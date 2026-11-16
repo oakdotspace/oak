@@ -7,7 +7,7 @@
 //! reach the protocol stream.
 //!
 //! Tools are read-only unless the server was started with `--allow-write`, and
-//! even then only commit, describe, push, and saving or trying a CI workflow.
+//! even then only commit, describe and push.
 //! Merging and closing change what the team sees and aren't exposed: those
 //! stay a deliberate CLI step.
 
@@ -30,7 +30,6 @@ const MAX_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
 /// The most text handed to the model from one tool call.
 const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 const DEFAULT_DIFF_BYTES: u64 = 200_000;
-const DEFAULT_LOG_BYTES: u64 = 64 * 1024;
 
 const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
@@ -343,139 +342,44 @@ const TOOLS: &[Tool] = &[
         },
     },
     Tool {
-        name: "oak_ci_status",
-        description: "Each CI workflow on main: passing, failing since a commit, or running. CI runs on main after merges.",
+        name: "oak_mark_list",
+        description: "The repo's marks: named pointers to commits on main that record what \
+                      has passed what, each with how far behind main it is.",
         params: &[],
         write: false,
-        // 1 is failed or no runs, 3 is still running: both are the answer.
-        ok_codes: &[0, 1, 3],
+        ok_codes: JSON_OK,
         shape: None,
-        build: |_| Ok(Invocation::new(&["ci", "status", "--json"])),
+        build: |_| Ok(Invocation::new(&["mark", "list", "--json"])),
     },
     Tool {
-        name: "oak_ci_runs",
-        description: "Recent CI runs for this repo, newest first.",
-        params: &[param("limit", "integer", "How many runs (default: 20)")],
+        name: "oak_mark_show",
+        description: "One mark: its commit, owners, requirements and last move.",
+        params: &[required("name", "string", "The mark's name")],
         write: false,
         ok_codes: JSON_OK,
         shape: None,
         build: |args| {
-            Ok(Invocation::new(&["ci", "runs", "--json"])
+            let name = require(string(args, "name")?, "name")?;
+            Ok(Invocation::new(&["mark", "show"]).arg(name).arg("--json"))
+        },
+    },
+    Tool {
+        name: "oak_mark_log",
+        description: "A mark's moves, newest first, with who moved it and the reports on \
+                      each commit.",
+        params: &[
+            required("name", "string", "The mark's name"),
+            param("limit", "integer", "How many moves (default: 20)"),
+        ],
+        write: false,
+        ok_codes: JSON_OK,
+        shape: None,
+        build: |args| {
+            let name = require(string(args, "name")?, "name")?;
+            Ok(Invocation::new(&["mark", "log"])
+                .arg(name)
+                .arg("--json")
                 .option("--limit", numeric(args, "limit")?))
-        },
-    },
-    Tool {
-        name: "oak_ci_logs",
-        description: "The logs of one CI run, failed steps only by default.",
-        params: &[
-            required("run_id", "integer", "The run"),
-            param("all_steps", "boolean", "Include steps that passed"),
-            param("max_bytes", "integer", "Bound on log bytes"),
-        ],
-        write: false,
-        ok_codes: JSON_OK,
-        shape: None,
-        build: |args| {
-            let run_id = require(number(args, "run_id")?, "run_id")?;
-            let max_bytes = number(args, "max_bytes")?.unwrap_or(DEFAULT_LOG_BYTES);
-            Ok(Invocation::new(&["ci", "logs"])
-                .arg(run_id.to_string())
-                .arg("--json")
-                .flag("--failed", !boolean(args, "all_steps")?.unwrap_or(false))
-                .option("--max-bytes", Some(max_bytes.to_string())))
-        },
-    },
-    Tool {
-        name: "oak_workflow_list",
-        description: "The repo's CI workflows: name, version, what starts each. Workflows are \
-                      kept on the server, not in the repo's files.",
-        params: &[],
-        write: false,
-        ok_codes: JSON_OK,
-        shape: None,
-        build: |_| Ok(Invocation::new(&["workflow", "list", "--json"])),
-    },
-    Tool {
-        name: "oak_workflow_show",
-        description: "One CI workflow with its GitHub Actions YAML definition and version.",
-        params: &[
-            required("name", "string", "The workflow's name"),
-            param("version", "integer", "An older version instead of the current one"),
-        ],
-        write: false,
-        ok_codes: JSON_OK,
-        shape: None,
-        build: |args| {
-            let name = require(string(args, "name")?, "name")?;
-            Ok(Invocation::new(&["workflow", "show"])
-                .arg(name)
-                .arg("--json")
-                .option("--version", numeric(args, "version")?))
-        },
-    },
-    Tool {
-        name: "oak_workflow_set",
-        description: "Save a CI workflow's definition (GitHub Actions YAML) as its next version, \
-                      or create it. Pass expected_version (from oak_workflow_show) so a \
-                      concurrent save isn't overwritten, or new to create only. It runs on main \
-                      from the next merge.",
-        params: &[
-            required("name", "string", "The workflow's name"),
-            required("definition", "string", "The whole YAML definition"),
-            param("expected_version", "integer", "Save only if it is at this version now"),
-            param("new", "boolean", "Create only: refuse if the workflow exists"),
-        ],
-        write: true,
-        ok_codes: JSON_OK,
-        shape: None,
-        // The YAML goes over stdin.
-        build: |args| {
-            let name = require(string(args, "name")?, "name")?;
-            let definition = match args.get("definition") {
-                Some(Value::String(text)) if !text.trim().is_empty() => text.clone(),
-                _ => return Err("definition is required".to_string()),
-            };
-            let invocation = Invocation::new(&["workflow", "set"])
-                .arg(name)
-                .arg("-f")
-                .arg("-")
-                .arg("--json")
-                .option("--expected-version", numeric(args, "expected_version")?)
-                .flag("--new", boolean(args, "new")?.unwrap_or(false));
-            Ok(Invocation {
-                stdin: Some(definition),
-                ..invocation
-            })
-        },
-    },
-    Tool {
-        name: "oak_workflow_try",
-        description: "Run a CI workflow definition once on a branch's head without saving it \
-                      (a draft). Returns the run to follow with oak_ci_logs.",
-        params: &[
-            required("name", "string", "The workflow's name"),
-            required("definition", "string", "The whole YAML definition"),
-            param("branch", "string", "The branch to run on (default: main)"),
-        ],
-        write: true,
-        ok_codes: JSON_OK,
-        shape: None,
-        build: |args| {
-            let name = require(string(args, "name")?, "name")?;
-            let definition = match args.get("definition") {
-                Some(Value::String(text)) if !text.trim().is_empty() => text.clone(),
-                _ => return Err("definition is required".to_string()),
-            };
-            let invocation = Invocation::new(&["workflow", "try"])
-                .arg(name)
-                .arg("-f")
-                .arg("-")
-                .arg("--json")
-                .option("--branch", string(args, "branch")?);
-            Ok(Invocation {
-                stdin: Some(definition),
-                ..invocation
-            })
         },
     },
     Tool {
@@ -843,8 +747,8 @@ mod tests {
     fn wrong_types_are_refused() {
         assert!(build("oak_branch_review", json!({ "branch": 7 })).is_err());
         assert!(build("oak_branch_review", json!({})).is_err());
-        assert!(build("oak_ci_logs", json!({ "run_id": "7" })).is_err());
-        assert!(build("oak_ci_logs", json!({ "run_id": -1 })).is_err());
+        assert!(build("oak_mark_log", json!({ "name": "m", "limit": "7" })).is_err());
+        assert!(build("oak_mark_log", json!({ "name": "m", "limit": -1 })).is_err());
         assert!(build("oak_diff", json!({ "hunks": "yes" })).is_err());
     }
 
@@ -859,14 +763,6 @@ mod tests {
         assert_eq!(
             args("oak_branch_review", json!({ "branch": "fix" })),
             "branch review fix --remote --merge-preview --json"
-        );
-        assert_eq!(
-            args("oak_ci_logs", json!({ "run_id": 7 })),
-            "ci logs 7 --json --failed --max-bytes 65536"
-        );
-        assert_eq!(
-            args("oak_ci_logs", json!({ "run_id": 7, "all_steps": true })),
-            "ci logs 7 --json --max-bytes 65536"
         );
         assert_eq!(
             args(
@@ -886,34 +782,18 @@ mod tests {
     }
 
     #[test]
-    fn workflow_tools_pass_the_definition_on_stdin() {
+    fn mark_tools_read_marks() {
         let args = |name: &str, value: Value| build(name, value).unwrap().args.join(" ");
-        assert_eq!(args("oak_workflow_list", json!({})), "workflow list --json");
+        assert_eq!(args("oak_mark_list", json!({})), "mark list --json");
         assert_eq!(
-            args("oak_workflow_show", json!({ "name": "ci", "version": 2 })),
-            "workflow show ci --json --version 2"
+            args("oak_mark_show", json!({ "name": "server-prod" })),
+            "mark show server-prod --json"
         );
-        let set = build(
-            "oak_workflow_set",
-            json!({ "name": "ci", "definition": "on: [push]\n", "expected_version": 3 }),
-        )
-        .unwrap();
         assert_eq!(
-            set.args.join(" "),
-            "workflow set ci -f - --json --expected-version 3"
+            args("oak_mark_log", json!({ "name": "server-prod", "limit": 5 })),
+            "mark log server-prod --json --limit 5"
         );
-        assert_eq!(set.stdin.as_deref(), Some("on: [push]\n"));
-        let tried = build(
-            "oak_workflow_try",
-            json!({ "name": "ci", "definition": "jobs: {}", "branch": "fix" }),
-        )
-        .unwrap();
-        assert_eq!(
-            tried.args.join(" "),
-            "workflow try ci -f - --json --branch fix"
-        );
-        assert!(build("oak_workflow_set", json!({ "name": "ci" })).is_err());
-        assert!(build("oak_workflow_show", json!({ "name": "--all" })).is_err());
+        assert!(build("oak_mark_show", json!({ "name": "--all" })).is_err());
     }
 
     #[test]
@@ -964,18 +844,9 @@ mod tests {
     }
 
     #[test]
-    fn write_tools_are_exactly_commit_describe_push_and_workflows() {
+    fn write_tools_are_exactly_commit_describe_and_push() {
         let writes: Vec<_> = TOOLS.iter().filter(|t| t.write).map(|t| t.name).collect();
-        assert_eq!(
-            writes,
-            [
-                "oak_workflow_set",
-                "oak_workflow_try",
-                "oak_commit",
-                "oak_desc",
-                "oak_push"
-            ]
-        );
+        assert_eq!(writes, ["oak_commit", "oak_desc", "oak_push"]);
     }
 
     #[test]

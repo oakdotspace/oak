@@ -73,7 +73,7 @@ fn emitted_documents_are_swept_for_unrunnable_commands() {
             "finish": {"retry_command": "oak finish --json", "manual_recovery_commands": ["oak push --json"]},
         },
         "changed_files_page": {"next_page_command": "oak diff --json --changed-files-offset 20"},
-        "details_command": "oak ci logs 7 --summary --json",
+        "details_command": "oak mark log server-prod --json",
         "note": "oak statuss --json",
         "recommended_action_detail": {"kind": "push", "command": "oak push --json"},
         "jobs": [{"steps": [{"command": "oak not-advice"}]}],
@@ -84,10 +84,10 @@ fn emitted_documents_are_swept_for_unrunnable_commands() {
     assert_eq!(
         found,
         vec![
-            "oak ci logs 7 --summary --json",
             "oak diff --json --changed-files-offset 20",
             "oak fetch",
             "oak finish --json",
+            "oak mark log server-prod --json",
             "oak push --json",
             "oak push --json",
             "oak status --json",

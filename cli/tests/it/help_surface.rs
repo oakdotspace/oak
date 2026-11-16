@@ -31,7 +31,7 @@ fn handwritten_top_level_help_fits_in_80_columns() {
         "doctor",
         "blob info",
         "change",
-        "ci",
+        "mark",
         "file",
         "root",
         "desc",
@@ -67,12 +67,6 @@ fn integrity_workflow_flags_are_in_command_help() {
             &["--repo <ORG/REPO>", "--depth"],
         ),
         (&["change", "export", "--help"], &["--output <FILE>"]),
-        (
-            &["ci", "cancel", "--help"],
-            &["--commit <HASH>", "--superseded"],
-        ),
-        (&["ci", "approve", "--help"], &["--commit <HASH>"]),
-        (&["ci", "publish", "--help"], &["[WORKFLOW]", "--commit"]),
         (&["file", "inspect", "--help"], &["--at <", "--json"]),
         (&["root", "pull", "--help"], &["--dir", "--force"]),
     ] {
@@ -117,17 +111,6 @@ fn clone_help_describes_selected_branch_and_narrowed_scope() {
 
 #[test]
 fn agent_review_contract_flags_are_discoverable() {
-    let ci = std::process::Command::new(env!("CARGO_BIN_EXE_oak"))
-        .args(["ci", "wait", "--help"])
-        .env("OAK_NO_UPDATE_CHECK", "1")
-        .output()
-        .expect("run ci wait help");
-    assert!(ci.status.success());
-    let ci = String::from_utf8(ci.stdout).unwrap();
-    assert!(ci.contains("--commit <HASH>"), "{ci}");
-    assert!(ci.contains("--timeout <TIMEOUT>"), "{ci}");
-    assert!(ci.contains("--json"), "{ci}");
-
     let push = std::process::Command::new(env!("CARGO_BIN_EXE_oak"))
         .args(["push", "--help"])
         .env("OAK_NO_UPDATE_CHECK", "1")
@@ -164,9 +147,10 @@ fn merge_help_discloses_server_side_squash_merge() {
     assert!(help.contains("advancing the remote main"), "{help}");
     assert!(help.contains("When the parent is main"), "{help}");
     assert!(help.contains("closing the"), "{help}");
-    // CI runs on main after the merge; it never gates one.
-    assert!(help.contains("oak ci status"), "{help}");
+    // Nothing gates a merge on the server; marks record what passed.
+    assert!(help.contains("oak mark"), "{help}");
     assert!(!help.contains("CI-gated"), "{help}");
+    assert!(!help.contains("oak ci"), "{help}");
     assert!(!help.contains("--wait"), "{help}");
 }
 
@@ -216,4 +200,42 @@ fn oak_help_shows_the_same_overview_as_bare_oak() {
     assert_eq!(run(&["help"]), bare);
     // `oak help <command>` still renders clap's per-command help.
     assert!(run(&["help", "commit"]).contains("Usage: oak commit"));
+}
+
+#[test]
+fn ci_and_workflow_say_they_were_removed() {
+    let temp = tempfile::TempDir::new().unwrap();
+    for args in [
+        &["ci", "status"][..],
+        &["ci", "publish", "deploy", "--yes", "--wait"],
+        &["workflow", "list"],
+        &["--verbose", "ci"],
+    ] {
+        let out = oak_in(temp.path(), args);
+        assert_ne!(out.status.code(), Some(0), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(err.trim().lines().count(), 1, "{args:?}: {err}");
+        assert!(err.contains("removed with Oak CI"), "{err}");
+        assert!(err.contains("oak mark"), "{err}");
+    }
+    let out = oak_in(temp.path(), &["ci", "status", "--json"]);
+    assert_ne!(out.status.code(), Some(0));
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one JSON document");
+    assert!(doc["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("removed with Oak CI"));
+    // Not in the overview either.
+    let help = help_for(&[]);
+    assert!(
+        !help.lines().any(|l| l.trim_start().starts_with("ci ")),
+        "{help}"
+    );
+    assert!(
+        !help
+            .lines()
+            .any(|l| l.trim_start().starts_with("workflow ")),
+        "{help}"
+    );
 }

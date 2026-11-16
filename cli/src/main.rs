@@ -120,9 +120,9 @@ enum Commands {
     /// current branch), then the Oak server squash-merges it into main,
     /// advancing the remote main and closing the branch; the closed state is
     /// mirrored locally. There is no later `oak push` step. The branch
-    /// description becomes the squash commit message. CI doesn't hold the
-    /// merge back: it runs on main after the merge (`oak ci status` shows
-    /// each workflow there). Path rules that need approval can refuse the
+    /// description becomes the squash commit message. Nothing runs on the
+    /// server before or after it; record what passed with marks (`oak mark`).
+    /// Path rules that need approval can refuse the
     /// merge until an owner approves. A branch stacked on another feature branch can't
     /// land directly: merge the bottom of the stack first and the server
     /// restacks the rest onto main (`--into-parent` folds it into its parent
@@ -171,9 +171,8 @@ enum Commands {
         #[arg(long)]
         force: bool,
 
-        /// Accepted so older scripts keep working; it changes nothing. CI
-        /// runs on main after the merge and never holds one back, so there
-        /// is nothing to wait for. (It still takes an optional number of
+        /// Accepted so older scripts keep working; it changes nothing: no
+        /// check holds a merge back, so there is nothing to wait for. (It still takes an optional number of
         /// minutes: put BRANCH before it, `oak merge BRANCH --wait`.)
         #[arg(
             long,
@@ -293,9 +292,8 @@ enum Commands {
     ///
     /// Creates a branch named after SUMMARY from latest main (`oak switch -c`
     /// semantics: dirty files are carried over), sets its description to
-    /// SUMMARY, and pushes it (skipped by `--no-push`). It starts from the
-    /// newest commit on main that CI passed for this checkout's workflows;
-    /// `--tip` starts from main's head.
+    /// SUMMARY, and pushes it (skipped by `--no-push`). It starts from
+    /// main's head.
     // Args live in their own struct so clap builds them in a separate
     // function: `Commands::augment_subcommands` is one huge stack frame in
     // debug builds, and the parse tests run on 2 MiB test threads.
@@ -888,36 +886,6 @@ enum Commands {
         /// Output file path (defaults to <directory_name>.zip)
         #[arg(short, long)]
         output: Option<PathBuf>,
-    },
-
-    /// Inspect and control server-side CI runs for this repo.
-    ///
-    /// CI runs on main, after a branch merges, never on branch pushes, and
-    /// it never holds a merge back: test locally, merge once you're up to
-    /// date with main, and fix main if a workflow breaks. Each workflow
-    /// passes or fails on its own; `oak ci status` shows each one on main.
-    /// A protected workflow (one with settings of its own) runs when
-    /// someone approves it (`oak ci publish`), or on the newest commit that
-    /// is good for the workflows it waits for. The other subcommands list
-    /// runs, read step logs, and re-dispatch a run that failed for infra
-    /// reasons. Definitions live on the server: see `oak workflow`.
-    Ci {
-        #[command(subcommand)]
-        action: CiCommands,
-    },
-
-    /// Read and change this repo's CI workflows
-    ///
-    /// Workflows live on the server, not in the repo: each one is a name and a
-    /// GitHub Actions YAML definition, and every saved version is kept. Oak
-    /// doesn't read `.oak/workflows/` or `.github/workflows/`; save a file
-    /// with `oak workflow set NAME -f FILE`. `show` prints the YAML, `edit`
-    /// opens it in $VISUAL/$EDITOR, `history` and `diff` compare versions.
-    /// Keep definitions short and put the work in scripts in the repo, so
-    /// code and CI change together.
-    Workflow {
-        #[command(subcommand)]
-        action: WorkflowCommands,
     },
 
     /// Approve a branch's changes in paths your groups own
@@ -1653,304 +1621,6 @@ enum AgentPublicationCommands {
 }
 
 #[derive(Subcommand)]
-enum CiCommands {
-    /// Trigger CI at an exact commit, safely retryable
-    ///
-    /// Atomically trigger ordinary CI at an exact head with a durable retry
-    /// key. Requires server ordinary_trigger_v1 support; never falls back to
-    /// legacy dispatch.
-    Trigger {
-        /// Full lowercase expected commit hash (never inferred from a moving head).
-        #[arg(long, value_name = "HASH")]
-        expected_commit: String,
-        /// Stable key for this request; reuse unchanged when retrying.
-        #[arg(long, value_name = "KEY")]
-        idempotency_key: String,
-        /// Branch to compare atomically (defaults to current branch).
-        #[arg(long)]
-        branch: Option<String>,
-        /// Ordinary workflow file stem; omitted selects all ordinary workflows.
-        #[arg(long)]
-        workflow: Option<String>,
-        #[arg(long)]
-        json: bool,
-    },
-    /// List recent CI runs for this repo (newest first).
-    Runs {
-        /// Maximum number of runs to show.
-        #[arg(long, default_value_t = oak_cli::commands::ci::DEFAULT_RUNS_LIMIT)]
-        limit: usize,
-
-        /// Emit machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
-
-    /// Show each CI workflow's state on main
-    ///
-    /// Each workflow on main: passing, failing since a commit, or running.
-    /// Exit codes: 0 every workflow passing; 1 a workflow failing (or no
-    /// runs on main); 3 a workflow still running and none failing (retry
-    /// later) — distinct so scripts can branch without parsing output. `--head`
-    /// reports the current checkout head instead, and `--run` one exact run.
-    Status {
-        /// Report the newest run for the current checkout head instead of
-        /// the workflows on main (branch pushes don't run CI, so a branch
-        /// head usually has none).
-        #[arg(long, conflicts_with = "run")]
-        head: bool,
-
-        /// Inspect this exact run instead of the workflows on main.
-        #[arg(long)]
-        run: Option<u64>,
-
-        /// Require the observed run to match this full commit hash.
-        #[arg(long, requires = "run")]
-        commit: Option<String>,
-
-        /// Emit machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
-
-    /// Show each workflow's last good commit on main
-    ///
-    /// The newest commit on main where each workflow passes, its pass carried
-    /// over commits that didn't touch its paths. In a monorepo each workflow
-    /// has its own. Name workflows to see the newest commit good for all of
-    /// them, which is what `oak start --good=NAMES` starts from.
-    LastGood {
-        /// Workflows to combine (names, or comma-separated).
-        workflows: Vec<String>,
-
-        /// Emit machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
-
-    /// Wait for CI runs to finish (read-only)
-    ///
-    /// Wait for exact CI run ids to reach terminal states without mutating
-    /// repository or CI state. Exit codes: 0 success, 1 failure, 3 timeout (or,
-    /// with --current, no run dispatched yet: state `dispatch_pending`), 6
-    /// server/read error. Transient read failures (connection and body-read
-    /// errors, HTTP 408, 429, 500, 502, 503, 504) are retried within --timeout;
-    /// 501 and other statuses are conclusive. Exit 6 with a `category=` then
-    /// means the latest read of a requested run was still failing at the
-    /// deadline, so its state is unknown.
-    Wait {
-        /// Run ids to wait for (from `oak ci runs`, `status`, or `rerun`).
-        #[arg(required_unless_present = "current", num_args = 1..)]
-        run_ids: Vec<u64>,
-
-        /// Wait for the current branch head instead of run ids: resolve the
-        /// head once, bind to the newest run per workflow for exactly that
-        /// commit on this branch (waiting up to --dispatch-timeout; then
-        /// same-commit runs from other branches, labelled), and fence the
-        /// wait with that commit. Never binds to an older head.
-        #[arg(long, conflicts_with_all = ["run_ids", "commit"])]
-        current: bool,
-
-        /// With --current: seconds to wait for a run to be dispatched for the
-        /// head before reporting `dispatch_pending` (bounded by --timeout;
-        /// default 120).
-        #[arg(long, value_name = "SECS", requires = "current")]
-        dispatch_timeout: Option<u64>,
-
-        /// Require every observed run to belong to this exact commit hash.
-        #[arg(long, value_name = "HASH")]
-        commit: Option<String>,
-
-        /// Maximum number of seconds to wait; zero performs one poll with a
-        /// one-second network-I/O ceiling.
-        #[arg(long, default_value_t = 1800)]
-        timeout: u64,
-
-        /// Emit machine-readable JSON.
-        #[arg(long)]
-        json: bool,
-
-        /// Return bounded per-run metadata without logs (requires --json).
-        /// Full legacy run details may still be downloaded from older servers.
-        #[arg(long, requires = "json")]
-        summary: bool,
-
-        /// Print bounded step-transition progress on stderr while waiting
-        /// (from run/step metadata only; no logs, no test counts). Stdout
-        /// keeps the single final document.
-        #[arg(long)]
-        progress: bool,
-
-        /// Emit progress as JSON lines on stderr (implies --progress).
-        #[arg(long)]
-        events: bool,
-    },
-
-    /// Show a run's step-by-step logs.
-    Logs {
-        /// Run id (from `oak ci runs` / `oak ci status`).
-        run_id: u64,
-
-        /// Show step metadata without logs or script bodies.
-        #[arg(long, conflicts_with_all = ["failed", "max_bytes"])]
-        summary: bool,
-
-        /// Include only failed steps (with a default 64 KiB total log budget).
-        #[arg(long)]
-        failed: bool,
-
-        /// Maximum total UTF-8 log bytes returned; truncation is explicit.
-        #[arg(long, value_name = "BYTES")]
-        max_bytes: Option<usize>,
-
-        /// Emit machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
-
-    /// Rerun a run (legacy; the commit isn't guaranteed)
-    ///
-    /// Request a legacy manual rerun. Older servers may use the current branch
-    /// head; this is not exact-commit or idempotent dispatch. Reports every
-    /// returned run id.
-    Rerun {
-        /// Run id to re-run (from `oak ci runs` / `oak ci status`).
-        run_id: u64,
-
-        /// Emit machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
-
-    /// Cancel one exact run, or superseded runs
-    ///
-    /// Cancel an exact ordinary push/merge run. Manual, protected, release,
-    /// terminal, moved, and unknown runs are rejected before mutation. With
-    /// --superseded, list (dry run) or, with --yes, cancel older in-flight push
-    /// runs on the current branch whose commit is not the head.
-    Cancel {
-        /// Exact run id to cancel (never inferred from a branch or latest run).
-        #[arg(required_unless_present = "superseded")]
-        run_id: Option<u64>,
-
-        /// Full lowercase commit hash that the run must match.
-        #[arg(long, value_name = "HASH", required_unless_present = "superseded")]
-        commit: Option<String>,
-
-        /// Target in-flight ordinary push runs on the current branch that an
-        /// exact newer published head superseded. Dry run unless --yes.
-        #[arg(long, conflicts_with_all = ["run_id", "commit"])]
-        superseded: bool,
-
-        /// With --superseded: only list what would be cancelled (default).
-        #[arg(long, requires = "superseded", conflicts_with = "yes")]
-        dry_run: bool,
-
-        /// With --superseded: actually cancel each listed eligible run through
-        /// the exact-run cancel path.
-        #[arg(long, requires = "superseded")]
-        yes: bool,
-
-        /// Emit a minimal machine-readable receipt.
-        #[arg(long)]
-        json: bool,
-    },
-
-    /// Release a run held by path permissions
-    ///
-    /// Approve a run the server held because the repo's access boundaries keep
-    /// its author from reading every path. Only a writer with full read access
-    /// can approve, never the run's own author; approvals are audit-logged.
-    Approve {
-        /// Exact held run id (from `oak ci status` / `oak ci runs`).
-        run_id: u64,
-
-        /// Full lowercase commit hash that the run must match.
-        #[arg(long, value_name = "HASH")]
-        commit: String,
-
-        /// Emit a minimal machine-readable receipt.
-        #[arg(long)]
-        json: bool,
-    },
-
-    /// Run a protected workflow on main's head
-    ///
-    /// WORKFLOW is a protected workflow (one with settings in the repo's
-    /// Settings → CI), by name (`release`); an old file name or path works
-    /// too. Previews the exact values the server would authorize (main's
-    /// head, the definition's hash, its settings version), its reviewers,
-    /// runner state, and any problems; asks for confirmation (or --yes);
-    /// then authorizes exactly those values. The server refuses if any of
-    /// them moved since the preview. Exit codes: 0 authorized (or --dry-run
-    /// would proceed); 1 not ready, declined, or with --wait the run
-    /// failed; 2 confirmation needed but no --yes (no TTY, or --json); 3
-    /// --wait timed out; 6 server/auth refusal, including a caller who
-    /// cannot approve this workflow.
-    #[command(name = "publish", visible_alias = "deploy")]
-    Deploy {
-        /// The protected workflow: its name (or an old file name or path).
-        #[arg(value_name = "WORKFLOW", required_unless_present = "environment")]
-        target: Option<String>,
-
-        /// Older spelling of WORKFLOW (also --channel).
-        #[arg(
-            short = 'e',
-            long,
-            alias = "channel",
-            value_name = "NAME",
-            conflicts_with = "target",
-            hide = true
-        )]
-        environment: Option<String>,
-
-        /// Older scripts name the workflow here too.
-        #[arg(long, value_name = "NAME", hide = true)]
-        workflow: Option<String>,
-
-        /// Protected runs are from main; kept for older scripts.
-        #[arg(long, hide = true)]
-        branch: Option<String>,
-
-        /// Run this older commit (full hash) instead of the head. It must be
-        /// on main and have passed the workflows this one waits for.
-        #[arg(long, value_name = "HASH")]
-        commit: Option<String>,
-
-        /// With --commit, also pause the workflow's automatic runs, so the
-        /// next merge or timer doesn't replace the commit you ran.
-        #[arg(long, requires = "commit")]
-        pause_auto_publish: bool,
-
-        /// Authorize without the interactive confirmation (required without
-        /// a TTY and with --json).
-        #[arg(long)]
-        yes: bool,
-
-        /// Only preview; never authorizes.
-        #[arg(long)]
-        dry_run: bool,
-
-        /// After authorizing, wait for the run to conclude (the exact-run,
-        /// commit-fenced `oak ci wait`) and exit with its status. Takes an
-        /// optional timeout in minutes; a bare `--wait` waits up to 30.
-        #[arg(
-            long,
-            value_name = "MINUTES",
-            num_args = 0..=1,
-            default_missing_value = "30",
-            conflicts_with = "dry_run"
-        )]
-        wait: Option<u64>,
-
-        /// Emit one machine-readable JSON document (preview, authorization,
-        /// and with --wait the run's wait summary). Never prompts.
-        #[arg(long)]
-        json: bool,
-    },
-}
-
-#[derive(Subcommand)]
 enum FeedbackCommands {
     /// Change a feedback ticket's status (admin)
     ///
@@ -2551,25 +2221,20 @@ struct StartArgs {
     #[arg(long)]
     clean: bool,
 
-    /// Which workflows the start commit must be good for. By default a task
-    /// starts from the newest commit on main that CI passed for the
-    /// workflows covering this checkout (every workflow for a full
-    /// checkout), and from main's head when CI can't say. `--good=api,web`
-    /// names the workflows, and a bare `--good` fails instead of falling
-    /// back when that commit can't be used.
+    /// Accepted for older scripts and skill copies: a task always starts
+    /// from main's head, so the workflows named here are ignored.
     #[arg(
         long,
+        hide = true,
         value_name = "WORKFLOWS",
         num_args = 0..=1,
         require_equals = true,
-        default_missing_value = "",
-        conflicts_with = "tip"
+        default_missing_value = ""
     )]
     good: Option<String>,
 
-    /// Start from main's head even when CI hasn't passed there, e.g. to fix
-    /// what broke.
-    #[arg(long)]
+    /// Accepted for older scripts: a task always starts from main's head.
+    #[arg(long, hide = true)]
     tip: bool,
 
     /// Emit a machine-readable receipt.
@@ -2770,236 +2435,6 @@ struct SiteTargetArgs {
     /// Print the server's JSON response
     #[arg(long)]
     json: bool,
-}
-
-#[derive(clap::Args)]
-struct WorkflowTargetArgs {
-    /// Repository as OWNER/NAME (default: this checkout's repo)
-    #[arg(long, value_name = "OWNER/NAME")]
-    repo: Option<String>,
-
-    /// Remote server URL
-    #[arg(short, long)]
-    remote: Option<String>,
-
-    /// Print the server's JSON response
-    #[arg(long)]
-    json: bool,
-}
-
-#[derive(Subcommand)]
-enum WorkflowCommands {
-    /// List the repo's workflows
-    List {
-        #[command(flatten)]
-        target: WorkflowTargetArgs,
-    },
-
-    /// Print a workflow's YAML
-    Show {
-        name: String,
-
-        /// An older version instead of the current one
-        #[arg(long, value_name = "N")]
-        version: Option<i64>,
-
-        #[command(flatten)]
-        target: WorkflowTargetArgs,
-    },
-
-    /// Save a file as a workflow's next version (or create it)
-    ///
-    /// Saves FILE (or stdin, with `-f -`) as the workflow NAME, creating it
-    /// if it doesn't exist. The YAML must parse. With --expected-version,
-    /// the save is refused if someone saved in between; with --new, it is
-    /// refused if NAME already exists.
-    Set {
-        name: String,
-
-        /// The YAML file, or `-` for stdin
-        #[arg(short = 'f', long = "file", value_name = "FILE")]
-        file: PathBuf,
-
-        /// Save only if the workflow is at this version now
-        #[arg(long, value_name = "N", conflicts_with = "new")]
-        expected_version: Option<i64>,
-
-        /// Create only: refuse if NAME already exists
-        #[arg(long)]
-        new: bool,
-
-        #[command(flatten)]
-        target: WorkflowTargetArgs,
-    },
-
-    /// Edit a workflow in $VISUAL/$EDITOR and save it
-    Edit {
-        name: String,
-
-        #[command(flatten)]
-        target: WorkflowTargetArgs,
-    },
-
-    /// Run a definition once without saving it (a draft)
-    ///
-    /// Runs FILE (or stdin, with `-f -`) as the workflow NAME on a branch's
-    /// head, without saving it. The draft run never counts for the workflow
-    /// on main and can't be re-run. Follow it with `oak ci wait`. Not for a
-    /// protected workflow.
-    Try {
-        name: String,
-
-        /// The YAML file, or `-` for stdin
-        #[arg(short = 'f', long = "file", value_name = "FILE")]
-        file: PathBuf,
-
-        /// The branch to run on (default: main)
-        #[arg(long, value_name = "BRANCH")]
-        branch: Option<String>,
-
-        /// Run only if the branch's head is still this commit
-        #[arg(long, value_name = "HASH")]
-        expected_commit: Option<String>,
-
-        #[command(flatten)]
-        target: WorkflowTargetArgs,
-    },
-
-    /// List a workflow's saved versions
-    History {
-        name: String,
-
-        /// How many versions to list (default 50)
-        #[arg(long, value_name = "N")]
-        limit: Option<i64>,
-
-        #[command(flatten)]
-        target: WorkflowTargetArgs,
-    },
-
-    /// Show what changed between two versions
-    ///
-    /// With no versions, shows the last change: the version before the
-    /// current one against the current one.
-    Diff {
-        name: String,
-
-        /// The older version (default: the one before --to)
-        #[arg(long, value_name = "N")]
-        from: Option<i64>,
-
-        /// The newer version (default: the current one)
-        #[arg(long, value_name = "N")]
-        to: Option<i64>,
-
-        #[command(flatten)]
-        target: WorkflowTargetArgs,
-    },
-
-    /// Delete a workflow and its history
-    Rm {
-        name: String,
-
-        /// Delete without asking
-        #[arg(long)]
-        yes: bool,
-
-        #[command(flatten)]
-        target: WorkflowTargetArgs,
-    },
-
-    /// Rename a workflow
-    ///
-    /// Only the name changes: its runs, settings and secrets stay with it.
-    /// Refused when NEW is taken, or while another workflow's
-    /// `on.workflow_run.workflows` names it.
-    Rename {
-        name: String,
-
-        new_name: String,
-
-        #[command(flatten)]
-        target: WorkflowTargetArgs,
-    },
-
-    /// Write every workflow you can read to DIR as NAME.yml
-    Export {
-        dir: PathBuf,
-
-        #[command(flatten)]
-        target: WorkflowTargetArgs,
-    },
-}
-
-impl WorkflowCommands {
-    fn into_action(self) -> (WorkflowTargetArgs, commands::workflow::WorkflowAction, bool) {
-        use commands::workflow::WorkflowAction;
-        match self {
-            WorkflowCommands::List { target } => (target, WorkflowAction::List, true),
-            WorkflowCommands::Show {
-                name,
-                version,
-                target,
-            } => (target, WorkflowAction::Show { name, version }, true),
-            WorkflowCommands::Set {
-                name,
-                file,
-                expected_version,
-                new,
-                target,
-            } => (
-                target,
-                WorkflowAction::Set {
-                    name,
-                    file,
-                    expected_version,
-                    create_only: new,
-                },
-                true,
-            ),
-            WorkflowCommands::Edit { name, target } => {
-                (target, WorkflowAction::Edit { name }, true)
-            }
-            WorkflowCommands::Try {
-                name,
-                file,
-                branch,
-                expected_commit,
-                target,
-            } => (
-                target,
-                WorkflowAction::Try {
-                    name,
-                    file,
-                    branch,
-                    expected_commit,
-                },
-                true,
-            ),
-            WorkflowCommands::History {
-                name,
-                limit,
-                target,
-            } => (target, WorkflowAction::History { name, limit }, true),
-            WorkflowCommands::Diff {
-                name,
-                from,
-                to,
-                target,
-            } => (target, WorkflowAction::Diff { name, from, to }, true),
-            WorkflowCommands::Rm { name, yes, target } => {
-                (target, WorkflowAction::Rm { name }, yes)
-            }
-            WorkflowCommands::Rename {
-                name,
-                new_name,
-                target,
-            } => (target, WorkflowAction::Rename { name, new_name }, true),
-            WorkflowCommands::Export { dir, target } => {
-                (target, WorkflowAction::Export { dir }, true)
-            }
-        }
-    }
 }
 
 #[derive(Subcommand)]
@@ -3389,10 +2824,34 @@ enum MarkCommands {
         /// Let its owners roll it back, not only repo admins.
         #[arg(long)]
         allow_group_rollback: bool,
-        /// Sign its grants as this protected workflow's settings, so a box
-        /// that verifies that workflow's grants accepts the mark's.
-        #[arg(long, value_name = "WORKFLOW")]
-        legacy_from_workflow: Option<String>,
+        /// Sign its grants with this legacy identity's environment id, so a
+        /// deploy box that verifies the old protected workflow's grants
+        /// accepts the mark's. Needs all five `--legacy-*` flags (the values
+        /// are in `oak mark show MARK --json` of a mark that has them).
+        #[arg(
+            long,
+            value_name = "ID",
+            requires_all = [
+                "legacy_environment_name",
+                "legacy_workflow_path",
+                "legacy_workflow_hash",
+                "legacy_policy_version",
+            ]
+        )]
+        legacy_environment_id: Option<i64>,
+        /// The legacy identity's environment name (with --legacy-environment-id).
+        #[arg(long, value_name = "NAME", requires = "legacy_environment_id")]
+        legacy_environment_name: Option<String>,
+        /// The legacy identity's workflow path (with --legacy-environment-id).
+        #[arg(long, value_name = "PATH", requires = "legacy_environment_id")]
+        legacy_workflow_path: Option<String>,
+        /// The legacy identity's workflow hash, 64 hex (with
+        /// --legacy-environment-id).
+        #[arg(long, value_name = "HASH", requires = "legacy_environment_id")]
+        legacy_workflow_hash: Option<String>,
+        /// The legacy identity's policy version (with --legacy-environment-id).
+        #[arg(long, value_name = "N", requires = "legacy_environment_id")]
+        legacy_policy_version: Option<i64>,
         /// A line saying what the mark means.
         #[arg(long)]
         description: Option<String>,
@@ -3880,6 +3339,21 @@ fn exit_with_error(
 /// A clap usage error, through the same epilogue as every other failure.
 /// JSON mode: one `invalid_argument` document on stdout, exit 2. Otherwise
 /// clap's own rendering on stderr, exit 2.
+/// `ci` or `workflow` when that is the command `args` invoke (after the
+/// global `--verbose`), else `None`.
+fn removed_ci_command(args: &[String]) -> Option<&'static str> {
+    match args
+        .iter()
+        .skip(1)
+        .find(|arg| !arg.starts_with('-'))?
+        .as_str()
+    {
+        "ci" => Some("ci"),
+        "workflow" => Some("workflow"),
+        _ => None,
+    }
+}
+
 fn exit_with_usage_error(err: clap::Error, json_mode: bool) -> ! {
     if !json_mode {
         let _ = err.print();
@@ -4214,6 +3688,19 @@ fn main() {
         // do its own stdout-health check: a genuine write failure means the
         // help never arrived and cannot exit 0.
         output::exit_process(0);
+    }
+
+    // `oak ci` and `oak workflow` went away with Oak CI. They're not in the
+    // command tree; any invocation of them says so in one line and fails.
+    if let Some(removed) = removed_ci_command(&args) {
+        exit_with_error(
+            &oak_core::OakError::InvalidArgument(format!(
+                "`oak {removed}` was removed with Oak CI. Marks replaced it: see `oak mark --help` and https://oak.space/docs/marks"
+            )),
+            argv_requests_json(&args),
+            None,
+            None,
+        );
     }
 
     // Intercept clap's own stdout rendering (subcommand `--help`/`help`,
@@ -4846,7 +4333,6 @@ fn main() {
                                 "main",
                                 changed_files_limit,
                                 changed_files_offset,
-                                Some(&rt),
                             )
                         } else {
                             Err(oak_core::OakError::InvalidArgument(
@@ -5639,42 +5125,6 @@ fn main() {
             } => commands::change::export(&cwd, &capture_id, &output, json),
         },
 
-        Commands::Workflow { action } => (|| {
-            let (target, action, confirmed) = action.into_action();
-            if let commands::workflow::WorkflowAction::Rm { name } = &action {
-                if !confirmed {
-                    if target.json || !output::can_prompt() {
-                        return Err(oak_core::OakError::InvalidArgument(format!(
-                            "deleting a workflow deletes its history too; re-run with --yes to delete '{name}'"
-                        )));
-                    }
-                    output::print_raw(&format!(
-                        "Delete workflow {name} and every saved version of it? [y/N] "
-                    ));
-                    let mut answer = String::new();
-                    std::io::stdin().read_line(&mut answer)?;
-                    if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-                        output::info("Cancelled; nothing was deleted.");
-                        return Ok(());
-                    }
-                }
-            }
-            let remote = remote_arg_or_env(target.remote.as_deref())?;
-            match rt.block_on(commands::workflow::run(
-                &cwd,
-                target.repo.as_deref(),
-                remote.as_deref(),
-                target.json,
-                action,
-            ))? {
-                0 => Ok(()),
-                code => {
-                    output::set_exit_status(code);
-                    Ok(())
-                }
-            }
-        })(),
-
         Commands::Site { action } => (|| {
             let (target, action, confirmed) = action.into_action()?;
             if let commands::site::SiteAction::DomainRm { name, domain } = &action {
@@ -5849,7 +5299,11 @@ fn main() {
                     requires,
                     approvers,
                     allow_group_rollback,
-                    legacy_from_workflow,
+                    legacy_environment_id,
+                    legacy_environment_name,
+                    legacy_workflow_path,
+                    legacy_workflow_hash,
+                    legacy_policy_version,
                     description,
                     followers,
                 } => rt.block_on(mark::create(
@@ -5862,7 +5316,24 @@ fn main() {
                         requires,
                         approvers,
                         allow_group_rollback,
-                        legacy_from_workflow,
+                        legacy: match (
+                            legacy_environment_id,
+                            legacy_environment_name,
+                            legacy_workflow_path,
+                            legacy_workflow_hash,
+                            legacy_policy_version,
+                        ) {
+                            (Some(id), Some(name), Some(path), Some(hash), Some(policy)) => {
+                                Some(mark::LegacyArgs {
+                                    environment_id: id,
+                                    environment_name: name,
+                                    workflow_path: path,
+                                    workflow_hash: hash,
+                                    policy_version: policy,
+                                })
+                            }
+                            _ => None,
+                        },
                         description,
                         followers,
                     },
@@ -6192,193 +5663,6 @@ fn main() {
             head.as_deref(),
             json,
         )),
-
-        Commands::Ci { action } => match action {
-            CiCommands::Trigger {
-                expected_commit,
-                idempotency_key,
-                branch,
-                workflow,
-                json,
-            } => rt.block_on(commands::ci::trigger(
-                &cwd,
-                branch.as_deref(),
-                &expected_commit,
-                &idempotency_key,
-                workflow.as_deref(),
-                json,
-            )),
-            CiCommands::Runs { limit, json } => rt.block_on(commands::ci::runs(&cwd, limit, json)),
-            CiCommands::LastGood { workflows, json } => {
-                rt.block_on(commands::ci::last_good::run(&cwd, &workflows, json))
-            }
-            CiCommands::Status {
-                json,
-                head,
-                run,
-                commit,
-            } => match rt.block_on(async {
-                if head || run.is_some() {
-                    commands::ci::status_with_run(&cwd, json, run, commit.as_deref()).await
-                } else {
-                    commands::ci::services_status(&cwd, json).await
-                }
-            }) {
-                // `oak ci status` communicates its state through its exit
-                // code (0 success / 1 failure / 3 running) so scripts can
-                // branch without parsing output.
-                Ok(0) => Ok(()),
-                // Checked exit: report any recorded stdout loss first.
-                Ok(code) => {
-                    output::set_exit_status(code);
-                    Ok(())
-                }
-                Err(e) => Err(e),
-            },
-            CiCommands::Wait {
-                run_ids,
-                current,
-                dispatch_timeout,
-                commit,
-                timeout,
-                json,
-                summary,
-                progress,
-                events,
-            } => {
-                let options = commands::ci::WaitOptions {
-                    timeout: std::time::Duration::from_secs(timeout),
-                    json,
-                    summary,
-                    progress: if events {
-                        commands::ci::ProgressMode::Jsonl
-                    } else if progress {
-                        commands::ci::ProgressMode::Text
-                    } else {
-                        commands::ci::ProgressMode::Off
-                    },
-                };
-                let result = if dispatch_timeout.is_some() && !current {
-                    Err(oak_core::OakError::InvalidArgument(
-                        "--dispatch-timeout requires --current".into(),
-                    ))
-                } else if current {
-                    rt.block_on(commands::ci::wait_current(
-                        &cwd,
-                        options,
-                        std::time::Duration::from_secs(
-                            dispatch_timeout.unwrap_or(commands::ci::DEFAULT_DISPATCH_TIMEOUT_SECS),
-                        ),
-                    ))
-                } else {
-                    rt.block_on(commands::ci::wait_with_options(
-                        &cwd,
-                        &run_ids,
-                        commit.as_deref(),
-                        options,
-                    ))
-                };
-                match result {
-                    Ok(0) => Ok(()),
-                    Ok(code) => {
-                        output::set_exit_status(code);
-                        Ok(())
-                    }
-                    Err(e) => Err(e),
-                }
-            }
-            CiCommands::Logs {
-                run_id,
-                json,
-                summary,
-                failed,
-                max_bytes,
-            } => rt.block_on(commands::ci::logs_with_options(
-                &cwd,
-                run_id,
-                json,
-                commands::ci::LogOptions {
-                    summary,
-                    failed,
-                    max_bytes,
-                },
-            )),
-            CiCommands::Rerun { run_id, json } => {
-                rt.block_on(commands::ci::rerun(&cwd, run_id, json))
-            }
-            CiCommands::Cancel {
-                superseded: true,
-                yes,
-                json,
-                ..
-            } => match rt.block_on(commands::ci::cancel_superseded(&cwd, yes, json)) {
-                Ok(0) => Ok(()),
-                Ok(code) => {
-                    output::set_exit_status(code);
-                    Ok(())
-                }
-                Err(e) => Err(e),
-            },
-            CiCommands::Cancel {
-                run_id,
-                commit,
-                json,
-                dry_run,
-                yes,
-                ..
-            } => match (run_id, commit) {
-                _ if dry_run || yes => Err(oak_core::OakError::InvalidArgument(
-                    "--dry-run and --yes require --superseded".into(),
-                )),
-                (Some(run_id), Some(commit)) => {
-                    rt.block_on(commands::ci::cancel(&cwd, run_id, &commit, json))
-                }
-                _ => Err(oak_core::OakError::InvalidArgument(
-                    "oak ci cancel requires RUN_ID and --commit HASH (or --superseded)".into(),
-                )),
-            },
-            CiCommands::Approve {
-                run_id,
-                commit,
-                json,
-            } => rt.block_on(commands::ci::approve(&cwd, run_id, &commit, json)),
-            CiCommands::Deploy {
-                target,
-                environment,
-                workflow,
-                branch,
-                commit,
-                pause_auto_publish,
-                yes,
-                dry_run,
-                wait,
-                json,
-            } => match rt.block_on(commands::ci::deploy::deploy(
-                &cwd,
-                &commands::ci::deploy::DeployOptions {
-                    environment: commands::ci::deploy::publish_key(
-                        target.or(environment).as_deref().unwrap_or_default(),
-                    ),
-                    workflow,
-                    branch,
-                    commit,
-                    pause_auto_publish,
-                    yes,
-                    dry_run,
-                    wait_minutes: wait,
-                    json,
-                },
-            )) {
-                // The outcome is carried by the exit code (see `oak ci
-                // deploy --help`), so scripts can branch without parsing.
-                Ok(0) => Ok(()),
-                Ok(code) => {
-                    output::set_exit_status(code);
-                    Ok(())
-                }
-                Err(e) => Err(e),
-            },
-        },
 
         Commands::Export {
             dest,
@@ -6756,26 +6040,20 @@ fn main() {
             name,
             no_push,
             clean,
-            good,
-            tip,
+            good: _,
+            tip: _,
             json,
         }) => rt.block_on(commands::start::run(
             &cwd,
             &summary,
             name.as_deref(),
-            commands::start::StartOptions {
-                no_push,
-                clean,
-                good_asked: good.is_some(),
-                good: (!tip)
-                    .then(|| commands::ci::last_good::split_names(&[good.unwrap_or_default()])),
-            },
+            commands::start::StartOptions { no_push, clean },
             json,
         )),
     };
 
     // A command that succeeded but answers through its exit code (`oak diff
-    // --exit-code`, `oak ci wait`) asked for that code with
+    // --exit-code`) asked for that code with
     // `output::set_exit_status`. Leave through the checked exit: a recorded
     // stdout loss is reported, and the nonzero code keeps its meaning.
     if result.is_ok() && output::exit_status() != 0 {
@@ -7002,7 +6280,7 @@ type HelpGroup = (
 /// acts on, so related commands read as a block:
 ///   GREEN    the local repository and working tree
 ///   YELLOW   branches and tasks (moves HEAD around, lands on main)
-///   BLUE     talks to the server: sync, account, groups, CI, sites
+///   BLUE     talks to the server: sync, account, groups, marks, sites
 ///   CYAN     read-only inspection (history, refs, remote peeks)
 ///   WHITE    storage and misc utilities
 ///
@@ -7105,11 +6383,10 @@ fn help_groups() -> Vec<HelpGroup> {
             ],
         ),
         (
-            "CI & sites",
+            "Marks & sites",
             BLUE,
             vec![
-                ("ci", "CI runs on main, logs, and protected publishes"),
-                ("workflow", "Read and change this repo's CI workflows"),
+                ("mark", "Move and follow marks: named pointers on main"),
                 ("site", "Oak Pages sites served at https://NAME.oak.page/"),
             ],
         ),
@@ -7309,6 +6586,68 @@ mod tests {
             action,
             commands::site::SiteAction::Rename { ref new_name, .. } if new_name == "handbook"
         ));
+    }
+
+    #[test]
+    fn start_still_accepts_the_retired_good_and_tip_flags() {
+        use clap::CommandFactory;
+        for args in [
+            &["oak", "start", "task", "--good"][..],
+            &["oak", "start", "task", "--good=api,web"],
+            &["oak", "start", "task", "--tip"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_ok(), "{args:?}");
+        }
+        let help = Cli::command()
+            .find_subcommand_mut("start")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        assert!(
+            !help.contains("--good") && !help.contains("--tip"),
+            "{help}"
+        );
+    }
+
+    #[test]
+    fn mark_create_takes_all_five_legacy_flags_or_none() {
+        let hash = "b".repeat(64);
+        let full = [
+            "oak",
+            "mark",
+            "create",
+            "server-prod",
+            "--legacy-environment-id",
+            "75",
+            "--legacy-environment-name",
+            "server",
+            "--legacy-workflow-path",
+            ".oak/workflows/deploy.yml",
+            "--legacy-workflow-hash",
+            hash.as_str(),
+            "--legacy-policy-version",
+            "3",
+        ];
+        assert!(Cli::try_parse_from(full).is_ok());
+        assert!(Cli::try_parse_from(&full[..6]).is_err());
+        assert!(Cli::try_parse_from([
+            "oak",
+            "mark",
+            "create",
+            "m",
+            "--legacy-environment-name",
+            "server"
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "oak",
+            "mark",
+            "create",
+            "m",
+            "--legacy-from-workflow",
+            "server"
+        ])
+        .is_err());
     }
 
     #[test]

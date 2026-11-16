@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
-# Stable `oak` releases and nightly builds on Oak CI: the steps of
-# oak/oak's `release` and `nightly` workflows (stored on the server:
-# `oak workflow show release --repo oak/oak`).
+# Stable `oak` releases and nightly builds, phase by phase. The release Mac
+# runs every phase in order for each move of oak/oak's `cli-released` mark
+# (server/ops/marks/cli-release-follow.sh, run by `oak mark follow`), and for
+# the nightly timer (server/ops/marks/cli-nightly.sh). docs/releasing.md has
+# the whole procedure. (The name and the OAK_CI_* variables are from when Oak
+# CI ran it; the follower fills them from the move.)
 #
-# The whole release is ONE job on ONE machine: the host-mode macOS (Apple
-# Silicon) runner bound to the `production` environment builds every
-# artifact, signs it, and publishes. An environment workflow has exactly one
-# job and Oak CI has no artifact passing, so nothing is split across machines:
+# The whole release is ONE run on ONE machine: the release Mac (Apple
+# Silicon) builds every artifact, signs it, and publishes, so nothing is
+# split across machines:
 #   darwin   built natively, Developer ID signed (make sign-release-macos)
-#   linux    built in a Linux container on the runner's Docker (colima)
+#   linux    built in a Linux container on the Mac's Docker (colima)
 #            (scripts/release-linux.Dockerfile)
 #   windows  cross-compiled with cargo-xwin (make build-release-windows-xwin)
 #
@@ -21,30 +23,29 @@
 # replaces): every cargo build runs first, with no secret anywhere on the
 # machine. The P12 is imported only afterwards, for the codesign pass (which
 # runs no cargo), into a keychain that is destroyed in an always-run step
-# straight after. Each secret is mapped into the one step that
-# uses it. CARGO_HOME is per job and every build is --locked.
+# straight after. Each secret is mapped into the one phase that
+# uses it. CARGO_HOME is per run and every build is --locked.
 #
 # Usage: scripts/release-oak-ci.sh <phase>
-#   prepare          toolchain + targets; prints KEY=VALUE lines for $GITHUB_ENV
+#   prepare          toolchain + targets; prints KEY=VALUE lines the later
+#                    phases read (the follower exports them)
 #   preflight        tools, secrets, version, server capability, release mode
 #                    (state in target/release-ci/)
 #   build-macos      darwin-arm64 + darwin-x86_64, ad-hoc signed
 #   build-linux      linux-x86_64 + linux-arm64 (container)
 #   build-windows    windows-x86_64 (cargo-xwin)
 #   sign-macos       signing keychain from the P12; Developer ID codesign
-#   build-app        retired (there is no macOS app); does nothing
-#   notarize         retired (there is no macOS app); does nothing
 #   remove-keychain  delete the signing keychain (always runs)
 #   verify           architectures, version, signatures of every artifact
 #   sign             minisign everything, check key agreement, SHA256SUMS
-#   deliver          copy the signed bundle to the runner's outbox
+#   deliver          copy the signed bundle to the Mac's outbox
 #   publish          stage -> verify -> promote -> confirm
 #
 # Build and signing phases do nothing outside fresh mode: an already-promoted
 # release is never rebuilt (minisign signatures are timestamped, so a rebuild
 # never byte-matches the promoted sidecars).
 #
-# Nightly (RELEASE_CHANNEL=nightly, from the `nightly` workflow): the same
+# Nightly (RELEASE_CHANNEL=nightly, from the nightly timer): the same
 # build, signing and verification phases, with these differences.
 #   * Every binary is stamped OAK_BUILD_CHANNEL=nightly and
 #     OAK_BUILD_ID=YYYYMMDD.<first 8 hex of the Oak commit>, so `oak --version`
@@ -59,12 +60,12 @@
 #     every platform already serves this commit (NIGHTLY_FORCE=true rebuilds
 #     anyway).
 #
-# Publishing happens only for a deploy of `main` with RELEASE_DRY_RUN unset.
-# Anything else (a dry run, a deploy from another branch the environment
-# allows, a local run) builds and signs, then stops. A dry run may also lack
+# Publishing happens only for a build of `main` with RELEASE_DRY_RUN unset.
+# Anything else (a dry run, a local run) builds and signs, then stops. A dry run may also lack
 # the signing secrets: it then builds ad-hoc-signed binaries.
 #
-# Environment: OAK_CI_* (injected by Oak CI), RELEASE_CHANNEL (stable, the
+# Environment: OAK_CI_* (filled by `oak mark follow` from the move),
+# RELEASE_CHANNEL (stable, the
 # default, or nightly), NIGHTLY_FORCE, RELEASE_DRY_RUN, RELEASE_VERSION
 # (optional vX.Y.Z check), OAK_URL, RELEASE_OUTBOX, SIGNING_KEYCHAIN (from
 # prepare), and per-step secrets: OAK_ADMIN_API_KEY, MINISIGN_SECKEY,
@@ -200,7 +201,7 @@ phase_prepare() {
   local scratch="${RUNNER_TEMP:-}"
   [ -n "$scratch" ] || scratch="$(mktemp -d)"
   # rust-toolchain.toml names the channel; install it (a no-op when present)
-  # plus every release target. Logs go to stderr: stdout is $GITHUB_ENV.
+  # plus every release target. Logs go to stderr: stdout is KEY=VALUE lines.
   {
     rustup toolchain install
     rustup target add aarch64-apple-darwin x86_64-apple-darwin x86_64-pc-windows-msvc
@@ -223,7 +224,7 @@ phase_preflight() {
   if ! command -v brew >/dev/null 2>&1 || [ ! -x "$(brew --prefix llvm 2>/dev/null)/bin/llvm-lib" ]; then
     missing="$missing llvm(brew)"
   fi
-  [ -z "$missing" ] || die "the runner is missing:$missing. Run scripts/release-runner-setup.sh on it."
+  [ -z "$missing" ] || die "this Mac is missing:$missing. Run scripts/release-mac-setup.sh on it."
   docker info >/dev/null 2>&1 || die "docker can't reach a daemon. Is colima running? (brew services start colima)"
 
   local version
@@ -244,7 +245,7 @@ phase_preflight() {
     return 0
   fi
 
-  # Every secret a later step hard-requires. The workflow passes presence
+  # Every secret a later step hard-requires. The follower passes presence
   # flags (HAS_*), not values, for the ones this step doesn't use.
   # MINISIGN_PASSWORD is optional: an unencrypted key legitimately has none.
   local name
@@ -394,13 +395,6 @@ phase_sign_macos() {
   state_put sign_identity "$identity"
 }
 
-# build-app and notarize built the macOS mount app, which is gone. They stay
-# as no-ops while the stored release and nightly workflows still name them;
-# delete these once neither does.
-phase_retired() {
-  echo "$1: retired (there is no macOS app to build); nothing to do."
-}
-
 phase_remove_keychain() {
   if [ -n "${SIGNING_KEYCHAIN:-}" ]; then
     bash scripts/macos-signing-keychain.sh destroy "$SIGNING_KEYCHAIN"
@@ -483,8 +477,7 @@ phase_sign() {
 
 # A read-only copy of every signed run of main, with a manifest, in
 # ${RELEASE_OUTBOX:-~/oak-runner/releases}/<version>/<oak-commit>-run<id>/
-# (one directory per run, created atomically). Oak CI has no artifact
-# storage, so this is where a dry run's output, and the audit trail of a real
+# (one directory per run, created atomically). This is where a dry run's output, and the audit trail of a real
 # release, live.
 phase_deliver() {
   fresh_only
@@ -680,8 +673,6 @@ case "${1:-}" in
   build-linux) phase_build_linux ;;
   build-windows) phase_build_windows ;;
   sign-macos) phase_sign_macos ;;
-  build-app) phase_retired build-app ;;
-  notarize) phase_retired notarize ;;
   remove-keychain) phase_remove_keychain ;;
   verify) phase_verify ;;
   sign) phase_sign ;;

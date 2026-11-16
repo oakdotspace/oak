@@ -264,8 +264,7 @@ async fn persisted_foreign_remote_never_receives_repository_key_from_any_family(
         ("pull", &["pull"]),
         ("fetch", &["fetch"]),
         ("desc sync", &["desc", "new description"]),
-        ("ci runs", &["ci", "runs", "--json"]),
-        ("ci status", &["ci", "status", "--json"]),
+        ("mark list", &["mark", "list", "--json"]),
         (
             "branch show --remote",
             &["branch", "show", "@branch", "--remote", "--json"],
@@ -327,7 +326,7 @@ async fn issuing_origin_still_receives_repository_key() {
         let families: &[(&str, &[&str])] = &[
             ("push", &["push", "--json"]),
             ("fetch", &["fetch"]),
-            ("ci runs", &["ci", "runs", "--json"]),
+            ("mark list", &["mark", "list", "--json"]),
             ("desc sync", &["desc", "new description"]),
         ];
         for (label, args) in families {
@@ -427,7 +426,7 @@ async fn authenticated_requests_never_follow_cross_origin_redirects() {
         ("pull", &["pull"]),
         ("fetch", &["fetch"]),
         ("desc sync", &["desc", "new description"]),
-        ("ci runs", &["ci", "runs", "--json"]),
+        ("mark list", &["mark", "list", "--json"]),
         (
             "branch show --remote",
             &["branch", "show", "@branch", "--remote", "--json"],

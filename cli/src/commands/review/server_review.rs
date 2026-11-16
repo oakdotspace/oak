@@ -32,8 +32,8 @@ use super::{
 use crate::commands::branch::RemoteIdentity;
 use crate::commands::merge_safety::{MergeSafetyJson, ServerMergeSafetyJson};
 use crate::commands::triage::{
-    apply_checks, derive_branch_triage_from_evidence, BranchTriageInput, CiEvidence,
-    ContributionState, TargetRisk,
+    apply_checks, derive_branch_triage_from_evidence, BranchTriageInput, ContributionState,
+    TargetRisk,
 };
 use crate::output;
 
@@ -1231,9 +1231,7 @@ async fn server_branch_review(
     triage.unique_contribution.changed_file_count = net_page.changed_file_count;
     triage.unique_contribution.changed_paths_sample =
         net_rows.iter().take(20).map(|r| r.path.clone()).collect();
-    let checks =
-        CiEvidence::exact_for_remote(&target.identity, branch, Some(&pins.branch_head)).await;
-    apply_checks(&mut triage, checks);
+    apply_checks(&mut triage, crate::commands::triage::ChecksJson::removed());
 
     let page_command = |limit: usize| {
         review_page_command(
@@ -1261,14 +1259,11 @@ async fn server_branch_review(
     );
     qualify_snapshot_rows(&mut changed_files, EVIDENCE_SNAPSHOT);
 
-    let mut caveats = pins_caveats(
+    let caveats = pins_caveats(
         &pins,
         tree_page.heads_current,
         tree_page.restricted_paths_omitted,
     );
-    if crate::commands::triage::window_incomplete(&triage.checks) {
-        caveats.push(crate::commands::triage::CHECKS_WINDOW_INCOMPLETE_CAVEAT.to_string());
-    }
     let mut recommended = review_recommendations(
         branch,
         true,

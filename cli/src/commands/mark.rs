@@ -296,9 +296,21 @@ pub struct CreateArgs {
     pub requires: Vec<String>,
     pub approvers: Vec<String>,
     pub allow_group_rollback: bool,
-    pub legacy_from_workflow: Option<String>,
+    pub legacy: Option<LegacyArgs>,
     pub description: Option<String>,
     pub followers: Vec<String>,
+}
+
+/// A legacy grant identity for `oak mark create`: what the old protected
+/// deploy workflow's grants carried, so the box that verifies them accepts
+/// the mark's.
+#[derive(Debug)]
+pub struct LegacyArgs {
+    pub environment_id: i64,
+    pub environment_name: String,
+    pub workflow_path: String,
+    pub workflow_hash: String,
+    pub policy_version: i64,
 }
 
 /// `oak mark create NAME`.
@@ -322,8 +334,14 @@ pub async fn create(target: RepoTarget, args: CreateArgs, json: bool) -> Result<
     if args.allow_group_rollback {
         body["allow_group_rollback"] = json!(true);
     }
-    if let Some(w) = &args.legacy_from_workflow {
-        body["legacy_from_workflow"] = json!(w);
+    if let Some(l) = &args.legacy {
+        body["legacy_identity"] = json!({
+            "environment_id": l.environment_id,
+            "environment_name": l.environment_name,
+            "workflow_path": l.workflow_path,
+            "workflow_hash": l.workflow_hash,
+            "policy_version": l.policy_version,
+        });
     }
     if let Some(d) = &args.description {
         body["description"] = json!(d);

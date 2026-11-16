@@ -205,9 +205,7 @@ fn fb453_snapshot_rows_are_qualified_and_contribution_rows_are_not() {
         .all(|row| row.get("basis").is_none()));
 
     let review = capture(|| {
-        oak_cli::commands::review::branch_review_json(
-            &fx.root, "feature", true, "main", None, 0, None,
-        )
+        oak_cli::commands::review::branch_review_json(&fx.root, "feature", true, "main", None, 0)
     });
     assert_eq!(review["evidence_kind"], "snapshot");
     assert_eq!(file(&review, "main_only.txt")["basis"], "snapshot_absence");
@@ -221,7 +219,7 @@ fn fb470_residual_gap_below_the_certified_base_is_reported_irrelevant() {
         branch_diff(&fx, DiffMode::Tree, Default::default()),
         capture(|| {
             oak_cli::commands::review::branch_review_json(
-                &fx.root, "feature", false, "main", None, 0, None,
+                &fx.root, "feature", false, "main", None, 0,
             )
         }),
     ] {
@@ -862,7 +860,7 @@ fn local_review_reports_prior_fetch_as_cached_with_observation_time() {
     let review = || {
         capture(|| {
             oak_cli::commands::review::branch_review_json(
-                &fx.root, "feature", true, "main", None, 0, None,
+                &fx.root, "feature", true, "main", None, 0,
             )
         })
     };
@@ -883,10 +881,8 @@ fn local_review_reports_prior_fetch_as_cached_with_observation_time() {
         )
         .unwrap();
     assert!(
-        oak_cli::commands::review::branch_review_json(
-            &fx.root, "feature", true, "main", None, 0, None
-        )
-        .is_err(),
+        oak_cli::commands::review::branch_review_json(&fx.root, "feature", true, "main", None, 0)
+            .is_err(),
         "integrity failure must still refuse review"
     );
     fx.repo

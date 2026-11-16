@@ -414,8 +414,8 @@ pub fn stdout_write_result() -> oak_core::Result<()> {
 /// Every path that ends the process without returning through `main`'s
 /// normal `Result` epilogue must exit through here instead of calling
 /// `std::process::exit` directly: help/version rendering (`oak --help`,
-/// clap's subcommand help) and data-code exits (`oak diff --exit-code`,
-/// `oak ci status`). If a genuine (non-`BrokenPipe`) stdout write failure
+/// clap's subcommand help) and data-code exits (`oak diff --exit-code`). If a
+/// genuine (non-`BrokenPipe`) stdout write failure
 /// was recorded, the output the caller is entitled to never arrived, so the
 /// loss is reported on stderr and a would-be success becomes exit `1`
 /// (`OakError::Io`'s code in the CLI exit-code contract). Nonzero data codes
@@ -434,7 +434,7 @@ pub fn exit_process(code: i32) -> ! {
 
 /// The exit status a *successful* command asked to end with, when its answer
 /// is carried by the exit code (`oak diff --exit-code` → 1 when differences
-/// exist, `oak ci wait` → 3 while running). `0` means none was requested.
+/// exist). `0` means none was requested.
 static EXIT_STATUS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 /// Ask `main`'s epilogue to end the process with `code` once the command

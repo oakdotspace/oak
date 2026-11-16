@@ -5146,7 +5146,8 @@ fn branch_review_triage_empty_branch_recommends_close() {
     assert_eq!(review["dirty_file_count"], 0);
     assert_eq!(review["contribution"], "empty");
     assert_eq!(review["merge_allowed"], false);
-    assert_eq!(review["checks"]["required"], true);
+    assert_eq!(review["checks"]["required"], false);
+    assert_eq!(review["checks"]["reason"], "ci_removed");
     assert_eq!(review["checks"]["known_passed"], false);
     assert_eq!(review["checks"]["source"], Value::Null);
     assert_eq!(review["vcs_merge_safe"], Value::Null);
@@ -5249,7 +5250,7 @@ fn branch_review_triage_clean_contributor_recommends_validate_then_merge() {
     assert_eq!(review["contribution"], "contributes");
     assert_eq!(review["mergeability"], "clean");
     assert_eq!(review["vcs_merge_safe"], true);
-    assert_eq!(review["merge_allowed"], false);
+    assert_eq!(review["merge_allowed"], true); // the VCS gates hold; no CI gate any more
     assert_eq!(review["target_risk"], "none");
 }
 
@@ -5605,7 +5606,7 @@ async fn branch_review_triage_remote_does_not_switch_checkout() {
     assert_eq!(review["contribution"], "contributes");
     assert_eq!(review["mergeability"], "clean");
     assert_eq!(review["vcs_merge_safe"], true);
-    assert_eq!(review["merge_allowed"], false);
+    assert_eq!(review["merge_allowed"], true); // the VCS gates hold; no CI gate any more
     assert_eq!(review["worktree_dirty"], Value::Null);
     assert_eq!(review["dirty_file_count"], Value::Null);
     assert_eq!(current_branch(dir), original_branch);
@@ -5992,22 +5993,14 @@ async fn remote_branch_triage_json_does_not_switch_checkout() {
     let rows = triage["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["branch"], "remote-feature");
-    assert!(rows[0]["merge_allowed"].as_bool() == Some(false));
+    assert!(rows[0]["merge_allowed"].as_bool() == Some(true));
     assert_eq!(current_branch(dir), original_branch);
 
     let requests = server.received_requests().await.unwrap();
-    let (ci, other): (Vec<_>, Vec<_>) = requests
-        .iter()
-        .partition(|r| r.url.path().ends_with("/ci/runs"));
     assert_eq!(
-        other.len(),
+        requests.len(),
         1,
         "remote batch triage should fetch the branch list once instead of once per branch"
-    );
-    assert_eq!(
-        ci.len(),
-        1,
-        "one exact-head CI runs listing serves the whole batch (fb-120)"
     );
 }
 

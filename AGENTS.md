@@ -40,8 +40,7 @@ oak pull            # bring the current branch up to date
 oak pull --json     # same, one receipt on stdout: heads, parent heads, description, convergence
 oak pull --branch-only # refresh only this branch + description; skips parent sync (status shows parent_sync_deferred)
 
-oak start "task summary"           # start every task here: branch from main's newest commit CI passed, described, pushed
-oak start "task summary" --tip     # same, from main's head even if CI fails there (to fix a break); --good=api,web picks the workflows
+oak start "task summary"           # start every task here: branch from main's head, described, pushed
 oak init --json                    # create a repository here without prompting; receipt: path, branch
 oak fetch --json                   # refresh local main only; receipt: head_before, head_after, updated
 oak switch -c                      # create a generated branch from latest available main (keeps dirty files that main didn't change; refuses (exit 4) when main changed one)
@@ -56,12 +55,12 @@ oak repo list --json               # repositories visible to you on the remote (
 oak repo visibility [public|private] # show or change whether this repo is public (--repo ORG/REPO for another)
 oak root create stable --from main # a root: a separate timeline, empty or started at a commit on main (a release line)
 oak root pull|push stable [--json]  # its files in roots/stable/, ignored by the checkout (list|show|archive)
-oak mark move server-good main     # marks: named pointers on main people and bots move (list|show|create|rollback|log|report)
+oak mark move server-good main     # marks: named pointers on main people and bots move to record what passed (list|show|create|rollback|log|report)
 oak mark follow server-prod --run scripts/deploy.sh # run a script for each move (OAK_COMMIT, OAK_CI_*, grant); reports live/failed
 oak site create NAME --dir public  # Oak Pages: serve a folder of main at https://NAME.oak.page/ (list|show|set|rename|rm|deploys|redeploy|rollback|check)
 oak site domain add NAME example.com # serve the site on your own domain too (verify|primary|rm|list)
 oak auth status --json             # credential source (never the secret), identity, admin reachability
-oak mcp [--allow-write]             # MCP server over stdio: read-only tools; the flag adds commit, desc, push, workflow set/try. Never merges or closes
+oak mcp [--allow-write]             # MCP server over stdio: read-only tools; the flag adds commit, desc and push. Never merges or closes
 oak access --json                   # path rules (server-side): dir, owner group, approval, readers/writers
 oak retention set build/out --keep 3 # keep only the newest 3 versions of files there (list|set|remove, --json)
 oak owners PATH --json              # the deepest boundary covering a path
@@ -81,32 +80,7 @@ oak switch my-feature              # switch to an existing branch (fetched from 
 oak switch my-feature --json       # same, one receipt: branch, head, previous_branch, previous_head
 oak reset --force --json           # discard uncommitted changes (restore PATH --force --json for some); receipt lists what was reverted/deleted
 oak whoami --json                  # {remote, username} for the stored credential
-oak merge                          # merge the current branch into main, server-side (test locally first; CI runs on main after)
-
-oak ci status                      # each workflow on main: passing / failing since <commit> / running
-oak ci status --head               # the newest run for the current checkout head (branch pushes don't run CI)
-oak ci last-good [WORKFLOW...]     # each workflow's last good commit on main (newest passing, carried over untouched commits)
-oak ci wait RUN_ID [RUN_ID...]     # wait read-only for exact runs; add --commit HASH to fence the head
-                                   # (exit 0 success, 1 failure/no runs, 3 still running)
-oak ci wait RUN_ID --commit HASH --summary --json # compact metadata; no embedded logs, explicit detail commands
-oak ci wait --current --json --summary # resolve the checkout head once, bind its runs, wait
-                                   # (--events: JSONL step transitions on stderr; stdout stays one document)
-oak ci runs [--limit N]            # list recent CI runs (id, branch, commit, status, duration)
-oak ci logs <run-id>               # a run's step-by-step logs
-oak ci trigger --expected-commit HASH --idempotency-key KEY --branch BRANCH --json
-                                   # exact-head ordinary CI; requires ordinary_trigger_v1; reuse key and full request on retry
-oak ci rerun <run-id>              # legacy rerun; reports all IDs, but older servers may use current branch head
-oak ci cancel RUN_ID --commit HASH --json
-                                   # exact ordinary push/merge run only; never branch-latest, manual, protected, or release
-oak ci cancel --superseded [--yes] --json
-                                   # dry-run list (or cancel with --yes) older in-flight push runs on this branch
-oak ci approve RUN_ID --commit HASH --json
-                                   # release a run held because its author can't read every path
-oak ci publish WORKFLOW [--commit HASH] [--yes|--dry-run] [--wait[=MIN]] --json # preview, then run a protected workflow (`deploy` is an alias)
-oak workflow list|show|set|history|diff|rm --json # CI workflows: kept on the server, not in the repo (edit: $EDITOR)
-oak workflow set ci -f FILE --expected-version N --json # save a definition (GitHub Actions YAML); --new creates only
-oak workflow try ci -f FILE [--branch B] --json # run a definition once without saving it (a draft run)
-oak workflow rename OLD NEW --json # rename a workflow; runs, settings and secrets stay with it
+oak merge                          # merge the current branch into main, server-side (test locally first: nothing runs on the server)
 
 oak feedback show fb-165 --json    # admin-only redacted detail; revision is optional on older servers
 oak feedback transition fb-165 --expected-revision TOKEN --status in_progress --json
@@ -153,7 +127,7 @@ on. The rules:
   --json` exit 5 or a failed parent sync) carries the same `error` object as
   a trailing field instead. `error.retryable` appears only where the answer
   is certain; absent means not known. Commands that answer through the exit
-  code (`oak diff --exit-code`, `oak ci wait`, ...) have no `error`.
+  code (`oak diff --exit-code`, ...) have no `error`.
 - **Every payload is self-describing.** `recommended_next_commands`
   contains exact invocations for the natural next step — prefer running
   one of those over guessing flags. Paged payloads carry a

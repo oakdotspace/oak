@@ -1,10 +1,10 @@
 # Release Readiness
 
-Stable releases build and publish on Oak CI's macOS release runner; see
-[release-on-oak-ci.md](release-on-oak-ci.md).
+Stable releases build and publish on the release Mac, which follows the
+`cli-released` mark; see [releasing.md](releasing.md).
 
-Run the non-mutating release proof before dispatching release or crate-publish
-workflows:
+Run the non-mutating release proof before moving `cli-released` or publishing
+the crates:
 
 ```sh
 make release-proof
@@ -12,11 +12,11 @@ make release-proof
 
 The proof runs the source gates (`cargo build --release`, workspace tests,
 clippy), verifies `oakvcs-core` with `cargo publish --dry-run`, and then checks
-the CLI the same way the `cli-publish-crate` workflow does.
+the CLI the way a crate publish would.
 
 `oakvcs-cli` depends on `oakvcs-core` by version. Before a real release,
 `oakvcs-core <version>` is not yet visible on crates.io, so a local
-`cargo publish --dry-run --package oakvcs-cli` fails even when the workflow is
+`cargo publish --dry-run --package oakvcs-cli` fails even when the release is
 correct. The proof therefore uses `cargo build --release --package oakvcs-cli`
 as the dry-run proxy until the matching core crate exists on crates.io. After
 core is published, the same proof automatically runs the real CLI publish dry
@@ -38,12 +38,12 @@ fine but is the wrong keypair fails the proof — artifacts it signed would be
 refused by `oak upgrade` and install.sh.
 
 Without `REQUIRE_RELEASE_SIGNING=1`, the proof warns and skips the signing
-smoke when no key is available. Release CI still fails closed: the `cli-release` workflow
-requires `MINISIGN_SECKEY` for anything but a dry run, signs every
-client-installed artifact (the `oak` binary for each of the five platforms:
-darwin-arm64, darwin-x86_64, linux-x86_64, linux-arm64, windows-x86_64), and
-copies a signed run of `main`, dry runs
-included, to the runner's outbox (Oak CI has no artifact storage).
+smoke when no key is available. A release still fails closed: the
+`cli-released` follower requires `MINISIGN_SECKEY` for anything but a dry run,
+signs every client-installed artifact (the `oak` binary for each of the five
+platforms: darwin-arm64, darwin-x86_64, linux-x86_64, linux-arm64,
+windows-x86_64), and copies a signed build of `main`, dry runs included, to the
+release Mac's outbox.
 
 Publish order for crates.io remains:
 

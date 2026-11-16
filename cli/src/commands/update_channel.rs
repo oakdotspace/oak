@@ -5,8 +5,8 @@
 //!
 //! - **stable** (the default): tagged `vX.Y.Z` releases, the newest of which
 //!   is `/api/releases/latest`.
-//! - **nightly**: a build of the tip of `main` that Oak CI's
-//!   `.oak/workflows/nightly.yml` publishes once a day (skipping days when
+//! - **nightly**: a build of `main` (what `cli-good` points at) that the
+//!   release Mac's nightly timer publishes once a day (skipping days when
 //!   nothing landed). oak.space serves it under the fixed release version
 //!   [`NIGHTLY_VERSION`], which is never promoted, so it never becomes
 //!   `/api/releases/latest`. Every nightly artifact is minisigned with a

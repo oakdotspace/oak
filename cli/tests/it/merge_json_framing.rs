@@ -84,14 +84,8 @@ async fn merge_with_refresh(
         .await;
     let receipt = serde_json::json!({"message":"merged remotely", "commit_hash":merged_head,
         "manifest_hash":tree.hash.to_string(), "parent_hash":old.to_string(), "merge_parent_hash":old.to_string()});
-    // CI never holds a merge back: `--wait` is accepted for older scripts
-    // and changes nothing — no CI polling, one merge POST.
-    Mock::given(method("GET"))
-        .and(path("/api/qa/repo/ci/runs"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
-        .expect(0)
-        .mount(&server)
-        .await;
+    // Nothing holds a merge back: `--wait` is accepted for older scripts and
+    // changes nothing — one merge POST.
     Mock::given(method("POST"))
         .and(path(format!("/api/qa/repo/branches/{branch}/merge")))
         .respond_with(move |_: &wiremock::Request| {

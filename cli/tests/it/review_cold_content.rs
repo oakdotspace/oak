@@ -149,15 +149,7 @@ async fn review_response(
         repo.get_blob(&missing).unwrap().is_some(),
         base_cached || (status == 200 && marker.is_none() && !corrupt)
     );
-    // The read-only exact-head CI listing (fb-120) is the only other
-    // request a remote review makes; exclude it from the content budget.
-    let requests: Vec<_> = server
-        .received_requests()
-        .await
-        .unwrap()
-        .into_iter()
-        .filter(|r| !r.url.path().ends_with("/ci/runs") && !r.url.path().ends_with("/ci/checks"))
-        .collect();
+    let requests: Vec<_> = server.received_requests().await.unwrap();
     let blobs: Vec<_> = requests
         .iter()
         .filter(|r| r.url.path() == raw_path)
@@ -361,13 +353,7 @@ async fn review_empty_blob(parent: &str) {
         .get("content_unavailable_reason")
         .is_none());
     assert_eq!(
-        server
-            .received_requests()
-            .await
-            .unwrap()
-            .iter()
-            .filter(|r| !r.url.path().ends_with("/ci/runs") && !r.url.path().ends_with("/ci/checks"))
-            .count(),
+        server.received_requests().await.unwrap().len(),
         1,
         "empty content is known without raw GET"
     );

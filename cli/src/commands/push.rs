@@ -4617,8 +4617,8 @@ fn print_push_receipt(
     merge_check: Option<MergeCheckJson>,
 ) -> Result<()> {
     let review_url = super::branch_web_url(&outcome.remote, &outcome.repo, &outcome.branch);
-    // Conflicts come first. Branch pushes don't run CI (it runs on main
-    // after the merge), so there is no CI step to point at here.
+    // Conflicts come first. Nothing runs on the server after a push, so
+    // there is no check to point at here.
     let mut recommended_next_commands = merge_check
         .as_ref()
         .filter(|check| check.has_conflicts())

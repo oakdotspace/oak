@@ -14,8 +14,8 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Minisign public key that release binaries are signed against. The matching
 /// secret key signs each binary at release time (the root `Makefile`'s
-/// `sign-release`, run by the Oak CI release workflows with the
-/// `MINISIGN_SECKEY` environment secret) and is held OFF the distribution
+/// `sign-release`, run by the release Mac's `cli-released` follower with
+/// the `MINISIGN_SECKEY` secret) and is held OFF the distribution
 /// server — it never touches oak.space. So even if a served release is
 /// tampered with, a forged binary cannot pass this check. This signature is the
 /// integrity AND authenticity check for `oak upgrade`.

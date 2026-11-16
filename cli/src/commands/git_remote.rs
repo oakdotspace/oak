@@ -3,7 +3,7 @@
 //! A git-backed Oak repo (one resolved from `.git/`, see
 //! [`crate::resolve::Backend::Git`]) stores everything as ordinary git objects
 //! and refs, so it can be hosted anywhere git can: GitHub, GitLab, a bare repo
-//! on a server. The Oak server protocol (chunked push, server-side merge, CI)
+//! on a server. The Oak server protocol (chunked push, server-side merge, marks)
 //! does not apply there. Instead, like jj, these commands delegate transport to
 //! the system `git` binary, which already knows the user's SSH keys and
 //! credential helpers (`gh auth setup-git`, the macOS keychain, ...).

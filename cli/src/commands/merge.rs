@@ -2687,8 +2687,8 @@ pub(crate) async fn merge_to_main_via_server(
     } else {
         None
     };
-    // CI runs on main after a merge; it never holds one back, so the merge
-    // is a single POST. Path-rule approvals come back as a typed refusal.
+    // Nothing on the server holds a merge back, so the merge is a single
+    // POST. Path-rule approvals come back as a typed refusal.
     let mut req = client.post(&url);
     if let Some(t) = &token {
         req = req.header("authorization", format!("Bearer {t}"));
@@ -3699,14 +3699,7 @@ mod tests {
             .unwrap();
         repo.set_metadata(MetadataKey::RepoOwner, "oak").unwrap();
         repo.set_metadata(MetadataKey::RepoName, "oak").unwrap();
-        // CI never holds a merge back: a 412 is one refusal, with no CI
-        // polling and no second POST.
-        Mock::given(method("GET"))
-            .and(path("/api/oak/oak/ci/runs"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
-            .expect(0)
-            .mount(&server)
-            .await;
+        // A 412 is one refusal, with no polling and no second POST.
         Mock::given(method("POST"))
             .and(path("/api/oak/oak/branches/feature/merge"))
             .respond_with(

@@ -19,7 +19,7 @@ First compiled from `oak <command> --help` at v0.101 and updated incrementally s
 - [Retention](#retention): retention list, set, remove; expired history versions
 - [Repo health](#repo-health): doctor, blob info
 - [More](#more): export, environment, archive, open, feedback, completions, upgrade, maintenance, skill
-- Elsewhere: workflows and `oak ci` in [ci-and-merging.md](ci-and-merging.md)
+- Elsewhere: merging, marks and branch review in [merging.md](merging.md)
 - [MCP server](#mcp-server): oak mcp
 
 ## Create or get a repo
@@ -265,7 +265,7 @@ not migrate or backfill them.
   `--only BUCKET`, `--limit`, `--analysis-depth`)
 - `train A B ... --against main --json` — cumulative read-only preview of
   sibling branches landing in that order (see
-  [ci-and-merging.md](ci-and-merging.md#reviewing-branches-without-switching))
+  [merging.md](merging.md#reviewing-branches-without-switching))
 - `rename OLD NEW`
 - `close [NAME]` — alias for `oak close` with the same arguments, output and
   exit codes
@@ -289,10 +289,9 @@ fetch arbitrary ancestry or all base blob contents: missing ancestry, denied or
 missing objects, budget exhaustion, and missing merge-content bytes remain
 explicit failures/unavailable evidence, never a clean merge certification.
 
-### oak start "SUMMARY" [--name NAME] [--no-push] [--clean] [--good[=WORKFLOWS] | --tip] [--json]
-Begin a task in one step: create a branch from main's newest commit CI passed
-(see below; main's head with `--tip`; main verified against
-the remote on every start; the receipt's `base_branch`, `base_head`,
+### oak start "SUMMARY" [--name NAME] [--no-push] [--clean] [--json]
+Begin a task in one step: create a branch from main's head (main verified
+against the remote on every start; the receipt's `base_branch`, `base_head`,
 `base_head_source`, `base_head_observed_at` say what it started from —
 `base_head_source: "verified_remote"`, or `"unverified"` with
 `base_head_error` when the remote was unreachable and local main was used)
@@ -312,24 +311,6 @@ After an empty task follows its parent, the same protocol uses an explicit
 remote head. It refuses branch-owned work and never rewinds an advanced target.
 Initial-only `parent_head_v1` and unknown versions are refused before a head
 publication request; they cannot silently ignore the expected-head fence.
-
-By default the task starts from the newest commit on main that CI passed (a
-"last good commit", see `oak ci last-good`) for the workflows covering the
-checkout (a sparse clone's directories; every workflow for a full checkout).
-That is main's head whenever those workflows pass there. `--good=api,web`
-names the workflows (note the equals sign: a bare `--good` never takes the
-summary as a workflow name). `--tip` starts from main's head and doesn't ask
-CI: use it to fix a break on main, since the fix belongs on top of the commit
-that broke it. The receipt adds `good` (absent with `--tip`): `workflows`,
-`commit`, `behind` (commits behind main's head), or `fallback` when it started
-from main's head instead: `no_good_commit`, `no_workflows`, `not_reported`,
-`unreachable`, `not_linked`, `view_checkout` (an `oak clone --path` view), or
-`base_unavailable` (uncommitted files conflict with the good commit, or it
-couldn't be fetched; with `--good` given that fails the start instead).
-`base_head` is the commit either way. An unknown workflow name is
-`invalid_argument` (exit 2) before any branch is made. Publishing a first head
-older than main needs server capability
-`branch_seed_behind_parent=behind_parent_v1`.
 
 ### oak switch [NAME]
 - `NAME` — switch to a branch (fetched from remote when not local), or with
@@ -445,16 +426,16 @@ segment conflicts and **nothing is written**. Preview with `--dry-run`.
 
 ## Review & merge
 
-Ownership-boundary approvals ([Approvals](#approvals)) gate the merge. CI
-doesn't: it runs on main after the merge; see
-[ci-and-merging.md](ci-and-merging.md).
+Ownership-boundary approvals ([Approvals](#approvals)) gate the merge.
+Nothing else does: Oak runs none of your code on the server; see
+[merging.md](merging.md).
 
 ### oak merge [BRANCH]
-Squash-merge into `main`, server-side. Test locally first: branch pushes don't
-run CI, and CI runs on main after the merge. A stacked branch is refused:
+Squash-merge into `main`, server-side. Test locally first: nothing runs on
+the server before or after the merge. A stacked branch is refused:
 land the bottom of its stack first (see [Stacked branches](#stacked-branches)),
 or fold it into its parent locally with `--into-parent`. See
-[ci-and-merging.md](ci-and-merging.md) for `--force` (approvals),
+[merging.md](merging.md) for `--force` (approvals),
 `--dry-run --json`, and `--continue`/`--abort`.
 
 ## History & inspection
@@ -800,7 +781,7 @@ oak sparse remove apps/web/legacy # narrow; part of an included dir becomes an e
 ```
 
 Prefer **one checkout holding every directory the task touches** (one
-checkout, one branch, one merge, one CI evaluation) over several.
+checkout, one branch, one merge) over several.
 
 Changing a view's directories changes every commit hash, so it re-acquires
 the checkout (a clone of the same repo and branch next to it, reusing local
@@ -848,7 +829,7 @@ results are redacted by the server, not hash-verified (`verified: false`);
 ## Roots
 
 A root is a separate timeline inside the same repo, with its own head and no
-branches or CI. It starts empty, or from a commit on `main`'s first-parent
+branches. It starts empty, or from a commit on `main`'s first-parent
 history, which is how you keep a release line that takes patches apart from
 `main`. A root has an optional owner group (without one, only the org's owners
 and admins push to it) and a write mode (`direct` or `sync`). Root commits
@@ -1216,13 +1197,14 @@ reclaim space).
 Install this agent skill into the repo's `.claude/skills/` (or
 `~/.claude/skills/` with `--global`). Re-run after `oak upgrade` to refresh it.
 
-CI and workflow commands (`oak ci`, `oak workflow`): see [ci-and-merging.md](ci-and-merging.md).
+`oak ci` and `oak workflow` were removed with Oak CI: they print one line
+saying so and exit non-zero. Marks replaced them ([Marks](#marks)).
 
 ## MCP server
 
 `oak mcp` serves Oak's read tools over stdio to an MCP client, run from the
-repo. `oak mcp --allow-write` adds `oak_commit`, `oak_desc`, `oak_push`,
-`oak_workflow_set` and `oak_workflow_try`.
+repo, `oak_mark_list`, `oak_mark_show` and `oak_mark_log` among them.
+`oak mcp --allow-write` adds `oak_commit`, `oak_desc` and `oak_push`.
 Merging and closing are not exposed. Use the CLI when you have a shell: the
 tools wrap the same `--json` commands.
 

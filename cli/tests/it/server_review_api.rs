@@ -5,7 +5,7 @@
 use oak_cli::commands::review::{server_review, DiffJsonOptions, DiffMode};
 use oak_core::{Branch, Commit, Manifest, MetadataKey, Repository, SqliteRepository};
 use serde_json::{json, Value};
-use wiremock::matchers::{method, path, query_param};
+use wiremock::matchers::{method, path, path_regex, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const BH: &str = "1111111111111111111111111111111111111111111111111111111111111111";
@@ -185,20 +185,8 @@ async fn review_maps_the_server_verdict() {
         })))
         .mount(&server)
         .await;
-    Mock::given(method("GET"))
-        .and(path("/api/oak/oak/ci/checks"))
-        .and(query_param("branch", "feature"))
-        .and(query_param("commit", BH))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "schema_version":1,"branch":"feature","commit":BH,
-            "publication_bound":true,"state":"success","gate_passed":true
-        })))
-        .expect(1)
-        .mount(&server)
-        .await;
-    // This endpoint can contain hundreds of unrelated runs; exact review
-    // must not scan it or infer completeness from its window.
-    Mock::given(path("/api/oak/oak/ci/runs"))
+    // Oak CI was removed: a review asks for no checks.
+    Mock::given(path_regex("/ci/"))
         .respond_with(ResponseTemplate::new(500))
         .expect(0)
         .mount(&server)
@@ -234,9 +222,8 @@ async fn review_maps_the_server_verdict() {
     assert_eq!(json["mergeability"], "clean");
     assert_eq!(json["contribution"], "contributes");
     assert_eq!(json["vcs_merge_safe"], true);
-    assert_eq!(json["checks"]["state"], "success");
-    assert_eq!(json["checks"]["source"], "server_exact_publication_gate");
-    assert_eq!(json["checks"]["head"], BH);
+    assert_eq!(json["checks"]["reason"], "ci_removed");
+    assert_eq!(json["checks"]["required"], false);
     assert_eq!(json["merge_allowed"], true);
 }
 
@@ -357,15 +344,10 @@ async fn coded_not_found_is_branch_not_found() {
 #[tokio::test]
 async fn first_main_initialization_proof_controls_merge_recommendation() {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    for (assessment, ci_state, gate_passed, allowed) in [
-        (Some("target_initialization"), "no_runs", true, true),
-        (Some("target_initialization"), "no_runs", false, false),
-        (Some("target_initialization"), "running", true, false),
-        (Some("target_initialization"), "failure", true, false),
-        (Some("target_initialization"), "running", false, false),
-        (Some("target_initialization"), "failure", false, false),
-        (None, "no_runs", true, false),
-        (Some("four_tree"), "no_runs", true, false),
+    for (assessment, allowed) in [
+        (Some("target_initialization"), true),
+        (None, false),
+        (Some("four_tree"), false),
     ] {
         let server = MockServer::start().await;
         let mut null_pins = pins();
@@ -388,13 +370,6 @@ async fn first_main_initialization_proof_controls_merge_recommendation() {
                 }
             })))
             .mount(&server).await;
-        Mock::given(path("/api/oak/oak/ci/checks"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "schema_version":1,"branch":"feature","commit":BH,
-                "publication_bound":true,"state":ci_state,"gate_passed":gate_passed
-            })))
-            .mount(&server)
-            .await;
         let temp = tempfile::tempdir().unwrap();
         let repo = format!("{}/oak/oak", server.uri());
         let value = capture(server_review::branch_review_json(
@@ -408,10 +383,7 @@ async fn first_main_initialization_proof_controls_merge_recommendation() {
         ))
         .await
         .unwrap();
-        assert_eq!(
-            value["merge_allowed"], allowed,
-            "{assessment:?}/{ci_state}: {value}"
-        );
+        assert_eq!(value["merge_allowed"], allowed, "{assessment:?}: {value}");
         if allowed {
             assert_eq!(
                 value["merge_preview"]["merge_safety"]["assessment_kind"],
