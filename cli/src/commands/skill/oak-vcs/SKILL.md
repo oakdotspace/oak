@@ -293,7 +293,9 @@ an absent requested run or a head mismatch fails closed with `6`.
 ## Reference files — read when the task needs them
 
 - [references/commands.md](references/commands.md) — full command and flag
-  reference for every subcommand. Read when you need a flag not shown above.
+  reference for every subcommand, `oak mark` (marks: what has passed what,
+  and deploys that follow them) included. Read when you need a flag not shown
+  above.
 - [references/ci-and-merging.md](references/ci-and-merging.md) — workflows
   (`oak workflow`), CI on main, `oak ci` subcommands, protected workflows, `oak merge`
   and approvals, and checkout-free branch review. Read before merging,

@@ -669,6 +669,31 @@ enum Commands {
         json: bool,
     },
 
+    /// Move and follow marks: named pointers to commits on main
+    ///
+    /// A mark records what has passed what (`server-good`, `cli-approved`):
+    /// people and bots move it forward along main, only once the marks it
+    /// requires are at or past the commit, and a rollback moves it back. A
+    /// deploy is a mark a machine follows with `oak mark follow`. Marks live
+    /// on the server; creating and changing them takes an organization owner
+    /// or admin
+    Mark {
+        #[command(subcommand)]
+        action: MarkCommands,
+
+        /// The repository as OWNER/NAME, instead of this checkout's.
+        #[arg(long, value_name = "OWNER/NAME", global = true)]
+        repo: Option<String>,
+
+        /// Remote server URL (with --repo).
+        #[arg(short, long, global = true)]
+        remote: Option<String>,
+
+        /// Emit machine-readable JSON.
+        #[arg(long, global = true)]
+        json: bool,
+    },
+
     /// Keep only the newest versions of files in a directory
     ///
     /// Older versions keep their commits and history, but the server stops
@@ -3329,6 +3354,168 @@ impl SiteCommands {
 }
 
 #[derive(Subcommand)]
+enum MarkCommands {
+    /// List the repo's marks and how far behind main each is
+    List,
+    /// Show a mark: its commit, owners, requirements, last move
+    Show {
+        /// The mark's name.
+        mark: String,
+    },
+    /// Create a mark at a commit on main (repo admins)
+    ///
+    /// Create a mark. It starts at `--commit` (main's head by default).
+    /// Without `--owner-group` anyone who can write the repo moves it.
+    Create {
+        /// The name: lowercase letters, digits, `.`, `_` and `-`, such as
+        /// `server-good` (`<area>-<state>` reads well).
+        name: String,
+        /// Where it starts: `main`, a full hash or a unique prefix.
+        #[arg(long)]
+        commit: Option<String>,
+        /// The group whose members move it (service accounts on it count).
+        #[arg(long, value_name = "GROUP")]
+        owner_group: Option<String>,
+        /// Point into this root instead of main.
+        #[arg(long)]
+        root: Option<String>,
+        /// Marks that must be at or past a commit before this one moves
+        /// there. Repeatable or comma-separated.
+        #[arg(long, value_delimiter = ',', value_name = "MARK")]
+        requires: Vec<String>,
+        /// People who may move it; then only they can (repeatable).
+        #[arg(long = "approver", value_name = "USER")]
+        approvers: Vec<String>,
+        /// Let its owners roll it back, not only repo admins.
+        #[arg(long)]
+        allow_group_rollback: bool,
+        /// Sign its grants as this protected workflow's settings, so a box
+        /// that verifies that workflow's grants accepts the mark's.
+        #[arg(long, value_name = "WORKFLOW")]
+        legacy_from_workflow: Option<String>,
+        /// A line saying what the mark means.
+        #[arg(long)]
+        description: Option<String>,
+        /// A service account that follows it: gets its moves' grants and
+        /// reports on them, but can't move it (repeatable).
+        #[arg(long = "follower", value_name = "SERVICE_ACCOUNT")]
+        followers: Vec<String>,
+    },
+    /// Move a mark forward to a commit on main
+    ///
+    /// Move a mark to COMMIT, which must be its current commit or after it
+    /// on main. Refused while a mark it requires is behind COMMIT.
+    Move {
+        /// The mark's name.
+        mark: String,
+        /// `main`, a full hash or a unique prefix.
+        commit: String,
+        /// Why, shown in its log.
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Move a mark back to an earlier commit
+    ///
+    /// Move a mark back to COMMIT, before its current one. Takes a repo
+    /// admin, or one of its owners when the mark allows group rollback.
+    Rollback {
+        /// The mark's name.
+        mark: String,
+        /// A full hash or a unique prefix.
+        commit: String,
+        /// Why, shown in its log.
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Show a mark's moves, newest first, with their reports
+    Log {
+        /// The mark's name.
+        mark: String,
+        /// How many moves.
+        #[arg(short = 'n', long, default_value_t = 20)]
+        limit: u32,
+    },
+    /// Delete a mark and its moves (repo admins)
+    Delete {
+        /// The mark's name.
+        mark: String,
+        /// Don't ask.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Report on a commit: tests passed, a deploy is live, ...
+    ///
+    /// File a report on a commit under a name (`tests`, `server-prod`).
+    /// The next report under the same name replaces it. Shown on History and
+    /// the commit's page.
+    Report {
+        /// `main`, a full hash or a unique prefix.
+        commit: String,
+        /// What it is about.
+        #[arg(long)]
+        name: String,
+        /// pending, success, failure, deploying, live or failed.
+        #[arg(long)]
+        state: String,
+        /// One line.
+        #[arg(long)]
+        summary: Option<String>,
+        /// A file whose last 64 KiB go with the report (`-` for stdin).
+        #[arg(long, value_name = "FILE")]
+        log_file: Option<PathBuf>,
+        /// A link to more.
+        #[arg(long)]
+        url: Option<String>,
+        /// The mark move it is about.
+        #[arg(long)]
+        move_id: Option<i64>,
+    },
+    /// Wait for a mark to move and run a script for each move
+    ///
+    /// Wait for MARK to move, check the commit out into a work dir (a clone
+    /// of the repo, made the first time), and run the script there with
+    /// OAK_COMMIT, OAK_MARK, OAK_MOVE_ID and the OAK_CI_* variables the
+    /// deploy scripts read, grant included. Reports `deploying`, then `live`
+    /// or `failed` with the end of the output. One move at a time; when
+    /// several land meanwhile, only the newest runs. The last move handled is
+    /// kept in a state file, so a restart picks up where it stopped.
+    Follow {
+        /// The mark's name.
+        mark: String,
+        /// The script to run, relative to the work dir or absolute (its
+        /// arguments go after `--`).
+        #[arg(long, value_name = "SCRIPT")]
+        run: String,
+        /// Arguments for the script.
+        #[arg(last = true, value_name = "ARGS")]
+        script_args: Vec<String>,
+        /// The work dir (default `./oak-mark-<MARK>`).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Where to remember the last move (default `<DIR>.follow.json`).
+        #[arg(long, value_name = "FILE")]
+        state_file: Option<PathBuf>,
+        /// Handle at most one move, then exit (0 when none came).
+        #[arg(long)]
+        once: bool,
+        /// Run the script in the work dir without checking anything out.
+        #[arg(long)]
+        no_checkout: bool,
+        /// Run the script even when the server sends no grant or OAK_CI_*
+        /// variables (when this credential isn't one of the mark's
+        /// followers). Without it that is an error.
+        #[arg(long)]
+        no_grant: bool,
+        /// The name reports go under (default: the mark's).
+        #[arg(long)]
+        report_name: Option<String>,
+        /// Seconds each request waits for a move.
+        #[arg(long, default_value_t = 50, hide = true)]
+        wait: u64,
+    },
+}
+
+#[derive(Subcommand)]
 enum RetentionCommands {
     /// List the rules and what they have expired (the default).
     List,
@@ -5640,6 +5827,151 @@ fn main() {
                 return commands::sparse::run(&cwd, SparseAction::List { json: true });
             }
             commands::sparse::run(&cwd, action)
+        })(),
+
+        Commands::Mark {
+            action,
+            repo,
+            remote,
+            json,
+        } => (|| {
+            let target =
+                commands::access::RepoTarget::resolve(&cwd, repo.as_deref(), remote.as_deref())?;
+            use commands::mark;
+            match action {
+                MarkCommands::List => rt.block_on(mark::list(target, json)),
+                MarkCommands::Show { mark: m } => rt.block_on(mark::show(target, &m, json)),
+                MarkCommands::Create {
+                    name,
+                    commit,
+                    owner_group,
+                    root,
+                    requires,
+                    approvers,
+                    allow_group_rollback,
+                    legacy_from_workflow,
+                    description,
+                    followers,
+                } => rt.block_on(mark::create(
+                    target,
+                    mark::CreateArgs {
+                        name,
+                        commit,
+                        owner_group,
+                        root,
+                        requires,
+                        approvers,
+                        allow_group_rollback,
+                        legacy_from_workflow,
+                        description,
+                        followers,
+                    },
+                    json,
+                )),
+                MarkCommands::Move {
+                    mark: m,
+                    commit,
+                    note,
+                } => rt.block_on(mark::move_to(
+                    target,
+                    &m,
+                    &commit,
+                    note.as_deref(),
+                    false,
+                    json,
+                )),
+                MarkCommands::Rollback {
+                    mark: m,
+                    commit,
+                    note,
+                } => rt.block_on(mark::move_to(
+                    target,
+                    &m,
+                    &commit,
+                    note.as_deref(),
+                    true,
+                    json,
+                )),
+                MarkCommands::Log { mark: m, limit } => {
+                    rt.block_on(mark::log(target, &m, limit, json))
+                }
+                MarkCommands::Delete { mark: m, yes } => {
+                    if !yes {
+                        if json || !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                            return Err(oak_core::OakError::InvalidArgument(format!(
+                                "deleting {m} drops its moves too; pass --yes"
+                            )));
+                        }
+                        let ok = dialoguer::Confirm::new()
+                            .with_prompt(format!("Delete {m} and its moves?"))
+                            .default(false)
+                            .interact()
+                            .unwrap_or(false);
+                        if !ok {
+                            return Ok(());
+                        }
+                    }
+                    rt.block_on(mark::delete(target, &m, json))
+                }
+                MarkCommands::Report {
+                    commit,
+                    name,
+                    state,
+                    summary,
+                    log_file,
+                    url,
+                    move_id,
+                } => {
+                    let log = match log_file {
+                        None => None,
+                        Some(p) if p.as_os_str() == "-" => {
+                            let mut s = String::new();
+                            std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)?;
+                            Some(s)
+                        }
+                        Some(p) => Some(String::from_utf8_lossy(&std::fs::read(&p)?).into_owned()),
+                    };
+                    rt.block_on(mark::report(
+                        target,
+                        mark::ReportArgs {
+                            commit,
+                            name,
+                            state,
+                            summary,
+                            log,
+                            url,
+                            move_id,
+                        },
+                        json,
+                    ))
+                }
+                MarkCommands::Follow {
+                    mark: m,
+                    run,
+                    script_args,
+                    dir,
+                    state_file,
+                    once,
+                    no_checkout,
+                    no_grant,
+                    report_name,
+                    wait,
+                } => rt.block_on(mark::follow(
+                    target,
+                    mark::FollowArgs {
+                        mark: m,
+                        run: std::iter::once(run).chain(script_args).collect(),
+                        dir,
+                        state_file,
+                        once,
+                        checkout: !no_checkout,
+                        no_grant,
+                        report_name,
+                        wait_seconds: wait.clamp(1, 55),
+                    },
+                    json,
+                )),
+            }
         })(),
 
         Commands::Retention {

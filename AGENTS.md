@@ -56,6 +56,8 @@ oak repo list --json               # repositories visible to you on the remote (
 oak repo visibility [public|private] # show or change whether this repo is public (--repo ORG/REPO for another)
 oak root create stable --from main # a root: a separate timeline, empty or started at a commit on main (a release line)
 oak root pull|push stable [--json]  # its files in roots/stable/, ignored by the checkout (list|show|archive)
+oak mark move server-good main     # marks: named pointers on main people and bots move (list|show|create|rollback|log|report)
+oak mark follow server-prod --run scripts/deploy.sh # run a script for each move (OAK_COMMIT, OAK_CI_*, grant); reports live/failed
 oak site create NAME --dir public  # Oak Pages: serve a folder of main at https://NAME.oak.page/ (list|show|set|rename|rm|deploys|redeploy|rollback|check)
 oak site domain add NAME example.com # serve the site on your own domain too (verify|primary|rm|list)
 oak auth status --json             # credential source (never the secret), identity, admin reachability

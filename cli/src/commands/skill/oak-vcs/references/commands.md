@@ -14,6 +14,7 @@ First compiled from `oak <command> --help` at v0.101 and updated incrementally s
 - [Account & repos](#account--repos): login/logout/whoami, auth status, repo list, repo visibility
 - [Groups and path rules](#groups-and-path-rules): groups, group, access, owners, approve, partial checkouts, repo move/adopt
 - [Roots](#roots): root list, show, create, archive, pull, push (separate timelines, release lines)
+- [Marks](#marks): mark list, show, create, move, rollback, log, report, follow (what has passed what; deploys)
 - [Sites](#sites): Oak Pages
 - [Retention](#retention): retention list, set, remove; expired history versions
 - [Repo health](#repo-health): doctor, blob info
@@ -891,6 +892,47 @@ need no root name; elsewhere they need one (exit `2` without it).
   has commits, a root from `main` included (`pull_required`, exit `5`).
 - Server errors exit `6` with the server's message; a root you can't see is
   a 404.
+
+## Marks
+
+### oak mark SUBCOMMAND [--repo ORG/REPO] [-r URL] [--json]
+A mark is a named pointer to a commit on `main` (`server-good`, `cli-approved`,
+`server-prod`) that people and bots move to record what has passed what. A
+deploy is a mark a machine follows. Marks live on the server.
+
+```bash
+oak mark list --json                       # name, commit, behind, owner_group, requires, can_move
+oak mark show server-prod --json           # + current_move (mover, note, authorization_id)
+oak mark create server-prod --owner-group deploy --requires server-good   # org owners/admins
+oak mark move server-good main --note "tests pass" --json
+oak mark rollback server-prod 1d9e0c77 --json   # admins, or owners with --allow-group-rollback
+oak mark log server-prod -n 20 --json      # moves, newest first, with their reports
+oak mark report main --name tests --state success --summary "412 passed"
+oak mark follow server-prod --run scripts/deploy.sh [--dir DIR] [--once] [-- ARGS]
+```
+
+- `move` is forward only along `main`'s first parents (the same commit again
+  is allowed, to redeploy); a commit off `main` is refused. A move whose
+  `--requires` marks are behind the commit is refused with
+  `requirements_unmet`, naming them. Commits: `main`, a full hash, or a
+  unique prefix (7+).
+- Moving takes the owner group (service accounts on it count), or any writer
+  for a mark with no owner group; `--approver USER` marks move only for those
+  people acting as themselves. A mark with a legacy identity or approvers is
+  protected: an API key needs the `release` scope, an agent key never moves
+  it.
+- `--follower SERVICE_ACCOUNT` lists who follows it: only followers get a
+  move's grant and `OAK_CI_*` environment, and report on its moves with a
+  read-only key; they can't move it. A create move is never deployed.
+  `follow` as a non-follower stops with an error unless `--no-grant`.
+- `follow` waits for a move, checks the commit out into the work dir (a clone
+  made the first time), runs the script with `OAK_COMMIT`, `OAK_MARK`,
+  `OAK_MOVE_ID` and the `OAK_CI_*` deploy variables (grant included), and
+  reports `deploying` then `live`/`failed` with the output's tail. Newest move
+  wins; the state file makes restarts safe. `--once` exits after one move (0
+  when none came). Under `--json` the script's stdout goes to stderr.
+- Report states: `pending`, `success`, `failure`, `deploying`, `live`,
+  `failed`; the next report under a name on a commit replaces it.
 
 ## Sites
 

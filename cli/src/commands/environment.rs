@@ -305,8 +305,74 @@ pub(crate) const REGISTRY: &[EnvVar] = &[
 ];
 
 /// Variables Oak sets for child processes rather than reads.
-pub(crate) const EXPORTED: &[(&str, &str)] =
-    &[("OAK_HOOK", "Set for hook scripts to the event being run.")];
+pub(crate) const EXPORTED: &[(&str, &str)] = &[
+    ("OAK_HOOK", "Set for hook scripts to the event being run."),
+    (
+        "OAK_COMMIT",
+        "Set by `oak mark follow` for its script: the commit the mark moved to.",
+    ),
+    (
+        "OAK_MARK",
+        "Set by `oak mark follow` for its script: the mark.",
+    ),
+    (
+        "OAK_MOVE_ID",
+        "Set by `oak mark follow` for its script: the move's id.",
+    ),
+    (
+        "OAK_MOVE_KIND",
+        "Set by `oak mark follow` for its script: create, forward or rollback.",
+    ),
+    (
+        "OAK_CI_REPO_ID",
+        "Set by `oak mark follow` from the move's grant identity.",
+    ),
+    (
+        "OAK_CI_COMMIT",
+        "Set by `oak mark follow` from the move's grant identity.",
+    ),
+    (
+        "OAK_CI_BRANCH",
+        "Set by `oak mark follow` from the move's grant identity.",
+    ),
+    (
+        "OAK_CI_WORKFLOW_PATH",
+        "Set by `oak mark follow` from the move's grant identity.",
+    ),
+    (
+        "OAK_CI_WORKFLOW_HASH",
+        "Set by `oak mark follow` from the move's grant identity.",
+    ),
+    (
+        "OAK_CI_EVENT",
+        "Set by `oak mark follow` from the move's grant identity.",
+    ),
+    ("OAK_CI_RUN_ID", "Set by `oak mark follow`: the move's id."),
+    (
+        "OAK_CI_AUTHORIZATION_ID",
+        "Set by `oak mark follow`: the move's single-use authorization.",
+    ),
+    (
+        "OAK_CI_ENVIRONMENT_ID",
+        "Set by `oak mark follow` from the move's grant identity.",
+    ),
+    (
+        "OAK_CI_ENVIRONMENT_NAME",
+        "Set by `oak mark follow` from the move's grant identity.",
+    ),
+    (
+        "OAK_CI_POLICY_VERSION",
+        "Set by `oak mark follow` from the move's grant identity.",
+    ),
+    (
+        "OAK_CI_RELEASE_GRANT",
+        "Set by `oak mark follow`: the move's signed grant (base64).",
+    ),
+    (
+        "OAK_CI_RELEASE_GRANT_SIGNATURE",
+        "Set by `oak mark follow`: the grant's minisign signature (base64).",
+    ),
+];
 
 /// Read by the compiler when a release workflow builds oak (the build's
 /// channel and id, see `update_channel`); never read at runtime. The report

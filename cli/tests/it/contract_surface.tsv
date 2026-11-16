@@ -75,6 +75,15 @@ login	exempt	interactive browser/device flow
 logout	exempt	interactive credential removal; no state an agent needs back
 ls	json	
 maintenance compact	exempt	manual storage maintenance with human progress output
+mark create	json	
+mark delete	json	
+mark follow	json	
+mark list	json	
+mark log	json	
+mark move	json	
+mark report	json	
+mark rollback	json	
+mark show	json	
 mcp	exempt	speaks the MCP protocol on stdio
 merge	json	
 open	json	
