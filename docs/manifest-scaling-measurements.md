@@ -272,7 +272,7 @@ These were not in the original list. Each is small and independent.
   about 203 bytes per entry at 1M).
 - **Stop calling `Manifest::get` in per-path loops.** Each miss is a full
   scan (0.94 ms at 1M), so loops over touched paths cost O(touched × files).
-  Examples: revert in `oak-web/src/server/api/repos.rs:10486` (two scans per
+  Examples: revert in `oak-web/src/server/api/repos/merge.rs` (two scans per
   path), and mount status in `cli/src/commands/mount/mod.rs:1708`. Index by
   path when looping.
 - **Use `get_blob_size` in `rebuild_base_sizes`** instead of `get_blob`, so
