@@ -44,9 +44,12 @@ repo creates a second, conflicting source of truth; `git status` just fails.)
 5. **Merging is server-side; CI runs on main after it.** `oak merge`
    squash-merges the current branch into its parent on the server. Branch
    pushes don't run CI and nothing waits on it: test locally, then merge as
-   soon as you're up to date with main. CI then runs each service (workflow
-   file) on main; `oak ci status` shows them. If a service breaks on main,
-   fix it on main with a new task. Path rules that need approval can still
+   soon as you're up to date with main. CI then runs each service (workflow)
+   on main; `oak ci status` shows them. If a service breaks on main,
+   fix it on main with a new task. **Workflows live on the server, not in the
+   repo**: never add `.oak/workflows/` or `.github/workflows/` files (Oak
+   doesn't read them). Read one with `oak workflow show NAME`, save a change
+   with `oak workflow set NAME -f FILE --expected-version N`. Path rules that need approval can still
    refuse a merge until an owner approves.
    Details: [references/ci-and-merging.md](references/ci-and-merging.md).
    To answer whether a branch already landed, use that reference's "Did this

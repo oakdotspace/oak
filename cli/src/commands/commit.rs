@@ -883,6 +883,11 @@ pub struct CommitJson {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub merge_check: Option<super::merge_check::MergeCheckJson>,
     pub next_commands: Vec<String>,
+    /// Workflow files this commit added or changed. Oak doesn't read them:
+    /// workflows live on the server, and `next_commands` says how to save
+    /// each one there (`oak workflow set`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub workflow_files: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -925,19 +930,42 @@ impl CommitOutcome {
                 .saturating_sub(output::COMPACT_CHANGE_LIMIT),
             unpushed_commit_count: self.unpushed_commit_count,
             merge_check: self.merge_check.clone(),
-            next_commands: self
-                .merge_check
-                .as_ref()
-                .filter(|check| check.has_conflicts())
-                .map(|check| check.recommended_next_commands.clone())
-                .unwrap_or_else(|| {
-                    commit_next_commands(
-                        self.unpushed_commit_count,
-                        self.pushed,
-                        self.remote_configured,
-                    )
-                }),
+            next_commands: {
+                let mut commands = self
+                    .merge_check
+                    .as_ref()
+                    .filter(|check| check.has_conflicts())
+                    .map(|check| check.recommended_next_commands.clone())
+                    .unwrap_or_else(|| {
+                        commit_next_commands(
+                            self.unpushed_commit_count,
+                            self.pushed,
+                            self.remote_configured,
+                        )
+                    });
+                commands.extend(self.workflow_hints().into_iter().map(|hint| hint.command));
+                commands
+            },
+            workflow_files: self
+                .workflow_hints()
+                .into_iter()
+                .map(|hint| hint.path)
+                .collect(),
         }
+    }
+
+    /// The workflow files this commit added or changed (see
+    /// [`super::workflow::workflow_file_hints`]).
+    fn workflow_hints(&self) -> Vec<super::workflow::WorkflowFileHint> {
+        if !self.committed {
+            return Vec::new();
+        }
+        super::workflow::workflow_file_hints(
+            self.changes
+                .iter()
+                .filter(|change| change.change_type != ChangeType::Deleted)
+                .map(|change| change.path.as_str()),
+        )
     }
 }
 
@@ -1379,6 +1407,12 @@ fn finalize_commit_outcome(
     } else if !opts.json && !opts.quiet {
         if outcome.committed {
             print_commit_human(outcome, unselected);
+            for hint in outcome.workflow_hints() {
+                output::info(&format!(
+                    "Oak doesn't read {}: workflows live on the server. To run it, save it with `{}`.",
+                    hint.path, hint.command
+                ));
+            }
         } else if let Some(message) = no_change_message {
             output::info(message);
         }

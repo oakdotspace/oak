@@ -9,12 +9,44 @@ holds a merge back.** The flow:
 1. Test locally (the project's own test commands).
 2. Merge as soon as the branch is up to date with main (`oak pull`, then
    `oak merge`).
-3. CI runs each service on main. A **service** is one workflow file under
-   `.oak/workflows/`; services pass and fail on their own.
+3. CI runs each service on main. A **service** is one workflow; services
+   pass and fail on their own. Workflows are stored on the server, not in the
+   repo (see "Workflows" below).
 4. If a service breaks on main, an agent fixes it on main: start a new task,
    fix, test locally, merge.
 5. Publish workflows publish the newest commit that is good for the
    services they wait for, so a broken main doesn't ship.
+
+## Workflows: oak workflow
+
+A workflow is a name and a GitHub Actions YAML definition, kept on the server
+with every saved version. **Oak doesn't read `.oak/workflows/` or
+`.github/workflows/`**: a file you commit there does nothing (`oak commit`
+says so and recommends the `oak workflow set` command). The syntax is the
+GitHub Actions you know; only where it lives is different.
+
+```bash
+oak workflow list --json                       # names, versions, what starts each
+oak workflow show ci > /tmp/ci.yml             # the YAML; note the version
+oak workflow show ci --json                    # with "version", for --expected-version
+# edit /tmp/ci.yml (outside the repo: it isn't a repo file)
+oak workflow set ci -f /tmp/ci.yml --expected-version 3 --json
+oak workflow set lint -f /tmp/lint.yml --new --json   # create; refuses if it exists
+oak workflow diff ci                           # what the last save changed
+oak workflow history ci --json
+```
+
+- Always pass `--expected-version N` (or `--new`) so you never overwrite
+  someone else's save; a mismatch is refused with the current version.
+- A definition that doesn't parse is refused with the reason; fix and retry.
+- Keep definitions short: put the work in a script in the repo
+  (`run: bash scripts/ci/test.sh`) so code and CI change in the same commit.
+  To change how tests run, change the script on a branch and merge it.
+- A saved workflow runs on the next commit that lands on main (and by hand).
+  Saving is immediate and isn't part of any branch, so tell the user what you
+  saved.
+- A publish workflow (one with publish settings) can only be changed by the
+  organization's owners and admins.
 
 ## oak merge
 
@@ -68,7 +100,7 @@ oak ci publish WORKFLOW --commit HASH --pause-auto-publish --yes  # republish an
 All take `--json`.
 
 `oak ci status` with no flags reads the newest page of runs (200) and groups
-the runs on `main` by workflow file. Each service's state is its newest run:
+the runs on `main` by workflow. Each service's state is its newest run:
 `running`, `queued` or `awaiting_approval` while in flight (with `was`, what
 the run before it said), otherwise `passing`, `failing` (with
 `failing_since`, the commit and run where it started failing since its last
@@ -308,15 +340,15 @@ redirect targets because those can contain credentials or private logs.
 oak ci publish WORKFLOW [--commit HASH [--pause-auto-publish]] [--yes|--dry-run] [--wait[=MIN]] [--json]
 ```
 
-A publish workflow is a workflow file the repo has set up to publish (Settings
-→ CI): its secrets, runners, reviewers and mode belong to the file, on the
+A publish workflow is a workflow the repo has set up to publish (Settings
+→ CI): its secrets, runners, reviewers and mode belong to it, on the
 server. It runs only through a release authorization, never on a push, and
 only from `main`. It can also auto-publish on its own, after each verified
 commit or on a daily timer; this command is for manual-publish and for
-rollback. WORKFLOW is its name, file name or path (`release`, `release.yml`,
-`.oak/workflows/release.yml`); the older `-e NAME` still works. `oak ci
+rollback. WORKFLOW is its name (`release`; the file name or path it had as a
+file still works); the older `-e NAME` still works. `oak ci
 deploy` is an alias. `oak ci publish` first fetches the server's release
-preview — `main`'s head commit, the workflow's blob hash, the event, the
+preview — `main`'s head commit, the workflow definition's hash, the event, the
 settings' policy version, its reviewers, whether a bound runner is online,
 and any `problems` — then, after confirmation, POSTs those exact values. The
 server refuses (409) if the head, the file, or the settings moved since the

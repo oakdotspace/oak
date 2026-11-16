@@ -138,3 +138,11 @@ switch	json
 tree inspect	json	
 upgrade	exempt	self-update with human progress output
 whoami	json	
+workflow diff	json	
+workflow edit	json	
+workflow export	json	
+workflow history	json	
+workflow list	json	
+workflow rm	json	
+workflow set	json	
+workflow show	json	

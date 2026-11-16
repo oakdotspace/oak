@@ -878,6 +878,20 @@ enum Commands {
         action: CiCommands,
     },
 
+    /// Read and change this repo's CI workflows
+    ///
+    /// Workflows live on the server, not in the repo: each one is a name and a
+    /// GitHub Actions YAML definition, and every saved version is kept. Oak
+    /// doesn't read `.oak/workflows/` or `.github/workflows/`; save a file
+    /// with `oak workflow set NAME -f FILE`. `show` prints the YAML, `edit`
+    /// opens it in $VISUAL/$EDITOR, `history` and `diff` compare versions.
+    /// Keep definitions short and put the work in scripts in the repo, so
+    /// code and CI change together.
+    Workflow {
+        #[command(subcommand)]
+        action: WorkflowCommands,
+    },
+
     /// Approve a branch's changes in paths your groups own
     ///
     /// Where a boundary's approval setting is `required`, `oak merge` is
@@ -2882,6 +2896,176 @@ struct SiteTargetArgs {
     /// Print the server's JSON response
     #[arg(long)]
     json: bool,
+}
+
+#[derive(clap::Args)]
+struct WorkflowTargetArgs {
+    /// Repository as OWNER/NAME (default: this checkout's repo)
+    #[arg(long, value_name = "OWNER/NAME")]
+    repo: Option<String>,
+
+    /// Remote server URL
+    #[arg(short, long)]
+    remote: Option<String>,
+
+    /// Print the server's JSON response
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Subcommand)]
+enum WorkflowCommands {
+    /// List the repo's workflows
+    List {
+        #[command(flatten)]
+        target: WorkflowTargetArgs,
+    },
+
+    /// Print a workflow's YAML
+    Show {
+        name: String,
+
+        /// An older version instead of the current one
+        #[arg(long, value_name = "N")]
+        version: Option<i64>,
+
+        #[command(flatten)]
+        target: WorkflowTargetArgs,
+    },
+
+    /// Save a file as a workflow's next version (or create it)
+    ///
+    /// Saves FILE (or stdin, with `-f -`) as the workflow NAME, creating it
+    /// if it doesn't exist. The YAML must parse. With --expected-version,
+    /// the save is refused if someone saved in between; with --new, it is
+    /// refused if NAME already exists.
+    Set {
+        name: String,
+
+        /// The YAML file, or `-` for stdin
+        #[arg(short = 'f', long = "file", value_name = "FILE")]
+        file: PathBuf,
+
+        /// Save only if the workflow is at this version now
+        #[arg(long, value_name = "N", conflicts_with = "new")]
+        expected_version: Option<i64>,
+
+        /// Create only: refuse if NAME already exists
+        #[arg(long)]
+        new: bool,
+
+        #[command(flatten)]
+        target: WorkflowTargetArgs,
+    },
+
+    /// Edit a workflow in $VISUAL/$EDITOR and save it
+    Edit {
+        name: String,
+
+        #[command(flatten)]
+        target: WorkflowTargetArgs,
+    },
+
+    /// List a workflow's saved versions
+    History {
+        name: String,
+
+        /// How many versions to list (default 50)
+        #[arg(long, value_name = "N")]
+        limit: Option<i64>,
+
+        #[command(flatten)]
+        target: WorkflowTargetArgs,
+    },
+
+    /// Show what changed between two versions
+    ///
+    /// With no versions, shows the last change: the version before the
+    /// current one against the current one.
+    Diff {
+        name: String,
+
+        /// The older version (default: the one before --to)
+        #[arg(long, value_name = "N")]
+        from: Option<i64>,
+
+        /// The newer version (default: the current one)
+        #[arg(long, value_name = "N")]
+        to: Option<i64>,
+
+        #[command(flatten)]
+        target: WorkflowTargetArgs,
+    },
+
+    /// Delete a workflow and its history
+    Rm {
+        name: String,
+
+        /// Delete without asking
+        #[arg(long)]
+        yes: bool,
+
+        #[command(flatten)]
+        target: WorkflowTargetArgs,
+    },
+
+    /// Write every workflow you can read to DIR as NAME.yml
+    Export {
+        dir: PathBuf,
+
+        #[command(flatten)]
+        target: WorkflowTargetArgs,
+    },
+}
+
+impl WorkflowCommands {
+    fn into_action(self) -> (WorkflowTargetArgs, commands::workflow::WorkflowAction, bool) {
+        use commands::workflow::WorkflowAction;
+        match self {
+            WorkflowCommands::List { target } => (target, WorkflowAction::List, true),
+            WorkflowCommands::Show {
+                name,
+                version,
+                target,
+            } => (target, WorkflowAction::Show { name, version }, true),
+            WorkflowCommands::Set {
+                name,
+                file,
+                expected_version,
+                new,
+                target,
+            } => (
+                target,
+                WorkflowAction::Set {
+                    name,
+                    file,
+                    expected_version,
+                    create_only: new,
+                },
+                true,
+            ),
+            WorkflowCommands::Edit { name, target } => {
+                (target, WorkflowAction::Edit { name }, true)
+            }
+            WorkflowCommands::History {
+                name,
+                limit,
+                target,
+            } => (target, WorkflowAction::History { name, limit }, true),
+            WorkflowCommands::Diff {
+                name,
+                from,
+                to,
+                target,
+            } => (target, WorkflowAction::Diff { name, from, to }, true),
+            WorkflowCommands::Rm { name, yes, target } => {
+                (target, WorkflowAction::Rm { name }, yes)
+            }
+            WorkflowCommands::Export { dir, target } => {
+                (target, WorkflowAction::Export { dir }, true)
+            }
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -5659,6 +5843,42 @@ fn main() {
                 json,
             } => commands::change::export(&cwd, &capture_id, &output, json),
         },
+
+        Commands::Workflow { action } => (|| {
+            let (target, action, confirmed) = action.into_action();
+            if let commands::workflow::WorkflowAction::Rm { name } = &action {
+                if !confirmed {
+                    if target.json || !output::can_prompt() {
+                        return Err(oak_core::OakError::InvalidArgument(format!(
+                            "deleting a workflow deletes its history too; re-run with --yes to delete '{name}'"
+                        )));
+                    }
+                    output::print_raw(&format!(
+                        "Delete workflow {name} and every saved version of it? [y/N] "
+                    ));
+                    let mut answer = String::new();
+                    std::io::stdin().read_line(&mut answer)?;
+                    if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                        output::info("Cancelled; nothing was deleted.");
+                        return Ok(());
+                    }
+                }
+            }
+            let remote = remote_arg_or_env(target.remote.as_deref())?;
+            match rt.block_on(commands::workflow::run(
+                &cwd,
+                target.repo.as_deref(),
+                remote.as_deref(),
+                target.json,
+                action,
+            ))? {
+                0 => Ok(()),
+                code => {
+                    output::set_exit_status(code);
+                    Ok(())
+                }
+            }
+        })(),
 
         Commands::Site { action } => (|| {
             let (target, action, confirmed) = action.into_action()?;
