@@ -62,7 +62,7 @@ pub mod transition;
 const DEFAULT_REMOTE: &str = "https://oak.space";
 const EMAIL_UNSET_NOTE: &str = "(not set — pass --email or set OAK_EMAIL)";
 
-/// Flags for `oak feedback`, mirrored from the clap variant in `main.rs`.
+/// Flags for `oak feedback`, mirrored from the clap variant in `cli_args.rs`.
 pub struct FeedbackOptions {
     pub message: Option<String>,
     pub file: Option<String>,
@@ -415,7 +415,7 @@ fn cache_email(email: &str) {
 /// Append-only within this version, per the contract in AGENTS.md.
 const LINKS_SCHEMA_VERSION: u32 = 1;
 
-/// Flags for `oak feedback link`, mirrored from the clap variant in `main.rs`.
+/// Flags for `oak feedback link`, mirrored from the clap variant in `cli_args.rs`.
 pub struct FeedbackLinkOptions {
     /// The item to link: `fb-165`, `165`, or a raw feedback id.
     pub item: String,
@@ -429,7 +429,7 @@ pub struct FeedbackLinkOptions {
     pub json: bool,
 }
 
-/// Flags for `oak feedback unlink`, mirrored from the clap variant in `main.rs`.
+/// Flags for `oak feedback unlink`, mirrored from the clap variant in `cli_args.rs`.
 ///
 /// The three selectors are mutually exclusive (clap enforces it) and are
 /// tried in the order `--link-id` → `--commit` → `--branch`; with none of
