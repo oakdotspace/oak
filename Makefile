@@ -129,7 +129,7 @@ lint:
 check: fmt lint test
 
 # Non-mutating verification, mirroring Oak CI
-# (.oak/workflows/ci.yml): fmt is checked (not rewritten), and tests run
+# (oak/oak's `ci` workflow): fmt is checked (not rewritten), and tests run
 # under nextest so each test gets its own process — the mount tests share a
 # process-global OAK_MOUNTS_ROOT env var and race under `cargo test`'s in-process
 # threads, but pass cleanly when isolated. Needs `cargo install cargo-nextest`.
@@ -139,7 +139,7 @@ ci:
 	$(CARGO) nextest run --workspace
 
 # Non-mutating launch/release readiness proof. This mirrors the source checks
-# and crates.io dry-run semantics in .oak/workflows/publish-crates.yml:
+# and crates.io dry-run semantics in oak/oak's `publish-crates` workflow:
 # oakvcs-core can be dry-run-published locally, but oakvcs-cli can only be
 # dry-run-published after that same core version is visible on crates.io.
 release-proof:
@@ -219,7 +219,7 @@ DARWIN_SIGNED = oak-darwin-arm64 oak-darwin-x86_64
 
 # Developer ID code signing for the darwin artifacts build-release-macos
 # leaves in target/releases/. Its own target so a signing pass can run without
-# invoking cargo: .oak/workflows/release.yml builds first and imports the
+# invoking cargo: oak/oak's `release` workflow builds first and imports the
 # certificate only afterwards, so no crate build script ever runs while the
 # signing key is unlocked.
 #
@@ -309,7 +309,7 @@ build-release-windows:
 # The same windows-x86_64 binary cross-compiled from macOS (or Linux) with
 # cargo-xwin, which fetches the MSVC CRT + Windows SDK libraries (accepting
 # Microsoft's license) and links with clang-cl/lld-link. This is how
-# .oak/workflows/release.yml builds Windows on the macOS release runner. The
+# oak/oak's `release` workflow builds Windows on the macOS release runner. The
 # ProjFS bindings link fine this way: the `windows` crate ships its own import
 # libraries, so nothing beyond the CRT and SDK is needed. ring's C code needs
 # llvm-lib, which Homebrew's keg-only llvm provides (on Linux, the distro's
@@ -570,7 +570,7 @@ release-publish:
 # stale bytes sit in target/releases/; recipe lines cannot be reordered.
 # NOTE: this local path promotes immediately after staging with no
 # independent verification pass between — the release workflow
-# (.oak/workflows/release.yml) is the recommended route; it byte-verifies every staged asset against the
+# (oak/oak's `release`) is the recommended route; it byte-verifies every staged asset against the
 # build before promoting.
 # Usage: make release-all VERSION=v0.94.0 OAK_ADMIN_API_KEY=your-key
 release-all:

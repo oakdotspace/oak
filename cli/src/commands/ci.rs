@@ -179,6 +179,11 @@ pub struct CiRun {
     pub awaiting_approval: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approved_by: Option<String>,
+    /// A run of a workflow the repository publishes with (deploys,
+    /// releases): it says nothing about a service. Servers before this field
+    /// omit it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub publish: bool,
     /// Forward-compat: any fields this CLI doesn't know yet pass through
     /// to `--json` output untouched.
     #[serde(flatten)]
@@ -2058,9 +2063,10 @@ pub async fn status_with_run(
 /// main: the most the runs API returns in one page.
 pub const SERVICES_SCAN_LIMIT: usize = 200;
 
-/// Events that publish rather than test. Runs for them say nothing about a
-/// service (the server leaves them off the Run tab too).
-const PUBLISH_EVENTS: &[&str] = &["tag", "release", "prerelease"];
+/// Events that say nothing about a service: older publish events, and draft
+/// runs of an unsaved definition (`oak workflow try`). The server leaves them
+/// off the Run tab too, as it does runs marked `publish`.
+const NOT_SERVICE_EVENTS: &[&str] = &["tag", "release", "prerelease", "draft"];
 
 /// What a settled run says about its service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2158,7 +2164,8 @@ fn services_on_main(runs: &[CiRun]) -> Vec<ServiceState<'_>> {
         std::collections::BTreeMap::new();
     for run in runs {
         if run.branch != oak_core::DEFAULT_BRANCH
-            || PUBLISH_EVENTS.contains(&run.event.as_str())
+            || run.publish
+            || NOT_SERVICE_EVENTS.contains(&run.event.as_str())
             || run_skipped(run)
         {
             continue;
@@ -4080,7 +4087,16 @@ mod services_tests {
     fn branch_runs_publishes_and_skips_say_nothing() {
         let mut publish = passed(12, "deploy");
         publish.event = "release".to_string();
+        // A manual run of a workflow set up to publish (the server marks it).
+        let mut deploy = failed(14, "server-deploy");
+        deploy.event = "manual".to_string();
+        deploy.publish = true;
+        // A draft run of an unsaved definition.
+        let mut draft = failed(13, "api");
+        draft.event = "draft".to_string();
         let runs = vec![
+            deploy,
+            draft,
             publish,
             run(11, "api", "main", "completed", Some("skipped")),
             run(10, "api", "feature", "completed", Some("failure")),

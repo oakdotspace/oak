@@ -444,7 +444,7 @@ access; it refuses a record owned by a live process.
 Inspect one committed file in a native local SQLite checkout without changing
 refs, database contents, or the working tree. `PATH` is repository-relative
 (even from a subdirectory), slash-separated, and cannot contain `..`, dot,
-empty or control components. Tracked `.oak/workflows` files are supported;
+empty or control components. Tracked `.oak/workflows` files (older history) are supported;
 paths are looked up only in committed trees, never read from the filesystem.
 `--at` is required: `HEAD` resolves once
 inside a pinned read snapshot; an explicit revision must be 64 lowercase hex

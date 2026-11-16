@@ -1,7 +1,7 @@
 # Releasing on Oak CI
 
 A stable `oak` release builds, signs and publishes on Oak's own CI, on one
-Apple Silicon Mac: [`.oak/workflows/release.yml`](../.oak/workflows/release.yml),
+Apple Silicon Mac: oak/oak's `release` workflow (`oak workflow show release`),
 which runs the phases of [`scripts/release-oak-ci.sh`](../scripts/release-oak-ci.sh).
 One run produces everything a release ships:
 
@@ -21,8 +21,8 @@ notes are `docs/release-X.Y.Z.md` in this repo, and the README links each
 platform's latest download (`https://oak.space/api/releases/latest/<platform>`).
 Nothing else is published: there's no release page and no GitHub release. All
 of this lives in the Makefile and `scripts/release-oak-ci.sh`, so it needs no
-change to `release.yml` or `nightly.yml` and no re-pin. crates.io publishing
-([`.oak/workflows/publish-crates.yml`](../.oak/workflows/publish-crates.yml))
+change to the `release` or `nightly` workflow and no re-pin. crates.io publishing
+(the `publish-crates` workflow)
 and the nightly channel (below) run on the same Mac.
 
 CLIs at 0.106.0 and older check GitHub's latest release for updates, which no
@@ -30,7 +30,7 @@ longer moves, so they need the installer once to reach a current version.
 
 ## Nightly builds
 
-[`.oak/workflows/nightly.yml`](../.oak/workflows/nightly.yml) builds the
+The `nightly` workflow builds the
 newest verified commit on `main` once a day on the release runner, with the same script
 (`RELEASE_CHANNEL=nightly`). It ships every target and the notarized app,
 stamped `OAK_BUILD_CHANNEL=nightly` and

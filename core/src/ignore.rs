@@ -179,11 +179,10 @@ impl IgnorePatterns {
             return false;
         }
 
-        // - `.oak/workflows/`: native-CI workflow definitions. Like
-        //   `.oak/attributes`, these are tracked and read server-side from the
-        //   commit (see Oak's native-CI design). Both the directory itself and
-        //   everything under it are version-controlled, so the directory stays
-        //   walkable and its files are never ignored.
+        // - `.oak/workflows/`: retired CI workflow files (workflows are stored
+        //   on the server now and these are never read). Older history holds
+        //   them, so like `.oak/PERMISSIONS` they stay trackable: the
+        //   directory stays walkable and its files are never ignored.
         if path_str == ".oak/workflows"
             || path_str == ".oak/workflows/"
             || path_str.starts_with(".oak/workflows/")

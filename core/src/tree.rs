@@ -240,8 +240,9 @@ pub fn is_metadata_dir_component(component: &str, dir: &str) -> bool {
 /// boundary between repository content and the machine it's checked out on:
 ///
 /// - Nothing may land inside `.oak/` except the tracked files Oak defines
-///   (`.oak/attributes`, `.oak/workflows/**`, and the retired but still
-///   trackable `.oak/PERMISSIONS`). The rest of
+///   (`.oak/attributes`, and the retired but still trackable
+///   `.oak/PERMISSIONS` and `.oak/workflows/**`, which older history holds:
+///   workflows are stored on the server now). The rest of
 ///   that directory is the local database, in-progress markers, and
 ///   executable hooks, so a tree that could write `.oak/hooks/pre-commit`
 ///   would run code on the next `oak commit`.

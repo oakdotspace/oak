@@ -195,6 +195,40 @@ async fn deploy_yes_authorizes_exactly_the_previewed_values() {
     );
 }
 
+/// `--commit` naming main's head is an ordinary publish, not a republish: a
+/// republish must have passed what the workflow waits for, a head publish
+/// needn't, and the preview (`republish: false`) says which it is.
+#[tokio::test]
+async fn deploy_commit_at_the_head_is_not_a_republish() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let server = MockServer::builder().start().await;
+    fixture_repo(temp.path(), &server.uri());
+    mount_preview(&server, preview(), 1).await;
+    mount_authorize(&server, receipt()).await;
+
+    let head = commit();
+    let output = deploy(
+        temp.path(),
+        &[
+            "-e",
+            "production",
+            "--workflow",
+            "release-macos",
+            "--commit",
+            &head,
+            "--yes",
+            "--json",
+        ],
+    )
+    .await;
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[tokio::test]
 async fn deploy_json_reports_preview_authorization_and_wait_follow_up() {
     let temp = tempfile::TempDir::new().unwrap();

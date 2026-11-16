@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Stable `oak` releases and nightly builds on Oak CI: the steps of
-# .oak/workflows/release.yml and .oak/workflows/nightly.yml.
+# oak/oak's `release` and `nightly` workflows (stored on the server:
+# `oak workflow show release --repo oak/oak`).
 #
 # The whole release is ONE job on ONE machine: the host-mode macOS (Apple
 # Silicon) runner bound to the `production` environment builds every
@@ -45,7 +46,7 @@
 # release is never rebuilt (minisign signatures are timestamped, so a rebuild
 # never byte-matches the promoted sidecars).
 #
-# Nightly (RELEASE_CHANNEL=nightly, from .oak/workflows/nightly.yml): the same
+# Nightly (RELEASE_CHANNEL=nightly, from the `nightly` workflow): the same
 # build, signing and verification phases, with these differences.
 #   * Every binary is stamped OAK_BUILD_CHANNEL=nightly and
 #     OAK_BUILD_ID=YYYYMMDD.<first 8 hex of the Oak commit>, so `oak --version`

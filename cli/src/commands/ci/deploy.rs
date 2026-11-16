@@ -652,8 +652,11 @@ pub async fn deploy(path: &Path, options: &DeployOptions) -> Result<i32> {
                 short(&preview.commit)
             )));
         }
-        request.republish = true;
-        request.pause_auto_publish = options.pause_auto_publish;
+        // Naming main's head is an ordinary publish: only a commit behind it
+        // is a republish (which must have passed what the workflow waits
+        // for), and the server's preview says which this is.
+        request.republish = preview.republish;
+        request.pause_auto_publish = preview.republish && options.pause_auto_publish;
     }
     let json_flag = if options.json { " --json" } else { "" };
 
