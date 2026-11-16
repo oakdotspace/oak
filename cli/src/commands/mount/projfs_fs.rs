@@ -150,8 +150,6 @@ struct InnerState {
 struct FileEntry {
     blob_hash: String,
     size: u64,
-    #[allow(dead_code)] // mode propagates via children, not file lookup
-    mode: FileMode,
 }
 
 #[derive(Clone)]
@@ -362,7 +360,6 @@ fn build_inner(manifest: &Manifest, sizes: &HashMap<String, u64>) -> Result<Inne
             FileEntry {
                 blob_hash: entry.blob_hash.as_str().to_string(),
                 size,
-                mode: entry.mode,
             },
         );
 

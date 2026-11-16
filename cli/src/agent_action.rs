@@ -13,7 +13,6 @@ use crate::output::{
 pub enum AgentActionContext {
     Checkout,
     Mount,
-    BranchReview { remote: bool },
     BranchTriage { remote: bool },
 }
 
@@ -27,10 +26,7 @@ impl AgentActionContext {
     }
 
     fn remote_branch_mode(self) -> bool {
-        matches!(
-            self,
-            Self::BranchReview { remote: true } | Self::BranchTriage { remote: true }
-        )
+        matches!(self, Self::BranchTriage { remote: true })
     }
 }
 
@@ -368,7 +364,7 @@ mod tests {
     fn named_merge_mutates_and_needs_network() {
         let action = detail(
             "oak merge feature-branch",
-            AgentActionContext::BranchReview { remote: true },
+            AgentActionContext::BranchTriage { remote: true },
         );
 
         assert_eq!(action.kind, ActionKind::Merge);
@@ -380,7 +376,7 @@ mod tests {
     fn switch_mutates_without_network() {
         let action = detail(
             "oak switch feature-branch",
-            AgentActionContext::BranchReview { remote: true },
+            AgentActionContext::BranchTriage { remote: true },
         );
 
         assert_eq!(action.kind, ActionKind::ResolveConflict);
@@ -403,7 +399,7 @@ mod tests {
     #[test]
     fn local_and_remote_close_network_use_depends_on_context() {
         let local = build(AgentActionDetailInput {
-            context: AgentActionContext::BranchReview { remote: false },
+            context: AgentActionContext::BranchTriage { remote: false },
             command: "oak close local-branch --reason stale --json".to_string(),
             kind: Some(ActionKind::CloseBranch),
             state: AgentActionState::default(),
@@ -413,7 +409,7 @@ mod tests {
             confidence_hint: None,
         });
         let remote = build(AgentActionDetailInput {
-            context: AgentActionContext::BranchReview { remote: true },
+            context: AgentActionContext::BranchTriage { remote: true },
             command: "oak close remote-branch --remote --reason stale --json".to_string(),
             kind: Some(ActionKind::CloseBranch),
             state: AgentActionState::default(),
@@ -430,10 +426,9 @@ mod tests {
     }
 
     #[test]
-    fn checkout_review_and_triage_share_merge_command_contract() {
+    fn checkout_and_triage_share_merge_command_contract() {
         let contexts = [
             AgentActionContext::Checkout,
-            AgentActionContext::BranchReview { remote: true },
             AgentActionContext::BranchTriage { remote: true },
         ];
 

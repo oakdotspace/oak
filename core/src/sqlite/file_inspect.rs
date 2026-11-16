@@ -9,7 +9,6 @@ use std::{
     rc::Rc,
 };
 
-pub const DEFAULT_FILE_INSPECTION_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_FILE_INSPECTION_BYTES: u64 = 256 * 1024 * 1024;
 const TREE_BYTES: u64 = 16 * 1024 * 1024;
 const PATH_TREE_BYTES: u64 = 64 * 1024 * 1024;

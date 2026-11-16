@@ -23,8 +23,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::{
-    Blob, Branch, BranchStatus, Capabilities, ChunkInfo, CloseReason, Commit, FileChange, FileMode,
-    Hash, Manifest, ManifestEntry, MetadataKey, OakError, Result, Tag,
+    Blob, Branch, BranchStatus, ChunkInfo, CloseReason, Commit, FileChange, FileMode, Hash,
+    Manifest, ManifestEntry, MetadataKey, OakError, Result,
 };
 use gix::bstr::BString;
 use gix::ObjectId;
@@ -944,15 +944,6 @@ fn read_tree_recursive(
 }
 
 impl Repository for GitRepository {
-    fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            branch_parents: true, // stored in the sidecar
-            tags: true,
-            chunks: false,
-            branch_metadata: true, // stored in the sidecar
-        }
-    }
-
     // --- Blobs ---
 
     /// `store_blob` is unsupported because Oak's `Blob` carries a precomputed BLAKE3
@@ -1511,54 +1502,6 @@ impl Repository for GitRepository {
         }
     }
 
-    // --- Tags ---
-
-    /// Tags are lightweight git tags (`refs/tags/<name>`), so `git push --tags`
-    /// and git hosts see them as-is.
-    fn create_tag(&self, name: &str, commit_hash: &Hash) -> Result<()> {
-        let oid = Self::oid(commit_hash)?;
-        self.repo()
-            .reference(
-                format!("refs/tags/{name}").as_str(),
-                oid,
-                gix::refs::transaction::PreviousValue::MustNotExist,
-                BString::from(format!("oak: create tag {name}")),
-            )
-            .map_err(map_git_err)?;
-        Ok(())
-    }
-
-    fn list_tags(&self) -> Result<Vec<Tag>> {
-        let repo = self.repo();
-        let platform = repo.references().map_err(map_git_err)?;
-        let iter = platform.tags().map_err(map_git_err)?;
-        let mut out = Vec::new();
-        for r in iter {
-            let mut r = r.map_err(map_git_err)?;
-            let full = r.name().as_bstr().to_string();
-            let name = full.strip_prefix("refs/tags/").unwrap_or(&full).to_string();
-            // Annotated tags peel through a tag object; lightweight tags point straight at a commit.
-            let commit_id = r.peel_to_id().map_err(map_git_err)?.detach();
-            out.push(Tag {
-                name,
-                commit_hash: Hash(commit_id.to_string()),
-                created_at: chrono::Utc::now(),
-            });
-        }
-        Ok(out)
-    }
-
-    fn delete_tag(&self, name: &str) -> Result<()> {
-        let repo = self.repo();
-        if let Some(r) = repo
-            .try_find_reference(format!("refs/tags/{name}").as_str())
-            .map_err(map_git_err)?
-        {
-            r.delete().map_err(map_git_err)?;
-        }
-        Ok(())
-    }
-
     // --- Chunks ---
 
     fn store_chunk(&self, _hash: &Hash, _content: &[u8]) -> Result<()> {
@@ -1576,12 +1519,6 @@ impl Repository for GitRepository {
     fn get_blob_chunks(&self, _blob_hash: &Hash) -> Result<Option<Vec<ChunkInfo>>> {
         Err(unsupported("get_blob_chunks"))
     }
-}
-
-#[allow(dead_code)]
-fn _silence_unused_field(g: &GitRepository) -> &Path {
-    // `oak_sidecar_dir` is held for Phase 2 (branch metadata sidecar, etc.).
-    &g.oak_sidecar_dir
 }
 
 #[cfg(test)]

@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use crate::{
-    Blob, Branch, BranchStatus, Capabilities, ChunkInfo, Commit, FileChange, Hash, Manifest,
-    ManifestEntry, MetadataKey, Result, Tag, Tree, TreeEntry,
+    Blob, Branch, BranchStatus, ChunkInfo, Commit, FileChange, Hash, Manifest, ManifestEntry,
+    MetadataKey, Result, Tree, TreeEntry,
 };
 
 /// A working-tree stat-cache row: the blob hash a file produced the last time
@@ -66,18 +66,6 @@ impl BlobSource {
 
 /// Trait defining the storage interface for Oak repositories
 pub trait Repository: Send + Sync {
-    /// Advertise which Oak features this backend supports.
-    ///
-    /// CLI commands should check this before invoking feature-specific methods so they
-    /// can fail fast with a clear message. Methods for unsupported features may also
-    /// return `OakError::Unsupported` as a backstop.
-    ///
-    /// Default is `Capabilities::full()` — backends that don't support every feature
-    /// (e.g. the git backend) override this.
-    fn capabilities(&self) -> Capabilities {
-        Capabilities::full()
-    }
-
     // Blob operations
     fn store_blob(&self, blob: &Blob) -> Result<()>;
     /// The hash this backend would assign `content` via [`Self::put_blob`],
@@ -359,39 +347,12 @@ pub trait Repository: Send + Sync {
         Ok(())
     }
 
-    // Tag operations
-    fn create_tag(&self, name: &str, commit_hash: &Hash) -> Result<()>;
-    fn list_tags(&self) -> Result<Vec<Tag>>;
-    fn delete_tag(&self, name: &str) -> Result<()>;
-
     // Chunk operations
     fn store_chunk(&self, hash: &Hash, content: &[u8]) -> Result<()>;
     fn get_chunk(&self, hash: &Hash) -> Result<Option<Vec<u8>>>;
-    fn copy_chunk_to_writer(
-        &self,
-        hash: &Hash,
-        writer: &mut dyn std::io::Write,
-    ) -> Result<Option<u64>> {
-        let Some(bytes) = self.get_chunk(hash)? else {
-            return Ok(None);
-        };
-        writer.write_all(&bytes)?;
-        Ok(Some(bytes.len() as u64))
-    }
     fn has_chunk(&self, hash: &Hash) -> Result<bool>;
     fn store_blob_chunks(&self, blob_hash: &Hash, chunks: &[ChunkInfo]) -> Result<()>;
     fn get_blob_chunks(&self, blob_hash: &Hash) -> Result<Option<Vec<ChunkInfo>>>;
-
-    /// Atomically store manifest, commit, update branch head, and legacy head
-    /// in a single transaction. Default impl calls individual methods (not atomic
-    /// across calls). SQLite overrides with a true single-transaction impl.
-    fn atomic_commit(&self, manifest: &Manifest, commit: &Commit, branch_name: &str) -> Result<()> {
-        self.store_manifest(manifest)?;
-        self.store_commit(commit)?;
-        self.set_branch_head(branch_name, &commit.hash)?;
-        self.set_head(&commit.hash)?;
-        Ok(())
-    }
 
     // --- Backend-aware "put" methods ------------------------------------------------
     //
@@ -413,19 +374,10 @@ pub trait Repository: Send + Sync {
         Ok(hash)
     }
 
-    /// Hash and store many blobs, returning each content's canonical hash in
-    /// input order. Semantically identical to a [`Repository::put_blob`] loop
-    /// (which is the default impl); backends with per-call write overhead
-    /// override this to batch the stores into one transaction, so callers with
-    /// many blobs in hand (e.g. the working-dir scan) should prefer it.
-    fn put_blobs(&self, contents: Vec<Vec<u8>>) -> Result<Vec<Hash>> {
-        contents.into_iter().map(|c| self.put_blob(c)).collect()
-    }
-
-    /// [`Repository::put_blobs`] with the contents produced on demand: each
-    /// source's `read` is invoked exactly once, possibly on a worker thread,
-    /// to obtain the bytes to store. Semantically identical to draining every
-    /// source and calling `put_blobs` (which is the default impl), but it lets
+    /// Hash and store many blobs, returning each source's canonical hash in
+    /// input order. Each source's `read` is invoked exactly once, possibly on
+    /// a worker thread, to obtain the bytes to store. Semantically identical
+    /// to a [`Repository::put_blob`] loop (which is the default impl), but it lets
     /// a backend overlap producing one blob's content (e.g. reading a file)
     /// with hashing/encoding/storing another's instead of forcing
     /// all-produce-then-all-hash barriers — which is what makes a snapshot of
@@ -564,10 +516,6 @@ pub trait Repository: Send + Sync {
     // Remote operations
     fn get_remote_url(&self) -> Result<Option<String>> {
         self.get_metadata(MetadataKey::RemoteUrl)
-    }
-
-    fn set_remote_url(&self, url: &str) -> Result<()> {
-        self.set_metadata(MetadataKey::RemoteUrl, url)
     }
 
     // Current branch convenience.

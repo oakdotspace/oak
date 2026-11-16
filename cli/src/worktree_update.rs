@@ -957,7 +957,6 @@ fn sync_inode(file: &fs::File) -> Result<()> {
 #[derive(Debug, Clone)]
 pub struct Pending {
     pub operation: String,
-    pub started_at: String,
     /// What happened, what recovery does, and what it does not bring back.
     pub message: String,
     /// The non-destructive recovery first.
@@ -969,7 +968,6 @@ impl Pending {
         match record {
             Record::Unusable(Some(version)) => Pending {
                 operation: "unknown".to_string(),
-                started_at: String::new(),
                 message: format!(
                     "A working-tree update was interrupted, and its record (.oak/{FILE}) was \
                      written by a newer oak (format version {version}). This oak cannot recover \
@@ -980,7 +978,6 @@ impl Pending {
             },
             Record::Unusable(None) => Pending {
                 operation: "unknown".to_string(),
-                started_at: String::new(),
                 message: format!(
                     "A working-tree update was interrupted, but its record (.oak/{FILE}) cannot \
                      be read, so Oak cannot tell which files it had written and cannot recover \
@@ -1022,7 +1019,6 @@ impl Pending {
                 };
                 Pending {
                     operation: operation.clone(),
-                    started_at: journal.started_at.clone(),
                     message: format!(
                         "An interrupted `oak {operation}` left the working tree partially \
                          updated. Run `oak pull --abort` before modifying or recording it. {effect}"

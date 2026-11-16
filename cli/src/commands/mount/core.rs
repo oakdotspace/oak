@@ -25,7 +25,7 @@ use oak_core::{Blob, FileMode, Hash, IgnorePatterns, Manifest, OakError, Result,
 use oak_core::{Repository, SqliteRepository};
 use tokio::runtime::Handle;
 
-use super::repo_cache::SharedBlobs;
+use super::shared_blobs::SharedBlobs;
 use super::state::{self, DirtyEntry, MountConfig, OverlayMeta, XattrMap};
 
 pub const ROOT_INODE: u64 = 1;

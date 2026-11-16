@@ -12,9 +12,7 @@ use crate::commands::commit::worktree_is_clean_without_storing_blobs;
 use crate::commands::merge_tree::{Removed, WorktreeDiff};
 use crate::materialize::{ApplyReport, MissingBlobs};
 use crate::output;
-use crate::remote_head::{
-    self, ObserveOptions, ObservePolicy, RemoteHeadObservation, RemoteHeadSource,
-};
+use crate::remote_head::{self, ObserveOptions, RemoteHeadObservation, RemoteHeadSource};
 use crate::resolve::Backend;
 use crate::workdir_lock::WorkdirLock;
 
@@ -458,12 +456,11 @@ fn fetch_remote_branch(
     Ok(true)
 }
 
-/// What branch creation did: the branch, and the `main` it started from with
+/// What branch creation did: the `main` the new branch started from, with
 /// how that head is known. The base fields of the `oak start --json` receipt
 /// are rendered from this.
 #[derive(Debug, Clone)]
 pub struct BranchCreated {
-    pub branch: String,
     /// What the branch actually starts from.
     pub base: BranchBase,
 }
@@ -640,7 +637,6 @@ fn create_from_main_inner(
     }
 
     Ok(BranchCreated {
-        branch: branch_name,
         base: match (seeded_from_current, seed_head) {
             (true, Some(head)) => BranchBase::CurrentBranch {
                 branch: current_branch_name,
@@ -852,7 +848,7 @@ pub fn create_stacked(
 }
 
 /// Observe `main` for branch creation: the remote is always asked for its
-/// head ([`ObservePolicy::MustVerify`]), so a branch "from latest main" never
+/// head ([`remote_head::observe`]), so a branch "from latest main" never
 /// starts from a `main` the remote has already moved past. When the remote
 /// can't be reached the branch starts from local `main`, and the warning (and
 /// the receipt's `base_head_source`) says exactly that.
@@ -867,7 +863,6 @@ fn observe_main_for_branch_creation(
             // caller (sync/pull/push re-parent) links the full ancestry.
             rt.block_on(remote_head::observe(
                 &sqlite_repo,
-                ObservePolicy::MustVerify,
                 ObserveOptions::default(),
             ))?
         }

@@ -966,22 +966,6 @@ async fn push_branch_metadata(
     Ok(())
 }
 
-/// Edit a branch's description
-pub fn edit_branch(path: &Path, name: &str, description: &str) -> Result<()> {
-    let ctx = crate::resolve::resolve(path)?;
-    let repo = ctx.open()?;
-
-    // Verify the branch exists
-    repo.get_branch(name)?
-        .ok_or_else(|| OakError::BranchNotFound(name.to_string()))?;
-
-    repo.edit_branch_description(name, description)?;
-
-    output::success(&format!("Updated description for branch '{name}'"));
-
-    Ok(())
-}
-
 /// Edit the current branch's description.
 pub async fn edit_current_branch(path: &Path, description: &str) -> Result<()> {
     edit_current_branch_with_outcome(path, description, true)

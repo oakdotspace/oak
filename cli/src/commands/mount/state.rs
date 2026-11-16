@@ -365,6 +365,7 @@ pub fn load_pushed_head(state_dir: &Path) -> Option<String> {
 }
 
 /// True when the overlay has no uncommitted edits (missing metadata counts as clean).
+#[cfg(test)]
 pub fn overlay_is_clean(state_dir: &Path) -> bool {
     let path = overlay_meta_path(state_dir);
     if !path.exists() {

@@ -26,13 +26,10 @@
 //!    `Tree`, …). Don't merge them — they serialize differently. The
 //!    [`tree_data_to_core`] / [`tree_to_wire`] helpers convert between the two.
 
-use std::collections::{HashMap, HashSet};
-
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
-    hash_bytes, Blob, ChangeType, ChunkInfo, Commit, FileChange, FileMode, Hash, Tree, TreeEntry,
-    TreeEntryKind,
+    hash_bytes, ChangeType, Commit, FileChange, FileMode, Hash, Tree, TreeEntry, TreeEntryKind,
 };
 
 pub const STAGED_ENVELOPE_MAX_COMMITS: usize = 500;
@@ -50,11 +47,7 @@ pub const STAGED_MAX_DECLARED_BLOB_BYTES: u64 = 25 * 1024 * 1024 * 1024;
 pub const STAGED_WINDOW_BUDGET_PROTOCOL: &str = "window_v1";
 pub const STAGED_WINDOW_MAX_RESOLVED_MANIFEST_ENTRIES: usize = 16_000_000;
 pub const STAGED_WINDOW_MAX_BLOBS: usize = 250_000;
-pub const STAGED_MAX_ACTIVE_SESSIONS_PER_REPO: usize = 8;
-pub const STAGED_ACTIVE_SESSION_TTL_SECS: i64 = 24 * 60 * 60;
-pub const STAGED_COMPLETED_TOMBSTONE_TTL_SECS: i64 = 7 * 24 * 60 * 60;
 pub const STAGED_ABORT_PROTOCOL: &str = "v1";
-pub const STAGED_ABORTED_STATE: &str = "aborted";
 pub const KNOWN_LOSS_PROTOCOL: &str = "report_v1";
 /// `retention_protocol=expired_v1`: the client accepts `missing_content`
 /// entries with reason [`RETENTION_EXPIRED_REASON`] — historical file versions
@@ -76,7 +69,6 @@ pub const MAPPING_PROOF_MAX_BLOB_BYTES: u64 = 25 * 1024 * 1024 * 1024;
 pub const MAPPING_PROOF_MAX_CHUNK_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAPPING_PROOF_PAGE_CHUNK_REFS: usize = 10_000;
 pub const MAPPING_PROOF_PAGE_BODY_BYTES: usize = 2 * 1024 * 1024;
-pub const MAPPING_PROOF_FINALIZE_BODY_BYTES: usize = 4 * 1024;
 pub const MAPPING_PROOF_GENERATION_CONFLICT: &str = "mapping_generation_conflict";
 
 pub fn staged_branch_metadata_bytes(branch: &BranchPushData) -> usize {
@@ -113,14 +105,6 @@ pub fn staged_tree_metadata_bytes(tree: &TreeData) -> usize {
             .saturating_add(entry.hash.len())
             .saturating_add(16)
     })
-}
-
-pub fn staged_blob_metadata_bytes(blob: &BlobData) -> usize {
-    blob.hash.len().saturating_add(16).saturating_add(
-        blob.chunks.iter().fold(0usize, |total, chunk| {
-            total.saturating_add(chunk.hash.len()).saturating_add(16)
-        }),
-    )
 }
 
 // ---------------------------------------------------------------------------
@@ -312,19 +296,6 @@ pub struct StagedAbortResponse {
     pub state: String,
 }
 
-pub fn validate_stage_id(stage_id: &str) -> Result<(), String> {
-    if !(16..=128).contains(&stage_id.len())
-        || !stage_id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-    {
-        return Err(
-            "stage_id must be 16..=128 ASCII alphanumeric, '-' or '_' characters".to_string(),
-        );
-    }
-    Ok(())
-}
-
 fn deserialize_required_optional_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
 where
     D: Deserializer<'de>,
@@ -456,10 +427,9 @@ pub struct PullResponse {
     /// through the versioned known-loss protocol.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_content: Vec<MissingContentData>,
-    /// Every published tag, when the client sent `tags=v1` and the server has
-    /// releases enabled for the repo. A full snapshot (a missing tag was
-    /// deleted). Absent from older servers and while releases are disabled,
-    /// in which case the local tag cache must be left as it is.
+    /// The tag snapshot for clients that send `tags=v1`. Per-repo releases are
+    /// gone, so current servers answer with an empty snapshot, which tells
+    /// older CLIs to drop any tags they cached. Absent when not requested.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tags: Option<Vec<TagData>>,
     /// Present when the server answered from a view. `commits` and `trees`
@@ -472,8 +442,8 @@ pub struct PullResponse {
 /// Query value for `/pull?tags=` and the `release_protocol` capability.
 pub const RELEASE_PROTOCOL_V1: &str = "v1";
 
-/// One published tag as `/pull?tags=v1` ships it: metadata and asset blob
-/// hashes, never asset bytes.
+/// One tag as `/pull?tags=v1` shipped it while per-repo releases existed.
+/// Kept for wire compatibility; current servers send none.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct TagData {
     pub name: String,
@@ -508,34 +478,6 @@ pub struct TagAssetData {
 
 fn default_asset_content_type() -> String {
     "application/octet-stream".to_string()
-}
-
-impl From<&TagData> for crate::LocalRelease {
-    fn from(tag: &TagData) -> Self {
-        Self {
-            name: tag.name.clone(),
-            commit_hash: tag.commit.clone(),
-            title: tag.title.clone(),
-            notes: tag.notes.clone(),
-            prerelease: tag.prerelease,
-            finalized: tag.finalized,
-            created_by: tag.created_by.clone(),
-            created_at: tag.created_at.clone(),
-            published_at: tag.published_at.clone(),
-            revision: tag.revision,
-            synced: true,
-            assets: tag
-                .assets
-                .iter()
-                .map(|a| crate::LocalReleaseAsset {
-                    name: a.name.clone(),
-                    blob_hash: a.blob_hash.clone(),
-                    size: a.size,
-                    content_type: a.content_type.clone(),
-                })
-                .collect(),
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -837,17 +779,6 @@ pub struct ChunkDownloadResponse {
     pub restricted: Vec<String>,
 }
 
-#[derive(Serialize, Deserialize)]
-pub struct ChunkUploadedRequest {
-    pub hashes: Vec<ChunkUploadedEntry>,
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct ChunkUploadedEntry {
-    pub hash: String,
-    pub size: u64,
-}
-
 // ---------------------------------------------------------------------------
 // Errors
 // ---------------------------------------------------------------------------
@@ -1007,385 +938,6 @@ pub fn commit_data_to_core(cd: &CommitData) -> Result<Commit, String> {
         timestamp,
     )
     .map_err(|e| e.to_string())
-}
-
-/// Fully parsed staged blob plus the exact chunk mapping that may be stored.
-pub struct ValidatedStagedBlob {
-    pub blob: Blob,
-    pub chunks: Vec<ChunkInfo>,
-    /// Inline payloads need their canonical one-chunk object persisted before
-    /// the mapping. Chunked payloads are already present and leave this empty.
-    pub inline_chunk: Option<(Hash, Vec<u8>)>,
-}
-
-/// A staged request admitted without writing anything. Servers should perform
-/// this whole validation pass first, then persist these values in one atomic
-/// transaction so every rejection is zero-write.
-pub struct ValidatedStagedClosure {
-    pub commits: Vec<Commit>,
-    pub trees: Vec<Tree>,
-    pub blobs: Vec<ValidatedStagedBlob>,
-    pub resolved_tree_entries: usize,
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn validate_staged_closure<FC, FT, FB, FH>(
-    req: &StagedPushRequest,
-    commit_exists: FC,
-    get_tree: FT,
-    verify_blob: FB,
-    get_chunk: FH,
-) -> Result<ValidatedStagedClosure, String>
-where
-    FC: FnMut(&Hash) -> Result<bool, String>,
-    FT: FnMut(&Hash) -> Result<Option<Tree>, String>,
-    FB: FnMut(&Hash) -> Result<bool, String>,
-    FH: FnMut(&Hash) -> Result<Option<Vec<u8>>, String>,
-{
-    validate_staged_closure_over_admitted(
-        req,
-        commit_exists,
-        get_tree,
-        verify_blob,
-        get_chunk,
-        |_| false,
-        |_| false,
-    )
-}
-
-/// [`validate_staged_closure`] for a server that keeps the set of objects it
-/// already admitted. `tree_admitted(hash)` must hold only for a tree whose
-/// whole closure (subtrees, blobs, chunks) was validated and stored when it
-/// was admitted; the walk then stops there instead of re-reading and
-/// re-hashing every blob under it, which made each push cost O(repository).
-/// Incoming copies of admitted trees and of admitted blobs
-/// (`blob_admitted`) are accepted as redundant rather than as unreachable
-/// orphans, since the walk no longer descends to them.
-///
-/// `resolved_tree_entries` then counts only the entries of trees actually
-/// walked, so it is no longer the size of the full snapshot.
-#[allow(clippy::too_many_arguments)]
-pub fn validate_staged_closure_over_admitted<FC, FT, FB, FH, FA, FBA>(
-    req: &StagedPushRequest,
-    commit_exists: FC,
-    get_tree: FT,
-    verify_blob: FB,
-    get_chunk: FH,
-    tree_admitted: FA,
-    blob_admitted: FBA,
-) -> Result<ValidatedStagedClosure, String>
-where
-    FC: FnMut(&Hash) -> Result<bool, String>,
-    FT: FnMut(&Hash) -> Result<Option<Tree>, String>,
-    FB: FnMut(&Hash) -> Result<bool, String>,
-    FH: FnMut(&Hash) -> Result<Option<Vec<u8>>, String>,
-    FA: FnMut(&Hash) -> bool,
-    FBA: FnMut(&Hash) -> bool,
-{
-    validate_staged_closure_over_admitted_bounded(
-        req,
-        usize::MAX,
-        commit_exists,
-        get_tree,
-        verify_blob,
-        get_chunk,
-        tree_admitted,
-        blob_admitted,
-    )
-}
-
-/// Bound unique immutable-tree validation before processing descendants.
-#[allow(clippy::too_many_arguments)]
-pub fn validate_staged_closure_bounded<FC, FT, FB, FH>(
-    req: &StagedPushRequest,
-    max_entries: usize,
-    commit_exists: FC,
-    get_tree: FT,
-    verify_blob: FB,
-    get_chunk: FH,
-) -> Result<ValidatedStagedClosure, String>
-where
-    FC: FnMut(&Hash) -> Result<bool, String>,
-    FT: FnMut(&Hash) -> Result<Option<Tree>, String>,
-    FB: FnMut(&Hash) -> Result<bool, String>,
-    FH: FnMut(&Hash) -> Result<Option<Vec<u8>>, String>,
-{
-    validate_staged_closure_over_admitted_bounded(
-        req,
-        max_entries,
-        commit_exists,
-        get_tree,
-        verify_blob,
-        get_chunk,
-        |_| false,
-        |_| false,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn validate_staged_closure_over_admitted_bounded<FC, FT, FB, FH, FA, FBA>(
-    req: &StagedPushRequest,
-    max_entries: usize,
-    mut commit_exists: FC,
-    mut get_tree: FT,
-    mut verify_blob: FB,
-    mut get_chunk: FH,
-    mut tree_admitted: FA,
-    mut blob_admitted: FBA,
-) -> Result<ValidatedStagedClosure, String>
-where
-    FC: FnMut(&Hash) -> Result<bool, String>,
-    FT: FnMut(&Hash) -> Result<Option<Tree>, String>,
-    FB: FnMut(&Hash) -> Result<bool, String>,
-    FH: FnMut(&Hash) -> Result<Option<Vec<u8>>, String>,
-    FA: FnMut(&Hash) -> bool,
-    FBA: FnMut(&Hash) -> bool,
-{
-    validate_stage_id(&req.stage_id)?;
-    if req.finalize {
-        return Err("finalization is not an object-staging request".to_string());
-    }
-    if req.target_head.is_some() {
-        return Err("target_head is forbidden when finalize=false".to_string());
-    }
-
-    let mut commits = Vec::with_capacity(req.commits.len());
-    let mut incoming_commits = HashMap::new();
-    for wire in &req.commits {
-        let commit = commit_data_to_core(wire)?;
-        if incoming_commits
-            .insert(commit.hash.clone(), commit.clone())
-            .is_some()
-        {
-            return Err(format!("duplicate incoming commit {}", commit.hash));
-        }
-        commits.push(commit);
-    }
-    for commit in &commits {
-        for dependency in [&commit.parent_hash, &commit.merge_parent_hash]
-            .into_iter()
-            .flatten()
-        {
-            if !incoming_commits.contains_key(dependency) && !commit_exists(dependency)? {
-                return Err(format!(
-                    "commit {} has missing parent or merge parent {dependency}",
-                    commit.hash
-                ));
-            }
-        }
-    }
-
-    let mut trees = Vec::with_capacity(req.trees.len());
-    let mut incoming_trees = HashMap::new();
-    for wire in &req.trees {
-        let tree = tree_data_to_core(wire)?;
-        if incoming_trees
-            .insert(tree.hash.clone(), tree.clone())
-            .is_some()
-        {
-            return Err(format!("duplicate incoming tree {}", tree.hash));
-        }
-        trees.push(tree);
-    }
-
-    let mut blobs = Vec::with_capacity(req.blobs.len());
-    let mut incoming_blobs = HashMap::new();
-    for wire in &req.blobs {
-        let hash = wire_hash("blob", &wire.hash)?;
-        if incoming_blobs.contains_key(&hash) {
-            return Err(format!("duplicate incoming blob {hash}"));
-        }
-        let (content, chunks, inline_chunk) = if wire.chunks.is_empty() {
-            if wire.size != wire.content.len() as u64 {
-                return Err(format!(
-                    "inline blob {hash} declares size {} but carries {} bytes",
-                    wire.size,
-                    wire.content.len()
-                ));
-            }
-            if hash_bytes(&wire.content) != hash {
-                return Err(format!("inline blob {hash} content hash mismatch"));
-            }
-            let chunk = ChunkInfo {
-                hash: hash.clone(),
-                offset: 0,
-                length: wire
-                    .content
-                    .len()
-                    .try_into()
-                    .map_err(|_| format!("inline blob {hash} exceeds chunk size range"))?,
-            };
-            (
-                wire.content.clone(),
-                vec![chunk],
-                Some((hash.clone(), wire.content.clone())),
-            )
-        } else {
-            if !wire.content.is_empty() {
-                return Err(format!(
-                    "chunked blob {hash} must not also carry inline content"
-                ));
-            }
-            let mut expected_offset = 0u64;
-            let mut chunk_infos = Vec::with_capacity(wire.chunks.len());
-            let mut hasher = blake3::Hasher::new();
-            for chunk in &wire.chunks {
-                let chunk_hash = wire_hash("chunk", &chunk.hash)?;
-                if chunk.offset != expected_offset {
-                    return Err(format!(
-                        "blob {hash} chunk {} starts at {}, expected {expected_offset}",
-                        chunk.hash, chunk.offset
-                    ));
-                }
-                let bytes = get_chunk(&chunk_hash)?
-                    .ok_or_else(|| format!("blob {hash} is missing chunk {chunk_hash}"))?;
-                if bytes.len() != chunk.size as usize || hash_bytes(&bytes) != chunk_hash {
-                    return Err(format!(
-                        "blob {hash} chunk {chunk_hash} size or content hash mismatch"
-                    ));
-                }
-                expected_offset = expected_offset
-                    .checked_add(chunk.size as u64)
-                    .ok_or_else(|| format!("blob {hash} chunk offsets overflow"))?;
-                chunk_infos.push(ChunkInfo {
-                    hash: chunk_hash,
-                    offset: chunk.offset,
-                    length: chunk.size,
-                });
-                hasher.update(&bytes);
-            }
-            if expected_offset != wire.size {
-                return Err(format!(
-                    "blob {hash} chunk chain totals {expected_offset}, declared size {}",
-                    wire.size
-                ));
-            }
-            let actual = Hash(hasher.finalize().to_hex().to_string());
-            if actual != hash {
-                return Err(format!("blob {hash} chunk chain content hash mismatch"));
-            }
-            (Vec::new(), chunk_infos, None)
-        };
-        let blob = Blob {
-            hash: hash.clone(),
-            size: wire.size,
-            content,
-        };
-        incoming_blobs.insert(hash, blobs.len());
-        blobs.push(ValidatedStagedBlob {
-            blob,
-            chunks,
-            inline_chunk,
-        });
-    }
-
-    let object_only = commits.is_empty();
-    let mut reached_trees = HashSet::new();
-    let mut reached_blobs = HashSet::new();
-    let mut resolved_tree_entries = 0usize;
-    let mut stack: Vec<Hash> = if object_only {
-        // Object-only staging is the bounded prelude for a commit whose
-        // closure exceeds one admission envelope. Treat every supplied tree
-        // as a root, while still requiring all of its dependencies to be
-        // supplied in this request or already durably stored.
-        incoming_trees.keys().cloned().collect()
-    } else {
-        commits
-            .iter()
-            .map(|commit| commit.manifest_hash.clone())
-            .collect()
-    };
-    while let Some(hash) = stack.pop() {
-        if hash == Tree::empty_hash() || !reached_trees.insert(hash.clone()) {
-            continue;
-        }
-        if tree_admitted(&hash) {
-            continue;
-        }
-        let tree = match incoming_trees.get(&hash) {
-            Some(tree) => tree.clone(),
-            None => get_tree(&hash)?.ok_or_else(|| format!("missing reachable tree {hash}"))?,
-        };
-        resolved_tree_entries = resolved_tree_entries
-            .checked_add(tree.entries.len())
-            .ok_or_else(|| "resolved tree entry count overflow".to_string())?;
-        if resolved_tree_entries > max_entries {
-            return Err(format!(
-                "resolved tree traversal exceeds limit {max_entries}"
-            ));
-        }
-        for entry in tree.entries {
-            match entry.kind {
-                TreeEntryKind::Tree => stack.push(entry.hash),
-                TreeEntryKind::Blob => {
-                    if !reached_blobs.insert(entry.hash.clone()) {
-                        continue;
-                    }
-                    if !incoming_blobs.contains_key(&entry.hash) && !verify_blob(&entry.hash)? {
-                        return Err(format!("missing or corrupt reachable blob {}", entry.hash));
-                    }
-                }
-            }
-        }
-    }
-    if let Some(extra) = incoming_trees
-        .keys()
-        .find(|hash| !reached_trees.contains(*hash) && !tree_admitted(hash))
-    {
-        return Err(format!(
-            "incoming tree {extra} is not reachable from a commit"
-        ));
-    }
-    if let Some(extra) = incoming_blobs
-        .keys()
-        .find(|hash| !object_only && !reached_blobs.contains(*hash) && !blob_admitted(hash))
-    {
-        return Err(format!(
-            "incoming blob {extra} is not reachable from a commit"
-        ));
-    }
-
-    Ok(ValidatedStagedClosure {
-        commits,
-        trees,
-        blobs,
-        resolved_tree_entries,
-    })
-}
-
-/// Test whether `tip` reaches `boundary` through parent or merge-parent edges.
-/// `None` is the explicit empty-branch boundary and is always reached.
-pub fn commit_reaches_boundary<F>(
-    tip: &Hash,
-    boundary: Option<&Hash>,
-    mut get_commit: F,
-) -> Result<bool, String>
-where
-    F: FnMut(&Hash) -> Result<Option<Commit>, String>,
-{
-    let Some(boundary) = boundary else {
-        return Ok(true);
-    };
-    let mut seen = HashSet::new();
-    let mut stack = vec![tip.clone()];
-    while let Some(hash) = stack.pop() {
-        if &hash == boundary {
-            return Ok(true);
-        }
-        if !seen.insert(hash.clone()) {
-            continue;
-        }
-        let Some(commit) = get_commit(&hash)? else {
-            continue;
-        };
-        if let Some(parent) = commit.parent_hash {
-            stack.push(parent);
-        }
-        if let Some(merge_parent) = commit.merge_parent_hash {
-            stack.push(merge_parent);
-        }
-    }
-    Ok(false)
 }
 
 /// Convert a core [`Tree`] to wire [`TreeData`].
@@ -1986,97 +1538,6 @@ mod tests {
         )
         .unwrap();
         commit_to_wire(&commit)
-    }
-
-    #[test]
-    fn validation_over_admitted_trees_skips_their_closure_and_accepts_redundant_copies() {
-        let published_blob = b"published\n".to_vec();
-        let new_blob = b"new\n".to_vec();
-        let entry = |path: &str, content: &[u8]| crate::ManifestEntry {
-            path: path.to_string(),
-            blob_hash: hash_bytes(content),
-            mode: FileMode::Regular,
-        };
-        let built = crate::build_tree(&[
-            entry("new.txt", &new_blob),
-            entry("sub/old.txt", &published_blob),
-        ])
-        .unwrap();
-        let sub = built
-            .trees
-            .iter()
-            .find(|tree| tree.hash != built.root_hash)
-            .unwrap()
-            .clone();
-        let timestamp = chrono::DateTime::parse_from_rfc3339("2026-06-24T00:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
-        let commit = Commit::with_timestamp(
-            "feature".to_string(),
-            None,
-            None,
-            built.root_hash.clone(),
-            "tester".to_string(),
-            None,
-            Vec::new(),
-            timestamp,
-        )
-        .unwrap();
-        let req = StagedPushRequest {
-            stage_id: "ordinary_push_validation".to_string(),
-            expected_branch_head: None,
-            branch: BranchPushData {
-                name: "feature".to_string(),
-                description: None,
-                parent_branch: Some("main".to_string()),
-                status: "open".to_string(),
-                created_at: "2026-06-24T00:00:00Z".to_string(),
-                close_reason: None,
-            },
-            finalize: false,
-            force: false,
-            target_head: None,
-            commits: vec![commit_to_wire(&commit)],
-            // A redundant copy of the already-admitted `sub` tree, as a client
-            // that can't prune its upload would send.
-            trees: built.trees.iter().map(tree_to_wire).collect(),
-            blobs: vec![BlobData {
-                hash: hash_bytes(&new_blob).to_string(),
-                size: new_blob.len() as u64,
-                content: new_blob.clone(),
-                chunks: Vec::new(),
-                mapping_proof_token: None,
-            }],
-        };
-
-        let admitted = validate_staged_closure_over_admitted(
-            &req,
-            |_| Ok(false),
-            |hash| Ok((hash == &sub.hash).then(|| sub.clone())),
-            |hash| panic!("blob {hash} under an admitted tree must not be re-verified"),
-            |_| Ok(None),
-            |hash| hash == &sub.hash,
-            |hash| hash == &hash_bytes(&published_blob),
-        )
-        .expect("a closure ending in admitted trees is complete");
-        assert_eq!(admitted.trees.len(), 2);
-        assert_eq!(admitted.blobs.len(), 1);
-
-        // Without the admitted-tree hint the walk descends and must verify
-        // the stored blob, as before.
-        let mut verified = Vec::new();
-        validate_staged_closure(
-            &req,
-            |_| Ok(false),
-            |hash| Ok((hash == &sub.hash).then(|| sub.clone())),
-            |hash| {
-                verified.push(hash.clone());
-                Ok(true)
-            },
-            |_| Ok(None),
-        )
-        .unwrap();
-        assert_eq!(verified, vec![hash_bytes(&published_blob)]);
     }
 
     #[test]

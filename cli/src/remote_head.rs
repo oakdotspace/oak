@@ -17,8 +17,7 @@
 //!   only while the stored head is still the local `main` head.
 //! * [`RemoteHeadSource::Cached`] is never the same thing as
 //!   [`RemoteHeadSource::VerifiedRemote`]: callers that certify or promise
-//!   "latest" use [`ObservePolicy::MustVerify`] and get one head GET per
-//!   invocation.
+//!   "latest" use [`observe`] and get one head GET per invocation.
 //! * A failed verification is reported ([`RemoteHeadSource::Unverified`]),
 //!   never papered over with the cached value.
 
@@ -131,17 +130,6 @@ pub fn rfc3339(unix_secs: u64) -> Option<String> {
         .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
 }
 
-/// What a caller needs from an observation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ObservePolicy {
-    /// Ask the remote in this invocation (one head GET; `main`'s objects are
-    /// fetched only when the head moved). Used by anything that promises
-    /// "latest main" or certifies against it.
-    MustVerify,
-    /// No network. Reports what is on record.
-    Offline,
-}
-
 /// Network-leg options for [`observe`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ObserveOptions<'a> {
@@ -213,8 +201,7 @@ fn stored_observation_time(
     Ok(Some(at))
 }
 
-/// What is on record for `main`, with no network I/O
-/// ([`ObservePolicy::Offline`]).
+/// What is on record for `main`, with no network I/O.
 pub fn on_record(repo: &dyn Repository) -> Result<RemoteHeadObservation> {
     let head = repo.get_branch_head(DEFAULT_BRANCH)?;
     let observed_at = if remote_configured(repo)? {
@@ -235,7 +222,9 @@ pub fn on_record(repo: &dyn Repository) -> Result<RemoteHeadObservation> {
     })
 }
 
-/// Observe the remote `main` head under `policy`.
+/// Ask the remote for its `main` head in this invocation (one head GET;
+/// `main`'s objects are fetched only when the head moved). Used by anything
+/// that promises "latest main" or certifies against it.
 ///
 /// Network failures are part of the answer ([`RemoteHeadSource::Unverified`]),
 /// not an `Err`: the caller decides what an unverified head permits. `Err` is
@@ -246,15 +235,10 @@ pub fn on_record(repo: &dyn Repository) -> Result<RemoteHeadObservation> {
 /// advances (no working-tree change), exactly as `oak fetch` does.
 pub async fn observe(
     repo: &dyn Repository,
-    policy: ObservePolicy,
     options: ObserveOptions<'_>,
 ) -> Result<RemoteHeadObservation> {
     let recorded = on_record(repo)?;
-    let verify = match policy {
-        ObservePolicy::MustVerify => true,
-        ObservePolicy::Offline => false,
-    };
-    if !verify || (options.remote_override.is_none() && !remote_configured(repo)?) {
+    if options.remote_override.is_none() && !remote_configured(repo)? {
         return Ok(recorded);
     }
     match sync::fetch_parent_with_bounds(
@@ -462,16 +446,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn no_remote_is_local_only_under_every_policy() {
+    async fn no_remote_is_local_only() {
         let (repo, head) = repo_with_main(true);
         let head = head.unwrap();
-        for policy in [ObservePolicy::MustVerify, ObservePolicy::Offline] {
-            let seen = observe(&*repo, policy, ObserveOptions::default())
-                .await
-                .unwrap();
-            assert_eq!(seen.source, RemoteHeadSource::LocalOnly, "{policy:?}");
-            assert_eq!(seen.head, Some(head.clone()));
-        }
+        let seen = observe(&*repo, ObserveOptions::default()).await.unwrap();
+        assert_eq!(seen.source, RemoteHeadSource::LocalOnly);
+        assert_eq!(seen.head, Some(head));
     }
 
     async fn server_reporting(head: Option<&Hash>) -> MockServer {
@@ -517,26 +497,12 @@ mod tests {
         link(&repo, &server.uri());
         record_verified(&*repo, Some(&head)); // a 0 s old cache
 
-        let seen = observe(&*repo, ObservePolicy::MustVerify, ObserveOptions::default())
-            .await
-            .unwrap();
+        let seen = observe(&*repo, ObserveOptions::default()).await.unwrap();
         let _ = crate::output::end_capture();
         assert_eq!(seen.source, RemoteHeadSource::VerifiedRemote);
         assert_eq!(seen.head, Some(head));
         assert!(seen.is_verified());
         assert_eq!(head_requests(&server).await, 1, "exactly one head GET");
-    }
-
-    #[tokio::test]
-    async fn offline_never_touches_the_network() {
-        let (repo, head) = hydrated_repo();
-        let server = server_reporting(Some(&head)).await;
-        link(&repo, &server.uri());
-        let seen = observe(&*repo, ObservePolicy::Offline, ObserveOptions::default())
-            .await
-            .unwrap();
-        assert_eq!(seen.source, RemoteHeadSource::LocalOnly);
-        assert_eq!(head_requests(&server).await, 0);
     }
 
     #[tokio::test]
@@ -547,9 +513,7 @@ mod tests {
         link(&repo, "http://127.0.0.1:1");
         record_verified(&*repo, Some(&head));
 
-        let seen = observe(&*repo, ObservePolicy::MustVerify, ObserveOptions::default())
-            .await
-            .unwrap();
+        let seen = observe(&*repo, ObserveOptions::default()).await.unwrap();
         let _ = crate::output::end_capture();
         assert!(
             matches!(seen.source, RemoteHeadSource::Unverified { .. }),

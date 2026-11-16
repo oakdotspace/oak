@@ -50,8 +50,6 @@ pub enum NextCommand {
     InfoJson,
     /// `oak agent state --json`
     AgentStateJson,
-    /// `oak agent state --json --compact`
-    AgentStateJsonCompact,
     /// `oak merge --continue`
     MergeContinue,
     /// `oak merge --abort`
@@ -88,8 +86,6 @@ pub enum NextCommand {
     RepoListJson,
     /// `oak branch list --json`
     BranchListJson,
-    /// `oak branch review BRANCH --remote --merge-preview --json`
-    BranchReviewRemoteMergePreview { branch: String },
     /// `oak branch show NAME --remote --json`
     BranchShowRemote { name: String },
     /// `oak branch diff NAME --remote --json [--against B] [--diff-mode M] [-- PATHS]`
@@ -103,8 +99,6 @@ pub enum NextCommand {
     },
     /// `oak branch review NAME --remote --json [--merge-preview]`
     BranchReviewRemote { name: String, merge_preview: bool },
-    /// `oak sparse list --json`
-    SparseListJson,
     /// `oak mount list --json`
     MountListJson,
     /// The exact command line this process was invoked with ("try the same
@@ -133,7 +127,6 @@ oak_core::closed_vocabulary! {
         StatusJsonCompact => "status_json_compact",
         InfoJson => "info_json",
         AgentStateJson => "agent_state_json",
-        AgentStateJsonCompact => "agent_state_json_compact",
         MergeContinue => "merge_continue",
         MergeAbort => "merge_abort",
         ConflictStatusJson => "conflict_status_json",
@@ -152,11 +145,9 @@ oak_core::closed_vocabulary! {
         Whoami => "whoami",
         RepoListJson => "repo_list_json",
         BranchListJson => "branch_list_json",
-        BranchReviewRemoteMergePreview => "branch_review_remote_merge_preview",
         BranchShowRemote => "branch_show_remote",
         BranchDiffRemote => "branch_diff_remote",
         BranchReviewRemote => "branch_review_remote",
-        SparseListJson => "sparse_list_json",
         MountListJson => "mount_list_json",
         SameInvocation => "same_invocation",
         SameInvocationClean => "same_invocation_clean",
@@ -173,7 +164,6 @@ impl NextCommand {
             NextCommand::StatusJsonCompact => NextCommandKind::StatusJsonCompact,
             NextCommand::InfoJson => NextCommandKind::InfoJson,
             NextCommand::AgentStateJson => NextCommandKind::AgentStateJson,
-            NextCommand::AgentStateJsonCompact => NextCommandKind::AgentStateJsonCompact,
             NextCommand::MergeContinue => NextCommandKind::MergeContinue,
             NextCommand::MergeAbort => NextCommandKind::MergeAbort,
             NextCommand::ConflictStatusJson => NextCommandKind::ConflictStatusJson,
@@ -192,13 +182,9 @@ impl NextCommand {
             NextCommand::Whoami { .. } => NextCommandKind::Whoami,
             NextCommand::RepoListJson => NextCommandKind::RepoListJson,
             NextCommand::BranchListJson => NextCommandKind::BranchListJson,
-            NextCommand::BranchReviewRemoteMergePreview { .. } => {
-                NextCommandKind::BranchReviewRemoteMergePreview
-            }
             NextCommand::BranchShowRemote { .. } => NextCommandKind::BranchShowRemote,
             NextCommand::BranchDiffRemote { .. } => NextCommandKind::BranchDiffRemote,
             NextCommand::BranchReviewRemote { .. } => NextCommandKind::BranchReviewRemote,
-            NextCommand::SparseListJson => NextCommandKind::SparseListJson,
             NextCommand::MountListJson => NextCommandKind::MountListJson,
             NextCommand::SameInvocation(_) => NextCommandKind::SameInvocation,
             NextCommand::SameInvocationClean(_) => NextCommandKind::SameInvocationClean,
@@ -218,7 +204,6 @@ impl NextCommand {
             NextCommand::StatusJsonCompact,
             NextCommand::InfoJson,
             NextCommand::AgentStateJson,
-            NextCommand::AgentStateJsonCompact,
             NextCommand::MergeContinue,
             NextCommand::MergeAbort,
             NextCommand::ConflictStatusJson,
@@ -237,10 +222,6 @@ impl NextCommand {
             NextCommand::Whoami { remote: awkward() },
             NextCommand::RepoListJson,
             NextCommand::BranchListJson,
-            NextCommand::BranchReviewRemoteMergePreview { branch: awkward() },
-            NextCommand::BranchReviewRemoteMergePreview {
-                branch: "--json".to_string(),
-            },
             NextCommand::BranchShowRemote {
                 name: "feature/x".to_string(),
             },
@@ -260,7 +241,6 @@ impl NextCommand {
                 name: "feature/x".to_string(),
                 merge_preview: true,
             },
-            NextCommand::SparseListJson,
             NextCommand::MountListJson,
             NextCommand::SameInvocation("oak merge --dry-run --json".to_string()),
             NextCommand::SameInvocationClean("oak switch -c work --clean".to_string()),
@@ -277,7 +257,6 @@ impl NextCommand {
             NextCommand::StatusJsonCompact => "oak status --json --compact".to_string(),
             NextCommand::InfoJson => "oak info --json".to_string(),
             NextCommand::AgentStateJson => "oak agent state --json".to_string(),
-            NextCommand::AgentStateJsonCompact => "oak agent state --json --compact".to_string(),
             NextCommand::MergeContinue => "oak merge --continue".to_string(),
             NextCommand::MergeAbort => "oak merge --abort".to_string(),
             NextCommand::ConflictStatusJson => "oak conflict status --json".to_string(),
@@ -302,10 +281,6 @@ impl NextCommand {
             }
             NextCommand::RepoListJson => "oak repo list --json".to_string(),
             NextCommand::BranchListJson => "oak branch list --json".to_string(),
-            NextCommand::BranchReviewRemoteMergePreview { branch } => format!(
-                "oak branch review --remote --merge-preview --json -- {}",
-                shell_quote(branch)
-            ),
             NextCommand::BranchShowRemote { name } => {
                 format!("oak branch show {} --remote --json", shell_quote(name))
             }
@@ -340,7 +315,6 @@ impl NextCommand {
                 }
                 line
             }
-            NextCommand::SparseListJson => "oak sparse list --json".to_string(),
             NextCommand::MountListJson => MOUNT_LIST_JSON.to_string(),
             NextCommand::SameInvocation(command)
             | NextCommand::SameInvocationClean(command)

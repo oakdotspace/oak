@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use oak_core::{ChangeType, Commit, FileChange, FileStatus};
+use oak_core::{ChangeType, Commit, FileChange};
 use serde::Serialize;
 
 pub const COMPACT_CHANGE_LIMIT: usize = 20;
@@ -1842,18 +1842,6 @@ pub fn blank() {
     emit_line("");
 }
 
-/// Format a file status for display
-pub fn format_status(status: FileStatus, path: &str) -> String {
-    let (color, prefix) = match status {
-        FileStatus::Added => (colors::GREEN, "A"),
-        FileStatus::Modified => (colors::YELLOW, "M"),
-        FileStatus::Deleted => (colors::RED, "D"),
-        FileStatus::Unchanged => (colors::DIM, " "),
-    };
-
-    format!("{}{}{} {}", color, prefix, colors::RESET, path)
-}
-
 /// Format a change type for display
 pub fn format_change_type(change_type: ChangeType, path: &str) -> String {
     let (color, prefix) = match change_type {
@@ -2307,10 +2295,6 @@ mod tests {
         if stdout_colors_enabled() {
             return; // CLICOLOR_FORCE set in the environment; nothing to assert
         }
-        assert_eq!(
-            format_status(FileStatus::Modified, "src/lib.rs"),
-            "M src/lib.rs"
-        );
         assert_eq!(format_change_type(ChangeType::Added, "a.txt"), "A a.txt");
         assert_eq!(format_rename("old.rs", "new.rs"), "R old.rs -> new.rs");
         assert_eq!(format_diff_line("+added line"), "+added line");

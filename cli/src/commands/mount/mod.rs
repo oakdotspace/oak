@@ -36,7 +36,10 @@ pub mod fuse_fs;
 pub mod projfs_fs;
 pub mod pull;
 pub mod remote;
-pub mod repo_cache;
+// Blob content shared across mounts of one repo; only the FUSE / FSKit core
+// reads through it.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod shared_blobs;
 pub mod spawn;
 pub mod state;
 pub mod worktree;
@@ -1175,36 +1178,18 @@ pub async fn serve(
         cache.store_branch(&branch_obj)?;
     }
 
-    // Remount fast path: if the per-repo cache already holds this exact head
-    // commit (manifest + blob metadata), seed the mount cache locally and skip
-    // the commits/info and blobs/info round trips. Keyed strictly by the
-    // commit hash the live head request just returned, so a hit can never be
-    // stale. Any cache error degrades to the normal fetch path.
+    // Fetch the head commit + manifest into the cache (no blobs yet).
     let head_hash = Hash(base_commit.clone());
-    let cached_sizes = match repo_cache::try_seed(cache.as_ref(), remote, &owner, &name, &head_hash)
-    {
-        Ok(seeded) => seeded,
-        Err(e) => {
-            output::warning(&format!("repo cache unavailable ({e}); fetching instead"));
-            None
-        }
-    };
-
-    if cached_sizes.is_some() {
-        output::info("Reusing cached head commit + manifest (head unchanged)...");
-    } else {
-        // Fetch the head commit + manifest into the cache (no blobs yet).
-        output::info("Fetching head commit + manifest...");
-        remote::fetch_commit_into_cache(
-            cache.as_ref(),
-            remote,
-            &owner,
-            &name,
-            &head_hash,
-            token.as_deref(),
-        )
-        .await?;
-    }
+    output::info("Fetching head commit + manifest...");
+    remote::fetch_commit_into_cache(
+        cache.as_ref(),
+        remote,
+        &owner,
+        &name,
+        &head_hash,
+        token.as_deref(),
+    )
+    .await?;
 
     let virtual_branch = match &mounted {
         // Existing-branch mount: the branch itself is the mount's writable
@@ -1291,28 +1276,23 @@ pub async fn serve(
         entries: Vec::new(),
     };
 
-    // The stat-size map `getattr` serves from. The repo-cache fast path
-    // already carries it. Otherwise the FUSE / FSKit core sizes each directory
-    // the first time it's listed (`MountCore::prefetch_dir_sizes`) instead of
-    // sizing every blob in the repo before the mount comes up; ProjFS builds
-    // its whole tree up front, so Windows still derives the map here.
-    let sizes: HashMap<String, u64> = match cached_sizes {
-        Some(sizes) => sizes,
-        #[cfg(target_os = "windows")]
-        None => {
-            rebuild_base_sizes(
-                &cache,
-                &head_commit_obj.manifest_hash,
-                remote,
-                &owner,
-                &name,
-                token.as_deref(),
-            )
-            .await?
-        }
-        #[cfg(not(target_os = "windows"))]
-        None => HashMap::new(),
-    };
+    // The stat-size map `getattr` serves from. The FUSE / FSKit core sizes
+    // each directory the first time it's listed
+    // (`MountCore::prefetch_dir_sizes`) instead of sizing every blob in the
+    // repo before the mount comes up; ProjFS builds its whole tree up front,
+    // so Windows still derives the map here.
+    #[cfg(target_os = "windows")]
+    let sizes: HashMap<String, u64> = rebuild_base_sizes(
+        &cache,
+        &head_commit_obj.manifest_hash,
+        remote,
+        &owner,
+        &name,
+        token.as_deref(),
+    )
+    .await?;
+    #[cfg(not(target_os = "windows"))]
+    let sizes: HashMap<String, u64> = HashMap::new();
 
     // Hand off to the FUSE layer (blocks until unmount).
     output::success(&format!(

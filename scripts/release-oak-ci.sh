@@ -766,7 +766,7 @@ publish_verify() {
     got=$(shasum -a 256 "$dl/$platform.bin" | awk '{print $1}')
     if [ "$got" != "$want" ]; then
       state_is promoted_preexisting true \
-        && warn "$version was already promoted with different bytes; promoted versions are immutable (see the retry matrix in docs/release-0.102.0-runbook.md)."
+        && warn "$version was already promoted with different bytes; promoted versions are immutable, so bump the version and release again."
       die "$url serves sha256 $got, expected $want."
     fi
     served=$(curl --fail-with-body -sS "$url/sha256") || die "$url/sha256 is not being served."

@@ -1226,21 +1226,6 @@ fn test_commit_tracks_oak_permissions_without_tracking_oak_state() {
 }
 
 #[test]
-fn test_branch_edit_description() {
-    let temp = TempDir::new().unwrap();
-    init_repo(temp.path());
-
-    // Edit the default local branch's description (no local `main` row exists
-    // under the new model — `main` lives only on the server).
-    oak_cli::commands::branch::edit_branch(temp.path(), DEFAULT_BRANCH, "Updated description")
-        .unwrap();
-
-    let repo = open_repo(temp.path());
-    let branch = repo.get_branch(DEFAULT_BRANCH).unwrap().unwrap();
-    assert_eq!(branch.description, Some("Updated description".to_string()));
-}
-
-#[test]
 fn test_branch_close() {
     let temp = TempDir::new().unwrap();
     init_repo(temp.path());
@@ -1972,7 +1957,6 @@ fn test_switch_create_without_name_verifies_remote_even_when_main_recently_check
     );
     let repo = open_repo(temp.path());
     let current = repo.get_current_branch_name().unwrap().unwrap();
-    assert_eq!(created.branch, current);
     assert_eq!(
         repo.get_branch_head(&current).unwrap().as_ref(),
         Some(&main_hash)
@@ -3798,42 +3782,6 @@ fn test_reset_restores_deleted_file() {
         fs::read_to_string(temp.path().join("important.txt")).unwrap(),
         "don't delete me"
     );
-}
-
-// ============================================================
-// File permissions tests (Unix only)
-// ============================================================
-
-#[cfg(unix)]
-#[test]
-fn test_file_permissions_regular() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let temp = TempDir::new().unwrap();
-    let file_path = temp.path().join("regular.txt");
-    fs::write(&file_path, "content").unwrap();
-
-    oak_cli::file_permissions::apply_file_permissions(&file_path, oak_core::FileMode::Regular)
-        .unwrap();
-
-    let mode = fs::metadata(&file_path).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o644, "regular files should be 644");
-}
-
-#[cfg(unix)]
-#[test]
-fn test_file_permissions_executable() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let temp = TempDir::new().unwrap();
-    let file_path = temp.path().join("script.sh");
-    fs::write(&file_path, "#!/bin/bash").unwrap();
-
-    oak_cli::file_permissions::apply_file_permissions(&file_path, oak_core::FileMode::Executable)
-        .unwrap();
-
-    let mode = fs::metadata(&file_path).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o755, "executable files should be 755");
 }
 
 // ---------------------------------------------------------------------------

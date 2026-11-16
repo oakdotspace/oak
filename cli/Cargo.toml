@@ -120,7 +120,7 @@ fuser = { version = "0.15", default-features = false }
 block2 = { version = "0.6" }
 
 # Microsoft's Rust bindings for the Win32 ProjFS API. Pulled in only on
-# Windows; the `windows-core` types (PCWSTR, HRESULT, GUID) come along.
+# Windows; the core types (PCWSTR, HRESULT, GUID) come along as `windows::core`.
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62", features = [
     "Win32_Foundation",
@@ -130,7 +130,6 @@ windows = { version = "0.62", features = [
     "Win32_System_IO",
     "Win32_System_Threading",
 ] }
-windows-core = { version = "0.62" }
 
 [dev-dependencies]
 tempfile.workspace = true

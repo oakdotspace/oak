@@ -47,8 +47,7 @@ impl RepoContext {
     /// Open the underlying `Repository` for this context.
     ///
     /// Returns a `Box<dyn Repository>` so callers don't need to branch on backend.
-    /// Commands that depend on a feature unique to one backend should check
-    /// `repo.capabilities()` and fail with a clear message.
+    /// Methods a backend doesn't support return `OakError::Unsupported`.
     pub fn open(&self) -> Result<Box<dyn Repository>> {
         crate::commands::switch::ensure_no_pending(&self.oak_dir)?;
         self.open_for_switch()

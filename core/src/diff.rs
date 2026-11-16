@@ -456,30 +456,6 @@ impl Hunk {
     }
 }
 
-/// Represents overall status of a file
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FileStatus {
-    /// File is new (not in previous commit)
-    Added,
-    /// File was modified
-    Modified,
-    /// File was deleted
-    Deleted,
-    /// File is unchanged
-    Unchanged,
-}
-
-impl std::fmt::Display for FileStatus {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            FileStatus::Added => write!(f, "A"),
-            FileStatus::Modified => write!(f, "M"),
-            FileStatus::Deleted => write!(f, "D"),
-            FileStatus::Unchanged => write!(f, " "),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

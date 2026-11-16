@@ -89,10 +89,6 @@ impl RepositoryCredential {
     pub fn token_for(&self, remote: &str) -> Option<String> {
         (remote_origin(remote).as_deref() == Some(self.origin.as_str())).then(|| self.token.clone())
     }
-
-    pub fn origin(&self) -> &str {
-        &self.origin
-    }
 }
 
 /// Load the repository key and its bound origin. The binding is

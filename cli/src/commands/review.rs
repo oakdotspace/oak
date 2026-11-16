@@ -15,9 +15,7 @@ use crate::commands::triage::{
     TargetRisk, UniqueContributionJson,
 };
 use crate::output;
-use crate::remote_head::{
-    self, ObserveOptions, ObservePolicy, RemoteHeadObservation, RemoteHeadSource,
-};
+use crate::remote_head::{self, ObserveOptions, RemoteHeadObservation, RemoteHeadSource};
 
 #[cfg(test)]
 use oak_core::SqliteRepository;
@@ -5532,7 +5530,6 @@ pub fn merge_preview_branch_json(
     let target = match (targets_main, &ctx.backend, offline) {
         (true, crate::resolve::Backend::Sqlite, false) => rt.block_on(remote_head::observe(
             repo.as_ref(),
-            ObservePolicy::MustVerify,
             ObserveOptions {
                 remote_override: None,
                 quiet: true,

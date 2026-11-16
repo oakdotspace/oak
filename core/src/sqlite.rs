@@ -11,7 +11,7 @@ use crate::hash::hash_bytes;
 use crate::{
     Blob, Branch, BranchStatus, CanonicalChangeSetV1, ChangeScopeV1, ChangeType, ChunkInfo,
     CloseReason, Commit, FileChange, FileMode, Hash, Manifest, ManifestEntry, MetadataKey,
-    OakError, Result, Tag, Tree, TreeEntry, TreeEntryKind, CHANGE_SET_OBJECT_FORMAT_V1,
+    OakError, Result, Tree, TreeEntry, TreeEntryKind, CHANGE_SET_OBJECT_FORMAT_V1,
 };
 
 use crate::traits::{BlobSource, Repository, StatCacheEntry};
@@ -1452,16 +1452,6 @@ impl SqliteRepository {
         Ok(())
     }
 
-    /// Unfenced compatibility entry point: inserts missing branches and refreshes
-    /// lifecycle fields, but conservatively preserves every existing description.
-    /// This cannot safely refresh remote description text without a fetch-start token.
-    #[deprecated(
-        note = "capture description_generation before fetching and use upsert_branch_metadata_at_generation"
-    )]
-    pub fn upsert_branch_metadata(&self, branch: &Branch) -> Result<()> {
-        self.reconcile_branch_metadata(branch, true, -1).map(|_| ())
-    }
-
     /// Reconcile cached metadata with a remote row, retaining pending local descriptions.
     ///
     /// `store_branch` is insert-only because local callers often create a
@@ -2216,10 +2206,6 @@ impl Repository for SqliteRepository {
         )
         .map_err(|e| OakError::Database(e.to_string()))?;
         Ok(())
-    }
-
-    fn put_blobs(&self, contents: Vec<Vec<u8>>) -> Result<Vec<Hash>> {
-        self.put_blob_sources(contents.into_iter().map(BlobSource::from_content).collect())
     }
 
     fn put_blob_sources(&self, sources: Vec<BlobSource>) -> Result<Vec<Hash>> {
@@ -3345,59 +3331,6 @@ impl Repository for SqliteRepository {
         Ok(())
     }
 
-    // --- Tag operations ---
-
-    fn create_tag(&self, name: &str, commit_hash: &Hash) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT INTO tags (name, commit_hash, created_at) VALUES (?1, ?2, ?3)",
-            params![name, commit_hash.as_str(), chrono::Utc::now().to_rfc3339()],
-        )
-        .map_err(|e| OakError::Database(e.to_string()))?;
-        Ok(())
-    }
-
-    fn list_tags(&self) -> Result<Vec<Tag>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn
-            .prepare("SELECT name, commit_hash, created_at FROM tags ORDER BY created_at ASC")
-            .map_err(|e| OakError::Database(e.to_string()))?;
-
-        let tags = stmt
-            .query_map([], |row| {
-                let name: String = row.get(0)?;
-                let commit_hash: String = row.get(1)?;
-                let created_at_str: String = row.get(2)?;
-                Ok((name, commit_hash, created_at_str))
-            })
-            .map_err(|e| OakError::Database(e.to_string()))?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|e| OakError::Database(e.to_string()))?;
-
-        tags.into_iter()
-            .map(|(name, commit_hash, created_at_str)| {
-                let created_at =
-                    crate::parse_stored_timestamp(&created_at_str).ok_or_else(|| {
-                        OakError::Database(format!(
-                            "tag '{name}' has an unreadable created_at value in local storage"
-                        ))
-                    })?;
-                Ok(Tag {
-                    name,
-                    commit_hash: Hash(commit_hash),
-                    created_at,
-                })
-            })
-            .collect()
-    }
-
-    fn delete_tag(&self, name: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM tags WHERE name = ?1", params![name])
-            .map_err(|e| OakError::Database(e.to_string()))?;
-        Ok(())
-    }
-
     // --- Chunk operations ---
 
     fn store_chunk(&self, hash: &Hash, content: &[u8]) -> Result<()> {
@@ -3428,30 +3361,6 @@ impl Repository for SqliteRepository {
             .optional()
             .map_err(|e| OakError::Database(e.to_string()))?;
         Ok(result)
-    }
-
-    fn copy_chunk_to_writer(
-        &self,
-        hash: &Hash,
-        writer: &mut dyn std::io::Write,
-    ) -> Result<Option<u64>> {
-        let conn = self.conn.lock().unwrap();
-        let row: Option<(i64, u64)> = conn
-            .query_row(
-                "SELECT rowid, size FROM chunks WHERE hash = ?1",
-                params![hash.as_str()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_err(|e| OakError::Database(e.to_string()))?;
-        let Some((rowid, size)) = row else {
-            return Ok(None);
-        };
-        let mut blob = conn
-            .blob_open(rusqlite::MAIN_DB, "chunks", "content", rowid, true)
-            .map_err(|e| OakError::Database(e.to_string()))?;
-        std::io::copy(&mut blob, writer)?;
-        Ok(Some(size))
     }
 
     fn has_chunk(&self, hash: &Hash) -> Result<bool> {
@@ -3514,88 +3423,6 @@ impl Repository for SqliteRepository {
         }
     }
 
-    fn atomic_commit(&self, manifest: &Manifest, commit: &Commit, branch_name: &str) -> Result<()> {
-        // Build tree structure outside the transaction so the lock is held briefly.
-        let built = crate::build_tree(&manifest.entries)?;
-
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn
-            .transaction()
-            .map_err(|e| OakError::Database(e.to_string()))?;
-
-        // Store every tree object (skipping ones already present).
-        for tree in &built.trees {
-            let already_present: bool = tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM trees WHERE hash = ?1)",
-                    params![tree.hash.as_str()],
-                    |row| row.get(0),
-                )
-                .map_err(|e| OakError::Database(e.to_string()))?;
-            if already_present {
-                continue;
-            }
-            insert_tree_row(&tx, tree)?;
-        }
-
-        // Store commit + files
-        let inserted = tx
-            .execute(
-            "INSERT OR IGNORE INTO commits (hash, branch_name, parent_hash, merge_parent_hash, manifest_hash, author, message, timestamp) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                commit.hash.as_str(),
-                commit.branch_name,
-                commit.parent_hash.as_ref().map(|h| h.as_str()),
-                commit.merge_parent_hash.as_ref().map(|h| h.as_str()),
-                commit.manifest_hash.as_str(),
-                commit.author,
-                commit.message,
-                commit.timestamp.to_rfc3339(),
-            ],
-        )
-            .map_err(|e| OakError::Database(e.to_string()))?;
-
-        if inserted != 0 {
-            for file in &commit.files {
-                let change_type_str = match file.change_type {
-                    ChangeType::Added => "added",
-                    ChangeType::Modified => "modified",
-                    ChangeType::Deleted => "deleted",
-                    ChangeType::Renamed => "renamed",
-                };
-                tx.execute(
-                    "INSERT INTO commit_files (commit_hash, path, change_type, old_blob_hash, new_blob_hash, old_path) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![
-                        commit.hash.as_str(),
-                        file.path,
-                        change_type_str,
-                        file.old_blob_hash.as_ref().map(|h| h.as_str()),
-                        file.new_blob_hash.as_ref().map(|h| h.as_str()),
-                        file.old_path,
-                    ],
-                )
-                .map_err(|e| OakError::Database(e.to_string()))?;
-            }
-        }
-
-        // Update branch head
-        tx.execute(
-            "INSERT OR REPLACE INTO branch_heads (branch_name, head_hash) VALUES (?1, ?2)",
-            params![branch_name, commit.hash.as_str()],
-        )
-        .map_err(|e| OakError::Database(e.to_string()))?;
-
-        // Update legacy head
-        tx.execute(
-            "INSERT OR REPLACE INTO metadata (key, value) VALUES (?1, ?2)",
-            params!["head", commit.hash.as_str()],
-        )
-        .map_err(|e| OakError::Database(e.to_string()))?;
-
-        tx.commit().map_err(|e| OakError::Database(e.to_string()))?;
-        Ok(())
-    }
-
     fn put_commit_and_advance_refs(
         &self,
         branch_name: String,
@@ -3655,7 +3482,7 @@ impl Repository for SqliteRepository {
     }
 }
 
-// --- Tags as releases (migration 0017) ---
+// --- Test instrumentation ---
 
 impl SqliteRepository {
     /// How many whole trees have been flattened through this handle by
@@ -3675,156 +3502,6 @@ impl SqliteRepository {
     pub fn tree_read_count(&self) -> u64 {
         self.tree_reads.load(Ordering::Relaxed)
     }
-
-    /// Replace every server-synced tag with `snapshot` in one transaction:
-    /// rows missing from the snapshot were deleted on the server. Local-only
-    /// tags (`synced = 0`) are kept unless the snapshot names them.
-    pub fn replace_synced_releases(&self, snapshot: &[crate::LocalRelease]) -> Result<()> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn
-            .transaction()
-            .map_err(|e| OakError::Database(e.to_string()))?;
-        tx.execute(
-            "DELETE FROM tag_assets WHERE tag_name IN (SELECT name FROM tags WHERE synced = 1)",
-            [],
-        )
-        .map_err(|e| OakError::Database(e.to_string()))?;
-        tx.execute("DELETE FROM tags WHERE synced = 1", [])
-            .map_err(|e| OakError::Database(e.to_string()))?;
-        for release in snapshot {
-            write_release(&tx, release)?;
-        }
-        tx.commit().map_err(|e| OakError::Database(e.to_string()))
-    }
-
-    /// Insert or replace one server-synced tag (after a create/edit).
-    pub fn upsert_synced_release(&self, release: &crate::LocalRelease) -> Result<()> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn
-            .transaction()
-            .map_err(|e| OakError::Database(e.to_string()))?;
-        write_release(&tx, release)?;
-        tx.commit().map_err(|e| OakError::Database(e.to_string()))
-    }
-
-    /// Forget one tag and its assets locally (after a server delete).
-    pub fn remove_release(&self, name: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM tag_assets WHERE tag_name = ?1", params![name])
-            .map_err(|e| OakError::Database(e.to_string()))?;
-        conn.execute("DELETE FROM tags WHERE name = ?1", params![name])
-            .map_err(|e| OakError::Database(e.to_string()))?;
-        Ok(())
-    }
-
-    /// Every local tag with its release metadata and assets, newest first.
-    pub fn list_releases(&self) -> Result<Vec<crate::LocalRelease>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn
-            .prepare(
-                "SELECT name, commit_hash, title, notes, is_prerelease, finalized, created_by, \
-                        created_at, published_at, revision, synced \
-                 FROM tags ORDER BY COALESCE(published_at, created_at) DESC, name DESC",
-            )
-            .map_err(|e| OakError::Database(e.to_string()))?;
-        let mut releases = stmt
-            .query_map([], |row| {
-                Ok(crate::LocalRelease {
-                    name: row.get(0)?,
-                    commit_hash: row.get(1)?,
-                    title: row.get(2)?,
-                    notes: row.get(3)?,
-                    prerelease: row.get::<_, i64>(4)? != 0,
-                    finalized: row.get::<_, i64>(5)? != 0,
-                    created_by: row.get(6)?,
-                    created_at: row.get(7)?,
-                    published_at: row.get(8)?,
-                    revision: row.get(9)?,
-                    synced: row.get::<_, i64>(10)? != 0,
-                    assets: Vec::new(),
-                })
-            })
-            .map_err(|e| OakError::Database(e.to_string()))?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|e| OakError::Database(e.to_string()))?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT tag_name, name, blob_hash, size, content_type FROM tag_assets \
-                 ORDER BY tag_name, name",
-            )
-            .map_err(|e| OakError::Database(e.to_string()))?;
-        let assets = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    crate::LocalReleaseAsset {
-                        name: row.get(1)?,
-                        blob_hash: row.get(2)?,
-                        size: row.get::<_, i64>(3)? as u64,
-                        content_type: row.get(4)?,
-                    },
-                ))
-            })
-            .map_err(|e| OakError::Database(e.to_string()))?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|e| OakError::Database(e.to_string()))?;
-        for (tag_name, asset) in assets {
-            if let Some(release) = releases.iter_mut().find(|r| r.name == tag_name) {
-                release.assets.push(asset);
-            }
-        }
-        Ok(releases)
-    }
-
-    pub fn get_release(&self, name: &str) -> Result<Option<crate::LocalRelease>> {
-        Ok(self.list_releases()?.into_iter().find(|r| r.name == name))
-    }
-}
-
-fn write_release(tx: &rusqlite::Transaction<'_>, release: &crate::LocalRelease) -> Result<()> {
-    tx.execute(
-        "INSERT INTO tags (name, commit_hash, created_at, title, notes, is_prerelease, finalized, \
-                           published_at, created_by, revision, synced) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1) \
-         ON CONFLICT(name) DO UPDATE SET commit_hash = excluded.commit_hash, \
-             created_at = excluded.created_at, title = excluded.title, notes = excluded.notes, \
-             is_prerelease = excluded.is_prerelease, finalized = excluded.finalized, \
-             published_at = excluded.published_at, created_by = excluded.created_by, \
-             revision = excluded.revision, synced = 1",
-        params![
-            release.name,
-            release.commit_hash,
-            release.created_at,
-            release.title,
-            release.notes,
-            release.prerelease as i64,
-            release.finalized as i64,
-            release.published_at,
-            release.created_by,
-            release.revision,
-        ],
-    )
-    .map_err(|e| OakError::Database(e.to_string()))?;
-    tx.execute(
-        "DELETE FROM tag_assets WHERE tag_name = ?1",
-        params![release.name],
-    )
-    .map_err(|e| OakError::Database(e.to_string()))?;
-    for asset in &release.assets {
-        tx.execute(
-            "INSERT INTO tag_assets (tag_name, name, blob_hash, size, content_type) \
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                release.name,
-                asset.name,
-                asset.blob_hash,
-                asset.size as i64,
-                asset.content_type
-            ],
-        )
-        .map_err(|e| OakError::Database(e.to_string()))?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -4865,47 +4542,6 @@ mod tests {
         assert_eq!(name, "main");
     }
 
-    fn missing_commit_release(name: &str, commit_hash: &str) -> crate::LocalRelease {
-        crate::LocalRelease {
-            name: name.to_string(),
-            commit_hash: commit_hash.to_string(),
-            title: Some("Behind head".to_string()),
-            notes: None,
-            prerelease: false,
-            finalized: true,
-            created_by: "bot".to_string(),
-            created_at: "2026-11-05T00:00:00+00:00".to_string(),
-            published_at: Some("2026-11-05T00:00:00+00:00".to_string()),
-            revision: 1,
-            synced: true,
-            assets: vec![],
-        }
-    }
-
-    /// A shallow clone holds a tag whose commit it never downloaded.
-    #[test]
-    fn synced_tag_may_name_a_commit_that_is_not_local() {
-        let repo = SqliteRepository::in_memory().unwrap();
-        repo.set_foreign_keys(true).unwrap();
-        let absent = "ab".repeat(32);
-
-        repo.replace_synced_releases(&[missing_commit_release("v1.0", &absent)])
-            .unwrap();
-        repo.upsert_synced_release(&missing_commit_release("v1.1", &absent))
-            .unwrap();
-        repo.create_tag("local", &Hash(absent.clone())).unwrap();
-
-        let mut names: Vec<_> = repo
-            .list_releases()
-            .unwrap()
-            .into_iter()
-            .inspect(|tag| assert_eq!(tag.commit_hash, absent))
-            .map(|tag| tag.name)
-            .collect();
-        names.sort();
-        assert_eq!(names, ["local", "v1.0", "v1.1"]);
-    }
-
     /// A repo created before the foreign key was dropped keeps its tags, with
     /// every column intact, and leaves enforcement as the connection set it.
     #[test]
@@ -4942,17 +4578,40 @@ mod tests {
         drop(conn);
 
         let repo = SqliteRepository::open(&path).unwrap();
-        let tag = repo.get_release("v1.0").unwrap().unwrap();
-        assert_eq!(tag.commit_hash, commit);
-        assert_eq!(tag.title.as_deref(), Some("Title"));
-        assert_eq!(tag.notes.as_deref(), Some("Notes"));
-        assert!(tag.prerelease);
-        assert!(tag.finalized);
-        assert_eq!(tag.created_by, "bot");
-        assert_eq!(tag.revision, 7);
-        assert!(tag.synced);
-
         let conn = repo.conn.lock().unwrap();
+        let row: (String, String, String, i64, i64, String, i64, i64) = conn
+            .query_row(
+                "SELECT commit_hash, title, notes, is_prerelease, finalized, created_by, \
+                        revision, synced FROM tags WHERE name = 'v1.0'",
+                [],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            row,
+            (
+                commit,
+                "Title".into(),
+                "Notes".into(),
+                1,
+                1,
+                "bot".into(),
+                7,
+                1
+            )
+        );
+
         let fks: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM pragma_foreign_key_list('tags')",
@@ -4968,40 +4627,6 @@ mod tests {
     }
 
     #[test]
-    fn test_tag_roundtrip() {
-        let repo = SqliteRepository::in_memory().unwrap();
-
-        let br = Branch::new("main".to_string(), None, None);
-        repo.store_branch(&br).unwrap();
-
-        let manifest = Manifest::empty();
-        repo.store_manifest(&manifest).unwrap();
-
-        let commit = Commit::new(
-            "main".to_string(),
-            None,
-            None,
-            manifest.hash.clone(),
-            "author".to_string(),
-            Some("commit".to_string()),
-            vec![],
-        )
-        .unwrap();
-        repo.store_commit(&commit).unwrap();
-
-        repo.create_tag("v1.0", &commit.hash).unwrap();
-
-        let tags = repo.list_tags().unwrap();
-        assert_eq!(tags.len(), 1);
-        assert_eq!(tags[0].name, "v1.0");
-        assert_eq!(tags[0].commit_hash, commit.hash);
-
-        repo.delete_tag("v1.0").unwrap();
-        let tags = repo.list_tags().unwrap();
-        assert!(tags.is_empty());
-    }
-
-    #[test]
     fn test_branch_description_update() {
         let repo = SqliteRepository::in_memory().unwrap();
 
@@ -5012,28 +4637,6 @@ mod tests {
 
         let updated = repo.get_branch("main").unwrap().unwrap();
         assert_eq!(updated.description, Some("new desc".to_string()));
-    }
-
-    #[test]
-    #[allow(deprecated)]
-    fn unfenced_description_upsert_preserves_text_but_reconciles_lifecycle() {
-        let repo = SqliteRepository::in_memory().unwrap();
-        let mut remote = Branch::new("feature".into(), Some("initial".into()), None);
-        repo.upsert_branch_metadata(&remote).unwrap();
-        assert_eq!(
-            repo.get_branch("feature")
-                .unwrap()
-                .unwrap()
-                .description
-                .as_deref(),
-            Some("initial")
-        );
-        remote.description = Some("unfenced replacement".into());
-        remote.status = BranchStatus::Closed;
-        repo.upsert_branch_metadata(&remote).unwrap();
-        let actual = repo.get_branch("feature").unwrap().unwrap();
-        assert_eq!(actual.description.as_deref(), Some("initial"));
-        assert_eq!(actual.status, BranchStatus::Closed);
     }
 
     #[test]
@@ -5322,7 +4925,7 @@ mod tests {
     }
 
     #[test]
-    fn test_put_blobs_matches_put_blob() {
+    fn test_put_blob_sources_matches_put_blob() {
         let repo = SqliteRepository::in_memory().unwrap();
         let contents: Vec<Vec<u8>> = vec![
             b"alpha".to_vec(),
@@ -5331,7 +4934,15 @@ mod tests {
             vec![0u8; 64 * 1024],
         ];
 
-        let hashes = repo.put_blobs(contents.clone()).unwrap();
+        let hashes = repo
+            .put_blob_sources(
+                contents
+                    .iter()
+                    .cloned()
+                    .map(BlobSource::from_content)
+                    .collect(),
+            )
+            .unwrap();
         assert_eq!(hashes.len(), contents.len());
         for (content, hash) in contents.iter().zip(&hashes) {
             // Same canonical hash as the one-at-a-time path...
@@ -5342,7 +4953,7 @@ mod tests {
         }
         assert_eq!(hashes[0], hashes[2]);
 
-        assert!(repo.put_blobs(Vec::new()).unwrap().is_empty());
+        assert!(repo.put_blob_sources(Vec::new()).unwrap().is_empty());
 
         // The deferred-source entry point yields the same canonical hashes,
         // in input order, with or without size hints.

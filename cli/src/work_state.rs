@@ -321,7 +321,6 @@ pub async fn checkout_agent_state(
             // the complete ancestry themselves.
             let observed = crate::remote_head::observe(
                 repo.as_ref(),
-                crate::remote_head::ObservePolicy::MustVerify,
                 crate::remote_head::ObserveOptions {
                     remote_override: receipt_remote.as_deref(),
                     quiet: false,
