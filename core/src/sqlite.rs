@@ -1000,34 +1000,6 @@ impl SqliteRepository {
         .map_err(|error| diagnose_open_storage_error(db_path, error))
     }
 
-    /// Open or create a SQLite repository at the given path with foreign-key
-    /// enforcement disabled.
-    ///
-    /// Used by `oak mount` for its lazy blob cache: the mount stores a
-    /// manifest whose entries reference blobs that haven't been fetched
-    /// yet. The default schema declares `manifest_entries.blob_hash` as a
-    /// foreign key to `blobs(hash)`; rusqlite enables enforcement by
-    /// default, so inserts would fail. The mount cache is a private,
-    /// per-mount store — relaxing FK enforcement is safe there because
-    /// nothing else points at it.
-    pub fn open_relaxed(db_path: &Path) -> Result<Self> {
-        (|| -> Result<Self> {
-            let conn = Connection::open(db_path).map_err(|e| sqlite_open_error(db_path, e))?;
-            conn.busy_timeout(std::time::Duration::from_secs(5))
-                .map_err(|e| sqlite_open_error(db_path, e))?;
-            harden_db_file_permissions(db_path);
-            conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=OFF;")
-                .map_err(|e| sqlite_open_error(db_path, e))?;
-            run_migrations(&conn)?;
-            Ok(SqliteRepository {
-                conn: Mutex::new(conn),
-                tree_flattens: AtomicU64::new(0),
-                tree_reads: AtomicU64::new(0),
-            })
-        })()
-        .map_err(|error| diagnose_open_storage_error(db_path, error))
-    }
-
     /// A sequential reader over a stored blob's plaintext that never holds
     /// the whole blob: the stored row is read through SQLite incremental
     /// blob I/O on a private read-only connection (the repository's own

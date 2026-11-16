@@ -5,16 +5,16 @@
 # operators locally. Sourced, not executed.
 #
 # Contract (oakspace changeset B2): a stable release is "promoted" only when
-# the /api/releases listing carries EXACTLY the six expected platform rows for
+# the /api/releases listing carries EXACTLY the five expected platform rows for
 # the version, each exactly once, every one with a valid RFC3339-shaped
 # promoted_at string. Anything else that isn't plainly "no promotion yet" —
 # malformed JSON, schema-violating rows, wrong promoted_at types, duplicate
 # platforms, a mixed staged/promoted set, or a promoted set that isn't exactly
-# the expected six — is an INVALID state: callers must fail closed BEFORE any
+# the expected five — is an INVALID state: callers must fail closed BEFORE any
 # mutation, never guess "fresh".
 
 # The exact platform set a promoted stable release must serve.
-RELEASE_PLATFORMS_EXPECTED="darwin-arm64 darwin-mounter darwin-x86_64 linux-arm64 linux-x86_64 windows-x86_64"
+RELEASE_PLATFORMS_EXPECTED="darwin-arm64 darwin-x86_64 linux-arm64 linux-x86_64 windows-x86_64"
 
 # The canonical set as a sorted JSON array — the ONE comparison value every
 # set-equality check in this script derives from.
@@ -37,7 +37,7 @@ RELEASE_PROMOTED_AT_RE='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\
 # The response ENVELOPE must be a TOP-LEVEL JSON ARRAY of objects — only its
 # direct elements are inspected (no recursive descent), so a wrapped shape
 # like {"metadata": [...]} or {"releases": [...]} is an invalid envelope.
-#   stdout "promoted"   — exactly the six expected platforms, each exactly
+#   stdout "promoted"   — exactly the five expected platforms, each exactly
 #                         once, all with a valid RFC3339-shaped promoted_at
 #   stdout "unpromoted" — the version has no rows at all, or rows exist and
 #                         NONE are promoted (staging in progress or complete)
@@ -110,7 +110,7 @@ release_promotion_state() {
   # (Row schema and promoted_at types were already validated for EVERY row
   # above, before filtering — only version-scoped invariants remain here.)
 
-  # Slug validity: every platform must be one of the canonical six, compared
+  # Slug validity: every platform must be one of the canonical five, compared
   # as JSON values (no textual normalization — an empty string, whitespace
   # padding, or an unknown slug is rejected explicitly and printed quoted).
   local canon
@@ -141,12 +141,12 @@ release_promotion_state() {
     return 2
   fi
 
-  # Every row promoted: the platform set must be EXACTLY the expected six.
+  # Every row promoted: the platform set must be EXACTLY the expected five.
   # Compared as sorted JSON arrays in jq — never as whitespace-joined text,
   # which would normalize away padding/empty slugs (those are already
   # rejected above, but the comparison must not rely on that).
   if ! jq -e --argjson canon "$canon" '([.[].platform] | sort | unique) == $canon' <<<"$rows" >/dev/null; then
-    echo "error: $version's promoted platform set is not exactly the expected six — failing closed." >&2
+    echo "error: $version's promoted platform set is not exactly the expected five — failing closed." >&2
     echo "  expected: $canon" >&2
     jq -c '[.[].platform] | sort' <<<"$rows" | sed 's/^/  found:    /' >&2
     jq -c --argjson canon "$canon" '$canon - [.[].platform]' <<<"$rows" | sed 's/^/  missing:  /' >&2
@@ -188,14 +188,14 @@ release_decide_mode() {
 release_spot_check_sha256() {
   local version="$1" base="$2" payload="$3" platform want got canon keys
   # Guard: an empty or unparseable payload would make the loop below a
-  # silent no-op success, and ANY six keys would loop happily over the
+  # silent no-op success, and ANY five keys would loop happily over the
   # wrong slugs. The attested payload's platform keys must be EXACTLY the
-  # canonical six — same set, same comparison source
+  # canonical five — same set, same comparison source
   # (release_canonical_platforms_json) as the promote validation.
   canon=$(release_canonical_platforms_json)
   keys=$(jq -c '.platforms | keys | sort' "$payload" 2>/dev/null) || keys=""
   if [ -z "$keys" ] || [ "$keys" != "$canon" ]; then
-    echo "error: spot-check payload platform keys must be exactly the canonical six $canon; found '${keys:-unparseable}' — refusing to pass on an empty/short/wrong-set/invalid payload" >&2
+    echo "error: spot-check payload platform keys must be exactly the canonical five $canon; found '${keys:-unparseable}' — refusing to pass on an empty/short/wrong-set/invalid payload" >&2
     return 1
   fi
   while read -r platform; do

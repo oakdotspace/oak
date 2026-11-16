@@ -6,7 +6,8 @@ manifests flatten the whole tree into one `Vec<ManifestEntry>`, so a 1-file
 change costs O(files). This document puts numbers on that at 10k, 100k and 1M
 files, says which path breaks first, and ranks the fixes. Fixes 1–3 and the
 cheap wins have since been implemented; [After the fixes](#after-the-fixes)
-has the same measurements re-run on that code.
+has the same measurements re-run on that code. The mount figures are for
+`oak mount`, which has since been removed.
 
 Measured 2026-10-16 against `oakvcs-core` 0.105.0 (`oak/core`). The server
 pins `oakvcs-core` 0.94.0 from crates.io. Its `flatten_tree`,

@@ -12,8 +12,7 @@
 //! `oak skill install` writes the skill into the current repo's
 //! `.claude/skills/oak-vcs/` — project-level, committed with the repo so every
 //! collaborator's agent picks it up. `--global` targets
-//! `~/.claude/skills/oak-vcs/` instead, covering every project on the machine
-//! (including mounts, whose directories are created on the fly).
+//! `~/.claude/skills/oak-vcs/` instead, covering every project on the machine.
 //!
 //! Installation *overwrites* stale copies: these
 //! files are documentation of the CLI itself, managed by `oak`, and drifting
@@ -40,10 +39,6 @@ const SKILL_FILES: &[(&str, &str)] = &[
         include_str!("oak-vcs/references/commands.md"),
     ),
     (
-        "references/mounts.md",
-        include_str!("oak-vcs/references/mounts.md"),
-    ),
-    (
         "references/ci-and-merging.md",
         include_str!("oak-vcs/references/ci-and-merging.md"),
     ),
@@ -60,8 +55,8 @@ const SKILL_FILES: &[(&str, &str)] = &[
 /// `oak skill install [--global]` — write the bundled skill to disk.
 ///
 /// Project-level by default: resolves the enclosing repository the same way
-/// every other command does (so it works from any subdirectory, and inside a
-/// mount) and writes under `<work tree>/.claude/skills/`. With `global`,
+/// every other command does (so it works from any subdirectory) and writes
+/// under `<work tree>/.claude/skills/`. With `global`,
 /// writes under `~/.claude/skills/` and needs no repository at all.
 pub fn install(global: bool, cwd: &Path) -> Result<()> {
     let (skills_root, scope) = if global {

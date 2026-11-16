@@ -241,8 +241,8 @@ async fn test_ensure_blobs_local_short_circuits_when_all_local() {
 
 #[tokio::test]
 async fn test_ensure_blobs_local_skips_info_when_refs_cached() {
-    // When a blob's chunk refs are already cached locally (as `oak mount`
-    // seeds them at mount time), a cold fetch must skip the `/blobs/info`
+    // When a blob's chunk refs are already cached locally (an earlier fetch
+    // stored them), a cold fetch must skip the `/blobs/info`
     // round-trip and download chunks directly — halving cold read latency.
     let temp = TempDir::new().unwrap();
     init_repo(temp.path());

@@ -1282,8 +1282,6 @@ pub struct StatusCompactJson {
     pub progress_state: ProgressStateJson,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub recommended_next_commands: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mount: Option<serde_json::Value>,
     /// See [`StatusJson::parent_sync_deferred`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_sync_deferred: Option<ParentSyncDeferredJson>,
@@ -1383,8 +1381,6 @@ pub struct AgentStateJson {
     pub publication_capacity: usize,
     pub publication_blocked: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub mount: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_sync_deferred: Option<ParentSyncDeferredJson>,
 }
 
@@ -1457,8 +1453,6 @@ pub struct AgentStateCompactJson {
     pub publication_blocked: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocking_reason: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mount: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_sync_deferred: Option<ParentSyncDeferredJson>,
 }
@@ -1550,7 +1544,6 @@ impl From<AgentStateJson> for AgentStateCompactJson {
             publication_capacity: state.publication_capacity,
             publication_blocked: state.publication_blocked,
             blocking_reason: state.blocking_reason,
-            mount: state.mount,
         }
     }
 }
@@ -1690,7 +1683,7 @@ pub fn stderr_colors_enabled() -> bool {
 }
 
 /// Flatten one of clap's own stdout messages — subcommand `--help`, `oak help
-/// <cmd>`, `--version`, bare `oak mount`'s help — into text for the output
+/// <cmd>`, `--version` — into text for the output
 /// funnel, styled or plain according to `colors`.
 ///
 /// clap normally writes these itself, choosing styling from its own TTY probe.
@@ -1936,7 +1929,7 @@ fn format_commit_row(
 /// The subject is the first non-empty line of the commit message; messageless
 /// commits (the norm in oak — descriptions live on branches) fall back to the
 /// changed-file count so the line still says something useful. Used by the
-/// non-TTY `oak log` and the mount-aware log so both read identically.
+/// non-TTY `oak log`.
 pub fn format_commit_compact(commit: &Commit, current_branch: Option<&str>) -> String {
     format_commit_row(
         commit,

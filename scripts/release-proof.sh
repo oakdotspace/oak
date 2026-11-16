@@ -102,7 +102,7 @@ check_signing() {
   # truth clients check downloads with; cli/src/commands/upgrade.rs). Extract
   # that constant from source and verify the smoke signature against it. A
   # mismatch means the seckey is the wrong keypair: every artifact it signs
-  # would be REFUSED by `oak upgrade` and first-run `oak mount` installs.
+  # would be REFUSED by `oak upgrade` and install.sh.
   # (Verifying the signature IS the derive-and-compare: minisign -V -P
   # cryptographically requires the signing key's public half to equal the
   # baked constant, and unlike `minisign -R` it needs no second password

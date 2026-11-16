@@ -5,8 +5,7 @@
 //! of near-identical executables per debug build. One binary links once.
 //!
 //! Isolation is unchanged under nextest (`make ci` and CI): every test still
-//! runs in its own process, which the mount tests rely on (they share the
-//! process-global OAK_MOUNTS_ROOT). Under plain `cargo test` the files now
+//! runs in its own process. Under plain `cargo test` the files now
 //! share one process, so process-global state (env vars, statics) set by
 //! one file is visible to the others.
 //!
@@ -57,10 +56,6 @@ mod materialize;
 mod mcp;
 mod merge_json_framing;
 mod metadata_sync_outcomes;
-mod mount_core;
-mod mount_lifecycle;
-mod mount_remote;
-mod mount_ungated;
 mod pages_site;
 mod pinned_detached_clone;
 mod piped_output;

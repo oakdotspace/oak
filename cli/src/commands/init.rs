@@ -45,7 +45,7 @@ pub fn run(path: &Path, interactive: bool) -> Result<()> {
 pub fn run_reporting(path: &Path, interactive: bool) -> Result<InitOutcome> {
     let oak_dir = path.join(".oak");
 
-    // `<home>/.oak` is Oak's global state directory (credentials, mounts),
+    // `<home>/.oak` is Oak's global state directory (credentials),
     // never a repository — the same predicate discovery uses, so init never
     // creates a repository that `oak status` would then refuse to open.
     match crate::resolve::global_state_reason(path) {

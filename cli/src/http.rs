@@ -358,7 +358,7 @@ pub const USER_AGENT: &str = concat!("oak-cli/", env!("CARGO_PKG_VERSION"));
 ///
 /// One process-wide client: constructing a fresh `reqwest::Client` per call
 /// gave every logical phase its own empty connection pool, so a multi-step
-/// flow (mount startup's resolve-HEAD → manifest → blob-metadata, push's
+/// flow (clone's resolve-HEAD → manifest → blob-metadata, push's
 /// head-check → dedup → upload) paid a new TCP+TLS+h2 handshake (~70-90ms
 /// against oak.space) per step and closed the old connection behind it.
 /// `reqwest::Client` is an `Arc` around its pool, so cloning the shared one

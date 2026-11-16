@@ -482,7 +482,7 @@ mod tests {
 
     #[test]
     fn test_system_metadata_path() {
-        // macOS volume bookkeeping (the original `oak mount` report)
+        // macOS volume bookkeeping
         assert!(is_system_metadata_path(".fseventsd"));
         assert!(is_system_metadata_path(".fseventsd/fseventsd-uuid"));
         assert!(is_system_metadata_path(".Spotlight-V100/Store-V2/x"));

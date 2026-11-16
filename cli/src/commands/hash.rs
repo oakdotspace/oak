@@ -9,8 +9,7 @@ use crate::output;
 ///
 /// Output is a single bare line — no color, no label — so it stays
 /// machine-parseable for piping (e.g. `oak hash | head -c 8` to derive a short
-/// build SHA). Inside a mount the top-level dispatch routes to
-/// [`crate::commands::mount::hash`] instead (the virtual-branch head).
+/// build SHA).
 ///
 /// HEAD is resolved exactly the way `oak status` / `oak commit` see it: prefer
 /// the current branch's effective head (walking parent branches for a branch

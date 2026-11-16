@@ -3,14 +3,14 @@
 A stable `oak` release builds, signs and publishes on Oak's own CI, on one
 Apple Silicon Mac: oak/oak's `cli-release` workflow (`oak workflow show cli-release --repo oak/oak`),
 which runs the phases of [`scripts/release-oak-ci.sh`](../scripts/release-oak-ci.sh).
-One run produces everything a release ships:
+One run produces everything a release ships, for five platforms
+(darwin-arm64, darwin-x86_64, linux-x86_64, linux-arm64, windows-x86_64):
 
 | Artifact | Built by |
 |---|---|
 | `oak-darwin-arm64`, `oak-darwin-x86_64` | `make build-release-macos`, then Developer ID codesign |
-| `oak-linux-x86_64`, `oak-linux-arm64` | `make build-release-linux` in a Linux container on the Mac's colima ([`scripts/release-linux.Dockerfile`](../scripts/release-linux.Dockerfile)); fuser needs a Linux host |
+| `oak-linux-x86_64`, `oak-linux-arm64` | `make build-release-linux` in a Linux container on the Mac's colima ([`scripts/release-linux.Dockerfile`](../scripts/release-linux.Dockerfile)) |
 | `oak-windows-x86_64.exe` | `make build-release-windows-xwin` (cargo-xwin cross-compile) |
-| `OakMount.zip` | `make macos-app`, notarized and stapled |
 | `*.minisig`, `SHA256SUMS` | `make sign-release`, checked against the CLI's `RELEASE_PUBKEY` |
 
 Publishing goes to oak.space's CLI distribution (`/api/releases`): the
@@ -32,8 +32,7 @@ longer moves, so they need the installer once to reach a current version.
 
 The `cli-nightly` workflow builds the
 newest good commit on `main` once a day on the release runner, with the same script
-(`RELEASE_CHANNEL=nightly`). It ships every target and the notarized app,
-stamped `OAK_BUILD_CHANNEL=nightly` and
+(`RELEASE_CHANNEL=nightly`). It ships every target, stamped `OAK_BUILD_CHANNEL=nightly` and
 `OAK_BUILD_ID=YYYYMMDD.<first 8 hex of the Oak commit>`, and minisigned with
 the release key under the trusted comment
 `oak-nightly version=vX.Y.Z build=<id> commit=<Oak commit>`. It stages them on
@@ -44,8 +43,7 @@ and never promotes it, so `/api/releases/latest`, `install.sh` and stable
 Users opt in with `oak upgrade --channel nightly`. The client fetches
 `/api/releases/nightly/<platform>/minisig`, reads the version and build from
 its trusted comment, and installs the binary only after it verifies against
-that signature. A nightly binary's first `oak mount` on a Mac installs the
-nightly OakMount app.
+that signature.
 
 `cli-nightly` runs itself on a daily timer at 10:17 UTC (one-time
 setup step 4). Timers are in UTC, so this doesn't move with daylight saving. The
@@ -65,7 +63,7 @@ rebuild an unchanged `main`, or `RELEASE_DRY_RUN=true` to build and sign without
 
 ### 1. The runner
 
-On the Mac (full Xcode installed and selected, Homebrew, rustup):
+On the Mac (Xcode Command Line Tools, Homebrew, rustup):
 
 ```sh
 OAK_RUNNER_TOKEN=<token> scripts/release-runner-setup.sh
@@ -73,7 +71,7 @@ OAK_RUNNER_TOKEN=<token> scripts/release-runner-setup.sh
 
 The token comes from oak.space → the `oak` org's **Settings → Runners**. The
 script installs the toolchain (gitea-runner, colima + docker, llvm,
-cargo-xwin, minisign, jq, xcodegen, the darwin and windows-msvc rust
+cargo-xwin, minisign, jq, the darwin and windows-msvc rust
 targets), checks for the `oak` CLI (install it first with
 `curl -fsSL https://oak.space/install | sh`), registers a host-mode runner labeled `macos` + `arm64`, starts it
 from a LaunchAgent at login, and prints its uuid. Keep the Mac awake on power:
@@ -103,11 +101,16 @@ name they had before workflows had their own settings), or **Protect a workflow*
   | `MACOS_CERT_P12_BASE64`, `MACOS_CERT_PASSWORD` | `base64 -i cert.p12`, and its export password |
   | `MACOS_KEYCHAIN_PASSWORD` | Any random string (the ephemeral keychain's password) |
   | `MACOS_SIGN_IDENTITY` | Optional: the cert's SHA-1, as a cross-check |
-  | `MACOS_HOST_PROFILE_BASE64`, `MACOS_EXT_PROFILE_BASE64` | `base64 -i` of the "Mount Profile" and "OakFSExtension" provisioning profiles |
-  | `MACOS_NOTARY_KEY_BASE64`, `MACOS_NOTARY_KEY_ID`, `MACOS_NOTARY_ISSUER_ID` | App Store Connect API key (`base64 -i AuthKey_….p8`), its key id and issuer id |
 
 - **Variables** (all optional): `RELEASE_DRY_RUN=true` to build and sign
   without publishing; `OAK_URL` and `RELEASE_OUTBOX`.
+
+The stored `cli-release` and `cli-nightly` workflows still run the script's
+`build-app` and `notarize` phases. Those built the macOS app, which is gone,
+and now do nothing. Delete both steps from each workflow, and with them the
+secrets only the app used: `MACOS_HOST_PROFILE_BASE64`,
+`MACOS_EXT_PROFILE_BASE64`, `MACOS_NOTARY_KEY_BASE64`, `MACOS_NOTARY_KEY_ID`
+and `MACOS_NOTARY_ISSUER_ID`.
 
 `cli-publish-crate` gets its own settings the same way, with only
 `CARGO_REGISTRY_TOKEN` (crates.io → Account Settings → API Tokens, with
@@ -189,6 +192,5 @@ building anything and picks the mode (`release_decide_mode` in
 A failure before promotion leaves an unpromoted staging release on oak.space.
 Nothing is public, and a fresh run replaces it.
 
-The signing keychain and provisioning profiles are removed in an always-run
-step. A job killed outright can leave its keychain behind; the next run's
+The signing keychain is removed in an always-run step. A job killed outright can leave its keychain behind; the next run's
 signing step (`scripts/macos-signing-keychain.sh create`) deletes it first.

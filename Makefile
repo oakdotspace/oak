@@ -72,7 +72,7 @@ NOTARY_PROFILE ?= oak-notary
 # Release version, e.g. v0.94.0 — derived from the workspace package version.
 VERSION ?= v$(shell awk '/^\[workspace.package\]/{f=1} f&&/^version *=/{gsub(/[" ]/,"");split($$0,a,"=");print a[2];exit}' Cargo.toml)
 
-.PHONY: build install test fmt lint check ci macos-app \
+.PHONY: build install test fmt lint check ci \
         release-proof test-release-scripts \
         build-release-all build-release-macos build-release-linux \
         build-release-windows build-release-windows-xwin \
@@ -87,38 +87,12 @@ VERSION ?= v$(shell awk '/^\[workspace.package\]/{f=1} f&&/^version *=/{gsub(/["
 build:
 	$(CARGO) build --release
 
-# Install the `oak` binary to ~/.cargo/bin. The `oak mount` subcommand is
-# always built in (FSKit on macOS, fuser on Linux, ProjFS on Windows). On
-# macOS, mounting also needs the OakFS extension installed — see `make macos-app`.
+# Install the `oak` binary to ~/.cargo/bin.
 install:
 	$(CARGO) install --path cli --locked
 
 test:
 	$(CARGO) test
-
-# Build (and optionally install) the macOS OakFS FSKit extension + host app.
-# This is what lets `oak mount` work on macOS with no kernel extension. Needs
-# Xcode 16+ with the macOS 26 SDK, `xcodegen`, and the
-# `com.apple.developer.fskit.fsmodule` entitlement granted to DEVELOPMENT_TEAM
-# (set it in macos/OakFS/project.yml). Run `make macos-app INSTALL=1` to also
-# copy "Oak Mount.app" into /Applications.
-macos-app:
-	@if [ "$$(uname -s)" != "Darwin" ]; then echo "Error: macos-app only builds on macOS."; exit 1; fi
-	@command -v xcodegen >/dev/null || { echo "Error: xcodegen not found. Install with: brew install xcodegen"; exit 1; }
-	@command -v xcodebuild >/dev/null || { echo "Error: xcodebuild not found (install Xcode)."; exit 1; }
-	cd macos/OakFS && xcodegen generate
-	cd macos/OakFS && xcodebuild -project OakFS.xcodeproj -scheme OakMounter \
-		-configuration Release -derivedDataPath build
-	@if [ -n "$(INSTALL)" ]; then \
-		echo "Installing Oak Mount.app to /Applications..."; \
-		rm -rf "/Applications/Oak Mount.app"; \
-		cp -R "macos/OakFS/build/Build/Products/Release/Oak Mount.app" /Applications/; \
-		echo "Installed. Open it and enable OakFS in System Settings → General →"; \
-		echo "Login Items & Extensions → File System Extensions."; \
-	else \
-		echo "Built macos/OakFS/build/Build/Products/Release/Oak Mount.app"; \
-		echo "Re-run with INSTALL=1 to copy it to /Applications."; \
-	fi
 
 fmt:
 	$(CARGO) fmt --all
@@ -130,9 +104,8 @@ check: fmt lint test
 
 # Non-mutating verification, mirroring Oak CI
 # (oak/oak's `ci` workflow): fmt is checked (not rewritten), and tests run
-# under nextest so each test gets its own process — the mount tests share a
-# process-global OAK_MOUNTS_ROOT env var and race under `cargo test`'s in-process
-# threads, but pass cleanly when isolated. Needs `cargo install cargo-nextest`.
+# under nextest so each test gets its own process (some tests set
+# process-global env vars). Needs `cargo install cargo-nextest`.
 ci:
 	$(CARGO) fmt --all --check
 	$(CARGO) clippy --workspace --all-targets -- -D warnings
@@ -177,11 +150,7 @@ test-release-scripts:
 # cargo-zigbuild (Zig's bundled clang as the cross-linker), arm64 cross-built
 # from an x86_64 host.
 #
-# NOT a single-host target: the Linux mount backend (fuser, always built)
-# refuses to compile from a non-Linux host — its build.rs panics with "Building
-# without libfuse is only supported on Linux" — so the darwin and linux halves
-# must each run on their own native host. build-release-macos must run on macOS;
-# build-release-linux must run on Linux.
+# build-release-macos must run on macOS (it Developer-ID signs).
 # Ordering is encoded in the RECIPE BODY, not a prerequisite list: recipe
 # lines run sequentially even under `make -j` (prerequisite siblings do NOT —
 # parallel make is free to run them concurrently, which previously let
@@ -197,8 +166,7 @@ build-release-all:
 
 # macOS half of the release: build + Developer-ID-sign the two darwin arches.
 # Runs on macOS only (the Apple SDK cross-compiles between its own arches, so no
-# zig is needed here). The macOS `oak mount` backend is Apple FSKit — no
-# libfuse, no kernel extension — so these binaries are self-contained.
+# zig is needed here).
 build-release-macos:
 	@[ "$$(uname -s)" = "Darwin" ] || { echo "Error: build-release-macos must run on macOS."; exit 1; }
 	@echo "Building macOS release binaries..."
@@ -259,19 +227,9 @@ sign-release-macos:
 # pinned to glibc $(GLIBC_VER) for broad distro compatibility. reqwest is on
 # rustls + webpki-roots (no OpenSSL) and every unix-only path is #[cfg(unix)]-
 # gated.
-#
-# MUST run on a Linux host. The Linux `oak mount` backend (fuser, always built)
-# is default-features = false: it never link-time-depends on libfuse and execs
-# the `fusermount3` setuid helper at runtime, so the shipped binary still RUNS
-# without fuse3 installed (only `oak mount` itself needs it). But fuser's
-# build.rs only supports that libfuse-free build on a Linux host, so it cannot
-# cross-compile from macOS. From a Linux host zigbuild still builds both arches
-# (arm64 is a zig cross-link); fuser compiles for both because the host is Linux.
 build-release-linux:
-	@if [ "$$(uname -s)" != "Linux" ]; then echo "Error: build-release-linux must run on a Linux host (the mount backend, fuser, cannot cross-compile from $$(uname -s))."; exit 1; fi
 	@command -v cargo-zigbuild >/dev/null || { echo "Error: cargo-zigbuild not found. Install with: cargo install cargo-zigbuild"; exit 1; }
 	@command -v zig >/dev/null || { echo "Error: zig not found. Install with: brew install zig (or your distro's package)"; exit 1; }
-	@command -v fusermount3 >/dev/null || echo "Warning: fusermount3 not found on this build host. The binary still builds (pure-rust backend, no link-time libfuse), but 'oak mount' needs the 'fuse3' package at runtime."
 	@mkdir -p target/releases
 	@for t in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do \
 		rustup target list --installed 2>/dev/null | grep -qx "$$t" || { echo "Error: rust target $$t not installed. Install with: rustup target add $$t"; exit 1; }; \
@@ -285,13 +243,8 @@ build-release-linux:
 	@echo "Building linux-arm64 (glibc $(GLIBC_VER))..."
 	ulimit -n 65536 && $(CARGO) zigbuild --release --package oakvcs-cli --target aarch64-unknown-linux-gnu.$(GLIBC_VER)
 	cp target/aarch64-unknown-linux-gnu/release/oak target/releases/oak-linux-arm64
-	@echo "Verify the binaries do not hard-link libfuse:  ldd target/releases/oak-linux-x86_64 | grep -i fuse  (expect no output)"
 
-# Windows half of the release: the x86_64 windows-msvc binary. The `oak mount`
-# backend here is ProjFS (the `windows` crate's bindings — no FUSE, no external
-# helper), so the binary is self-contained; the user enables the "Windows
-# Projected File System" optional feature once per machine (see the README and
-# cli/src/commands/mount/projfs_fs.rs).
+# Windows half of the release: the x86_64 windows-msvc binary.
 #
 # MUST run on a Windows host with the MSVC toolchain; to cross-compile from
 # macOS/Linux, use build-release-windows-xwin below. reqwest is on
@@ -310,8 +263,8 @@ build-release-windows:
 # cargo-xwin, which fetches the MSVC CRT + Windows SDK libraries (accepting
 # Microsoft's license) and links with clang-cl/lld-link. This is how
 # oak/oak's `release` workflow builds Windows on the macOS release runner. The
-# ProjFS bindings link fine this way: the `windows` crate ships its own import
-# libraries, so nothing beyond the CRT and SDK is needed. ring's C code needs
+# `windows` crate ships its own import libraries, so nothing beyond the CRT and
+# SDK is needed. ring's C code needs
 # llvm-lib, which Homebrew's keg-only llvm provides (on Linux, the distro's
 # llvm/clang). Setup: `cargo install cargo-xwin --locked`, `brew install llvm`,
 # `rustup target add x86_64-pc-windows-msvc`.
@@ -332,11 +285,11 @@ build-release-windows-xwin:
 # with a warning when MINISIGN_SECKEY is unset.
 sign-release:
 	@if [ -z "$(MINISIGN_SECKEY)" ]; then \
-		echo "Warning: MINISIGN_SECKEY not set — release artifacts are UNSIGNED. 'oak upgrade' and first-run 'oak mount' installs will refuse them. Set MINISIGN_SECKEY=<path-to-.key> to sign."; \
+		echo "Warning: MINISIGN_SECKEY not set — release artifacts are UNSIGNED. 'oak upgrade' and install.sh will refuse them. Set MINISIGN_SECKEY=<path-to-.key> to sign."; \
 	else \
 		command -v $(MINISIGN) >/dev/null || { echo "Error: '$(MINISIGN)' not found (try 'brew install minisign') but MINISIGN_SECKEY is set."; exit 1; }; \
 		[ -f "$(MINISIGN_SECKEY)" ] || { echo "Error: MINISIGN_SECKEY '$(MINISIGN_SECKEY)' does not exist."; exit 1; }; \
-		for artifact in oak-darwin-arm64 oak-darwin-x86_64 oak-linux-x86_64 oak-linux-arm64 oak-windows-x86_64.exe OakMount.zip; do \
+		for artifact in oak-darwin-arm64 oak-darwin-x86_64 oak-linux-x86_64 oak-linux-arm64 oak-windows-x86_64.exe; do \
 			[ -f "target/releases/$$artifact" ] || continue; \
 			echo "Signing $$artifact (minisign)..."; \
 			if [ -n "$(MINISIGN_PASSWORD)" ]; then \
@@ -372,13 +325,10 @@ notarize-mac:
 # Fails closed: every curl uses --fail-with-body (curl >= 7.76), so an HTTP
 # 4xx/5xx from /api/releases aborts the target (after printing the error body)
 # instead of letting a partial sync look like success.
-# Set REQUIRE_MOUNTER=1 to fail (instead of warn) when target/releases/OakMount.zip
-# is absent — CI passes it when the macOS app job actually built the zip.
 # The canonical platform set of a stable release — the SINGLE definition the
 # upload and promote targets derive from. A promotion naming anything other
-# than exactly these six is refused before any request is made.
-RELEASE_PLATFORMS := darwin-arm64 darwin-x86_64 linux-x86_64 linux-arm64 windows-x86_64 darwin-mounter
-RELEASE_CLI_PLATFORMS := $(filter-out darwin-mounter,$(RELEASE_PLATFORMS))
+# than exactly these five is refused before any request is made.
+RELEASE_PLATFORMS := darwin-arm64 darwin-x86_64 linux-x86_64 linux-arm64 windows-x86_64
 
 # Uploads only STAGE assets: nothing becomes selectable by install.sh or
 # `oak upgrade`'s `latest` resolution until a separate `make promote-release`.
@@ -431,7 +381,7 @@ upload-release:
 			fi;; \
 		esac; \
 	}; \
-	for platform in $(RELEASE_CLI_PLATFORMS); do \
+	for platform in $(RELEASE_PLATFORMS); do \
 		binary="target/releases/oak-$$platform"; \
 		case "$$platform" in windows-*) binary="$$binary.exe";; esac; \
 		if [ -f "$$binary" ]; then \
@@ -441,15 +391,6 @@ upload-release:
 			exit 1; \
 		fi; \
 	done; \
-	mounter="target/releases/OakMount.zip"; \
-	if [ -f "$$mounter" ]; then \
-		stage_one "darwin-mounter" "$$mounter"; \
-	elif [ -n "$(REQUIRE_MOUNTER)" ]; then \
-		echo "::error::target/releases/OakMount.zip is missing but the app build succeeded — refusing to publish a release without the darwin-mounter asset ('oak mount' first-run install and install.sh depend on it)"; \
-		exit 1; \
-	else \
-		echo "::warning::no target/releases/OakMount.zip — skipping the darwin-mounter upload; 'oak mount' first-run install and install.sh won't find the Oak Mount app for $(VERSION)"; \
-	fi; \
 	rm -f "$$stage_body"
 	@echo "Upload complete — $(VERSION) is STAGED, not yet selectable. Verify the staged assets, then run: make promote-release VERSION=$(VERSION) OAK_ADMIN_API_KEY=..."
 
@@ -483,11 +424,10 @@ promote-release:
 		printf '{"platforms":{}}' > "$$payload"; \
 		for platform in $(RELEASE_PLATFORMS); do \
 			case "$$platform" in \
-				darwin-mounter) binary="target/releases/OakMount.zip";; \
 				windows-x86_64) binary="target/releases/oak-windows-x86_64.exe";; \
 				*) binary="target/releases/oak-$$platform";; \
 			esac; \
-			[ -f "$$binary" ] || { echo "Error: $$binary not found — a promotion covers exactly the canonical six platforms ($(RELEASE_PLATFORMS)); cannot compute the $$platform hash."; exit 1; }; \
+			[ -f "$$binary" ] || { echo "Error: $$binary not found — a promotion covers exactly the canonical five platforms ($(RELEASE_PLATFORMS)); cannot compute the $$platform hash."; exit 1; }; \
 			[ -f "$$binary.minisig" ] || { echo "Error: $$binary.minisig not found — cannot compute its promote hash."; exit 1; }; \
 			bsha=$$(shasum -a 256 "$$binary" | awk '{print $$1}'); \
 			msha=$$(shasum -a 256 "$$binary.minisig" | awk '{print $$1}'); \
@@ -511,12 +451,12 @@ promote-release:
 	if [ "$$keys" != "$$canon" ]; then \
 		missing=$$(jq -rn --argjson c "$$canon" --argjson k "$$keys" '($$c - $$k) | join(" ")'); \
 		extra=$$(jq -rn --argjson c "$$canon" --argjson k "$$keys" '($$k - $$c) | join(" ")'); \
-		echo "Error: refusing to POST promote — payload platform keys are not exactly the canonical six."; \
+		echo "Error: refusing to POST promote — payload platform keys are not exactly the canonical five."; \
 		if [ -n "$$missing" ]; then echo "  missing: $$missing"; fi; \
 		if [ -n "$$extra" ]; then echo "  extra: $$extra"; fi; \
 		exit 1; \
 	fi; \
-	echo "Promoting $(VERSION) with hash map (canonical six validated):"; cat "$$payload"; echo ""; \
+	echo "Promoting $(VERSION) with hash map (canonical five validated):"; cat "$$payload"; echo ""; \
 	body=$$(mktemp); \
 	code=$$(curl -sS -o "$$body" -w '%{http_code}' -X POST "$$OAK_URL/api/releases/$(VERSION)/promote" \
 		-H "Authorization: Bearer $(OAK_ADMIN_API_KEY)" \
@@ -530,15 +470,14 @@ promote-release:
 	esac
 	@echo "Promote complete — $(VERSION) is now selectable."
 
-# Zero-request preflight: ALL SIX artifacts and their minisign signatures
+# Zero-request preflight: ALL FIVE artifacts and their minisign signatures
 # must exist on disk BEFORE the first staging request is made — a missing
-# mounter must fail here, with zero requests sent, not after five CLI
-# platforms have already staged.
+# artifact must fail here, with zero requests sent, not after the others
+# have already staged.
 release-preflight-artifacts:
 	@missing=""; \
 	for platform in $(RELEASE_PLATFORMS); do \
 		case "$$platform" in \
-			darwin-mounter) binary="target/releases/OakMount.zip";; \
 			windows-x86_64) binary="target/releases/oak-windows-x86_64.exe";; \
 			*) binary="target/releases/oak-$$platform";; \
 		esac; \
@@ -547,23 +486,22 @@ release-preflight-artifacts:
 	done; \
 	if [ -n "$$missing" ]; then \
 		echo "Error: release preflight failed — missing artifact(s) before any staging request was made:$$missing"; \
-		echo "A release covers exactly the canonical six platforms ($(RELEASE_PLATFORMS)); build/sign everything first."; \
+		echo "A release covers exactly the canonical five platforms ($(RELEASE_PLATFORMS)); build/sign everything first."; \
 		exit 1; \
 	fi; \
-	echo "Release preflight OK: all six artifacts + signatures present."
+	echo "Release preflight OK: all five artifacts + signatures present."
 
 # The publish half of release-all — preflight, stage, promote — split out so
 # it can be exercised end-to-end against a stub server without building.
 # Sequenced in the recipe body (safe under `make -j`; see build-release-all).
 release-publish:
 	@$(MAKE) release-preflight-artifacts
-	@$(MAKE) upload-release REQUIRE_MOUNTER=1
+	@$(MAKE) upload-release
 	@$(MAKE) promote-release
 
-# Build, stage, and promote everything. Requires the FULL canonical six:
+# Build, stage, and promote everything. Requires the FULL canonical five:
 # release-preflight-artifacts fails with ZERO requests made when anything is
-# missing, the staging leg forces REQUIRE_MOUNTER, and promote-release
-# refuses any payload that is not exactly the six platforms. Sequenced in
+# missing, and promote-release refuses any payload that is not exactly the five platforms. Sequenced in
 # the recipe body — under `make -j` a prerequisite list (the previous shape,
 # `release-all: build-release-all release-publish`) lets parallel make start
 # preflight/staging while builds and signing still run, staging whatever

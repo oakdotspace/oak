@@ -71,7 +71,7 @@ oak group agent add web deploy-bot  # put an org agent (service account) on a gr
 oak group switch web | --clear      # make this checkout work as a group, or go back to your own access
 oak clone acme/mono --path apps/web --path libs/ui # only those directories (a view where the server has boundaries)
 oak ls|cat|grep --remote ... --json # peek at paths outside your checkout (read-only, permission-filtered)
-oak mount acme/mono --path apps/web --path libs/ui ./task # one partial mount holding both directories
+oak clone acme/mono --shallow ./task # newest commit only: quick to start, full working tree
 oak sparse show|add|remove [PATH] --json # show or widen/narrow a partial checkout (a view refuses with local work)
 oak repo move acme/web --into acme/mono:apps/web --owner-group web # move a repo, with history, into a directory
 oak switch                         # pick a branch interactively
@@ -169,58 +169,19 @@ on. The rules:
   block until you are done (the trees are temporary) — e.g.
   `OAK_DIFF_TOOL="code --wait --diff"`.
 
-## Parallel tasks with mounts
+## Parallel tasks
 
-An `oak mount` fills the same role a git worktree does for parallel agent
-work — an isolated, concurrent checkout on its own virtual branch — **without
-a full clone behind it.** Each mount is a lazy, content-defined view: file
-content is fetched on demand instead of being copied up front, so starting a
-task is quick and uses little disk, even for large or binary-heavy repos.
-One task = one mount = one virtual branch.
-
-### Worktree hook integration
-
-Oak ships `oak mount worktree-create <owner>/<repo>` and
-`oak mount worktree-remove` subcommands implementing Claude Code's
-[`WorktreeCreate` / `WorktreeRemove`
-hooks](https://code.claude.com/docs/en/worktrees). Wired into a
-project's `.claude/settings.json`, the Agent tool's
-`isolation: "worktree"` and `claude --worktree <name>` transparently get
-an `oak mount` (on a fresh virtual branch) instead of a `git worktree`;
-on cleanup the mount is torn down only when it holds no uncommitted or
-unpushed work — in-flight work is left in place, never discarded.
-
-Other agents that support create/remove worktree hooks work the same
-way — point the "create" hook at `oak mount worktree-create <owner>/<repo>`
-(it reads the worktree path from stdin JSON and prints it back) and the
-"remove" hook at `oak mount worktree-remove`.
-
-## Working in a mount
-
-The per-task workflow, in short:
+Give each parallel task its own checkout, the way you'd use a git worktree:
 
 ```bash
-oak mount <owner>/<repo> ./<slug>   # start a task (detached; returns once live)
-cd ./<slug>
-# ...edit, then at the end of EVERY prompt, unattended:
-cat > /tmp/oak-finish-desc.txt <<'EOF'
-<summary>
-EOF
-oak finish --desc-file /tmp/oak-finish-desc.txt --json
+oak clone <owner>/<repo> --shallow ./<slug>   # newest commit only, full working tree
+cd ./<slug> && oak start "<summary>"
 ```
 
-The agent finalizes after every prompt without waiting for confirmation:
-`oak finish` preflights the mount, writes the branch description, checkpoints
-dirty overlay work if needed, publishes the virtual branch, and ends the mount
-after publish succeeds. It is a multi-leg saga, not a rollback-atomic
-transaction. Explicitly rejected legs can name a manual retry, but an
-unconfirmed publication has no retry command: use `oak agent state --refresh
---json --compact` to inspect its durable local operation record before deciding
-what to do. From outside the mount, use
-`oak mount finish ./<slug> --desc-file <file> --json`.
-
-Use `oak mount list` to see active mounts and their virtual branches, and
-`oak mount end <dir>` to tear one down.
+`--shallow` skips history, so a new checkout is quick even on a large repo.
+Add `--path DIR` (repeatable) to fetch only the directories the task needs,
+and `oak sparse add|remove` to change that later. One task = one checkout =
+one branch; finish it as in [Finishing a task](#finishing-a-task).
 
 ## Working on the Oak source in this repo
 

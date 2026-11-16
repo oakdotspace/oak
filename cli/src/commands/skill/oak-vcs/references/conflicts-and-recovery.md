@@ -1,7 +1,7 @@
 # Conflicts and recovery
 
 Nothing in Oak is a dead end. Every in-progress operation (merge, pull
-parent-sync, mount pull) can be inspected, continued, or aborted, and
+parent-sync) can be inspected, continued, or aborted, and
 history is an escape hatch away from any bad working-tree state.
 
 ## Where am I?
@@ -193,12 +193,12 @@ parented on main, so each segment must stand alone against main — a dependent 
 nothing at all is written (the operation is atomic). Preview with
 `--dry-run`, then run without it.
 
-## Interrupted finish / mount finish
+## Interrupted finish
 
-`oak finish` and `oak mount finish` are multi-leg sagas. JSON reports the phase
+`oak finish` is a multi-leg saga. JSON reports the phase
 reached. An explicit rejection may name a manual retry; an unconfirmed
 publication has a null retry command and supplies read-only reconciliation
-commands instead. The mount stays intact until publish succeeds; work is never
+commands instead. Work is never
 dropped. Covered branch-head attempts survive process restart; inspect them with
 `oak agent state --refresh --json --compact`. Current state is not an
 acknowledgement, so Oak never retires a record merely because the target is now

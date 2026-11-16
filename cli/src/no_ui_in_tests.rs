@@ -21,18 +21,6 @@ const LAUNCHERS: &[&str] = &[
 /// `(file, needle, max occurrences, reason)` for production code.
 const LAUNCHER_ALLOWLIST: &[(&str, &str, usize, &str)] = &[
     (
-        "cli/src/commands/mount/fskit/mod.rs",
-        "/usr/bin/open",
-        1,
-        "open_status_app: only an installed Oak Mount app, skipped under OAK_NO_MOUNT_TRAY",
-    ),
-    (
-        "cli/src/commands/mount/fskit/mod.rs",
-        "Command::new(\"open\")",
-        1,
-        "ensure_mounter_ready: registers the app right after a first install",
-    ),
-    (
         "cli/src/commands/login.rs",
         "open::that",
         1,
@@ -62,10 +50,7 @@ const TEST_FORBIDDEN: &[&str] = &[
 
 /// Naming an app bundle at all in test code is limited to these files.
 const BUNDLE_MENTIONS: &[&str] = &["APP_BUNDLE", ".app\""];
-const BUNDLE_MENTION_ALLOWLIST: &[(&str, &str)] = &[(
-    "cli/src/commands/mount/fskit/mod.rs",
-    "install/replace tests build and ditto-zip bundle dirs holding one marker file; nothing in them runs",
-)];
+const BUNDLE_MENTION_ALLOWLIST: &[(&str, &str)] = &[];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {

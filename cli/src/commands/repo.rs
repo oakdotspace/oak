@@ -1112,8 +1112,8 @@ fn resolve_clone_spec(
 
 /// Resolve a repo spec — `<org>/<repo>` verbatim, or a bare `<repo>` filled in
 /// with the logged-in username as the owner — into a canonical `<owner>/<repo>`
-/// string. This is the same resolution `oak clone` uses, so `oak mount foo`
-/// and `oak clone foo` target the same repo in your personal org. Errors when
+/// string. This is the resolution `oak clone` uses, so `oak clone foo`
+/// targets that repo in your personal org. Errors when
 /// a bare repo is given but you're not logged in to `remote`.
 pub fn resolve_repo_spec(remote: &str, spec: &str) -> Result<String> {
     let username = super::credentials::get_username_for_server(remote);

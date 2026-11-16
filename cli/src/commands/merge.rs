@@ -743,46 +743,6 @@ pub(crate) fn find_lca_root_with_parent(
     }
 }
 
-/// The merge base's flattened manifest, without requiring its blob *content*
-/// to be local. Mount pulls run over a lazy cache that holds blob metadata
-/// (sizes, chunk refs) without content and hydrates blobs on demand —
-/// demanding every base blob up front would force-hydrate the whole repo (and
-/// made `oak pull` in a fresh mount fail outright). The mount merge planner
-/// fetches exactly the blobs the 3-way merge needs (see
-/// `mount::pull::plan_merge`), so manifest-level resolution is enough here.
-pub(crate) fn find_lca_manifest_for_lazy_cache(
-    repo: &dyn Repository,
-    branch_a: &str,
-    branch_b: &str,
-    branch_b_head: Option<&Hash>,
-) -> Result<Manifest> {
-    let left = repo.get_branch_head(branch_a)?;
-    let right = match branch_b_head {
-        Some(head) => Some(head.clone()),
-        None => repo.get_branch_head(branch_b)?,
-    };
-    if let (Some(left), Some(right)) = (&left, &right) {
-        if nearby_ancestor_base(repo, left, right)?.is_none() {
-            let a = collect_ancestors_from_head(repo, left)?;
-            let b = collect_ancestors_from_head(repo, right)?;
-            if best_base_set(&a, &b).len() > 1 {
-                // The lazy planner cannot carry a synthesized blob overlay or
-                // unresolved virtual-base conflicts. Never silently fall back to
-                // one arbitrary base. A normal clone uses the shared overlay.
-                return Err(OakError::InvalidArgument(
-                "criss-cross merge requires a combined base; pull this branch in a regular clone, then refresh the mount".into(),
-            ));
-            }
-        }
-    }
-    match resolve_merge_base_impl(repo, branch_a, branch_b, branch_b_head, false)? {
-        MergeBaseResolution::CommonAncestor(manifest)
-        | MergeBaseResolution::DeclaredRoot(manifest) => Ok(manifest),
-        MergeBaseResolution::Virtual(base) => Ok(base.manifest),
-        MergeBaseResolution::Unavailable(reason) => Err(reason.to_error(branch_a, branch_b)),
-    }
-}
-
 pub(crate) enum MergeBaseResolution {
     CommonAncestor(Manifest),
     Virtual(VirtualMergeBase),
@@ -858,32 +818,6 @@ pub(crate) fn resolve_merge_base_from_heads(
         branch_b,
         branch_b_head,
         true,
-    )
-}
-
-fn resolve_merge_base_impl(
-    repo: &dyn Repository,
-    branch_a: &str,
-    branch_b: &str,
-    branch_b_head: Option<&Hash>,
-    require_blobs: bool,
-) -> Result<MergeBaseResolution> {
-    let branch_a_head = repo.get_branch_head(branch_a)?;
-    let branch_a_parent = repo
-        .get_branch(branch_a)?
-        .and_then(|branch| branch.parent_branch);
-    let branch_b_head_owned = match branch_b_head {
-        Some(head) => Some(head.clone()),
-        None => repo.get_branch_head(branch_b)?,
-    };
-    resolve_merge_base_impl_from_heads(
-        repo,
-        branch_a,
-        branch_a_head.as_ref(),
-        branch_a_parent.as_deref(),
-        branch_b,
-        branch_b_head_owned.as_ref(),
-        require_blobs,
     )
 }
 
@@ -4140,128 +4074,6 @@ mod tests {
     }
 
     #[test]
-    fn lazy_cache_refuses_multiple_bases_before_selecting_one() {
-        let temp = tempfile::TempDir::new().unwrap();
-        let repo = oak_core::SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
-        let root = repo.put_manifest(Vec::new()).unwrap();
-        let commit = |branch: &str, parent: Option<Hash>, merge_parent: Option<Hash>| {
-            let hash = repo
-                .put_commit(
-                    branch.into(),
-                    parent,
-                    merge_parent,
-                    root.clone(),
-                    "tester".into(),
-                    None,
-                    chrono::Utc::now(),
-                    vec![],
-                )
-                .unwrap();
-            repo.set_branch_head(branch, &hash).unwrap();
-            hash
-        };
-        for name in ["left", "right"] {
-            repo.store_branch(&oak_core::Branch::new(name.into(), None, None))
-                .unwrap();
-        }
-        let a = commit("left", None, None);
-        let b = commit("left", Some(a.clone()), None);
-        let c = commit("right", Some(a), None);
-        commit("left", Some(b.clone()), Some(c.clone()));
-        let right = commit("right", Some(c), Some(b));
-        let error =
-            find_lca_manifest_for_lazy_cache(&repo, "left", "right", Some(&right)).unwrap_err();
-        assert!(error.to_string().contains("regular clone"), "{error}");
-    }
-
-    #[test]
-    fn lazy_cache_lca_tolerates_missing_blob_content() {
-        // A mount's cache holds the base manifest's structure (trees) but not
-        // its blob content — blobs hydrate on demand. The strict resolver must
-        // refuse (a working-tree merge would read those blobs), while the
-        // lazy-cache resolver returns the manifest for the mount merge
-        // planner, which fetches only the blobs it needs.
-        let temp = tempfile::TempDir::new().unwrap();
-        let repo = oak_core::SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
-
-        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
-            .unwrap();
-        repo.store_branch(&oak_core::Branch::new(
-            "feat".to_string(),
-            None,
-            Some("main".to_string()),
-        ))
-        .unwrap();
-
-        // Base manifest references a blob whose content was never stored.
-        let unhydrated = ManifestEntry {
-            path: "lazy.txt".to_string(),
-            blob_hash: Hash("ab".repeat(32)),
-            mode: oak_core::FileMode::Regular,
-        };
-        let base_manifest_hash = repo.put_manifest(vec![unhydrated.clone()]).unwrap();
-        let base_head = repo
-            .put_commit(
-                "main".to_string(),
-                None,
-                None,
-                base_manifest_hash.clone(),
-                "tester".to_string(),
-                None,
-                chrono::Utc::now(),
-                vec![],
-            )
-            .unwrap();
-        repo.set_branch_head("main", &base_head).unwrap();
-
-        let (feat_entry, _) = manifest_entry(&repo, "feat.txt", "feat\n");
-        let feat_manifest_hash = repo.put_manifest(vec![unhydrated, feat_entry]).unwrap();
-        let feat_head = repo
-            .put_commit(
-                "feat".to_string(),
-                Some(base_head.clone()),
-                None,
-                feat_manifest_hash,
-                "tester".to_string(),
-                None,
-                chrono::Utc::now(),
-                vec![],
-            )
-            .unwrap();
-        repo.set_branch_head("feat", &feat_head).unwrap();
-
-        // Review's resolver predicts content merges from the base, so it
-        // demands the base's blobs up front.
-        let strict = resolve_merge_base_from_heads(
-            &repo,
-            "feat",
-            Some(&feat_head),
-            Some("main"),
-            "main",
-            Some(&base_head),
-        )
-        .unwrap();
-        assert!(
-            matches!(
-                strict,
-                MergeBaseResolution::Unavailable(MergeBaseUnavailable::IncompleteBlobData { .. })
-            ),
-            "strict resolver should refuse missing blob content"
-        );
-
-        // The tree-merge resolver needs only the base's root tree: the merge
-        // reads base blobs per conflict, and fails there if one is missing.
-        let root = find_lca_root_with_parent(&repo, "feat", "main", Some(&base_head)).unwrap();
-        assert_eq!(root, base_manifest_hash);
-
-        let manifest =
-            find_lca_manifest_for_lazy_cache(&repo, "feat", "main", Some(&base_head)).unwrap();
-        assert_eq!(manifest.hash, base_manifest_hash);
-        assert_eq!(manifest.entries.len(), 1);
-        assert_eq!(manifest.entries[0].path, "lazy.txt");
-    }
-
-    #[test]
     fn lca_manifest_errors_without_verified_common_ancestor() {
         let temp = tempfile::TempDir::new().unwrap();
         let repo = oak_core::SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
@@ -5991,8 +5803,8 @@ mod tests {
 
     /// The regression this guards: both sides edit the *same file* but at
     /// distant, non-overlapping lines. diffy reconciles them into one clean
-    /// file with no markers, so `conflicted` is false and the merge/sync/
-    /// mount-pull call sites must NOT report a conflict. Before the
+    /// file with no markers, so `conflicted` is false and the merge/sync
+    /// call sites must NOT report a conflict. Before the
     /// fix, those sites flagged any both-sides-edited file regardless of
     /// overlap.
     #[test]

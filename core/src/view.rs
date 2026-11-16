@@ -3,7 +3,7 @@
 //! A **view** is a set of path prefixes to include, minus prefixes to exclude,
 //! plus a few *spine file* names (`AGENTS.md`, `CLAUDE.md`) kept in every
 //! directory on the way down to an included prefix. It is what a partial
-//! clone or mount (`--path DIR`), or a reader who can't see a restricted
+//! clone (`--path DIR`), or a reader who can't see a restricted
 //! subtree, receives.
 //!
 //! Unlike a [`crate::SparseCone`], which withholds blob *content* but ships

@@ -436,8 +436,6 @@ pub mod merge;
 pub mod merge_check;
 pub mod merge_safety;
 pub mod merge_tree;
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-pub mod mount;
 pub mod open;
 pub mod pull;
 pub mod push;

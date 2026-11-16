@@ -220,13 +220,6 @@ pub async fn run(
                 .to_string(),
         ));
     }
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-    if super::mount::mount_dest_for(path).ok().flatten().is_some() {
-        return Err(OakError::InvalidArgument(
-            "a mount already has its own task branch; describe it with `oak desc \"<summary>\"` instead of `oak start`"
-                .to_string(),
-        ));
-    }
     if json {
         output::route_narration_to_stderr();
     }

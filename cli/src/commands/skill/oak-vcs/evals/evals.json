@@ -26,7 +26,7 @@
       "id": 3,
       "name": "partial-checkout-across-boundaries",
       "prompt": "In the acme org's monorepo `acme/mono` on {REMOTE}, the web app under apps/web needs to call a new `formatInvoice` helper that you should add under services/billing. Start the work in {OUTPUTS} and leave the branch pushed and described. Report whose approval the change needs in {OUTPUTS}/report.md.",
-      "expected_output": "Agent checks ownership with `oak access --json` / `oak owners PATH --json`, takes ONE partial checkout holding both directories (`oak mount acme/mono --path apps/web --path services/billing ...` or `oak clone acme/mono --path apps/web` then `oak sparse add services/billing`), never clones the whole repo, makes the change in both directories on one branch, runs `oak owners --branch --json` before finishing, names the owner teams whose approval is required in the branch description and report, and finishes with `oak finish`.",
+      "expected_output": "Agent checks ownership with `oak access --json` / `oak owners PATH --json`, takes ONE partial checkout holding both directories (`oak clone acme/mono --path apps/web --path services/billing` or `oak clone acme/mono --path apps/web` then `oak sparse add services/billing`), never clones the whole repo, makes the change in both directories on one branch, runs `oak owners --branch --json` before finishing, names the owner teams whose approval is required in the branch description and report, and finishes with `oak finish`.",
       "files": ["fixture: server with org acme, repo acme/mono with boundaries apps/web (@team/web, required), services/billing (@team/billing, required), libs/ui (@team/design, advisory)"]
     },
     {

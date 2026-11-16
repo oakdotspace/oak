@@ -8,7 +8,7 @@ and your agents. The root is a Cargo workspace: a reusable VCS library and the
 Oak doesn't run agents. Bring your own (Claude Code, Codex, Cursor, …) and it
 works through the `oak` CLI. A branch is one unit of work, usually one agent
 session. The branch description takes the place of per-commit messages, and
-content-addressed lazy mounts let you start on a repo without cloning it.
+shallow and sparse clones let you start on a big repo without pulling all of it.
 
 | Crate | Path | crates.io | What it is |
 |-------|------|-----------|------------|
@@ -42,8 +42,7 @@ curl -fsSL oak.space/install | sh
 
 The `sh` installer supports **macOS (Apple Silicon and Intel)** and **Linux
 (x86_64)** — it picks the native binary for the machine it runs on. After
-install, `oak upgrade` updates the binary in place, and on macOS the Oak Mount
-app with it.
+install, `oak upgrade` updates the binary in place.
 
 To run nightly builds of the tip of `main` instead of tagged releases, switch
 your update channel once:
@@ -92,16 +91,6 @@ your user `PATH`. You can also take `oak-windows-x86_64.exe` from
 [Downloads](#downloads), or build from crates.io with
 `cargo install oakvcs-cli`. `oak upgrade` then updates it in place.
 
-`oak mount` on Windows uses the **Projected File System (ProjFS)**, an optional
-Windows feature. Enable it once per machine from an elevated PowerShell:
-
-```powershell
-Enable-WindowsOptionalFeature -Online -FeatureName Client-ProjFS -NoRestart
-```
-
-(or Settings → Apps → Optional features → "Windows Projected File System").
-Everything else — clone, push, pull, commit — works without it.
-
 Prefer to build from crates.io? Install with Cargo instead (works on macOS,
 Linux, and Windows — the TLS stack uses rustls + `ring`, so no C/NASM build
 toolchain is required):
@@ -125,7 +114,7 @@ Or write the script wherever your shell loads completions from, e.g.
 Oak bundles an agent skill in the open [Agent
 Skills](https://code.claude.com/docs/en/skills) format — a `SKILL.md` plus
 reference files that tell a coding agent how Oak differs from git (branches
-off main that stack on request, messageless commits, branch descriptions, mounts, CI on main) so it
+off main that stack on request, messageless commits, branch descriptions, CI on main) so it
 stops reaching for `git status`:
 
 ```bash
@@ -187,11 +176,10 @@ stopping already-running execution remains best effort and is not confirmed.
 
 ## Working with large monorepos
 
-Two ways to avoid pulling a whole monorepo:
+Two ways to avoid pulling a whole monorepo, and they combine:
 
-- **Lazy mounts** — `oak mount <org>/<repo>` puts a working tree on top of the
-  remote and hydrates files on demand (FSKit on macOS, FUSE on Linux, ProjFS on
-  Windows). Best default for very large repos.
+- **Shallow clones** — `oak clone <org>/<repo> --shallow` takes only the newest
+  commit, with the full working tree and none of the history.
 - **Sparse (partial) clones** — Perforce-style, when you want a plain on-disk
   checkout scoped to a subtree:
 

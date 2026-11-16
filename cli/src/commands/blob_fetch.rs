@@ -1,6 +1,6 @@
 //! Lazy blob fetch for on-demand hydration.
 //!
-//! A mount (or a sparse `--path` clone) only materializes the
+//! A sparse `--path` clone only materializes the
 //! blobs it needs up front — `oak pull` fetches blobs matching the active
 //! scope's filter, so blobs outside that scope are absent locally until
 //! something references them.
@@ -32,8 +32,7 @@ use tokio::task::JoinSet;
 
 /// Process-wide HTTP client. A `reqwest::Client` owns a connection pool with
 /// keep-alive; creating a fresh one per fetch (as this module used to) forced a
-/// new TLS handshake to the remote on every cold blob read — the dominant cost
-/// of `oak mount` lazy hydration. Sharing one client lets sequential reads reuse
+/// new TLS handshake to the remote on every cold blob read. Sharing one client lets sequential reads reuse
 /// the warmed TLS connection. Cheap to clone (it's `Arc` inside). This is the
 /// shared API client itself (not a second cache of it), so it inherits that
 /// client's per-runtime pooling in debug/test builds.
@@ -263,7 +262,7 @@ fn validate_hash_response_allowing<'a>(
 /// Ensure each commit in `commit_hashes` is present locally, fetching missing
 /// commits (and their manifests) from the remote. Does not touch blobs.
 ///
-/// Used during lazy mount/pull hydration so an operation can reference any
+/// Used during lazy pull hydration so an operation can reference any
 /// commit the server knows about, not just commits the user has pulled.
 pub async fn ensure_commits_local(
     repo: &SqliteRepository,
@@ -702,8 +701,7 @@ async fn ensure_blobs_local_with_legacy_branch(
     let client = shared_client();
 
     // Step 1: resolve each missing blob's chunk refs. We often already know
-    // them locally — `oak mount` records every blob→chunk mapping up front,
-    // and each fetch persists its own mapping (see `store_blob_chunks` below) —
+    // them locally — each fetch persists its own mapping (see `store_blob_chunks` below) —
     // so a cold read can skip the `/blobs/info` round-trip entirely and go
     // straight to downloading chunks. Only blobs whose refs we don't have
     // locally cost an info request.

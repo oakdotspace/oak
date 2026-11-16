@@ -28,10 +28,6 @@ use oak_core::{ErrorCode, ExitCode, OakError};
 
 use crate::output::shell_quote;
 
-/// [`NextCommand::MountListJson`] as a constant, for the mount module's
-/// static recovery lists (`&[&str]`). Read-only and valid from anywhere.
-pub const MOUNT_LIST_JSON: &str = "oak mount list --json";
-
 /// One recommended invocation, typed. Rendered to the exact command line by
 /// [`NextCommand::render`] and nowhere else, so a recommendation can only
 /// name a command through a constructor — and the contract tests parse every
@@ -99,8 +95,6 @@ pub enum NextCommand {
     },
     /// `oak branch review NAME --remote --json [--merge-preview]`
     BranchReviewRemote { name: String, merge_preview: bool },
-    /// `oak mount list --json`
-    MountListJson,
     /// The exact command line this process was invoked with ("try the same
     /// thing again"), already shell-quoted with credentials redacted.
     SameInvocation(String),
@@ -148,7 +142,6 @@ oak_core::closed_vocabulary! {
         BranchShowRemote => "branch_show_remote",
         BranchDiffRemote => "branch_diff_remote",
         BranchReviewRemote => "branch_review_remote",
-        MountListJson => "mount_list_json",
         SameInvocation => "same_invocation",
         SameInvocationClean => "same_invocation_clean",
         Carried => "carried",
@@ -185,7 +178,6 @@ impl NextCommand {
             NextCommand::BranchShowRemote { .. } => NextCommandKind::BranchShowRemote,
             NextCommand::BranchDiffRemote { .. } => NextCommandKind::BranchDiffRemote,
             NextCommand::BranchReviewRemote { .. } => NextCommandKind::BranchReviewRemote,
-            NextCommand::MountListJson => NextCommandKind::MountListJson,
             NextCommand::SameInvocation(_) => NextCommandKind::SameInvocation,
             NextCommand::SameInvocationClean(_) => NextCommandKind::SameInvocationClean,
             NextCommand::Carried(_) => NextCommandKind::Carried,
@@ -241,7 +233,6 @@ impl NextCommand {
                 name: "feature/x".to_string(),
                 merge_preview: true,
             },
-            NextCommand::MountListJson,
             NextCommand::SameInvocation("oak merge --dry-run --json".to_string()),
             NextCommand::SameInvocationClean("oak switch -c work --clean".to_string()),
             NextCommand::Carried("oak status --json".to_string()),
@@ -315,7 +306,6 @@ impl NextCommand {
                 }
                 line
             }
-            NextCommand::MountListJson => MOUNT_LIST_JSON.to_string(),
             NextCommand::SameInvocation(command)
             | NextCommand::SameInvocationClean(command)
             | NextCommand::Carried(command) => command.clone(),

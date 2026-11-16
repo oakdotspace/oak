@@ -263,7 +263,6 @@ fn print_status_json(
             sync_in_progress: progress.sync_in_progress,
             progress_state: progress.json,
             recommended_next_commands,
-            mount: None,
             parent_sync_deferred,
         })?;
         return Ok(());

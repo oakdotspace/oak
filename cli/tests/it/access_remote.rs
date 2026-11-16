@@ -1,6 +1,5 @@
 //! `oak access`, `oak owners` and `oak team` against a server, with no
-//! checkout (`--repo`, `--org`), plus how `oak mount --path` decides whether a
-//! server serves partial mounts.
+//! checkout (`--repo`, `--org`).
 
 use std::process::{Command, Output};
 
@@ -330,47 +329,6 @@ async fn group_grant_invite_and_my_groups() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("@group/web  (maintainer)"), "{text}");
     assert!(!text.contains("@group/ops"), "{text}");
-}
-
-/// `oak mount ORG/REPO --path DIR`: a view of those directories on a server
-/// that serves partial mounts; refused (not silently full) on one that
-/// doesn't; and a plain mount needs no server at all.
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-#[tokio::test]
-async fn mount_paths_become_a_view_only_where_the_server_serves_one() {
-    use oak_cli::commands::mount::resolve_mount_target;
-    let server = server().await;
-    let remote = server.uri();
-
-    let (repo, view, leaf) = resolve_mount_target(&remote, "acme/mono", &[])
-        .await
-        .unwrap();
-    assert_eq!(
-        (repo.as_str(), view, leaf.as_str()),
-        ("acme/mono", None, "mono")
-    );
-
-    let (repo, view, leaf) = resolve_mount_target(
-        &remote,
-        "acme/mono",
-        &["apps/web".into(), "libs/ui,libs/auth".into()],
-    )
-    .await
-    .unwrap();
-    assert_eq!(repo, "acme/mono");
-    assert_eq!(
-        view.as_deref(),
-        Some("+apps/web\n+libs/auth\n+libs/ui\n=AGENTS.md\n=CLAUDE.md")
-    );
-    assert!(leaf.starts_with("mono-"), "{leaf}");
-
-    let err = resolve_mount_target(&remote, "acme/plain", &["src".into()])
-        .await
-        .unwrap_err();
-    assert!(
-        err.to_string().contains("doesn't serve partial mounts"),
-        "{err}"
-    );
 }
 
 /// `oak group agent`: the org's agents (service accounts) on groups.

@@ -45,10 +45,10 @@ bad()  { FAIL=$((FAIL + 1)); echo "FAIL $1" >&2; }
 row() { printf '{"version":"%s","platform":"%s","promoted_at":%s}' "$1" "$2" "$3"; }
 P='"2026-07-27T00:00:00Z"'
 full_promoted_rows() { # $1 = promoted_at JSON value used for darwin-arm64
-  printf '%s,%s,%s,%s,%s,%s' \
+  printf '%s,%s,%s,%s,%s' \
     "$(row "$V" darwin-arm64 "$1")" "$(row "$V" darwin-x86_64 "$P")" \
     "$(row "$V" linux-x86_64 "$P")" "$(row "$V" linux-arm64 "$P")" \
-    "$(row "$V" windows-x86_64 "$P")" "$(row "$V" darwin-mounter "$P")"
+    "$(row "$V" windows-x86_64 "$P")"
 }
 # The /api/releases contract: a TOP-LEVEL array of row objects.
 mklist() { printf '[%s]' "$1"; }
@@ -75,8 +75,8 @@ expect_state "all staged (null)"                 "$(mklist "$(row "$V" darwin-ar
 expect_state "mixed staged/promoted"             "$(mklist "$(row "$V" darwin-arm64 "$P"),$(row "$V" linux-x86_64 null)")" "" 2
 expect_state "duplicate platform"                "$(mklist "$(row "$V" darwin-arm64 "$P"),$(row "$V" darwin-arm64 "$P")")" "" 2
 expect_state "malformed JSON"                    '{"releases": [broken' "" 2
-expect_state "missing platform (5 of 6)"         "$(mklist "$(row "$V" darwin-arm64 "$P"),$(row "$V" darwin-x86_64 "$P"),$(row "$V" linux-x86_64 "$P"),$(row "$V" linux-arm64 "$P"),$(row "$V" windows-x86_64 "$P")")" "" 2
-expect_state "extra platform (7th slug)"         "$(mklist "$(full_promoted_rows "$P"),$(row "$V" freebsd-x86_64 "$P")")" "" 2
+expect_state "missing platform (4 of 5)"         "$(mklist "$(row "$V" darwin-arm64 "$P"),$(row "$V" darwin-x86_64 "$P"),$(row "$V" linux-x86_64 "$P"),$(row "$V" linux-arm64 "$P")")" "" 2
+expect_state "extra platform (6th slug)"         "$(mklist "$(full_promoted_rows "$P"),$(row "$V" freebsd-x86_64 "$P")")" "" 2
 expect_state "missing promoted_at key"           "$(jq -nc --arg v "$V" '[{version: $v, platform: "darwin-arm64"}]')" "" 2
 # envelope validation: only a top-level array of objects is acceptable
 expect_state "envelope: releases wrapper object" "$(jq -nc --arg v "$V" '{releases: [{version: $v, platform: "darwin-arm64", promoted_at: null}]}')" "" 2
@@ -87,7 +87,7 @@ expect_state "envelope: non-object element"      "$(jq -nc --arg v "$V" '[{versi
 # slug validation: empty-string and whitespace-padded slugs must be rejected
 # explicitly (a textual sort|xargs comparison would normalize the padding away)
 expect_state "slug: empty string"                "$(jq -nc --arg v "$V" '[{version: $v, platform: "", promoted_at: null}]')" "" 2
-expect_state "slug: whitespace-padded (attack)"  "$(mklist "$(row "$V" ' darwin-arm64' "$P"),$(row "$V" darwin-x86_64 "$P"),$(row "$V" linux-x86_64 "$P"),$(row "$V" linux-arm64 "$P"),$(row "$V" windows-x86_64 "$P"),$(row "$V" darwin-mounter "$P")")" "" 2
+expect_state "slug: whitespace-padded (attack)"  "$(mklist "$(row "$V" ' darwin-arm64' "$P"),$(row "$V" darwin-x86_64 "$P"),$(row "$V" linux-x86_64 "$P"),$(row "$V" linux-arm64 "$P"),$(row "$V" windows-x86_64 "$P")")" "" 2
 # promoted_at type/format matrix — reviewer reproductions first:
 expect_state "promoted_at number (1)"            "$(mklist "$(full_promoted_rows '1')")" "" 2
 expect_state "promoted_at object"                "$(mklist "$(full_promoted_rows '{"bad":true}')")" "" 2
@@ -179,7 +179,7 @@ class H(BaseHTTPRequestHandler):
                 self.reply(410, {"error": "gone", "error_code": "release_writes_retired"})
             elif MODE == 'stage-adopt':
                 slugs = ["darwin-arm64", "darwin-x86_64", "linux-x86_64",
-                         "linux-arm64", "windows-x86_64", "darwin-mounter"]
+                         "linux-arm64", "windows-x86_64"]
                 slug = next((p for p in slugs if p.encode() in body), "unknown")
                 self.reply(200, {"already_promoted": True,
                                  "sha256": "stored-bin-" + slug,
@@ -257,57 +257,57 @@ fi
 
 stop_stub
 
-# ------------------------------------------- 3. canonical-six promotion gate
+# ------------------------------------------- 3. canonical-five promotion gate
 # Pre-POST failures use a dead OAK_URL: if the target ever attempted the
-# request, the error would be a connection failure, not the canonical-six
+# request, the error would be a connection failure, not the canonical-five
 # message — so a PASS here proves no POST was made.
 DEAD=http://127.0.0.1:9
 
-# 3a. computed map with the mounter missing must fail BEFORE any POST
+# 3a. computed map with the windows binary missing must fail BEFORE any POST
+mv target/releases/oak-windows-x86_64.exe "$TMP/win.aside"
 out=$(make promote-release VERSION="$V" OAK_ADMIN_API_KEY=dummy OAK_URL="$DEAD" 2>&1); rc=$?
-if [ "$rc" -ne 0 ] && grep -q "canonical six" <<<"$out" && grep -q "darwin-mounter" <<<"$out"; then
-  ok "promote: computed map without mounter fails pre-POST naming darwin-mounter"
+mv "$TMP/win.aside" target/releases/oak-windows-x86_64.exe
+if [ "$rc" -ne 0 ] && grep -q "canonical five" <<<"$out" && grep -q "oak-windows-x86_64.exe not found" <<<"$out"; then
+  ok "promote: computed map without the windows binary fails pre-POST naming it"
 else
-  bad "promote: computed-map five-platform gate (rc=$rc)"; sed 's/^/    /' <<<"$out" >&2
+  bad "promote: computed-map four-platform gate (rc=$rc)"; sed 's/^/    /' <<<"$out" >&2
 fi
 
-# 3b. PROMOTE_PAYLOAD with five keys must fail pre-POST naming the missing slug
-jq -n '{platforms: {"darwin-arm64":{sha256:"a",minisig_sha256:"b"},"darwin-x86_64":{sha256:"a",minisig_sha256:"b"},"linux-x86_64":{sha256:"a",minisig_sha256:"b"},"linux-arm64":{sha256:"a",minisig_sha256:"b"},"windows-x86_64":{sha256:"a",minisig_sha256:"b"}}}' > "$TMP/five.json"
-out=$(make promote-release VERSION="$V" OAK_ADMIN_API_KEY=dummy OAK_URL="$DEAD" PROMOTE_PAYLOAD="$TMP/five.json" 2>&1); rc=$?
-if [ "$rc" -ne 0 ] && grep -q "not exactly the canonical six" <<<"$out" && grep -q "missing: darwin-mounter" <<<"$out"; then
-  ok "promote: five-key PROMOTE_PAYLOAD fails pre-POST (missing: darwin-mounter)"
+# 3b. PROMOTE_PAYLOAD with four keys must fail pre-POST naming the missing slug
+jq -n '{platforms: {"darwin-arm64":{sha256:"a",minisig_sha256:"b"},"darwin-x86_64":{sha256:"a",minisig_sha256:"b"},"linux-x86_64":{sha256:"a",minisig_sha256:"b"},"linux-arm64":{sha256:"a",minisig_sha256:"b"}}}' > "$TMP/four.json"
+out=$(make promote-release VERSION="$V" OAK_ADMIN_API_KEY=dummy OAK_URL="$DEAD" PROMOTE_PAYLOAD="$TMP/four.json" 2>&1); rc=$?
+if [ "$rc" -ne 0 ] && grep -q "not exactly the canonical five" <<<"$out" && grep -q "missing: windows-x86_64" <<<"$out"; then
+  ok "promote: four-key PROMOTE_PAYLOAD fails pre-POST (missing: windows-x86_64)"
 else
-  bad "promote: five-key payload gate (rc=$rc)"; sed 's/^/    /' <<<"$out" >&2
+  bad "promote: four-key payload gate (rc=$rc)"; sed 's/^/    /' <<<"$out" >&2
 fi
 
 # 3c. PROMOTE_PAYLOAD with an extra key must fail pre-POST naming the extra slug
-jq '.platforms."darwin-mounter" = {sha256:"a",minisig_sha256:"b"} | .platforms."freebsd-x86_64" = {sha256:"a",minisig_sha256:"b"}' "$TMP/five.json" > "$TMP/seven.json"
-out=$(make promote-release VERSION="$V" OAK_ADMIN_API_KEY=dummy OAK_URL="$DEAD" PROMOTE_PAYLOAD="$TMP/seven.json" 2>&1); rc=$?
-if [ "$rc" -ne 0 ] && grep -q "not exactly the canonical six" <<<"$out" && grep -q "extra: freebsd-x86_64" <<<"$out"; then
-  ok "promote: seven-key PROMOTE_PAYLOAD fails pre-POST (extra: freebsd-x86_64)"
+jq '.platforms."windows-x86_64" = {sha256:"a",minisig_sha256:"b"} | .platforms."freebsd-x86_64" = {sha256:"a",minisig_sha256:"b"}' "$TMP/four.json" > "$TMP/six.json"
+out=$(make promote-release VERSION="$V" OAK_ADMIN_API_KEY=dummy OAK_URL="$DEAD" PROMOTE_PAYLOAD="$TMP/six.json" 2>&1); rc=$?
+if [ "$rc" -ne 0 ] && grep -q "not exactly the canonical five" <<<"$out" && grep -q "extra: freebsd-x86_64" <<<"$out"; then
+  ok "promote: six-key PROMOTE_PAYLOAD fails pre-POST (extra: freebsd-x86_64)"
 else
-  bad "promote: seven-key payload gate (rc=$rc)"; sed 's/^/    /' <<<"$out" >&2
+  bad "promote: six-key payload gate (rc=$rc)"; sed 's/^/    /' <<<"$out" >&2
 fi
 
-# 3d. with all six artifacts present, the computed CAS map has exactly the
-# canonical six keys, hashes match shasum, and the POST succeeds (stub 200)
-echo mounter > target/releases/OakMount.zip
-echo mountersig > target/releases/OakMount.zip.minisig
+# 3d. with all five artifacts present, the computed CAS map has exactly the
+# canonical five keys, hashes match shasum, and the POST succeeds (stub 200)
 start_stub ok 8471 "$TMP/list-promoted.json"
 out=$(make promote-release VERSION="$V" OAK_ADMIN_API_KEY=dummy OAK_URL=http://127.0.0.1:8471 2>&1); rc=$?
 payload=target/releases/promote-payload.json
 want_sha=$(shasum -a 256 target/releases/oak-darwin-arm64 | awk '{print $1}')
-want_zip_sha=$(shasum -a 256 target/releases/OakMount.zip | awk '{print $1}')
-want_zip_msha=$(shasum -a 256 target/releases/OakMount.zip.minisig | awk '{print $1}')
+want_win_sha=$(shasum -a 256 target/releases/oak-windows-x86_64.exe | awk '{print $1}')
+want_win_msha=$(shasum -a 256 target/releases/oak-windows-x86_64.exe.minisig | awk '{print $1}')
 if [ "$rc" -eq 0 ] \
   && jq -e . "$payload" >/dev/null 2>&1 \
   && [ "$(jq -r '.platforms."darwin-arm64".sha256' "$payload")" = "$want_sha" ] \
-  && [ "$(jq -r '.platforms."darwin-mounter".sha256' "$payload")" = "$want_zip_sha" ] \
-  && [ "$(jq -r '.platforms."darwin-mounter".minisig_sha256' "$payload")" = "$want_zip_msha" ] \
-  && [ "$(jq '.platforms | length' "$payload")" = "6" ]; then
-  ok "promote: computed CAS hash map is the canonical six and matches shasum"
+  && [ "$(jq -r '.platforms."windows-x86_64".sha256' "$payload")" = "$want_win_sha" ] \
+  && [ "$(jq -r '.platforms."windows-x86_64".minisig_sha256' "$payload")" = "$want_win_msha" ] \
+  && [ "$(jq '.platforms | length' "$payload")" = "5" ]; then
+  ok "promote: computed CAS hash map is the canonical five and matches shasum"
 else
-  bad "promote: canonical-six CAS payload (rc=$rc)"; sed 's/^/    /' <<<"$out" >&2; jq . "$payload" 2>/dev/null | sed 's/^/    /' >&2
+  bad "promote: canonical-five CAS payload (rc=$rc)"; sed 's/^/    /' <<<"$out" >&2; jq . "$payload" 2>/dev/null | sed 's/^/    /' >&2
 fi
 stop_stub
 
@@ -347,10 +347,10 @@ expect_mode "promoted -> already-published" promoted   already-published 0
 expect_mode "garbage state -> refused"      banana     "" 3
 
 # ------------------------------------------- 7. post-promote /sha256 spot check
-ATTESTED=target/releases/promote-payload.json  # written by test 3d (six keys)
+ATTESTED=target/releases/promote-payload.json  # written by test 3d (five keys)
 start_stub sha-right 8471 "$TMP/list-promoted.json" "$ATTESTED"
 if release_spot_check_sha256 "$V" http://127.0.0.1:8471 "$ATTESTED" >/dev/null 2>&1; then
-  ok "spot check: matching /sha256 for all six platforms passes"
+  ok "spot check: matching /sha256 for all five platforms passes"
 else
   bad "spot check: matching hashes should pass"
 fi
@@ -405,28 +405,27 @@ fi
 stop_stub
 
 # ------------------------------------------- 10. release-publish end-to-end
-# 10a. preflight failure: with the mounter missing, release-publish must fail
-# BEFORE any request — the stub's request log stays empty.
-mv target/releases/OakMount.zip "$TMP/OakMount.zip.aside"
-mv target/releases/OakMount.zip.minisig "$TMP/OakMount.zip.minisig.aside"
+# 10a. preflight failure: with the windows binary missing, release-publish
+# must fail BEFORE any request — the stub's request log stays empty, even
+# though the four other platforms are ready to stage.
+mv target/releases/oak-windows-x86_64.exe "$TMP/win.aside"
 start_stub ok 8471 "$TMP/list-promoted.json"
 out=$(make release-publish VERSION="$V" OAK_ADMIN_API_KEY=dummy OAK_URL=http://127.0.0.1:8471 2>&1); rc=$?
-if [ "$rc" -ne 0 ] && grep -q "release preflight failed" <<<"$out" && grep -q "OakMount.zip" <<<"$out" && [ "$(requests)" = "0" ]; then
-  ok "release-publish: missing mounter fails preflight with ZERO requests made"
+if [ "$rc" -ne 0 ] && grep -q "release preflight failed" <<<"$out" && grep -q "oak-windows-x86_64.exe" <<<"$out" && [ "$(requests)" = "0" ]; then
+  ok "release-publish: missing oak-windows-x86_64.exe fails preflight with ZERO requests made"
 else
   bad "release-publish preflight (rc=$rc requests=$(requests))"; sed 's/^/    /' <<<"$out" >&2
 fi
 stop_stub
-mv "$TMP/OakMount.zip.aside" target/releases/OakMount.zip
-mv "$TMP/OakMount.zip.minisig.aside" target/releases/OakMount.zip.minisig
+mv "$TMP/win.aside" target/releases/oak-windows-x86_64.exe
 
-# 10b. success: preflight passes, six staging POSTs then one promote POST.
+# 10b. success: preflight passes, five staging POSTs then one promote POST.
 start_stub ok 8471 "$TMP/list-promoted.json"
 out=$(make release-publish VERSION="$V" OAK_ADMIN_API_KEY=dummy OAK_URL=http://127.0.0.1:8471 2>&1); rc=$?
 stage_n=$(grep -c "POST /api/releases/stage" "$REC/requests.log" 2>/dev/null || echo 0)
 promote_n=$(grep -c "/promote" "$REC/requests.log" 2>/dev/null || echo 0)
-if [ "$rc" -eq 0 ] && [ "$stage_n" = "6" ] && [ "$promote_n" = "1" ]; then
-  ok "release-publish: end-to-end success (6 stage requests + 1 promote)"
+if [ "$rc" -eq 0 ] && [ "$stage_n" = "5" ] && [ "$promote_n" = "1" ]; then
+  ok "release-publish: end-to-end success (5 stage requests + 1 promote)"
 else
   bad "release-publish e2e (rc=$rc stage=$stage_n promote=$promote_n)"; sed 's/^/    /' <<<"$out" >&2
 fi
@@ -453,8 +452,6 @@ for p in darwin-arm64 darwin-x86_64 linux-x86_64 linux-arm64; do
 done
 echo stale-win > "$JD/target/releases/oak-windows-x86_64.exe"
 echo stale-winsig > "$JD/target/releases/oak-windows-x86_64.exe.minisig"
-echo stale-mounter > "$JD/target/releases/OakMount.zip"
-echo stale-mountersig > "$JD/target/releases/OakMount.zip.minisig"
 echo "include $repo_root/Makefile" > "$JD/Makefile"
 cat >> "$JD/Makefile" <<'EOF'
 
@@ -467,8 +464,6 @@ build-release-all:
 	done
 	@echo fresh-win > target/releases/oak-windows-x86_64.exe
 	@echo fresh-winsig > target/releases/oak-windows-x86_64.exe.minisig
-	@echo fresh-mounter > target/releases/OakMount.zip
-	@echo fresh-mountersig > target/releases/OakMount.zip.minisig
 	@touch target/releases/.build-complete
 
 # The OLD prerequisite-ordered release-all shape, kept ONLY to demonstrate
@@ -497,7 +492,7 @@ start_stub ok 8471 "$TMP/list-promoted.json" "" "$SENTINEL"
 ( cd "$JD" && make -j8 release-all VERSION="$V" OAK_ADMIN_API_KEY=dummy OAK_URL=http://127.0.0.1:8471 ) >"$TMP/newshape.out" 2>&1
 rc=$?
 stage_n=$(grep -c "POST /api/releases/stage" "$REC/requests.log" 2>/dev/null || echo 0)
-if [ "$rc" -eq 0 ] && [ "$stage_n" = "6" ] && grep -q "sentinel=yes" "$REC/requests.log" && ! grep -q "sentinel=no" "$REC/requests.log"; then
+if [ "$rc" -eq 0 ] && [ "$stage_n" = "5" ] && grep -q "sentinel=yes" "$REC/requests.log" && ! grep -q "sentinel=no" "$REC/requests.log"; then
   ok "-j ordering: recipe-body release-all serializes build -> publish under -j8 (zero requests before the sentinel)"
 else
   bad "-j ordering: -j8 release-all (rc=$rc stage=$stage_n)"
@@ -542,7 +537,7 @@ stop_stub
 start_stub ok 8471 "$TMP/list-promoted.json" "" "" "$ADMIN_TOKEN"
 out=$(make release-publish VERSION="$V" OAK_ADMIN_API_KEY="$ADMIN_TOKEN" OAK_URL=http://127.0.0.1:8471 2>&1); rc=$?
 stage_n=$(grep -c "POST /api/releases/stage" "$REC/requests.log" 2>/dev/null || echo 0)
-if [ "$rc" -eq 0 ] && [ "$stage_n" = "6" ]; then
+if [ "$rc" -eq 0 ] && [ "$stage_n" = "5" ]; then
   ok "auth: release-publish succeeds against the Bearer-enforcing stub (all requests authenticated)"
 else
   bad "auth: release-publish vs auth stub (rc=$rc stage=$stage_n)"; sed 's/^/    /' <<<"$out" >&2
@@ -573,26 +568,26 @@ if release_spot_check_sha256 "$V" http://127.0.0.1:9 "$TMP/garbage-payload.json"
 else
   ok "spot check: unparseable payload fails"
 fi
-jq 'del(.platforms."darwin-mounter")' "$ATTESTED" > "$TMP/five-payload.json"
-if release_spot_check_sha256 "$V" http://127.0.0.1:9 "$TMP/five-payload.json" >/dev/null 2>&1; then
-  bad "spot check: five-platform payload must fail"
+jq 'del(.platforms."windows-x86_64")' "$ATTESTED" > "$TMP/four-payload.json"
+if release_spot_check_sha256 "$V" http://127.0.0.1:9 "$TMP/four-payload.json" >/dev/null 2>&1; then
+  bad "spot check: four-platform payload must fail"
 else
-  ok "spot check: five-platform payload fails (canonical six required)"
+  ok "spot check: four-platform payload fails (canonical five required)"
 fi
-# exact-SET equality, not just count: six made-up slugs must fail, and so
-# must five canonical + one extra (still six keys) — a dead OAK_URL proves
+# exact-SET equality, not just count: five made-up slugs must fail, and so
+# must four canonical + one extra (still five keys) — a dead OAK_URL proves
 # both are rejected before any request.
-jq -n '{platforms: ( [range(6)] | map({("fake-slug-\(.)"): {sha256:"a",minisig_sha256:"b"}}) | add )}' > "$TMP/six-wrong.json"
-if release_spot_check_sha256 "$V" http://127.0.0.1:9 "$TMP/six-wrong.json" >/dev/null 2>&1; then
-  bad "spot check: six wrong-slug keys must fail"
+jq -n '{platforms: ( [range(5)] | map({("fake-slug-\(.)"): {sha256:"a",minisig_sha256:"b"}}) | add )}' > "$TMP/five-wrong.json"
+if release_spot_check_sha256 "$V" http://127.0.0.1:9 "$TMP/five-wrong.json" >/dev/null 2>&1; then
+  bad "spot check: five wrong-slug keys must fail"
 else
-  ok "spot check: six made-up slugs fail (exact canonical set required)"
+  ok "spot check: five made-up slugs fail (exact canonical set required)"
 fi
-jq 'del(.platforms."darwin-mounter") | .platforms."freebsd-x86_64" = {sha256:"a",minisig_sha256:"b"}' "$ATTESTED" > "$TMP/swap-payload.json"
+jq 'del(.platforms."windows-x86_64") | .platforms."freebsd-x86_64" = {sha256:"a",minisig_sha256:"b"}' "$ATTESTED" > "$TMP/swap-payload.json"
 if release_spot_check_sha256 "$V" http://127.0.0.1:9 "$TMP/swap-payload.json" >/dev/null 2>&1; then
-  bad "spot check: five-canonical-plus-one-extra must fail"
+  bad "spot check: four-canonical-plus-one-extra must fail"
 else
-  ok "spot check: five canonical + one foreign slug fails (exact canonical set required)"
+  ok "spot check: four canonical + one foreign slug fails (exact canonical set required)"
 fi
 
 # ------------------------------------- 14. already_promoted attestation adoption
@@ -616,7 +611,7 @@ payload=target/releases/promote-payload.json
 local_msha=$(shasum -a 256 target/releases/oak-darwin-arm64.minisig | awk '{print $1}')
 got_msha=$(jq -r '.platforms."darwin-arm64".minisig_sha256' "$payload" 2>/dev/null)
 if [ "$rc" -eq 0 ] && [ "$got_msha" = "stored-sig-darwin-arm64" ] && [ "$got_msha" != "$local_msha" ] \
-  && [ "$(jq -r '.platforms."darwin-mounter".sha256' "$payload")" = "stored-bin-darwin-mounter" ]; then
+  && [ "$(jq -r '.platforms."windows-x86_64".sha256' "$payload")" = "stored-bin-windows-x86_64" ]; then
   ok "adopt: computed promote payload carries the STORED minisig hash, not the local file's"
 else
   bad "adopt: payload adoption (rc=$rc got='$got_msha' local='$local_msha')"; sed 's/^/    /' <<<"$out" >&2
@@ -637,6 +632,18 @@ if ! grep -qiE 'oak-engine|oak_engine|ENGINE_ASSETS' "$script" Makefile; then
   ok "release script and Makefile: no engine assets"
 else
   bad "engine assets are still built or shipped: $(grep -niE 'oak-engine|oak_engine|ENGINE_ASSETS' "$script" Makefile | head -3)"
+fi
+
+# ---------------------------------- one platform set
+# The Makefile's RELEASE_PLATFORMS (upload/promote/preflight) and
+# release-state.sh's RELEASE_PLATFORMS_EXPECTED (predicate/spot check) must
+# name the same set, or a release could stage what the CI gate refuses.
+mk_set=$(sed -n 's/^RELEASE_PLATFORMS :=[[:space:]]*//p' Makefile | tr ' ' '\n' | grep -v '^$' | sort | tr '\n' ' ')
+sh_set=$(printf '%s\n' $RELEASE_PLATFORMS_EXPECTED | sort | tr '\n' ' ')
+if [ -n "$mk_set" ] && [ "$mk_set" = "$sh_set" ]; then
+  ok "platform set: Makefile RELEASE_PLATFORMS == release-state.sh RELEASE_PLATFORMS_EXPECTED"
+else
+  bad "platform set drift: Makefile='$mk_set' release-state.sh='$sh_set'"
 fi
 
 echo

@@ -409,10 +409,6 @@ impl AttemptStore {
         Self::new(oak_dir.join(DIRECTORY))
     }
 
-    pub fn mount(state_dir: &Path) -> Self {
-        Self::new(state_dir.join(DIRECTORY))
-    }
-
     fn new(directory: PathBuf) -> Self {
         Self {
             directory,
@@ -563,7 +559,11 @@ impl AttemptStore {
                 "publication record identity mismatch; refusing to remove it".to_string(),
             ));
         }
-        if crate::commands::mount::state::pid_alive(record.owner_pid) {
+        // Unknown liveness counts as alive, so a record owned by a process
+        // we can't probe is never erased out from under it.
+        if crate::workdir_lock::process_liveness(record.owner_pid)
+            != crate::workdir_lock::ProcessLiveness::Dead
+        {
             return Err(OakError::InvalidArgument(format!(
                 "publication operation {operation_id} is still owned by a live process; refusing to forget it"
             )));
@@ -594,14 +594,8 @@ impl AttemptStore {
     }
 }
 
-/// Locate the durable adapter that owns `work_tree`. Mount identity wins over
-/// an enclosing checkout so mount teardown cannot erase the only record.
+/// Locate the durable adapter that owns `work_tree`: its checkout's `.oak/`.
 pub fn store_for_work_tree(work_tree: &Path) -> Result<AttemptStore> {
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-    if let Some(dest) = crate::commands::mount::mount_dest_for(work_tree)? {
-        let (_, state_dir) = crate::commands::mount::config_for_dest(&dest)?;
-        return Ok(AttemptStore::mount(&state_dir));
-    }
     let ctx = crate::resolve::resolve(work_tree)?;
     Ok(AttemptStore::checkout(&ctx.oak_dir))
 }
@@ -616,11 +610,6 @@ pub fn persist_downstream_receipt(
     branch: &str,
     head: &str,
 ) -> Result<()> {
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-    if let Some(dest) = crate::commands::mount::mount_dest_for(work_tree)? {
-        let (_, state_dir) = crate::commands::mount::config_for_dest(&dest)?;
-        return crate::commands::mount::state::save_pushed_head(&state_dir, head);
-    }
     let ctx = crate::resolve::resolve(work_tree)?;
     crate::work_state::record_checkout_push_success(&ctx.oak_dir, remote, owner, repo, branch, head)
 }

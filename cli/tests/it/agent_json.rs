@@ -1246,7 +1246,6 @@ fn agent_state_json_contains_regular_preflight_state() {
     assert!(json.get("can_finish").is_none());
     assert_eq!(json["blocking_reason"], "no_remote_configured");
     assert_eq!(json["finish_eligible"], false);
-    assert_eq!(json["mount"], Value::Null);
 }
 
 #[test]
@@ -1322,7 +1321,6 @@ fn agent_state_json_compact_omits_null_defaults_and_duplicate_finish_alias() {
     assert!(compact.get("refresh_requested").is_none());
     assert!(compact.get("refresh_supported").is_none());
     assert!(compact.get("refresh_errors").is_none());
-    assert!(compact.get("mount").is_none());
 }
 
 #[test]

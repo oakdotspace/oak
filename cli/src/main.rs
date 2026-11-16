@@ -997,8 +997,7 @@ enum Commands {
     /// (tagged releases, the default) or nightly (a build of the tip of main,
     /// published once a day).
     /// `--channel` switches channel and remembers the choice for later
-    /// upgrades and the daily update notice. On macOS, an installed Oak Mount
-    /// app is updated along with the CLI.
+    /// upgrades and the daily update notice.
     Upgrade {
         /// Skip confirmation prompt
         #[arg(short, long)]
@@ -1194,67 +1193,6 @@ enum Commands {
         /// plan wrote and their heads; `written: false` for --dry-run).
         #[arg(long, requires = "plan")]
         json: bool,
-    },
-
-    /// Mount remote repos as lazy virtual filesystems
-    ///
-    /// Files are downloaded lazily on access — useful for very large repos
-    /// where a full clone is impractical. Writes happen on a virtual branch
-    /// that lives only locally until you push it. Each mount runs as a
-    /// detached background daemon, so the command returns once the mount is
-    /// live and hands your terminal back.
-    ///
-    /// Forms:
-    ///   oak mount                       print this help
-    ///   oak mount <repo>                mount your org's repo at ./<repo>
-    ///   oak mount <org>/<repo>          mount that repo at ./<repo>
-    ///   oak mount <org>/<repo> <dest>   mount that repo at <dest>
-    ///
-    /// By default a mount starts a fresh virtual branch off the repo's trunk.
-    /// Pass `--branch <name>` to mount an *existing* remote branch instead —
-    /// its history and files become the mount's, and `oak pull` / `oak commit`
-    /// / `oak push` inside the mount continue that branch (e.g. to resolve its
-    /// merge conflicts locally without a full clone).
-    ///
-    /// Inside a mount, the normal commands (`oak status`, `oak commit`,
-    /// `oak push`, …) operate on the virtual branch. Use `oak mount list` to
-    /// see active mounts and `oak mount end` to tear them down.
-    ///
-    /// macOS uses Apple FSKit (no kernel extension); it needs macOS 26+ and
-    /// the signed "Oak Mount" app installed and enabled. Linux uses FUSE via
-    /// the `fusermount3` helper from the `fuse3` package. Windows uses the
-    /// Windows Projected File System (ProjFS) optional feature.
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-    #[command(verbatim_doc_comment)]
-    Mount {
-        #[command(subcommand)]
-        action: Option<MountCommands>,
-
-        /// What to mount: `<repo>` (in your org) or `<org>/<repo>`.
-        /// Omit to print this help.
-        #[arg(value_name = "ORG/REPO")]
-        spec: Option<String>,
-
-        /// Destination directory for a single `<org>/<repo>` mount.
-        /// Defaults to `./<repo>`.
-        dest: Option<PathBuf>,
-
-        /// Mount an existing remote branch instead of starting a fresh
-        /// virtual branch off the trunk. The mount's history and files are
-        /// the branch's, and commits/pushes inside the mount continue it.
-        #[arg(short, long)]
-        branch: Option<String>,
-
-        /// Mount only this directory (repeatable or comma-separated), e.g.
-        /// `oak mount acme/mono --path apps/web --path libs/ui ./task`. Needs
-        /// a server that serves partial checkouts of the repo; the other
-        /// directories aren't in the mount at all.
-        #[arg(long = "path", value_name = "DIR")]
-        paths: Vec<String>,
-
-        /// Remote server URL.
-        #[arg(short, long)]
-        remote: Option<String>,
     },
 
     /// Manage the bundled agent skill
@@ -2126,7 +2064,7 @@ enum FeedbackCommands {
 enum ConflictCommands {
     /// Summarize any in-progress conflict
     ///
-    /// Summarize any in-progress merge, pull sync, or mount pull conflict.
+    /// Summarize any in-progress merge or pull sync conflict.
     Status {
         /// Emit machine-readable JSON
         #[arg(long)]
@@ -2627,135 +2565,6 @@ enum SkillCommands {
         /// Install user-wide (~/.claude/skills) instead of into the current repo.
         #[arg(long)]
         global: bool,
-    },
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-#[derive(Subcommand)]
-enum MountCommands {
-    /// List mounts: live, stale, or orphaned
-    List {
-        /// Emit machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
-
-    /// Finish a mounted task: describe, commit, push, end
-    Finish {
-        /// Mount destination directory. Defaults to the current directory.
-        dest: Option<PathBuf>,
-
-        /// Read the final branch description from a UTF-8 file, or '-' for stdin.
-        #[arg(long = "desc-file", value_name = "FILE")]
-        desc_file: String,
-
-        /// Emit one machine-readable JSON result on success.
-        #[arg(long)]
-        json: bool,
-    },
-
-    /// Unmount and remove a mount directory
-    ///
-    /// Unmount, drop local state, and remove the mount directory. With no DEST,
-    /// tears down every mount under ~/oaktree.
-    End {
-        /// Mount destination directory. Omit to end every mount under ~/oaktree.
-        dest: Option<PathBuf>,
-
-        /// Discard any uncommitted overlay changes. Without this, `end`
-        /// refuses to operate on a mount with dirty files so you don't
-        /// silently lose work.
-        #[arg(short, long)]
-        force: bool,
-    },
-
-    /// Drop a stale mount registration
-    ///
-    /// Remove a mount's registry entry without unmounting or touching its
-    /// on-disk state. For stale registrations left behind by a crash or reboot;
-    /// refuses a live mount unless --force is given.
-    ///
-    /// `--orphaned` instead drops every non-live registration whose mount
-    /// directory no longer exists (shown as `[orphaned]` by `oak mount
-    /// list`); their on-disk state is kept and reported.
-    Forget {
-        /// Mount destination directory.
-        #[arg(required_unless_present = "orphaned", conflicts_with = "orphaned")]
-        dest: Option<PathBuf>,
-
-        /// Drop the registration even if the mount looks live.
-        #[arg(short, long, conflicts_with = "orphaned")]
-        force: bool,
-
-        /// Drop all registrations whose mount directory no longer exists.
-        #[arg(long)]
-        orphaned: bool,
-    },
-
-    /// Internal: run the blocking foreground server for one mount. Spawned
-    /// detached by `oak mount`; not meant to be run by hand.
-    #[command(name = "__serve", hide = true)]
-    Serve {
-        /// Remote server URL
-        #[arg(short, long)]
-        remote: Option<String>,
-
-        /// Repository spec in `org/repo` form (e.g. `oak/oak`)
-        spec: String,
-
-        /// Destination directory to mount onto. Created if it doesn't exist.
-        dest: PathBuf,
-
-        /// Branch to mount (defaults to the repo's default branch)
-        #[arg(short, long)]
-        branch: Option<String>,
-
-        /// View to mount (canonical `ViewSpec`); absent for the full repo.
-        #[arg(long)]
-        view: Option<String>,
-    },
-
-    /// Internal: re-serve an existing mount from its intact state dir after
-    /// the daemon died (crash, reboot). Spawned detached by the stale-mount
-    /// recovery in `oak mount`; not meant to be run by hand.
-    #[command(name = "__resume", hide = true)]
-    Resume {
-        /// Destination directory of the registered mount to resume.
-        dest: PathBuf,
-    },
-
-    /// Claude Code `WorktreeCreate` hook: mount <spec> at the worktree path
-    /// read from the hook's stdin JSON, then print the path. Wired into a
-    /// project's `.claude/settings.json`; not meant to be run by hand.
-    #[command(hide = true)]
-    WorktreeCreate {
-        /// Remote server URL
-        #[arg(short, long)]
-        remote: Option<String>,
-
-        /// Repository spec in `org/repo` form (e.g. `oak/oak`)
-        spec: String,
-    },
-
-    /// Claude Code `WorktreeRemove` hook: unmount + clean up the mount at the
-    /// worktree path read from the hook's stdin JSON. Wired into an Oak
-    /// space's `.claude/settings.json`; not meant to be run by hand.
-    #[command(hide = true)]
-    WorktreeRemove,
-
-    /// macOS FSKit XPC broker. Run on demand by the `com.oakvcs.mount` LaunchAgent;
-    /// vends the mach service the sandboxed OakFS extension connects to. Not for
-    /// manual use.
-    #[command(name = "__fskit-broker", hide = true)]
-    FskitBroker,
-
-    /// Spike helper: ping the `com.oakvcs.mount` broker and print its echo. Not for
-    /// manual use.
-    #[command(name = "__fskit-broker-ping", hide = true)]
-    FskitBrokerPing {
-        /// Text to echo through the broker.
-        #[arg(default_value = "hello-oak-xpc")]
-        text: String,
     },
 }
 
@@ -3750,24 +3559,6 @@ enum MaintenanceCommands {
     Compact,
 }
 
-/// Detect whether `cwd` lies inside a registered mount point.
-///
-/// Returns the canonical mount-point path if so, `None` otherwise. The
-/// dispatch layer uses this to route commands like `oak commit/status/log`
-/// to mount-aware code paths transparently — users see the same commands
-/// they use in regular repos, but the operations target the virtual branch
-/// and overlay state.
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-fn mount_dest_for_cwd(cwd: &std::path::Path) -> Option<PathBuf> {
-    commands::mount::mount_dest_for(cwd).ok().flatten()
-}
-
-/// On platforms without mount support, no path is ever a mount.
-#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-fn mount_dest_for_cwd(_cwd: &std::path::Path) -> Option<PathBuf> {
-    None
-}
-
 fn init_logging(always_enable: bool) {
     // For server: always enable logging
     // For CLI: only enable if OAK_LOG is set
@@ -4290,7 +4081,7 @@ fn main() {
     }
 
     // The shell's directory can vanish underneath it (deleted, or replaced by
-    // a fresh clone/mount at the same path). That is a user-environment
+    // a fresh clone at the same path). That is a user-environment
     // problem, not a bug, so report it plainly instead of panicking.
     let cwd = match std::env::current_dir() {
         Ok(cwd) => cwd,
@@ -4335,27 +4126,12 @@ fn main() {
     let skip_version_notice = skip_version_notice || structured_output;
     let branch_remote_retry = branch_remote_retry_command(&cli.command);
     output::configure_activity(structured_output);
-    // The `WorktreeCreate` hook must emit nothing on stdout but the worktree
-    // path, and `WorktreeRemove` runs at session teardown — a stray "new
-    // version available" line would corrupt the hook output, so suppress the
-    // daily notice for both.
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-    let skip_version_notice = skip_version_notice
-        || matches!(
-            cli.command,
-            Commands::Mount {
-                action: Some(MountCommands::WorktreeCreate { .. } | MountCommands::WorktreeRemove),
-                ..
-            }
-        );
 
     // A view checkout sends its view on every request, so the
     // server answers in the view commits it holds. Commands that create a
     // checkout start from no view: cloning the same repo in full from inside
     // a view checkout must not inherit it.
     let creates_checkout = matches!(cli.command, Commands::Clone(_) | Commands::Init { .. });
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-    let creates_checkout = creates_checkout || matches!(cli.command, Commands::Mount { .. });
     if !creates_checkout {
         if let Some(view) = checkout_view(&cwd) {
             oak_cli::http::set_active_view(Some(view));
@@ -4411,13 +4187,6 @@ fn main() {
                     "oak commit takes path filters, not a message.",
                     " Use `oak commit -- <path>` for a deleted path that no longer exists.",
                 )))
-            } else if let Some(dest) = mount_dest_for_cwd(&cwd) {
-                // Mounted commits don't go through the local working tree, so
-                // local hooks (which would run against the wrong files) are
-                // intentionally not invoked here.
-                rt.block_on(commands::mount::commit_with_options(
-                    &dest, &cwd, &paths, json, push, quiet,
-                ))
             } else {
                 commands::commit::run_with_options(
                     &cwd,
@@ -4515,16 +4284,6 @@ fn main() {
                 Err(oak_core::OakError::InvalidArgument(
                     "`oak switch --json` needs a branch name (or -c): the interactive picker cannot run under --json"
                         .to_string(),
-                ))
-            } else
-            // A mount is pinned to its virtual branch for its whole life —
-            // there is no working tree to re-materialize, so `oak switch`
-            // can't work here. Without this check the resolver walks past the
-            // mount to some unrelated repo and fails with a misleading error
-            // (e.g. "uncommitted changes" against a clean mount).
-            if let Some(dest) = mount_dest_for_cwd(&cwd) {
-                Err(oak_core::OakError::InvalidArgument(
-                    commands::mount::switch_unsupported_message(&dest),
                 ))
             } else if create {
                 if detach {
@@ -4696,27 +4455,12 @@ fn main() {
                         rt.block_on(commands::branch::append_current_branch(&cwd, &description))
                     }
                 } else if json {
-                    let receipt = if let Some(dest) = mount_dest_for_cwd(&cwd) {
-                        rt.block_on(commands::mount::desc_json(
-                            &dest,
-                            &description,
-                            retry_command,
-                        ))
-                    } else {
-                        rt.block_on(commands::branch::edit_current_branch_json(
-                            &cwd,
-                            &description,
-                            retry_command,
-                        ))
-                    };
-                    receipt.and_then(|receipt| output::print_json(&receipt))
-                } else if let Some(dest) = mount_dest_for_cwd(&cwd) {
-                    // Inside a mount, set the description on the virtual branch
-                    // in the mount cache db (and best-effort-push it to the
-                    // server). The regular `edit_current_branch` path can't see
-                    // the virtual branch because it opens the local-repo SQLite
-                    // rather than the mount cache.
-                    rt.block_on(commands::mount::desc(&dest, &description))
+                    rt.block_on(commands::branch::edit_current_branch_json(
+                        &cwd,
+                        &description,
+                        retry_command,
+                    ))
+                    .and_then(|receipt| output::print_json(&receipt))
                 } else {
                     rt.block_on(commands::branch::edit_current_branch(&cwd, &description))
                 }
@@ -4727,14 +4471,7 @@ fn main() {
             desc_file,
             json,
         } => read_desc_input("oak finish", desc, desc_file).and_then(|description| {
-            if let Some(dest) = mount_dest_for_cwd(&cwd) {
-                if json {
-                    rt.block_on(commands::mount::finish_json(&dest, &description))
-                        .and_then(|result| output::print_json(&result))
-                } else {
-                    rt.block_on(commands::mount::finish(&dest, &description))
-                }
-            } else if json {
+            if json {
                 rt.block_on(commands::finish::run_json(&cwd, &description))
                     .and_then(|result| output::print_json(&result))
             } else {
@@ -4751,8 +4488,6 @@ fn main() {
                     Err(oak_core::OakError::InvalidArgument(
                         "`oak branch --show-current` cannot be combined with --json or branch subcommands".to_string(),
                     ))
-                } else if let Some(dest) = mount_dest_for_cwd(&cwd) {
-                    commands::mount::show_current_branch(&dest)
                 } else {
                     commands::branch::show_current_branch(&cwd)
                 }
@@ -5002,13 +4737,6 @@ fn main() {
                     Err(oak_core::OakError::InvalidArgument(
                         "`oak agent state` currently requires --json".to_string(),
                     ))
-                } else if let Some(dest) = mount_dest_for_cwd(&cwd) {
-                    rt.block_on(commands::mount::agent_state_json_paged(
-                        &dest,
-                        refresh,
-                        compact,
-                        publication_after.as_deref(),
-                    ))
                 } else {
                     rt.block_on(commands::status::run_agent_state_json(
                         &cwd,
@@ -5050,82 +4778,14 @@ fn main() {
         Commands::Conflict { action } => match action {
             ConflictCommands::Status { json } => {
                 if json {
-                    if let Some(dest) = mount_dest_for_cwd(&cwd) {
-                        #[cfg(any(
-                            target_os = "macos",
-                            target_os = "linux",
-                            target_os = "windows"
-                        ))]
-                        {
-                            commands::conflict::status_mount(&dest)
-                        }
-                        #[cfg(not(any(
-                            target_os = "macos",
-                            target_os = "linux",
-                            target_os = "windows"
-                        )))]
-                        {
-                            let _ = dest;
-                            commands::conflict::status_checkout(&cwd)
-                        }
-                    } else {
-                        commands::conflict::status_checkout(&cwd)
-                    }
-                } else if let Some(dest) = mount_dest_for_cwd(&cwd) {
-                    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-                    {
-                        commands::conflict::status_mount_human(&dest)
-                    }
-                    #[cfg(not(any(
-                        target_os = "macos",
-                        target_os = "linux",
-                        target_os = "windows"
-                    )))]
-                    {
-                        let _ = dest;
-                        commands::conflict::status_checkout_human(&cwd)
-                    }
+                    commands::conflict::status_checkout(&cwd)
                 } else {
                     commands::conflict::status_checkout_human(&cwd)
                 }
             }
             ConflictCommands::Show { json } => {
                 if json {
-                    if let Some(dest) = mount_dest_for_cwd(&cwd) {
-                        #[cfg(any(
-                            target_os = "macos",
-                            target_os = "linux",
-                            target_os = "windows"
-                        ))]
-                        {
-                            commands::conflict::show_mount(&dest)
-                        }
-                        #[cfg(not(any(
-                            target_os = "macos",
-                            target_os = "linux",
-                            target_os = "windows"
-                        )))]
-                        {
-                            let _ = dest;
-                            commands::conflict::show_checkout(&cwd)
-                        }
-                    } else {
-                        commands::conflict::show_checkout(&cwd)
-                    }
-                } else if let Some(dest) = mount_dest_for_cwd(&cwd) {
-                    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-                    {
-                        commands::conflict::show_mount_human(&dest)
-                    }
-                    #[cfg(not(any(
-                        target_os = "macos",
-                        target_os = "linux",
-                        target_os = "windows"
-                    )))]
-                    {
-                        let _ = dest;
-                        commands::conflict::show_checkout_human(&cwd)
-                    }
+                    commands::conflict::show_checkout(&cwd)
                 } else {
                     commands::conflict::show_checkout_human(&cwd)
                 }
@@ -5141,45 +4801,13 @@ fn main() {
                     (false, true) => Some(commands::conflict::TakeSide::Theirs),
                     _ => None,
                 };
-                if let Some(side) = side {
-                    if let Some(dest) = mount_dest_for_cwd(&cwd) {
-                        #[cfg(any(
-                            target_os = "macos",
-                            target_os = "linux",
-                            target_os = "windows"
-                        ))]
-                        {
-                            if json {
-                                commands::conflict::take_mount_json(&dest, &path, side)
-                            } else {
-                                commands::conflict::take_mount(&dest, &path, side)
-                            }
-                        }
-                        #[cfg(not(any(
-                            target_os = "macos",
-                            target_os = "linux",
-                            target_os = "windows"
-                        )))]
-                        {
-                            let _ = dest;
-                            if json {
-                                commands::conflict::take_checkout_json(&cwd, &path, side)
-                            } else {
-                                commands::conflict::take_checkout(&cwd, &path, side)
-                            }
-                        }
-                    } else {
-                        if json {
-                            commands::conflict::take_checkout_json(&cwd, &path, side)
-                        } else {
-                            commands::conflict::take_checkout(&cwd, &path, side)
-                        }
-                    }
-                } else {
-                    Err(oak_core::OakError::InvalidArgument(
+                match side {
+                    Some(side) if json => commands::conflict::take_checkout_json(&cwd, &path, side),
+                    Some(side) => commands::conflict::take_checkout(&cwd, &path, side),
+                    None => Err(oak_core::OakError::InvalidArgument(
                         "`oak conflict take` requires exactly one of --ours or --theirs"
                             .to_string(),
-                    ))
+                    )),
                 }
             }
         },
@@ -5268,41 +4896,6 @@ fn main() {
                         Err(e) => Err(e),
                     }
                 }
-            } else if let Some(dest) = mount_dest_for_cwd(&cwd).filter(|_| {
-                // Plain working-tree diffs keep the mount's own renderer and
-                // JSON (with its `mount` block); every other form — revision
-                // endpoints, --branch, hunks, checks, fingerprints — runs the
-                // checkout dispatcher over the mount's overlay below.
-                let forced = positionals_after_double_dash().unwrap_or(0);
-                let maybe_endpoint = paths
-                    .iter()
-                    .take(paths.len().saturating_sub(forced))
-                    .any(|path| !cwd.join(path).exists());
-                !(maybe_endpoint
-                    || branch
-                    || exit_code
-                    || against.is_some()
-                    || mode.is_some()
-                    || hunks
-                    || unified.is_some()
-                    || word_diff
-                    || text
-                    || check
-                    || fingerprint
-                    || verify_fingerprint.is_some()
-                    || line_numbers
-                    || max_bytes.is_some())
-            }) {
-                if json {
-                    commands::mount::diff_json(
-                        &dest,
-                        &paths,
-                        changed_files_limit,
-                        changed_files_offset,
-                    )
-                } else {
-                    commands::mount::diff(&dest, print, &paths, stat, name_only)
-                }
             } else {
                 let request = commands::diff::DiffRequest {
                     args: paths,
@@ -5357,21 +4950,7 @@ fn main() {
             reconcile,
             fingerprint,
         } => {
-            if let Some(dest) = mount_dest_for_cwd(&cwd) {
-                commands::mount::require_live_for_status(&dest).and_then(|_| {
-                    if json && fingerprint {
-                        commands::mount::status_json_fingerprinted(&dest, &cwd, compact)
-                    } else if json && compact {
-                        commands::mount::status_compact_json(&dest)
-                    } else if json {
-                        commands::mount::status_json(&dest)
-                    } else if porcelain || short {
-                        commands::mount::status_porcelain(&dest)
-                    } else {
-                        commands::mount::status(&dest)
-                    }
-                })
-            } else if json && reconcile {
+            if json && reconcile {
                 // Reconcile first (its narration goes to stderr), then print
                 // the one status document, which reflects the result.
                 output::route_narration_to_stderr();
@@ -5388,34 +4967,20 @@ fn main() {
         }
 
         Commands::Info { json } => {
-            if let Some(dest) = mount_dest_for_cwd(&cwd) {
-                if json {
-                    commands::mount::info_json(&dest)
-                } else {
-                    commands::mount::info(&dest)
-                }
-            } else if json {
+            if json {
                 commands::status::run_info_json(&cwd)
             } else {
                 commands::status::run_info(&cwd)
             }
         }
 
-        Commands::Hash => {
-            if let Some(dest) = mount_dest_for_cwd(&cwd) {
-                commands::mount::hash(&dest)
-            } else {
-                commands::hash::run(&cwd)
-            }
-        }
+        Commands::Hash => commands::hash::run(&cwd),
 
         Commands::RevParse { short, rev } => {
             if rev != "HEAD" {
                 Err(oak_core::OakError::InvalidArgument(
                     "oak rev-parse compatibility currently supports only HEAD; use `oak hash` for the current commit".to_string(),
                 ))
-            } else if let Some(dest) = mount_dest_for_cwd(&cwd) {
-                commands::mount::rev_parse_head(&dest, short)
             } else {
                 commands::hash::run_rev_parse_head(&cwd, short)
             }
@@ -5444,34 +5009,6 @@ fn main() {
                     from.as_deref(),
                     limit,
                 ))
-            } else if let Some(dest) = mount_dest_for_cwd(&cwd) {
-                if !paths.is_empty() || search.is_some() || search_regex.is_some() {
-                    // Filtered history runs the checkout log over the mount
-                    // cache (its virtual branch is the current branch there).
-                    if json {
-                        commands::log::run_json(
-                            &cwd,
-                            limit,
-                            &paths,
-                            search.as_deref(),
-                            search_regex.as_deref(),
-                        )
-                    } else {
-                        commands::log::run(
-                            &cwd,
-                            limit,
-                            verbose,
-                            oneline,
-                            &paths,
-                            search.as_deref(),
-                            search_regex.as_deref(),
-                        )
-                    }
-                } else if json {
-                    commands::mount::log_json(&dest, limit)
-                } else {
-                    commands::mount::log(&dest, limit, oneline)
-                }
             } else if json {
                 commands::log::run_json(
                     &cwd,
@@ -5501,36 +5038,21 @@ fn main() {
             plan,
         } => {
             if plan {
-                if let Some(dest) = mount_dest_for_cwd(&cwd) {
-                    rt.block_on(commands::mount::push_plan_json(&dest, force))
-                } else {
-                    rt.block_on(commands::push::plan_json(&cwd, remote.as_deref(), force))
-                }
-            } else if let Some(dest) = mount_dest_for_cwd(&cwd) {
-                // Inside a mount, route to mount push. The mount config
-                // already knows the owner/repo/remote, so `remote`, `force`,
-                // and `repo` flags from the top-level are ignored here.
-                if json {
-                    rt.block_on(commands::mount::push_json(&dest))
-                } else {
-                    rt.block_on(commands::mount::push_with_merge_check(&dest))
-                }
+                rt.block_on(commands::push::plan_json(&cwd, remote.as_deref(), force))
+            } else if json {
+                rt.block_on(commands::push::run_json(
+                    &cwd,
+                    remote.as_deref(),
+                    force,
+                    repo.as_deref(),
+                ))
             } else {
-                if json {
-                    rt.block_on(commands::push::run_json(
-                        &cwd,
-                        remote.as_deref(),
-                        force,
-                        repo.as_deref(),
-                    ))
-                } else {
-                    rt.block_on(commands::push::run_with_merge_check(
-                        &cwd,
-                        remote.as_deref(),
-                        force,
-                        repo.as_deref(),
-                    ))
-                }
+                rt.block_on(commands::push::run_with_merge_check(
+                    &cwd,
+                    remote.as_deref(),
+                    force,
+                    repo.as_deref(),
+                ))
             }
         }
 
@@ -5543,21 +5065,7 @@ fn main() {
             branch_only,
         } => {
             let options = commands::pull::PullOptions { force, branch_only };
-            // Inside a mount, pull the trunk into the virtual branch (and drive
-            // its conflict-resolution state machine) instead of running the
-            // regular working-tree pull, which has no `.oak/` repo to operate on.
-            if let Some(dest) = mount_dest_for_cwd(&cwd) {
-                if (json || branch_only) && (r#continue || abort) {
-                    Err(oak_core::OakError::InvalidArgument(
-                        "`oak pull --json` / `--branch-only` cannot be combined with --continue or --abort"
-                            .to_string(),
-                    ))
-                } else if json || branch_only {
-                    rt.block_on(commands::mount::pull::run_receipt(&dest, branch_only, json))
-                } else {
-                    rt.block_on(commands::mount::pull::run(&dest, force, r#continue, abort))
-                }
-            } else if json && abort {
+            if json && abort {
                 rt.block_on(commands::pull::run_abort_json(&cwd))
             } else if json && r#continue {
                 rt.block_on(commands::pull::run_continue_json(&cwd))
@@ -6907,174 +6415,6 @@ fn main() {
                 })
         }
 
-        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-        Commands::Mount {
-            action,
-            spec,
-            dest,
-            branch,
-            paths,
-            remote,
-        } => (|| {
-            let remote = remote_arg_or_env_or_default(remote.as_deref())?;
-            match action {
-                Some(MountCommands::List { json }) => commands::mount::list(json),
-                Some(MountCommands::Finish {
-                    dest,
-                    desc_file,
-                    json,
-                }) => read_desc_input("oak mount finish", None, Some(desc_file)).and_then(
-                    |description| {
-                        let target = dest.unwrap_or_else(|| cwd.clone());
-                        let abs_dest = if target.is_absolute() {
-                            target
-                        } else {
-                            cwd.join(target)
-                        };
-                        if json {
-                            rt.block_on(commands::mount::finish_json(&abs_dest, &description))
-                                .and_then(|result| output::print_json(&result))
-                        } else {
-                            rt.block_on(commands::mount::finish(&abs_dest, &description))
-                        }
-                    },
-                ),
-                Some(MountCommands::End { dest, force }) => match dest {
-                    Some(dest) => {
-                        let abs_dest = if dest.is_absolute() {
-                            dest
-                        } else {
-                            cwd.join(dest)
-                        };
-                        commands::mount::end(&abs_dest, force)
-                    }
-                    None => commands::mount::end_all(force),
-                },
-                Some(MountCommands::Forget {
-                    dest,
-                    force,
-                    orphaned,
-                }) => match dest {
-                    Some(dest) if !orphaned => {
-                        let abs_dest = if dest.is_absolute() {
-                            dest
-                        } else {
-                            cwd.join(dest)
-                        };
-                        commands::mount::forget(&abs_dest, force)
-                    }
-                    _ => commands::mount::forget_orphaned(),
-                },
-                Some(MountCommands::Serve {
-                    remote,
-                    spec,
-                    dest,
-                    branch,
-                    view,
-                }) => (|| {
-                    let remote = remote_arg_or_env_or_default(remote.as_deref())?;
-                    let abs_dest = if dest.is_absolute() {
-                        dest
-                    } else {
-                        cwd.join(dest)
-                    };
-                    rt.block_on(commands::mount::serve(
-                        &remote,
-                        &spec,
-                        &abs_dest,
-                        branch.as_deref(),
-                        view.as_deref(),
-                    ))
-                })(),
-                Some(MountCommands::Resume { dest }) => {
-                    let abs_dest = if dest.is_absolute() {
-                        dest
-                    } else {
-                        cwd.join(dest)
-                    };
-                    rt.block_on(commands::mount::serve_resume(&abs_dest))
-                }
-                Some(MountCommands::WorktreeCreate { remote, spec }) => (|| {
-                    let remote = remote_arg_or_env_or_default(remote.as_deref())?;
-                    let (spec, view, _) =
-                        rt.block_on(commands::mount::resolve_mount_target(&remote, &spec, &[]))?;
-                    commands::mount::worktree::worktree_create(&remote, &spec, view.as_deref())
-                })(),
-                Some(MountCommands::WorktreeRemove) => commands::mount::worktree::worktree_remove(),
-                #[cfg(target_os = "macos")]
-                Some(MountCommands::FskitBroker) => commands::mount::fskit::broker::run(),
-                #[cfg(not(target_os = "macos"))]
-                Some(MountCommands::FskitBroker) => Err(oak_core::OakError::Unsupported {
-                    backend: "non-macOS",
-                    op: "__fskit-broker",
-                }),
-                #[cfg(target_os = "macos")]
-                Some(MountCommands::FskitBrokerPing { text }) => {
-                    commands::mount::fskit::broker::ping(&text).map_err(oak_core::OakError::Server)
-                }
-                #[cfg(not(target_os = "macos"))]
-                Some(MountCommands::FskitBrokerPing { .. }) => {
-                    Err(oak_core::OakError::Unsupported {
-                        backend: "non-macOS",
-                        op: "__fskit-broker-ping",
-                    })
-                }
-                None => {
-                    // No subcommand: the spec names a single repo to mount.
-                    //   (none)                → print help
-                    //   <repo> [dest]         → one repo in your org, at <dest>
-                    //   <owner>/<repo> [dest] → one repo at <dest> (or ./<repo>)
-                    match spec {
-                        None if branch.is_some() => Err(oak_core::OakError::InvalidArgument(
-                            "--branch needs a repo to mount: oak mount <org>/<repo> --branch <name> [dest]"
-                                .into(),
-                        )),
-                        None => {
-                            // Bare `oak mount` prints the subcommand help: a
-                            // mount target must be named explicitly. Render it
-                            // rather than letting clap `print_help()` straight
-                            // to stdout — clap's own writer bypasses the output
-                            // funnel, so a broken pipe or a genuine write
-                            // failure would be swallowed by its discarded
-                            // `io::Result` instead of reaching the epilogue's
-                            // stdout-health check.
-                            use clap::CommandFactory;
-                            let mut app = Cli::command();
-                            let rendered = match app.find_subcommand_mut("mount") {
-                                Some(sub) => sub.render_help(),
-                                None => app.render_help(),
-                            };
-                            output::print_raw(&output::clap_message_text(
-                                &rendered,
-                                output::stdout_colors_enabled(),
-                            ));
-                            Ok(())
-                        }
-                        Some(spec) => {
-                            // Resolve a bare `<repo>` to `<username>/<repo>` from
-                            // the logged-in identity, exactly like `oak clone`;
-                            // `<org>/<repo>` is used verbatim.
-                            match commands::repo::resolve_repo_spec(&remote, &spec) {
-                                Ok(resolved) => {
-                                    let abs_dest =
-                                        dest.map(|d| if d.is_absolute() { d } else { cwd.join(d) });
-                                    rt.block_on(commands::mount::mount_one(
-                                        &remote,
-                                        &resolved,
-                                        abs_dest,
-                                        &cwd,
-                                        branch.as_deref(),
-                                        &paths,
-                                    ))
-                                }
-                                Err(e) => Err(e),
-                            }
-                        }
-                    }
-                }
-            }
-        })(),
-
         Commands::Skill { action } => match action {
             SkillCommands::Install { global } => commands::skill::install(global, &cwd),
         },
@@ -7332,7 +6672,6 @@ type HelpGroup = (
 ///   YELLOW   branches and tasks (moves HEAD around, lands on main)
 ///   BLUE     talks to the server: sync, account, groups, CI, sites
 ///   CYAN     read-only inspection (history, refs, remote peeks)
-///   MAGENTA  mounts & virtual filesystems
 ///   WHITE    storage and misc utilities
 ///
 /// Keep this in sync with the clap `Commands` enum: every user-facing
@@ -7443,14 +6782,6 @@ fn help_groups() -> Vec<HelpGroup> {
             ],
         ),
     ];
-
-    // Mount is built on macOS, Linux, and Windows.
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-    groups.push((
-        "Mounts",
-        MAGENTA,
-        vec![("mount", "Mount a repo as a lazy virtual filesystem")],
-    ));
 
     groups.extend([
         (

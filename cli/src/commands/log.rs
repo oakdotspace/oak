@@ -29,8 +29,6 @@ pub fn run(
     search_regex: Option<&str>,
 ) -> Result<()> {
     let work_path = path.to_path_buf();
-    // Inside a mount this is the mount cache and its virtual branch, so path
-    // filters and pickaxes walk the same history the mount's own log shows.
     let ctx = super::diff::DiffWorkspace::resolve(path)?;
     let repo = ctx.open()?;
 
@@ -42,9 +40,7 @@ pub fn run(
     // Get current branch name
     let branch_name = repo.get_current_branch_name().ok().flatten();
 
-    // The interactive browser needs a checkout (its actions switch
-    // branches); a mount gets the plain compact rows instead.
-    let piped = !io::stdout().is_terminal() || ctx.checkout_context().is_none();
+    let piped = !io::stdout().is_terminal();
 
     let path_filters = normalized_path_filters(&work_path, &ctx.work_tree, paths)?;
     let searching = search.is_some() || regex.is_some();
@@ -180,10 +176,7 @@ pub fn run(
     };
 
     // Launch TUI
-    let Some(ctx) = ctx.checkout_context() else {
-        return Ok(());
-    };
-    let action = run_tui(commits, branch_name, ctx.clone())?;
+    let action = run_tui(commits, branch_name, ctx.checkout_context().clone())?;
 
     // Handle post-TUI actions
     match action {
@@ -381,14 +374,6 @@ pub(crate) enum HistoryWalkStop {
 pub(crate) struct HistoryWalk {
     pub(crate) commits: Vec<Commit>,
     pub(crate) stop: HistoryWalkStop,
-}
-
-pub(crate) fn walk_history_from_branch(
-    repo: &dyn Repository,
-    branch_name: &str,
-    cap: Option<usize>,
-) -> Result<HistoryWalk> {
-    walk_history_from_branch_filtered(repo, branch_name, cap, |_| Ok(true))
 }
 
 /// [`walk_history_from_branch`] with a filter: only commits `keep` accepts

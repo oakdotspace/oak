@@ -77,17 +77,6 @@ ls	json
 maintenance compact	exempt	manual storage maintenance with human progress output
 mcp	exempt	speaks the MCP protocol on stdio
 merge	json	
-mount	exempt	mount lifecycle receipts are a later workstream (fb-636)
-mount __fskit-broker	exempt-hidden	internal process entry point, not a user command
-mount __fskit-broker-ping	exempt-hidden	internal process entry point, not a user command
-mount __resume	exempt-hidden	internal process entry point, not a user command
-mount __serve	exempt-hidden	internal process entry point, not a user command
-mount end	exempt	mount lifecycle receipts are a later workstream (fb-636)
-mount finish	json	
-mount forget	exempt	mount lifecycle receipts are a later workstream (fb-636)
-mount list	json	
-mount worktree-create	exempt-hidden	hook protocol: stdout is exactly the worktree path
-mount worktree-remove	exempt-hidden	hook protocol: reads the hook JSON on stdin, prints nothing
 open	json	
 owners	json	
 pull	json	

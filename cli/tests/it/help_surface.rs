@@ -32,7 +32,6 @@ fn handwritten_top_level_help_fits_in_80_columns() {
         "blob info",
         "change",
         "ci",
-        "mount",
         "file",
         "root",
         "desc",
@@ -74,7 +73,6 @@ fn integrity_workflow_flags_are_in_command_help() {
         ),
         (&["ci", "approve", "--help"], &["--commit <HASH>"]),
         (&["ci", "publish", "--help"], &["[WORKFLOW]", "--commit"]),
-        (&["mount", "forget", "--help"], &["--orphaned"]),
         (&["file", "inspect", "--help"], &["--at <", "--json"]),
         (&["root", "pull", "--help"], &["--dir", "--force"]),
     ] {

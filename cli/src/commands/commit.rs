@@ -969,37 +969,6 @@ impl CommitOutcome {
     }
 }
 
-/// Build the `oak commit --json` receipt from its parts. Mounts commit to
-/// their virtual branch without a checkout, so they report through this.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn commit_json(
-    committed: bool,
-    pushed: bool,
-    remote_contacted: bool,
-    remote_configured: bool,
-    branch: String,
-    head_before: Option<String>,
-    head_after: Option<String>,
-    changes: &[FileChange],
-    unpushed_commit_count: usize,
-    merge_check: Option<super::merge_check::MergeCheckJson>,
-) -> CommitJson {
-    CommitOutcome {
-        committed,
-        pushed,
-        published: pushed,
-        remote_contacted,
-        remote_configured,
-        branch,
-        head_before,
-        head_after,
-        changes: changes.to_vec(),
-        unpushed_commit_count,
-        merge_check,
-    }
-    .json()
-}
-
 /// Create a commit within the current branch using default options.
 ///
 /// Local commits no longer carry messages — the source of truth for "what
@@ -2340,33 +2309,7 @@ pub(crate) struct StatusScan {
 /// The read-only status pass (dirty blobs are hashed, never persisted): one
 /// working-tree scan and one HEAD-manifest load.
 pub(crate) fn scan_status(repo: &dyn Repository, work_tree: &Path) -> Result<StatusScan> {
-    if let Some(overlay) = mount_overlay_for(work_tree)? {
-        let changes = overlay.head_manifest.diff(&overlay.result);
-        return Ok(StatusScan {
-            changes,
-            head: Some(overlay.head),
-            branch_name: Some(overlay.branch),
-            ephemeral_blobs: overlay.blobs,
-            head_manifest: overlay.head_manifest,
-        });
-    }
     compute_changes_inner(repo, work_tree, false)
-}
-
-/// A mount's working state is its overlay, never a walk of the (lazy) mount
-/// tree: scanning would hydrate every file. A checkout always has `.oak/` at
-/// its root, so only a work tree without one is looked up as a mount.
-fn mount_overlay_for(work_tree: &Path) -> Result<Option<super::mount::OverlayWorktree>> {
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-    {
-        if !work_tree.join(".oak").exists() {
-            if let Some(dest) = super::mount::mount_dest_for(work_tree)? {
-                return super::mount::overlay_worktree(&dest).map(Some);
-            }
-        }
-    }
-    let _ = work_tree;
-    Ok(None)
 }
 
 /// Prefix of the detached-HEAD commit refusal; the JSON error envelope keys
@@ -2435,9 +2378,6 @@ pub(crate) fn compute_worktree_changes_vs_manifest(
     work_tree: &Path,
     base_manifest: &Manifest,
 ) -> Result<ChangesWithEphemeralBlobs> {
-    if let Some(overlay) = mount_overlay_for(work_tree)? {
-        return Ok((base_manifest.diff(&overlay.result), overlay.blobs));
-    }
     scan_changes_vs_manifest(repo, work_tree, base_manifest, false)
 }
 

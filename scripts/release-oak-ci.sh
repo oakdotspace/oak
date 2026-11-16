@@ -8,11 +8,9 @@
 # artifact, signs it, and publishes. An environment workflow has exactly one
 # job and Oak CI has no artifact passing, so nothing is split across machines:
 #   darwin   built natively, Developer ID signed (make sign-release-macos)
-#   linux    built in a Linux container on the runner's Docker (colima):
-#            fuser's libfuse-free build needs a Linux host
+#   linux    built in a Linux container on the runner's Docker (colima)
 #            (scripts/release-linux.Dockerfile)
 #   windows  cross-compiled with cargo-xwin (make build-release-windows-xwin)
-#   app      the OakMount app: xcodebuild, signed, notarized, stapled
 #
 # Publishing goes to oak.space's CLI distribution (/api/releases, what
 # `oak upgrade` and the installers read), in a fail-closed order: stage ->
@@ -21,9 +19,9 @@
 #
 # Key hygiene on a persistent host (from release-macos.yml, which this
 # replaces): every cargo build runs first, with no secret anywhere on the
-# machine. The P12 is imported only afterwards, for the codesign pass and the
-# Xcode build (neither runs cargo), into a keychain that is destroyed in an
-# always-run step straight after. Each secret is mapped into the one step that
+# machine. The P12 is imported only afterwards, for the codesign pass (which
+# runs no cargo), into a keychain that is destroyed in an always-run step
+# straight after. Each secret is mapped into the one step that
 # uses it. CARGO_HOME is per job and every build is --locked.
 #
 # Usage: scripts/release-oak-ci.sh <phase>
@@ -34,9 +32,9 @@
 #   build-linux      linux-x86_64 + linux-arm64 (container)
 #   build-windows    windows-x86_64 (cargo-xwin)
 #   sign-macos       signing keychain from the P12; Developer ID codesign
-#   build-app        provisioning profiles; signed OakMount app (xcodebuild)
-#   notarize         notarize + staple the app; OakMount.zip
-#   remove-keychain  delete the keychain and our profiles (always runs)
+#   build-app        retired (there is no macOS app); does nothing
+#   notarize         retired (there is no macOS app); does nothing
+#   remove-keychain  delete the signing keychain (always runs)
 #   verify           architectures, version, signatures of every artifact
 #   sign             minisign everything, check key agreement, SHA256SUMS
 #   deliver          copy the signed bundle to the runner's outbox
@@ -64,7 +62,7 @@
 # Publishing happens only for a deploy of `main` with RELEASE_DRY_RUN unset.
 # Anything else (a dry run, a deploy from another branch the environment
 # allows, a local run) builds and signs, then stops. A dry run may also lack
-# the signing secrets: it then builds ad-hoc-signed binaries and skips the app.
+# the signing secrets: it then builds ad-hoc-signed binaries.
 #
 # Environment: OAK_CI_* (injected by Oak CI), RELEASE_CHANNEL (stable, the
 # default, or nightly), NIGHTLY_FORCE, RELEASE_DRY_RUN, RELEASE_VERSION
@@ -72,45 +70,28 @@
 # prepare), and per-step secrets: OAK_ADMIN_API_KEY, MINISIGN_SECKEY,
 # MINISIGN_PASSWORD,
 # MACOS_CERT_P12_BASE64, MACOS_CERT_PASSWORD, MACOS_KEYCHAIN_PASSWORD,
-# MACOS_SIGN_IDENTITY, MACOS_HOST_PROFILE_BASE64, MACOS_EXT_PROFILE_BASE64,
-# MACOS_NOTARY_KEY_BASE64, MACOS_NOTARY_KEY_ID, MACOS_NOTARY_ISSUER_ID.
+# MACOS_SIGN_IDENTITY.
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 STATE_DIR="$PWD/target/release-ci"
 OAK_URL="${OAK_URL:-https://oak.space}"
-APP="macos/OakFS/build/Build/Products/Release/Oak Mount.app"
-# Profiles are installed under Xcode's own name for them, <UUID>.provisionprofile.
-# A running Xcode signed into the team syncs these directories and deleted
-# copies under any other name mid-build (run 1839). Cleanup removes only the
-# files this run created (recorded in $STATE_DIR/profiles_installed), so a
-# copy Xcode or the machine's owner already had stays. Xcode matches profiles
-# by embedded Name.
-PROFILE_DIRS=(
-  "$HOME/Library/MobileDevice/Provisioning Profiles"
-  "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
-)
-# Names earlier versions of this script installed under; cleanup still
-# removes them.
-LEGACY_PROFILE_FILES=(oak-release-mount.provisionprofile oak-release-oakfsext.provisionprofile)
-
 # Every asset of a release, and the client-installed subset that SHA256SUMS
-# covers (the CLI and app sets).
+# covers.
 EXPECTED=(
   oak-darwin-arm64 oak-darwin-x86_64 oak-linux-x86_64 oak-linux-arm64
   oak-windows-x86_64.exe
   oak-darwin-arm64.minisig oak-darwin-x86_64.minisig
   oak-linux-x86_64.minisig oak-linux-arm64.minisig
   oak-windows-x86_64.exe.minisig
-  OakMount.zip OakMount.zip.minisig
   SHA256SUMS
 )
 SUMMED=(
   oak-darwin-arm64 oak-darwin-x86_64 oak-linux-x86_64 oak-linux-arm64
-  oak-windows-x86_64.exe OakMount.zip
+  oak-windows-x86_64.exe
 )
-PLATFORMS=(darwin-arm64 darwin-x86_64 linux-x86_64 linux-arm64 windows-x86_64 darwin-mounter)
+PLATFORMS=(darwin-arm64 darwin-x86_64 linux-x86_64 linux-arm64 windows-x86_64)
 
 die() { echo "error: $*" >&2; exit 1; }
 warn() { echo "warning: $*" >&2; }
@@ -193,7 +174,6 @@ served_nightly_commit() {
 
 platform_file() {
   case "$1" in
-    darwin-mounter) echo "OakMount.zip" ;;
     windows-x86_64) echo "oak-windows-x86_64.exe" ;;
     *) echo "oak-$1" ;;
   esac
@@ -236,7 +216,7 @@ phase_preflight() {
 
   # Everything the later phases call, checked before a long build.
   local missing="" tool tools
-  tools="cargo rustup make jq curl shasum minisign docker cargo-xwin xcodegen xcodebuild codesign security ditto lipo xcrun file"
+  tools="cargo rustup make jq curl shasum minisign docker cargo-xwin codesign security lipo file"
   for tool in $tools; do
     command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
   done
@@ -270,9 +250,7 @@ phase_preflight() {
   local name
   missing=""
   [ -n "${OAK_ADMIN_API_KEY:-}" ] || missing="$missing OAK_ADMIN_API_KEY"
-  for name in MINISIGN_SECKEY MACOS_CERT_P12_BASE64 MACOS_CERT_PASSWORD MACOS_KEYCHAIN_PASSWORD \
-              MACOS_HOST_PROFILE_BASE64 MACOS_EXT_PROFILE_BASE64 \
-              MACOS_NOTARY_KEY_BASE64 MACOS_NOTARY_KEY_ID MACOS_NOTARY_ISSUER_ID; do
+  for name in MINISIGN_SECKEY MACOS_CERT_P12_BASE64 MACOS_CERT_PASSWORD MACOS_KEYCHAIN_PASSWORD; do
     local flag="HAS_$name"
     [ "${!flag:-false}" = "true" ] || missing="$missing $name"
   done
@@ -328,9 +306,7 @@ preflight_nightly() {
 
   local missing="" name
   [ -n "${OAK_ADMIN_API_KEY:-}" ] || missing="$missing OAK_ADMIN_API_KEY"
-  for name in MINISIGN_SECKEY MACOS_CERT_P12_BASE64 MACOS_CERT_PASSWORD MACOS_KEYCHAIN_PASSWORD \
-              MACOS_HOST_PROFILE_BASE64 MACOS_EXT_PROFILE_BASE64 \
-              MACOS_NOTARY_KEY_BASE64 MACOS_NOTARY_KEY_ID MACOS_NOTARY_ISSUER_ID; do
+  for name in MINISIGN_SECKEY MACOS_CERT_P12_BASE64 MACOS_CERT_PASSWORD MACOS_KEYCHAIN_PASSWORD; do
     local flag="HAS_$name"
     [ "${!flag:-false}" = "true" ] || missing="$missing $name"
   done
@@ -379,19 +355,13 @@ phase_build_linux() {
   # once the two binaries are out. Zig's linker opens many files at once.
   # -e NAME passes the stamp through when it's set, and nothing when it isn't.
   cid="$(docker create --ulimit nofile=65536:65536 -e OAK_BUILD_CHANNEL -e OAK_BUILD_ID "$image" sh -c '
-    make build-release-linux CARGO="cargo --locked" &&
-    for b in target/releases/oak-linux-x86_64 target/releases/oak-linux-arm64; do
-      if readelf -d "$b" | grep -i "NEEDED.*fuse"; then
-        echo "error: $b links libfuse; it must exec fusermount3 at runtime instead" >&2
-        exit 1
-      fi
-    done')"
+    make build-release-linux CARGO="cargo --locked"')"
   # shellcheck disable=SC2064 # expand $cid now
   trap "docker rm -f $cid >/dev/null 2>&1 || true" EXIT
-  # The source tree: no target/, no .oak/, no app build output, and no macOS
-  # extended attributes (docker cp can't set com.apple.* on Linux files).
+  # The source tree: no target/, no .oak/, and no macOS extended attributes
+  # (docker cp can't set com.apple.* on Linux files).
   COPYFILE_DISABLE=1 tar -c --no-xattrs --no-mac-metadata \
-      --exclude=./target --exclude=./.oak --exclude=./.git --exclude=./macos/OakFS/build . \
+      --exclude=./target --exclude=./.oak --exclude=./.git . \
     | docker cp - "$cid:/src"
   docker start --attach "$cid" || true
   [ "$(docker inspect --format '{{.State.ExitCode}}' "$cid")" = 0 ] || die "the Linux build failed (log above)."
@@ -410,7 +380,7 @@ phase_sign_macos() {
   fresh_only
   if [ -z "${MACOS_CERT_P12_BASE64:-}" ]; then
     is_dry_run || die "MACOS_CERT_P12_BASE64 is not set."
-    warn "dry run without the signing certificate: the darwin binaries stay ad-hoc signed and the app is skipped."
+    warn "dry run without the signing certificate: the darwin binaries stay ad-hoc signed."
     return 0
   fi
   : "${SIGNING_KEYCHAIN:?SIGNING_KEYCHAIN is not set (the prepare step writes it)}"
@@ -424,106 +394,18 @@ phase_sign_macos() {
   state_put sign_identity "$identity"
 }
 
-phase_build_app() {
-  fresh_only
-  if [ ! -f "$STATE_DIR/sign_identity" ]; then
-    is_dry_run || die "the darwin binaries weren't signed, so there's no keychain to build the app with."
-    warn "dry run without signing: skipping the OakMount app."
-    return 0
-  fi
-  [ -n "${MACOS_HOST_PROFILE_BASE64:-}" ] && [ -n "${MACOS_EXT_PROFILE_BASE64:-}" ] \
-    || die "MACOS_HOST_PROFILE_BASE64 / MACOS_EXT_PROFILE_BASE64 are required: the OakFS extension can't be signed without both profiles."
-  # A wrong profile decodes fine and fails late in xcodebuild: check the
-  # Names project.yml asks for, for the right team.
-  local want_team found="" b64 src plist pname team uuid dir dest spec
-  want_team=$(grep -m1 -E '^[[:space:]]*DEVELOPMENT_TEAM[[:space:]]*:' macos/OakFS/project.yml | sed -E 's/.*"([^"]+)".*/\1/')
-  mkdir -p "$STATE_DIR"
-  : > "$STATE_DIR/profiles_installed"
-  for b64 in "$MACOS_HOST_PROFILE_BASE64" "$MACOS_EXT_PROFILE_BASE64"; do
-    src="$STATE_DIR/profile.provisionprofile"
-    printf '%s' "$b64" | base64 --decode > "$src"
-    plist=$(security cms -D -i "$src")
-    pname=$(printf '%s' "$plist" | plutil -extract Name raw -)
-    team=$(printf '%s' "$plist" | plutil -extract TeamIdentifier.0 raw -)
-    uuid=$(printf '%s' "$plist" | plutil -extract UUID raw -)
-    for dir in "${PROFILE_DIRS[@]}"; do
-      mkdir -p "$dir"
-      dest="$dir/$uuid.provisionprofile"
-      if [ -f "$dest" ] && cmp -s "$src" "$dest"; then
-        continue
-      fi
-      cp "$src" "$dest"
-      printf '%s\n' "$dest" >> "$STATE_DIR/profiles_installed"
-    done
-    rm -f "$src"
-    echo "Installed $uuid.provisionprofile: Name='$pname' Team=$team Expires=$(printf '%s' "$plist" | plutil -extract ExpirationDate raw -)"
-    found="$found|$team/$pname"
-  done
-  for spec in "$want_team/Mount Profile" "$want_team/OakFSExtension"; do
-    case "$found" in
-      *"$spec"*) ;;
-      *) die "no installed profile matches project.yml's '$spec' (found:$found). Re-export the right profile and update its secret." ;;
-    esac
-  done
-
-  make macos-app
-  codesign --verify --strict --deep --verbose=2 "$APP"
-  codesign --display --entitlements - "$APP/Contents/Extensions/OakFSExtension.appex"
-  state_put app_built true
-}
-
-phase_notarize() {
-  fresh_only
-  if ! state_is app_built true; then
-    is_dry_run || die "the OakMount app wasn't built."
-    echo "No app in this dry run; nothing to notarize."
-    return 0
-  fi
-  if [ -z "${MACOS_NOTARY_KEY_BASE64:-}" ] || [ -z "${MACOS_NOTARY_KEY_ID:-}" ] || [ -z "${MACOS_NOTARY_ISSUER_ID:-}" ]; then
-    is_dry_run || die "the MACOS_NOTARY_* secrets are required: a stable release can't ship an un-notarized app."
-    warn "dry run without notary credentials: the app is signed but NOT notarized."
-  else
-    local key="$STATE_DIR/notary-key.p8" submit="$STATE_DIR/OakMount-notarize.zip" json rc status id
-    ( umask 077; printf '%s' "$MACOS_NOTARY_KEY_BASE64" | base64 --decode > "$key" )
-    trap 'rm -f "$STATE_DIR/notary-key.p8" "$STATE_DIR/OakMount-notarize.zip"' EXIT
-    ditto -c -k --keepParent "$APP" "$submit"
-    local creds=(--key "$key" --key-id "$MACOS_NOTARY_KEY_ID" --issuer "$MACOS_NOTARY_ISSUER_ID")
-    echo "Submitting to Apple's notary service (a few minutes)..."
-    json=$(xcrun notarytool submit "$submit" "${creds[@]}" --wait --output-format json) && rc=0 || rc=$?
-    echo "$json"
-    id=$(printf '%s' "$json" | plutil -extract id raw - 2>/dev/null || true)
-    status=$(printf '%s' "$json" | plutil -extract status raw - 2>/dev/null || true)
-    if [ "$status" != "Accepted" ]; then
-      [ -n "$id" ] && xcrun notarytool log "$id" "${creds[@]}" || true
-      die "notarization failed (status '$status', exit $rc)."
-    fi
-    xcrun stapler staple "$APP"
-    xcrun stapler validate "$APP"
-    state_put app_notarized true
-    echo "Notarized and stapled."
-  fi
-  mkdir -p target/releases
-  rm -f target/releases/OakMount.zip
-  ditto -c -k --keepParent "$APP" target/releases/OakMount.zip
+# build-app and notarize built the macOS mount app, which is gone. They stay
+# as no-ops while the stored release and nightly workflows still name them;
+# delete these once neither does.
+phase_retired() {
+  echo "$1: retired (there is no macOS app to build); nothing to do."
 }
 
 phase_remove_keychain() {
   if [ -n "${SIGNING_KEYCHAIN:-}" ]; then
     bash scripts/macos-signing-keychain.sh destroy "$SIGNING_KEYCHAIN"
   fi
-  local dir name path
-  if [ -f "$STATE_DIR/profiles_installed" ]; then
-    while IFS= read -r path; do
-      [ -n "$path" ] && rm -f "$path"
-    done < "$STATE_DIR/profiles_installed"
-    rm -f "$STATE_DIR/profiles_installed"
-  fi
-  for dir in "${PROFILE_DIRS[@]}"; do
-    for name in "${LEGACY_PROFILE_FILES[@]}"; do
-      rm -f "$dir/$name"
-    done
-  done
-  echo "Signing keychain and provisioning profiles removed."
+  echo "Signing keychain removed."
 }
 
 # Checks the bytes about to be signed and shipped, independently of the
@@ -560,23 +442,12 @@ phase_verify() {
     grep -q '^Timestamp=' <<<"$info" || { echo "$info"; die "$b has no secure timestamp."; }
   done
   echo "Darwin binaries: Developer ID, Apple Root CA, hardened runtime, secure timestamp."
-  if state_is app_built true; then
-    [ -f OakMount.zip ] || die "OakMount.zip is missing."
-    local unpacked="$STATE_DIR/app-verify"
-    rm -rf "$unpacked" && mkdir -p "$unpacked"
-    ditto -x -k OakMount.zip "$unpacked"
-    codesign --verify --strict --deep "$unpacked/Oak Mount.app"
-    if state_is app_notarized true; then
-      xcrun stapler validate "$unpacked/Oak Mount.app"
-    fi
-    echo "OakMount.zip: signed$(state_is app_notarized true && echo ', notarization ticket stapled')."
-  fi
 }
 
 phase_sign() {
   fresh_only
   if [ -z "${MINISIGN_SECKEY:-}" ]; then
-    is_dry_run || die "MINISIGN_SECKEY is not set: oak upgrade and first-run oak mount refuse unsigned artifacts."
+    is_dry_run || die "MINISIGN_SECKEY is not set: oak upgrade and install.sh refuse unsigned artifacts."
     warn "dry run without MINISIGN_SECKEY: artifacts are not minisigned."
   else
     local key="$STATE_DIR/release.key" comment=""
@@ -705,9 +576,8 @@ publish_nightly() {
     file="target/releases/$(platform_file "$platform")"
     [ -f "$file" ] && [ -f "$file.minisig" ] || die "$file or its signature is missing; a nightly ships every platform."
   done
-  state_is app_notarized true || die "OakMount.zip wasn't notarized in this run."
 
-  make upload-release VERSION="$NIGHTLY_VERSION" OAK_URL="$OAK_URL" OAK_ADMIN_API_KEY="$OAK_ADMIN_API_KEY" REQUIRE_MOUNTER=1
+  make upload-release VERSION="$NIGHTLY_VERSION" OAK_URL="$OAK_URL" OAK_ADMIN_API_KEY="$OAK_ADMIN_API_KEY"
   rm -rf "$dl"
   mkdir -p "$dl"
   for platform in "${PLATFORMS[@]}"; do
@@ -731,7 +601,7 @@ publish_nightly() {
 publish_stage() {
   local version="$1" rc state
   set +e
-  make upload-release VERSION="$version" OAK_URL="$OAK_URL" OAK_ADMIN_API_KEY="$OAK_ADMIN_API_KEY" REQUIRE_MOUNTER=1
+  make upload-release VERSION="$version" OAK_URL="$OAK_URL" OAK_ADMIN_API_KEY="$OAK_ADMIN_API_KEY"
   rc=$?
   set -e
   if [ "$rc" -eq 0 ]; then
@@ -810,8 +680,8 @@ case "${1:-}" in
   build-linux) phase_build_linux ;;
   build-windows) phase_build_windows ;;
   sign-macos) phase_sign_macos ;;
-  build-app) phase_build_app ;;
-  notarize) phase_notarize ;;
+  build-app) phase_retired build-app ;;
+  notarize) phase_retired notarize ;;
   remove-keychain) phase_remove_keychain ;;
   verify) phase_verify ;;
   sign) phase_sign ;;

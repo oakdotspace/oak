@@ -5259,27 +5259,17 @@ fn worktree_diff_json_with_scope(
     } else {
         None
     };
-    // A mount's dirty bytes live in its overlay; read them from the snapshot
-    // the change scan returned rather than back through the mount point.
-    let mut mount_blobs = None;
     let (changes, head, branch) = if let Some(source) = &branch_source {
         (
             source.changes.clone(),
             crate::commands::commit::resolve_effective_head(repo.as_ref(), &source.branch)?,
             Some(source.branch.clone()),
         )
-    } else if ctx.checkout_context().is_none() {
-        let scan = crate::commands::commit::scan_status(repo.as_ref(), &ctx.work_tree)?;
-        mount_blobs = Some(scan.ephemeral_blobs);
-        (scan.changes, scan.head, scan.branch_name)
     } else {
         crate::commands::commit::compute_changes_for_status(repo.as_ref(), &ctx.work_tree)?
     };
     let changes = crate::commands::diff::filter_changes(changes, &filters);
-    let snapshot_blobs = branch_source
-        .as_ref()
-        .map(|source| &source.worktree_blobs)
-        .or(mount_blobs.as_ref());
+    let snapshot_blobs = branch_source.as_ref().map(|source| &source.worktree_blobs);
     let changed_files = if let Some(blobs) = snapshot_blobs {
         summarize_manifest_changes_with_merged_blobs(repo.as_ref(), &changes, blobs)?
     } else {

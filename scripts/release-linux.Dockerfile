@@ -1,9 +1,8 @@
 # Toolchain image for the Linux half of the Oak CI release
 # (`scripts/release-oak-ci.sh build-linux`).
 #
-# fuser's libfuse-free build only works on a Linux host (see the Makefile's
-# build-release-linux), so the macOS release runner builds both Linux targets
-# in a container from this image on its Docker VM (colima): the same `make
+# The macOS release runner builds both Linux targets in a container from this
+# image on its Docker VM (colima): the same `make
 # build-release-linux` the GitHub linux job runs, with the same zig (0.13.0)
 # and glibc floor. From an arm64 VM the x86_64 target is the zig cross-link.
 #

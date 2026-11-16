@@ -2,8 +2,8 @@
 
 `oak` is the command-line client for [Oak](https://oak.space), version
 control built for you and your agents. It has branch-per-session work, local
-checkpoints, explicit publishing, content-addressed storage, large-file
-support, and lazy mounts.
+checkpoints, explicit publishing, content-addressed storage, and large-file
+support.
 
 This folder is the `oakvcs-cli` package, the crate that defines the `oak`
 binary. It sits in the workspace at the repository root next to the library
@@ -48,24 +48,6 @@ Or just build it without installing:
 cargo build --release              # release binary at target/release/oak
 cargo test                         # run the test suite
 ```
-
-### Lazy mounts
-
-`oak mount` exposes a remote repository as a virtual filesystem, hydrating
-files on demand. It is **always built in** — there is no feature flag — and
-selects a platform-native backend at compile time:
-
-- **macOS** — [FSKit](https://developer.apple.com/documentation/fskit). **No
-  kernel extension** — no macFUSE, no `libfuse`. Requires macOS 26+ and the
-  signed **Oak Mount** app (which carries the `OakFS` file-system extension)
-  installed and enabled once in System Settings → General → Login Items &
-  Extensions → File System Extensions. Build it with `make macos-app` from the
-  repository root (see `macos/OakFS/README.md`).
-- **Linux** — FUSE via the `fusermount3` helper from the `fuse3` package
-  (no `libfuse` link). Needs `/dev/fuse`. The release binaries are built on a
-  native Linux host (the libfuse-free `fuser` build does not cross-compile).
-- **Windows** — the Projected File System (ProjFS), an optional Windows
-  feature enabled once per machine.
 
 ## Default server
 

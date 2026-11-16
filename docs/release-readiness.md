@@ -35,12 +35,14 @@ The signing smoke also proves KEY AGREEMENT: the smoke signature must verify
 against the `RELEASE_PUBKEY` baked into `cli/src/commands/upgrade.rs`
 (extracted from source as the single source of truth). A seckey that signs
 fine but is the wrong keypair fails the proof — artifacts it signed would be
-refused by `oak upgrade` and first-run `oak mount` installs.
+refused by `oak upgrade` and install.sh.
 
 Without `REQUIRE_RELEASE_SIGNING=1`, the proof warns and skips the signing
 smoke when no key is available. Release CI still fails closed: the `cli-release` workflow
 requires `MINISIGN_SECKEY` for anything but a dry run, signs every
-client-installed artifact, and copies a signed run of `main`, dry runs
+client-installed artifact (the `oak` binary for each of the five platforms:
+darwin-arm64, darwin-x86_64, linux-x86_64, linux-arm64, windows-x86_64), and
+copies a signed run of `main`, dry runs
 included, to the runner's outbox (Oak CI has no artifact storage).
 
 Publish order for crates.io remains:

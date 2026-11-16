@@ -615,22 +615,6 @@ pub(crate) struct RemoteWorkspace {
 
 impl RemoteWorkspace {
     pub(crate) fn open(path: &Path) -> Result<Self> {
-        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-        {
-            if let Some(dest) = super::mount::mount_dest_for(path)? {
-                let (cfg, state_dir) = super::mount::config_for_dest(&dest)?;
-                let repo = SqliteRepository::open_relaxed(&super::mount::state::cache_db_path(
-                    &state_dir,
-                ))?;
-                let remote = RemoteIdentity::from_mount(&cfg, &state_dir);
-                return Ok(Self {
-                    repo,
-                    remote,
-                    work_tree: dest,
-                });
-            }
-        }
-
         let ctx = crate::resolve::resolve(path)?;
         let repo = SqliteRepository::open(&ctx.db_path()?)?;
         let remote = RemoteIdentity::from_repo(&repo)?;
@@ -660,24 +644,6 @@ impl RemoteIdentity {
             repo_name,
             token,
         })
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-    pub(crate) fn from_mount(cfg: &super::mount::state::MountConfig, state_dir: &Path) -> Self {
-        let repository_credential =
-            SqliteRepository::open_relaxed(&super::mount::state::cache_db_path(state_dir))
-                .ok()
-                .and_then(|cache| super::credentials::repository_credential(&cache));
-        let token = super::credentials::effective_token_with(
-            &cfg.remote_url,
-            repository_credential.as_ref(),
-        );
-        Self {
-            remote_url: cfg.remote_url.trim_end_matches('/').to_string(),
-            owner: cfg.owner.clone(),
-            repo_name: cfg.repo.clone(),
-            token,
-        }
     }
 }
 
@@ -765,6 +731,33 @@ pub(crate) async fn fetch_remote_branches(
         .await
         .map_err(|e| OakError::Http(e.to_string()))?;
     Ok(list.branches)
+}
+
+/// One remote branch's record (status, parent, head).
+pub(crate) async fn fetch_remote_branch(
+    remote: &RemoteIdentity,
+    name: &str,
+) -> Result<RemoteBranchData> {
+    let client = crate::http::api_client();
+    let url = format!(
+        "{}/api/{}/{}/branches/{}",
+        remote.remote_url,
+        remote.owner,
+        remote.repo_name,
+        super::branch_api_segment(name)
+    );
+    let mut req = client.get(&url);
+    if let Some(token) = remote.token.as_deref() {
+        req = req.header("authorization", format!("Bearer {token}"));
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| OakError::Http(e.to_string()))?;
+    if !resp.status().is_success() {
+        return Err(crate::http::server_error(resp).await);
+    }
+    resp.json().await.map_err(|e| OakError::Http(e.to_string()))
 }
 
 /// How the local head of a branch relates to the remote head observed while
@@ -1303,21 +1296,10 @@ async fn append_current_branch_with_outcome(
 }
 
 /// The store, branch and remote identity `oak desc --append` works on: the
-/// mount cache and its virtual branch inside a mount, otherwise the checkout's
-/// repository and current branch. Native repositories only: the pending-edit
+/// checkout's repository and current branch. Native repositories only: the pending-edit
 /// flag the refusal relies on lives in the SQLite store (git-backed checkouts
 /// report Unsupported).
 fn open_append_target(path: &Path) -> Result<(SqliteRepository, String, Result<RemoteIdentity>)> {
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-    {
-        if let Some(dest) = super::mount::mount_dest_for(path)? {
-            let (cfg, state_dir) = super::mount::config_for_dest(&dest)?;
-            let repo =
-                SqliteRepository::open_relaxed(&super::mount::state::cache_db_path(&state_dir))?;
-            let remote = RemoteIdentity::from_mount(&cfg, &state_dir);
-            return Ok((repo, cfg.virtual_branch, Ok(remote)));
-        }
-    }
     let ctx = crate::resolve::resolve(path)?;
     let repo = SqliteRepository::open(&ctx.db_path()?)?;
     let name = current_branch_for_description(&repo)?;

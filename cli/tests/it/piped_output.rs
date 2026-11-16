@@ -154,30 +154,6 @@ fn intercepted_help_honors_the_color_environment_not_just_the_tty() {
     );
 }
 
-/// Bare `oak mount` prints the mount subcommand's help through the same
-/// funnel, so it follows the same color policy.
-#[test]
-fn bare_mount_help_honors_the_color_environment() {
-    let temp = tempfile::TempDir::new().unwrap();
-
-    let plain = oak(temp.path(), &["mount"]);
-    assert!(plain.status.success(), "stderr: {}", stderr(&plain));
-    assert_no_ansi("mount", &stdout(&plain));
-    assert!(
-        stdout(&plain).contains("Usage: mount"),
-        "bare mount should print its help, got: {:?}",
-        stdout(&plain)
-    );
-
-    let forced = oak_with_forced_color(temp.path(), &["mount"]);
-    assert!(forced.status.success(), "stderr: {}", stderr(&forced));
-    assert!(
-        stdout(&forced).contains('\u{1b}'),
-        "CLICOLOR_FORCE=1 must style bare mount help too, got: {:?}",
-        stdout(&forced)
-    );
-}
-
 /// Replace run-dependent values (commit hashes, dates) with placeholders so
 /// outputs can be compared against golden text.
 fn normalize(s: &str) -> String {
@@ -2653,25 +2629,6 @@ fn json_error_envelope_into_closed_pipe_stays_quiet() {
         "a vanished reader is not a diagnostic, got:\n{}",
         stderr(&out)
     );
-}
-
-/// Bare `oak mount` prints help through the funnel rather than clap's own
-/// stdout writer (whose discarded `io::Result` swallowed both halves of the
-/// contract): a vanished reader stays a silent success, and genuine loss is
-/// reported with a nonzero exit.
-#[test]
-fn bare_mount_help_into_closed_pipe_exits_zero_without_panic() {
-    let temp = tempfile::TempDir::new().unwrap();
-    let out = run_against_closed_pipe(temp.path(), &["mount"]);
-    assert_broken_pipe_contract("mount", &out);
-}
-
-#[cfg(unix)]
-#[test]
-fn bare_mount_help_with_unwritable_stdout_fails_loudly() {
-    let temp = tempfile::TempDir::new().unwrap();
-    let out = run_against_unwritable_stdout(temp.path(), &["mount"]);
-    assert_output_loss_reported("mount", &out);
 }
 
 /// `oak split` without `--plan` is an interactive crossterm TUI that writes

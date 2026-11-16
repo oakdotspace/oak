@@ -87,13 +87,6 @@ pub(crate) const REGISTRY: &[EnvVar] = &[
     },
     EnvVar {
         read_by: "oak",
-        name: "OAK_NO_MOUNT_TRAY",
-        category: "tooling",
-        policy: ValuePolicy::Shown,
-        description: "macOS: any value stops `oak mount` from launching the Oak Mount menu-bar app when a mount comes up.",
-    },
-    EnvVar {
-        read_by: "oak",
         name: "OAK_NO_UPDATE_CHECK",
         category: "network",
         policy: ValuePolicy::Shown,
@@ -111,7 +104,7 @@ pub(crate) const REGISTRY: &[EnvVar] = &[
         name: "OAK_URL",
         category: "network",
         policy: ValuePolicy::NormalizedUrl,
-        description: "Base URL of the oak.space release API that `oak upgrade`, the update check and, on macOS, the FSKit mounter app download read (default https://oak.space).",
+        description: "Base URL of the oak.space release API that `oak upgrade` and the update check read (default https://oak.space).",
     },
     EnvVar {
         read_by: "oak",
@@ -154,20 +147,6 @@ pub(crate) const REGISTRY: &[EnvVar] = &[
         category: "recovery",
         policy: ValuePolicy::Shown,
         description: "Recovery only: skip blobs a broken server failed to ship instead of erroring.",
-    },
-    EnvVar {
-        read_by: "oak",
-        name: "OAK_MOUNTS_ROOT",
-        category: "mount",
-        policy: ValuePolicy::Shown,
-        description: "Mount state directory (default ~/.oak/mounts).",
-    },
-    EnvVar {
-        read_by: "oak",
-        name: "OAK_FSKIT_REPOINT_BROKER",
-        category: "mount",
-        policy: ValuePolicy::Shown,
-        description: "macOS: any value lets a local cargo build of oak point the shared com.oakvcs.mount broker LaunchAgent at itself; by default a dev build leaves a working broker alone.",
     },
     EnvVar {
         read_by: "oak",
@@ -314,7 +293,7 @@ pub(crate) const REGISTRY: &[EnvVar] = &[
         name: "HOME",
         category: "paths",
         policy: ValuePolicy::Shown,
-        description: "Locates ~/.oak (credentials, update channel and check state, mounts).",
+        description: "Locates ~/.oak (credentials, update channel and check state).",
     },
     EnvVar {
         read_by: "dependency",
@@ -546,7 +525,6 @@ fn update_check() -> UpdateCheck {
             "completions",
             "file, refs, tree, environment, change",
             "branch train",
-            "mount worktree-create/worktree-remove hooks",
         ],
         state_file: state_file.map(|path| path.display().to_string()),
         last_check_unix: last,

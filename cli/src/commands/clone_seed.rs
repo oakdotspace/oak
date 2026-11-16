@@ -13,7 +13,7 @@
 //! the normal clone path, so the result is the same repository state a plain
 //! clone produces; the seed only changes where verified bytes come from.
 //!
-//! Identity binding. The source must be an Oak checkout (not a mount) whose
+//! Identity binding. The source must be an Oak checkout whose
 //! recorded owner, repository name and normalized remote origin equal the
 //! clone target's. That keeps a mistyped `--from` from silently mixing
 //! repositories; the hash checks above are what make reuse safe regardless.

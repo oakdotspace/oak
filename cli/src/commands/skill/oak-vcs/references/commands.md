@@ -18,7 +18,7 @@ First compiled from `oak <command> --help` at v0.101 and updated incrementally s
 - [Retention](#retention): retention list, set, remove; expired history versions
 - [Repo health](#repo-health): doctor, blob info
 - [More](#more): export, environment, archive, open, feedback, completions, upgrade, maintenance, skill
-- Elsewhere: workflows and `oak ci` in [ci-and-merging.md](ci-and-merging.md), `oak mount` in [mounts.md](mounts.md)
+- Elsewhere: workflows and `oak ci` in [ci-and-merging.md](ci-and-merging.md)
 - [MCP server](#mcp-server): oak mcp
 
 ## Create or get a repo
@@ -143,9 +143,7 @@ locally recorded commit count do not identify the dirty result, prove current
 remote state, or authorize merging. The worktree is scanned without persisting
 dirty blobs; this is not an atomic filesystem snapshot. Existing ordinary
 `oak diff --json` and named/two-revision diff shapes are unchanged. `--branch`
-still cannot be combined with revision endpoints. Inside a mount it diffs the
-virtual branch plus its overlay against the fork point, from the overlay alone
-(the mount tree is never walked).
+still cannot be combined with revision endpoints.
 
 ### oak commit [PATHS]
 Local checkpoint of the whole tree, or only the given paths. Never pushes by
@@ -498,7 +496,7 @@ empty or control components. Tracked `.oak/workflows` files (older history) are 
 paths are looked up only in committed trees, never read from the filesystem.
 `--at` is required: `HEAD` resolves once
 inside a pinned read snapshot; an explicit revision must be 64 lowercase hex
-characters. Branch names, prefixes, Git backends and mounts are unsupported
+characters. Branch names, prefixes and Git backends are unsupported
 locally; remote repositories use `--remote` (below). No hydration or working-copy fallback occurs.
 
 The metadata-only JSON binds the local repository root, resolved commit, root
@@ -754,8 +752,8 @@ repo reader and `@public` for anyone; `@team/name` still reads as
 `touched_boundaries` (`path`, `owner_team` (the owner group), `approval`, `approvers`,
 `changed_files`, `approved`), `approvals_enforced`, `missing_approvals`
 (boundary paths) and `hidden_missing_approvals` (ones you can't see, never
-named). The same `impact` block rides on `oak finish --json`,
-`oak mount finish --json` and `oak merge --json`. It is absent in repos
+named). The same `impact` block rides on `oak finish --json` and
+`oak merge --json`. It is absent in repos
 without boundaries.
 
 ### Approvals
@@ -795,14 +793,13 @@ intact. Elsewhere `--path` makes an ordinary sparse cone (see below).
 
 ```bash
 oak clone acme/mono --path apps/web --path libs/ui
-oak mount acme/mono --path apps/web --path libs/ui ./task   # the same as a lazy mount
 oak sparse show --json            # in a view: include/exclude prefixes, spine files
 oak sparse add libs/shared        # widen
 oak sparse remove apps/web/legacy # narrow; part of an included dir becomes an exclude
 ```
 
-Prefer **one checkout holding every directory the task touches** (one mount,
-one branch, one merge, one CI evaluation) over several.
+Prefer **one checkout holding every directory the task touches** (one
+checkout, one branch, one merge, one CI evaluation) over several.
 
 Changing a view's directories changes every commit hash, so it re-acquires
 the checkout (a clone of the same repo and branch next to it, reusing local
@@ -813,8 +810,7 @@ repo without `--path` for a full checkout.
 
 ### path_outside_view
 
-A file written outside a view can't be committed: `oak commit` (and
-`oak commit` in a partial mount) exits 4 with error code `path_outside_view`,
+A file written outside a view can't be committed: `oak commit` exits 4 with error code `path_outside_view`,
 an `outside_view` block (`paths`) and `recommended_next_commands` such as
 `oak sparse add libs/ui`. Run those; don't work around it by recreating
 files elsewhere. Build errors about a missing sibling directory are the same
@@ -1166,8 +1162,7 @@ channel (stable by default). `--channel nightly` switches to the daily build of
 the tip of `main` and remembers it for later upgrades and the daily notice;
 `--channel stable` switches back. `--canary` installs the current nightly build
 once without changing the channel. Every channel downloads from oak.space
-(`OAK_URL`). On macOS an installed Oak Mount app is updated too, unless a mount
-is live; rerun after unmounting. `oak environment --json` reports the channel
+(`OAK_URL`). `oak environment --json` reports the channel
 (`background_network.update_check.channel`) and a nightly binary's
 `oak_build_channel` / `oak_build_id`.
 
@@ -1179,7 +1174,6 @@ reclaim space).
 Install this agent skill into the repo's `.claude/skills/` (or
 `~/.claude/skills/` with `--global`). Re-run after `oak upgrade` to refresh it.
 
-Mount commands: see [mounts.md](mounts.md).
 CI and workflow commands (`oak ci`, `oak workflow`): see [ci-and-merging.md](ci-and-merging.md).
 
 ## MCP server

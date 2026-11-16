@@ -1,4 +1,4 @@
-//! `oak desc` outside a mount must sync the description to the server.
+//! `oak desc` must sync the description to the server.
 //!
 //! The squash-merge message is the branch description, and the documented
 //! agent workflow sets it *after* the last push (`commit; push; desc`). A

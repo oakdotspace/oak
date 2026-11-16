@@ -1,8 +1,8 @@
-//! Shared agent-facing work state for regular checkouts and mounts.
+//! Shared agent-facing work state for checkouts.
 
 use std::path::Path;
 
-use oak_core::{BranchStatus, MetadataKey, Result, SqliteRepository};
+use oak_core::{BranchStatus, MetadataKey, Result};
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -113,14 +113,12 @@ fn load_checkout_push_receipt(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkContext {
     Checkout,
-    Mount,
 }
 
 impl WorkContext {
     fn as_str(self) -> &'static str {
         match self {
             WorkContext::Checkout => "checkout",
-            WorkContext::Mount => "mount",
         }
     }
 }
@@ -161,7 +159,6 @@ pub struct AgentWorkState {
     pub pending_publications_next_after: Option<String>,
     pub publication_capacity: usize,
     pub publication_blocked: bool,
-    pub mount: Option<serde_json::Value>,
     /// `oak pull --branch-only` skipped this branch's parent sync.
     pub parent_sync_deferred: Option<output::ParentSyncDeferredJson>,
 }
@@ -205,7 +202,6 @@ impl From<AgentWorkState> for output::AgentStateJson {
             pending_publications_next_after: state.pending_publications_next_after,
             publication_capacity: state.publication_capacity,
             publication_blocked: state.publication_blocked,
-            mount: state.mount,
         }
     }
 }
@@ -216,16 +212,6 @@ pub async fn checkout_agent_state_json(
     publication_after: Option<&str>,
 ) -> Result<output::AgentStateJson> {
     Ok(checkout_agent_state(path, refresh, publication_after)
-        .await?
-        .into())
-}
-
-pub async fn mount_agent_state_json(
-    dest: &Path,
-    refresh: bool,
-    publication_after: Option<&str>,
-) -> Result<output::AgentStateJson> {
-    Ok(mount_agent_state(dest, refresh, publication_after)
         .await?
         .into())
 }
@@ -557,168 +543,6 @@ pub async fn checkout_agent_state(
         pending_publications_next_after,
         publication_capacity,
         publication_blocked: has_pending_publication,
-        mount: None,
-    })
-}
-
-pub async fn mount_agent_state(
-    dest: &Path,
-    refresh: bool,
-    publication_after: Option<&str>,
-) -> Result<AgentWorkState> {
-    let (cfg, state_dir) = commands::mount::config_for_dest(dest)?;
-    let publication_page = crate::publication_state::AttemptStore::mount(&state_dir).page(
-        publication_after,
-        crate::publication_state::DEFAULT_PAGE_LIMIT,
-    )?;
-    let pending_publication_count = publication_page.pending_publication_count;
-    let pending_publications_has_more = publication_page.pending_publications_has_more;
-    let pending_publications_next_after = publication_page.pending_publications_next_after.clone();
-    let pending_publication_diagnostics = publication_page.pending_publication_diagnostics.clone();
-    let publication_capacity = publication_page.publication_capacity;
-    let has_pending_publication = pending_publication_count > 0;
-    let cache = SqliteRepository::open_relaxed(&commands::mount::state::cache_db_path(&state_dir))?;
-    let current_publication_identity = crate::publication_state::CurrentIdentity {
-        remote: cfg.remote_url.clone(),
-        owner: cfg.owner.clone(),
-        repo: cfg.repo.clone(),
-        repository_token: commands::credentials::repository_credential(&cache),
-    };
-    let pending_publications = publication_page
-        .into_json_rows(refresh, Some(&current_publication_identity))
-        .await;
-    let overlay = commands::mount::state::load_overlay_meta(&state_dir)?;
-    let changes = commands::mount::overlay_status_changes(&overlay);
-    let progress_state = commands::mount::mount_progress_state(&state_dir)?;
-    let (branch, branch_description, _parent, head, branch_status) =
-        commands::mount::branch_snapshot(&cache, &cfg)?;
-    let local_parent_head = commands::mount::synced_parent_head(&cache, &cfg)?;
-    let mut remote_parent_head = None;
-    let mut current_branch_pushed_head = None;
-    let mut current_branch_push_checked = false;
-    let mut refresh_errors = Vec::new();
-    if refresh {
-        let refreshed = commands::mount::refresh_remote_heads(&cfg, &state_dir, &cache).await;
-        match refreshed.parent_head {
-            Ok(head) => remote_parent_head = Some(head),
-            Err(err) => refresh_errors.push(format!("remote_parent_head: {err}")),
-        }
-        match refreshed.branch_head {
-            Ok(head) => {
-                current_branch_push_checked = true;
-                current_branch_pushed_head = head;
-            }
-            Err(err) => refresh_errors.push(format!("current_branch_pushed_head: {err}")),
-        }
-    }
-    let unpushed_commit_count = commands::mount::state::unpushed_commit_count(&state_dir);
-    let dirty = !changes.is_empty();
-    let branch_description_present = description_present(branch_description.as_deref());
-    let needs_pull = remote_parent_head.is_some() && remote_parent_head != local_parent_head;
-    let needs_push = if current_branch_push_checked {
-        head.is_some() && head != current_branch_pushed_head
-    } else {
-        unpushed_commit_count > 0
-    };
-    // Mounts are always remote-backed: cfg.owner/cfg.repo/cfg.remote_url are always
-    // Some, so a mount always has a configured remote.
-    let branch_closed = branch_status.as_deref() == Some("closed");
-    let can_finish = can_finish(
-        &progress_state,
-        branch.as_deref(),
-        branch_closed,
-        needs_pull,
-        true,
-        true,
-    );
-    let mut finish_eligible = can_finish;
-    let mut blocking_reason = blocking_reason(
-        &progress_state,
-        branch.as_deref(),
-        branch_closed,
-        needs_pull,
-        true,
-        true,
-    );
-    let mut recommended_next_commands = mount_next_commands(
-        finish_eligible,
-        branch_closed,
-        progress_state.in_progress,
-        dirty,
-        unpushed_commit_count,
-        &progress_state.next_commands,
-    );
-    if needs_pull && !progress_state.in_progress && !branch_closed {
-        recommended_next_commands.insert(0, "oak pull --json".to_string());
-    }
-    if has_pending_publication {
-        finish_eligible = false;
-        blocking_reason = Some("publication_outcome_unconfirmed".to_string());
-        recommended_next_commands.retain(|command| !is_publication_mutation_command(command));
-        recommended_next_commands
-            .insert(0, "oak agent state --refresh --json --compact".to_string());
-        if let Some(after) = pending_publications_next_after.as_deref() {
-            recommended_next_commands.push(format!(
-                "oak agent state --json --compact --publication-after {}",
-                crate::output::shell_quote(after)
-            ));
-        }
-    }
-    let recommended_action = recommended_action(
-        WorkContext::Mount,
-        &recommended_next_commands,
-        &progress_state,
-        dirty,
-        needs_pull,
-        needs_push,
-        unpushed_commit_count,
-        true,
-        refresh,
-        true,
-        &refresh_errors,
-        None,
-        current_branch_push_checked,
-        blocking_reason.as_deref(),
-    );
-
-    Ok(AgentWorkState {
-        parent_sync_deferred: None,
-        context: WorkContext::Mount,
-        repo_owner: Some(cfg.owner.clone()),
-        repo_name: Some(cfg.repo.clone()),
-        remote_url: Some(cfg.remote_url.clone()),
-        branch,
-        branch_description,
-        branch_description_present,
-        head,
-        local_parent_head,
-        remote_parent_head,
-        remote_parent_fetched_at: None,
-        current_branch_pushed_head,
-        current_branch_push_checked,
-        current_branch_push_source: current_branch_push_checked
-            .then(|| "remote_refresh".to_string()),
-        refresh_requested: refresh,
-        refresh_supported: true,
-        refresh_errors,
-        needs_pull,
-        needs_push,
-        dirty,
-        changes,
-        unpushed_commit_count,
-        progress_state: progress_state.clone(),
-        recommended_next_commands,
-        recommended_action,
-        blocking_reason,
-        finish_eligible,
-        pending_publication_count,
-        pending_publications,
-        pending_publication_diagnostics,
-        pending_publications_has_more,
-        pending_publications_next_after,
-        publication_capacity,
-        publication_blocked: has_pending_publication,
-        mount: Some(serde_json::json!(commands::mount::mount_context_json(&cfg))),
     })
 }
 
@@ -884,7 +708,6 @@ fn recommended_action(
     agent_action::from_progress_command(
         match context {
             WorkContext::Checkout => AgentActionContext::Checkout,
-            WorkContext::Mount => AgentActionContext::Mount,
         },
         recommended_next_commands,
         progress_state,
@@ -928,38 +751,6 @@ fn refreshed_unpushed_commit_count(
             .map(|commits| commits.len()),
         (Some(_), None) => Ok(local_work_commit_count),
         _ => Ok(0),
-    }
-}
-
-fn mount_next_commands(
-    finish_eligible: bool,
-    branch_closed: bool,
-    in_progress: bool,
-    dirty: bool,
-    unpushed_commit_count: usize,
-    progress_next_commands: &[String],
-) -> Vec<String> {
-    if in_progress {
-        progress_next_commands.to_vec()
-    } else if branch_closed {
-        vec!["oak status --json".to_string()]
-    } else if finish_eligible && (dirty || unpushed_commit_count > 0) {
-        let mut commands = vec!["oak finish --desc-file <file> --json".to_string()];
-        if dirty {
-            commands.push("oak commit".to_string());
-        }
-        if unpushed_commit_count > 0 {
-            commands.push("oak push".to_string());
-        }
-        commands
-    } else if dirty {
-        vec!["oak commit".to_string(), "oak push".to_string()]
-    } else if unpushed_commit_count > 0 {
-        vec!["oak push".to_string()]
-    } else if finish_eligible {
-        vec!["oak finish --desc-file <file> --json".to_string()]
-    } else {
-        vec!["oak status --json".to_string()]
     }
 }
 
@@ -1181,24 +972,6 @@ mod tests {
             None,
             &progress_commands,
         );
-
-        assert_eq!(commands, progress_commands);
-    }
-
-    #[test]
-    fn mount_next_commands_inspect_only_for_closed_branch() {
-        let commands = mount_next_commands(false, true, false, false, 1, &[]);
-
-        assert_eq!(commands, vec!["oak status --json"]);
-    }
-
-    #[test]
-    fn mount_next_commands_preserve_progress_commands_for_closed_branch() {
-        let progress_commands = vec![
-            "oak pull --continue".to_string(),
-            "oak pull --abort".to_string(),
-        ];
-        let commands = mount_next_commands(false, true, true, false, 1, &progress_commands);
 
         assert_eq!(commands, progress_commands);
     }

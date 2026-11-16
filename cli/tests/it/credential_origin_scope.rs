@@ -1,7 +1,7 @@
 //! A checkout's repository API key is only valid for the origin that issued
 //! it. Every command family that can be pointed at another server
-//! (`OAK_REMOTE`, `-r/--remote`, a persisted `push -r`, a mount whose cache
-//! was minted elsewhere, a cross-origin redirect) must reach that other
+//! (`OAK_REMOTE`, `-r/--remote`, a persisted `push -r`, a cross-origin
+//! redirect) must reach that other
 //! server without an `Authorization` header carrying this checkout's key,
 //! while the issuing origin keeps authenticating.
 //!
@@ -442,72 +442,6 @@ async fn authenticated_requests_never_follow_cross_origin_redirects() {
         assert_authenticated_with(&origin_a, REPO_TOKEN, label, &output).await;
         assert_never_contacted(&target, label).await;
     }
-}
-
-// ---------------------------------------------------------------------------
-// mounts
-
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-#[tokio::test]
-async fn mount_never_sends_cache_key_to_a_different_origin() {
-    use oak_cli::commands::mount;
-    use oak_core::Branch;
-    use std::collections::HashMap;
-
-    let origin_a = server_answering(404).await;
-    let other = server_answering(404).await;
-    let home = tempfile::tempdir().unwrap();
-    write_credentials(home.path(), &[(&origin_a.uri(), ACCOUNT_TOKEN_A)]);
-
-    let destination = home.path().join("mount");
-    std::fs::create_dir_all(&destination).unwrap();
-    let mounts_root = home.path().join(".oak/mounts");
-    let id = "credential-scope";
-    let state_dir = mounts_root.join(id);
-    std::fs::create_dir_all(&state_dir).unwrap();
-    let virtual_branch = "credential-scope--12345678";
-    let cache = SqliteRepository::open_relaxed(&mount::state::cache_db_path(&state_dir)).unwrap();
-    oak_cli::commands::credentials::store_repository_key(&cache, &origin_a.uri(), REPO_TOKEN)
-        .unwrap();
-    cache
-        .store_branch(&Branch::new(
-            virtual_branch.to_string(),
-            Some("before".to_string()),
-            Some("main".to_string()),
-        ))
-        .unwrap();
-    // The mount itself points at another server.
-    mount::state::save_config(
-        &state_dir,
-        &mount::state::MountConfig {
-            id: id.to_string(),
-            mount_point: destination.clone(),
-            remote_url: other.uri(),
-            owner: "oak".to_string(),
-            repo: "repo".to_string(),
-            base_branch: "main".to_string(),
-            base_commit: "0".repeat(64),
-            virtual_branch: virtual_branch.to_string(),
-            mounted_branch: None,
-            view: None,
-        },
-    )
-    .unwrap();
-    let index = mount::state::MountIndex {
-        mounts: HashMap::from([(mount::state::canonical_key(&destination), id.to_string())]),
-    };
-    std::fs::write(
-        mounts_root.join("index.json"),
-        serde_json::to_vec_pretty(&index).unwrap(),
-    )
-    .unwrap();
-
-    let output = run(oak_command(home.path(), &destination)
-        .env("OAK_MOUNTS_ROOT", &mounts_root)
-        .args(["desc", "mounted description"]))
-    .await;
-    assert_contacted_without_auth(&other, "mount desc", &output).await;
-    assert_eq!(authorizations(&origin_a).await.0, 0);
 }
 
 // ---------------------------------------------------------------------------

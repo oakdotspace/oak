@@ -97,22 +97,15 @@ fn emitted_documents_are_swept_for_unrunnable_commands() {
         assert_eq!(recommended_command_parses(command), Ok(()), "{command}");
     }
     assert!(recommended_command_parses("oak statuss --json").is_err());
-    assert!(recommended_command_parses("oak mount status --json --compact").is_err());
     assert!(recommended_command_parses("oak retention set DIR --keep N").is_err());
 }
 
 /// Complete command literals in the CLI source that are deliberately not
 /// runnable as written, with the reason. Keep this short.
-const NON_COMMAND_LITERALS: &[(&str, &str)] = &[
-    (
-        "oak tree inspect --json",
-        "prefix: `larger_budget_command` appends the pinned commit and budgets",
-    ),
-    (
-        "oak mount finish",
-        "command name used in `read_desc_input` messages, not a recommendation",
-    ),
-];
+const NON_COMMAND_LITERALS: &[(&str, &str)] = &[(
+    "oak tree inspect --json",
+    "prefix: `larger_budget_command` appends the pinned commit and budgets",
+)];
 
 /// A source-level sweep: every string literal that is, in full, an `oak ...`
 /// command line with no format placeholders (the shape of an entry in a
@@ -336,11 +329,6 @@ fn no_direct_process_exit_outside_the_epilogue() {
             "src/commands/feedback.rs",
             2,
             "interactive `$EDITOR` flow aborted by the user (needs a terminal; never JSON)",
-        ),
-        (
-            "src/commands/mount/fskit/broker.rs",
-            1,
-            "hidden internal broker process (`oak mount __fskit-broker`), not a user command",
         ),
     ];
     let mut found: BTreeMap<String, usize> = BTreeMap::new();

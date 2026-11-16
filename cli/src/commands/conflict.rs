@@ -84,8 +84,6 @@ struct ConflictStateFactsJson {
     sync_head: Option<SyncHeadJson>,
     #[serde(skip_serializing_if = "Option::is_none")]
     sync_state: Option<SyncStateFactsJson>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    mount: Option<MountConflictContextJson>,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -114,28 +112,6 @@ struct SyncStateFactsJson {
     merged_manifest_hash: Option<String>,
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-#[derive(Debug, Serialize, Clone)]
-struct MountConflictContextJson {
-    id: String,
-    mount_point: String,
-    repo: String,
-    remote_url: String,
-    virtual_branch: String,
-    base_branch: String,
-    base_commit: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    parent_branch: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    parent_head: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    merged_manifest_hash: Option<String>,
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-#[derive(Debug, Serialize, Clone)]
-struct MountConflictContextJson {}
-
 pub fn status_checkout(path: &Path) -> Result<()> {
     let snapshot = checkout_snapshot(path)?;
     print_status_json(&snapshot, "checkout")
@@ -155,32 +131,6 @@ pub fn show_checkout(path: &Path) -> Result<()> {
 pub fn show_checkout_human(path: &Path) -> Result<()> {
     let snapshot = checkout_snapshot(path)?;
     print_show_human(&snapshot, "checkout");
-    Ok(())
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-pub fn status_mount(dest: &Path) -> Result<()> {
-    let snapshot = mount_snapshot(dest)?;
-    print_status_json(&snapshot, "mount")
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-pub fn status_mount_human(dest: &Path) -> Result<()> {
-    let snapshot = mount_snapshot(dest)?;
-    print_status_human(&snapshot, "mount");
-    Ok(())
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-pub fn show_mount(dest: &Path) -> Result<()> {
-    let snapshot = mount_snapshot(dest)?;
-    print_show_json(&snapshot, "mount")
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-pub fn show_mount_human(dest: &Path) -> Result<()> {
-    let snapshot = mount_snapshot(dest)?;
-    print_show_human(&snapshot, "mount");
     Ok(())
 }
 
@@ -211,9 +161,7 @@ fn take_checkout_inner(cwd: &Path, input_path: &Path, side: TakeSide) -> Result<
 }
 
 /// Resolve one recorded conflict path by keeping one side of every marker
-/// block. Shared by checkouts and mounts: a mount's conflict files were
-/// written through the live mount, so reading and writing them at the mount
-/// point goes through the overlay exactly like a manual edit.
+/// block.
 fn take_inner(
     cwd: &Path,
     work_tree: &Path,
@@ -293,8 +241,8 @@ fn take_inner(
     })
 }
 
-/// Sidecar state files live under `.oak/` in the work tree on mount backends;
-/// fall back to the repo's oak_dir for plain checkouts.
+/// Sidecar state files: the work tree's `.oak/` when present, else the
+/// repo's oak_dir.
 fn state_file_path(ctx: &crate::resolve::RepoContext, name: &str) -> std::path::PathBuf {
     let in_tree = ctx.work_tree.join(".oak").join(name);
     if in_tree.exists() {
@@ -302,36 +250,6 @@ fn state_file_path(ctx: &crate::resolve::RepoContext, name: &str) -> std::path::
     } else {
         ctx.oak_dir.join(name)
     }
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-pub fn take_mount(dest: &Path, path: &Path, side: TakeSide) -> Result<()> {
-    let result = take_mount_inner(dest, path, side)?;
-    output::success(&format!(
-        "Resolved '{}' by taking {}.",
-        result.path,
-        side.as_str()
-    ));
-    if result.remaining_conflict_count > 0 {
-        output::info("Run `oak conflict show --json` to inspect remaining conflicts.");
-    } else if let Some(next) = result.recommended_next_commands.first() {
-        output::info(&format!("Run `{next}` to continue."));
-    }
-    Ok(())
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-pub fn take_mount_json(dest: &Path, path: &Path, side: TakeSide) -> Result<()> {
-    output::print_json(&take_mount_inner(dest, path, side)?)
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-fn take_mount_inner(dest: &Path, path: &Path, side: TakeSide) -> Result<ConflictTakeJson> {
-    let cwd = std::env::current_dir()?;
-    let mount_root = fs::canonicalize(dest).unwrap_or_else(|_| dest.to_path_buf());
-    take_inner(&cwd, &mount_root, path, side, "mount", || {
-        mount_snapshot(dest)
-    })
 }
 
 struct ConflictSnapshot {
@@ -407,77 +325,6 @@ fn checkout_snapshot(path: &Path) -> Result<ConflictSnapshot> {
         conflicts,
         next_commands,
         state,
-    })
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-fn mount_snapshot(dest: &Path) -> Result<ConflictSnapshot> {
-    use crate::commands::mount::state;
-
-    let id = state::lookup_id_for(dest)?.ok_or_else(|| {
-        OakError::Server(format!(
-            "no mount registered for '{}'. Run `oak mount <organization>/<repo>` first.",
-            dest.display()
-        ))
-    })?;
-    let state_dir = state::state_dir_for(&id)?;
-    let cfg = state::load_config(&state_dir)?;
-    cfg.activate_view();
-    let sync = state::load_sync_state(&state_dir)?;
-    let Some(sync) = sync else {
-        return Ok(ConflictSnapshot {
-            in_progress: false,
-            kind: None,
-            conflict_paths: Vec::new(),
-            conflicts: Vec::new(),
-            next_commands: Vec::new(),
-            state: ConflictStateFactsJson {
-                mount: Some(MountConflictContextJson {
-                    id: cfg.id,
-                    mount_point: cfg.mount_point.display().to_string(),
-                    repo: format!("{}/{}", cfg.owner, cfg.repo),
-                    remote_url: cfg.remote_url,
-                    virtual_branch: cfg.virtual_branch,
-                    base_branch: cfg.base_branch,
-                    base_commit: cfg.base_commit,
-                    parent_branch: None,
-                    parent_head: None,
-                    merged_manifest_hash: None,
-                }),
-                ..ConflictStateFactsJson::default()
-            },
-        });
-    };
-
-    let mut conflict_paths = sync.conflicts.clone();
-    conflict_paths.sort();
-    conflict_paths.dedup();
-    let conflicts = conflict_facts(&cfg.mount_point, &conflict_paths, true);
-
-    Ok(ConflictSnapshot {
-        in_progress: true,
-        kind: Some("mount_pull".to_string()),
-        conflict_paths,
-        conflicts,
-        next_commands: vec![
-            "oak pull --continue".to_string(),
-            "oak pull --abort".to_string(),
-        ],
-        state: ConflictStateFactsJson {
-            mount: Some(MountConflictContextJson {
-                id: cfg.id,
-                mount_point: cfg.mount_point.display().to_string(),
-                repo: format!("{}/{}", cfg.owner, cfg.repo),
-                remote_url: cfg.remote_url,
-                virtual_branch: cfg.virtual_branch,
-                base_branch: cfg.base_branch,
-                base_commit: cfg.base_commit,
-                parent_branch: Some(sync.parent_name),
-                parent_head: Some(sync.parent_head),
-                merged_manifest_hash: Some(sync.merged_manifest),
-            }),
-            ..ConflictStateFactsJson::default()
-        },
     })
 }
 

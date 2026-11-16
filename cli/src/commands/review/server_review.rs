@@ -55,7 +55,7 @@ pub(crate) struct ReviewTarget {
 }
 
 impl ReviewTarget {
-    /// `--repo OWNER/NAME` wins; otherwise the checkout (or mount) at `path`.
+    /// `--repo OWNER/NAME` wins; otherwise the checkout at `path`.
     pub(crate) fn resolve(path: &Path, repo_arg: Option<&str>) -> Result<Self> {
         let workspace = crate::commands::branch::RemoteWorkspace::open(path);
         match repo_arg {

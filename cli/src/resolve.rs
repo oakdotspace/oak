@@ -80,7 +80,7 @@ pub fn resolve(path: &Path) -> Result<RepoContext> {
     // path doesn't exist, anchor resolution at the nearest existing ancestor
     // rather than walking a raw path chain.
     let start = canonical_resolution_start(path)?;
-    // `<home>/.oak` is Oak's *global* state directory (credentials, mounts,
+    // `<home>/.oak` is Oak's *global* state directory (credentials,
     // version_check, a shared oak.db) — not a repository. If we let the walk
     // treat it as a repo root, running an oak command from a dir that has no
     // repo of its own would open (and migrate) the global oak.db as a repo
@@ -265,7 +265,7 @@ fn warn_skipped_global_state(dir: &Path, oak_dir: &Path, marker: &str) {
 
 /// Files and directories that only Oak's per-user global state directory
 /// (`<home>/.oak`) ever contains. Every one is written exclusively under
-/// `dirs::home_dir()/.oak` (version check, mount registry, the global config
+/// `dirs::home_dir()/.oak` (version check, the mount registry and global config
 /// older versions wrote, update channel, feedback queue, auto-update log); a
 /// repository's `.oak/` never holds them. (`credentials` is deliberately absent: repositories may
 /// carry repo-scoped credentials.)

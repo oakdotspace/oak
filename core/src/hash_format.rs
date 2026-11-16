@@ -285,7 +285,7 @@ mod tests {
     // every user's repos) was hashed this way. If a change to the hashing code
     // makes one of these assertions fail, the fix is to REVERT the change, not
     // to update the expected value — updating it re-breaks compatibility with
-    // all stored data (clones/mounts fail with "commit hash mismatch"). A new
+    // all stored data (clones fail with "commit hash mismatch"). A new
     // format must be a new `HashFormat` variant behind an explicit migration,
     // never an edit to these constants. See the module docs for why.
 

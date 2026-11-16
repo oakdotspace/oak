@@ -87,7 +87,7 @@ still appear there.)
     5 (`merge_invariant_violation`): the full preview plus `error`. The
     preview's `recommended_next_commands` and
     `error.recommended_next_commands` are the same list.
-  - `oak pull --json` (checkout or mount) exit 5 (`conflict_detected`, with
+  - `oak pull --json` exit 5 (`conflict_detected`, with
     the receipt's `conflict_paths`) or any other parent-sync failure: the
     receipt plus `error`. This is new: these receipts used to have no
     `error` key. A parser that branches on the presence of `error` now gets
@@ -229,8 +229,8 @@ These are interactive without flags and will hang or fail unattended:
   automatically.
 - `oak status --porcelain` (alias `-s`) — stable compact changed-path rows.
 - `oak commit --json --quiet` — machine-readable checkpoint, silent no-op.
-- After a publish, `oak push`, `oak commit --push`, `oak finish` and their
-  mount forms ask the server whether the branch still merges into its parent.
+- After a publish, `oak push`, `oak commit --push` and `oak finish` ask the
+  server whether the branch still merges into its parent.
   Receipts carry `merge_check.status`: `clean`, `conflicts` (with
   `conflict_files` and `recommended_next_commands`) or `unknown` (with
   `reason`). Human output warns on stderr. The check is advisory: conflicts
@@ -311,10 +311,8 @@ These are interactive without flags and will hang or fail unattended:
   (`always`/`never`/auto), `OAK_SPINNER`, `NO_COLOR`, `CLICOLOR_FORCE`, `CI`.
 - `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` / `NO_PROXY` (and lowercase
   forms) are honored by Oak's HTTP client for every remote request.
-- `OAK_MOUNTS_ROOT`, `OAK_NO_MOUNT_TRAY` (macOS: don't launch the Oak Mount
-  menu-bar app), `OAK_URL` (release
-  API base for `oak upgrade`, the update check and the macOS mounter
-  download), `OAK_TRUSTED_REMOTES` (tests).
+- `OAK_URL` (release API base for `oak upgrade` and the update check),
+  `OAK_TRUSTED_REMOTES` (tests).
 
 `oak environment --json` prints this registry from the binary itself, with
 each variable's current state (secrets as presence only) and the update-check

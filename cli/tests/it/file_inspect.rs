@@ -560,34 +560,13 @@ fn legacy_tree_rows_are_verified_against_the_same_canonical_hash() {
 }
 
 #[test]
-fn git_backend_and_registered_mount_are_explicitly_unsupported() {
+fn git_backend_is_explicitly_unsupported() {
     let git = tempfile::TempDir::new().unwrap();
     std::fs::create_dir(git.path().join(".git")).unwrap();
     let (output, value) = inspect(git.path(), "HEAD", "file", None);
     assert!(!output.status.success());
     assert!(value["error"]["message"].as_str().unwrap().contains("git"));
     assert!(!git.path().join(".git/oak").exists());
-
-    let (dir, _, _) = fixture(b"payload", FileMode::Regular);
-    let state = tempfile::TempDir::new().unwrap();
-    oak_cli::commands::mount::state::set_mounts_root(state.path().to_path_buf());
-    oak_cli::commands::mount::state::register_mount(
-        &dir.path().canonicalize().unwrap(),
-        "inspection-test",
-    )
-    .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_oak"))
-        .current_dir(dir.path())
-        .env("OAK_MOUNTS_ROOT", state.path())
-        .args(["file", "inspect", "--at", "HEAD", "--json", "dir/file"])
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert!(value["error"]["message"]
-        .as_str()
-        .unwrap()
-        .contains("mount"));
 }
 
 #[test]

@@ -4371,9 +4371,8 @@ fn prepare_publication_attempt(
     let store = match crate::publication_state::store_for_work_tree(work_tree) {
         Ok(store) => store,
         // This low-level helper is also used with standalone in-memory/test
-        // repositories that have neither a checkout nor a registered mount.
-        // Public CLI checkout and mount callers always have one of the two
-        // durable adapters; keep the older embedding seam operational without
+        // repositories that have no checkout. Public CLI callers always
+        // have the checkout's durable adapter; keep the older embedding seam operational without
         // claiming restart coverage for it.
         Err(OakError::RepoNotFound) => return Ok(None),
         Err(error) => return Err(error),
@@ -4612,8 +4611,7 @@ pub async fn run_json(
     print_push_receipt(outcome, check)
 }
 
-/// Emit the `oak push --json` receipt for a successful publication. Shared by
-/// the checkout path and mounts so both report the same contract.
+/// Emit the `oak push --json` receipt for a successful publication.
 fn print_push_receipt(
     outcome: PushCommandOutcome,
     merge_check: Option<MergeCheckJson>,
@@ -4650,67 +4648,6 @@ fn print_push_receipt(
         transfer: outcome.transfer,
         recommended_next_commands,
     })
-}
-
-/// `oak push --json` for a repository the caller already resolved (a mount's
-/// cache db). Narration is captured off stdout; on success the same receipt
-/// as [`run_json`] is printed and the published head is returned so the
-/// caller can record it.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn push_json_for_repo(
-    repo: &SqliteRepository,
-    work_tree: &Path,
-    remote: &str,
-    owner: &str,
-    repo_name: &str,
-    branch: &str,
-    merge_target: &str,
-    api_key: Option<&str>,
-) -> Result<Option<Hash>> {
-    output::begin_capture();
-    let result = push_async_with_outcome(
-        repo,
-        work_tree,
-        remote,
-        owner,
-        repo_name,
-        Some(branch),
-        false,
-        api_key,
-    )
-    .await;
-    let _narration = output::end_capture();
-    let publication = result?;
-    let head = publication.current_branch_pushed_head.clone();
-    let check = match head.as_ref() {
-        Some(head) => Some(
-            merge_check::check(MergeCheckTarget {
-                remote_url: remote,
-                owner,
-                repo_name,
-                token: api_key.map(ToString::to_string),
-                branch,
-                target: merge_target,
-                head: head.as_str(),
-            })
-            .await,
-        ),
-        None => None,
-    };
-    print_push_receipt(
-        PushCommandOutcome {
-            remote: remote.to_string(),
-            repo: format!("{owner}/{repo_name}"),
-            owner: owner.to_string(),
-            repo_name: repo_name.to_string(),
-            branch: branch.to_string(),
-            published: publication.published,
-            current_branch_pushed_head: head.as_ref().map(ToString::to_string),
-            transfer: publication.transfer,
-        },
-        check,
-    )?;
-    Ok(head)
 }
 
 /// Most commits / missing-blob hashes listed individually in a push plan.
@@ -4852,8 +4789,7 @@ pub async fn plan_json(path: &Path, remote_url: Option<&str>, force: bool) -> Re
 }
 
 /// The read-only planner behind `oak push --plan --json`, for a repository,
-/// identity and branch the caller already resolved. Mounts call this with
-/// their cache db and virtual branch.
+/// identity and branch the caller already resolved.
 pub(crate) async fn plan_json_for_repo(
     repo: &SqliteRepository,
     remote_url: &str,
@@ -5361,7 +5297,7 @@ fn acknowledge_published_description(
 /// Send a branch-metadata-only push — no commits, no blobs, no trees,
 /// just the `BranchPushData` payload so the server upserts the branch
 /// row with the current description / parent / status. Used by
-/// `oak desc` (both the mount path and plain workdirs), where we want
+/// `oak desc`, where we want
 /// the new description to land on the server immediately rather than
 /// waiting for the next push with real commits — a commit-less
 /// `oak push` returns "Already up to date" before sending the branch

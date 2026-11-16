@@ -2,11 +2,9 @@
 //! These process-isolated tests pin the precedence contract without mutating
 //! the test runner's HOME or OAK_API_KEY.
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use oak_cli::commands::mount;
-use oak_core::{Branch, MetadataKey, Repository, SqliteRepository};
+use oak_core::{MetadataKey, Repository, SqliteRepository};
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -68,89 +66,6 @@ async fn site_request_prefers_repo_token_when_environment_is_blank() {
 
     let output = oak_command(home.path(), &checkout)
         .args(["site", "list", "--remote", &server.uri()])
-        .output()
-        .await
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-fn fixture_mount(home: &Path, remote: &str) -> (PathBuf, PathBuf) {
-    let destination = home.join("mount");
-    std::fs::create_dir_all(&destination).unwrap();
-    let mounts_root = home.join(".oak/mounts");
-    let id = "credential-test";
-    let state_dir = mounts_root.join(id);
-    std::fs::create_dir_all(&state_dir).unwrap();
-
-    let virtual_branch = "credential-test--12345678";
-    let cache = SqliteRepository::open_relaxed(&mount::state::cache_db_path(&state_dir)).unwrap();
-    // Real mounts record the remote on their cache; the cache key is bound
-    // to that origin.
-    cache.set_metadata(MetadataKey::RemoteUrl, remote).unwrap();
-    cache.set_metadata(MetadataKey::ApiKey, REPO_TOKEN).unwrap();
-    cache
-        .store_branch(&Branch::new(
-            virtual_branch.to_string(),
-            Some("before".to_string()),
-            Some("main".to_string()),
-        ))
-        .unwrap();
-
-    mount::state::save_config(
-        &state_dir,
-        &mount::state::MountConfig {
-            id: id.to_string(),
-            mount_point: destination.clone(),
-            remote_url: remote.to_string(),
-            owner: "oak".to_string(),
-            repo: "repo".to_string(),
-            base_branch: "main".to_string(),
-            base_commit: "0".repeat(64),
-            virtual_branch: virtual_branch.to_string(),
-            mounted_branch: None,
-            view: None,
-        },
-    )
-    .unwrap();
-    let index = mount::state::MountIndex {
-        mounts: HashMap::from([(mount::state::canonical_key(&destination), id.to_string())]),
-    };
-    std::fs::write(
-        mounts_root.join("index.json"),
-        serde_json::to_vec_pretty(&index).unwrap(),
-    )
-    .unwrap();
-    (destination, mounts_root)
-}
-
-#[tokio::test]
-async fn mount_request_prefers_cache_token_when_environment_is_blank() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/oak/repo/push"))
-        .and(header("authorization", format!("Bearer {REPO_TOKEN}")))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "success": true,
-            "new_head": null,
-            "message": "ok"
-        })))
-        .expect(1)
-        .mount(&server)
-        .await;
-
-    let home = tempfile::tempdir().unwrap();
-    write_account_credential(home.path(), &server.uri());
-    let (destination, mounts_root) = fixture_mount(home.path(), &server.uri());
-    let description = home.path().join("description.txt");
-    std::fs::write(&description, "repository credential wins\n").unwrap();
-
-    let output = oak_command(home.path(), &destination)
-        .env("OAK_MOUNTS_ROOT", mounts_root)
-        .args(["desc", "--file", description.to_str().unwrap()])
         .output()
         .await
         .unwrap();

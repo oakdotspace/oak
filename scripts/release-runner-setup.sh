@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Set up an Apple Silicon Mac as Oak's release runner: the host-mode
 # gitea-runner that .oak/workflows/release.yml runs on. Idempotent; re-run it
-# after a macOS or Xcode update, or to re-register.
+# after a macOS or Command Line Tools update, or to re-register.
 #
 # Usage, on the Mac itself, as the user the runner will run as:
 #   scripts/release-runner-setup.sh                      # install + check
@@ -12,10 +12,10 @@
 # RUNNER_DIR is kept and nothing is registered.
 #
 # What it does:
-#   * checks for full Xcode (the OakMount app needs xcodebuild, not just the
-#     Command Line Tools) and rustup
+#   * checks for the Xcode Command Line Tools (the macOS SDK, codesign, lipo)
+#     and rustup
 #   * brew installs gitea-runner, colima + docker (the Linux build container),
-#     llvm (llvm-lib for cargo-xwin), minisign, jq, xcodegen
+#     llvm (llvm-lib for cargo-xwin), minisign, jq
 #   * checks for the `oak` CLI, which publishes each stable release's Oak
 #     release (install it with `curl -fsSL https://oak.space/install | sh`)
 #   * cargo installs cargo-xwin; adds the darwin and windows-msvc rust targets
@@ -47,16 +47,16 @@ step() { printf '\n==> %s\n' "$*"; }
 [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ] || die "run this on an Apple Silicon Mac."
 command -v brew >/dev/null || die "Homebrew is required: https://brew.sh"
 
-step "Xcode"
-xcode_dir="$(xcode-select -p 2>/dev/null || true)"
-case "$xcode_dir" in
-  *.app/Contents/Developer) xcodebuild -version | head -1 ;;
-  *) die "full Xcode must be selected (found '${xcode_dir:-nothing}'). Install Xcode, then: sudo xcode-select -s /Applications/Xcode.app" ;;
-esac
-xcodebuild -checkFirstLaunchStatus || die "finish Xcode's first launch: sudo xcodebuild -runFirstLaunch"
+step "Xcode Command Line Tools"
+xcode-select -p >/dev/null 2>&1 || die "the Xcode Command Line Tools are required: xcode-select --install"
+xcrun --show-sdk-path >/dev/null 2>&1 || die "no macOS SDK found. Reinstall the Command Line Tools: xcode-select --install"
+for tool in codesign lipo; do
+  command -v "$tool" >/dev/null || die "$tool not found. Reinstall the Command Line Tools: xcode-select --install"
+done
+echo "macOS SDK: $(xcrun --show-sdk-path)"
 
 step "Homebrew packages"
-brew install gitea-runner colima docker llvm minisign jq xcodegen
+brew install gitea-runner colima docker llvm minisign jq
 
 step "oak CLI"
 oak_bin="$(command -v oak || echo "$HOME/.local/bin/oak")"

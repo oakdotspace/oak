@@ -8,9 +8,8 @@ description: >-
   and before starting any task in one (`oak start`).
   An Oak repo has a `.oak/` directory and NO `.git` — if `.git` is missing but
   `.oak/` exists, git commands will fail or corrupt state; use `oak` instead.
-  Also use whenever the user mentions Oak, oak.space, `oak mount`, or a
-  virtual branch, and when finishing/publishing agent work in
-  such a repo.
+  Also use whenever the user mentions Oak or oak.space, and when
+  finishing/publishing agent work in such a repo.
 ---
 
 # Oak VCS
@@ -60,11 +59,10 @@ repo creates a second, conflicting source of truth; `git status` just fails.)
 6. **No stash.** `oak switch -c` keeps your dirty files that main didn't
    change and carries them onto the new branch; it refuses (exit 4) when main
    changed one. Add `--clean` to discard them and start from fresh main.
-7. **Worktree-style parallelism uses mounts, not clones.** `oak mount`
-   presents a repo as a lazy virtual filesystem on its own virtual branch.
-   Nothing is downloaded up front, so creating one is quick even for a huge
-   repo. Details:
-   [references/mounts.md](references/mounts.md).
+7. **Worktree-style parallelism uses shallow clones.** Give each parallel
+   task its own `oak clone ORG/REPO --shallow ./<slug>`: the newest commit
+   only, with a full working tree, so it's quick even for a big repo. Add
+   `--path DIR` to take only the directories the task needs.
 8. **Clone proof is bounded and structural.** Clone negotiates a metadata-only
    preflight even when credentials are present, then hash-verifies transferred
    objects during pull. Budget-only exhaustion is *inconclusive* (exit `8`),
@@ -193,7 +191,7 @@ When only `oak status --json` is offered, the path must be moved aside first.
 | `git restore <p>` / `git reset --hard` | `oak restore <p>` / `oak reset -f` |
 | `git stash` | not needed — `oak switch -c` carries dirty files that main didn't change (refuses, exit 4, when main changed one) |
 | `git rebase -i` (reorder/drop/split) | `oak split --plan <file>` |
-| `git worktree add` | `oak mount ORG/REPO ./dir` |
+| `git worktree add` | `oak clone ORG/REPO --shallow ./dir` |
 | `git clone org/repo` | `oak clone org/repo` (`--shallow`, `--path <prefix>` sparse) |
 | `git branch --show-current` | `oak branch --show-current` |
 | escape hatch to git | `oak export <dest>` — replays history into a fresh git repo |
@@ -238,8 +236,7 @@ can't read are simply absent. Recipe:
    the one covering a path. Peek with `oak ls|cat|grep --remote` before
    cloning more than you need.
 2. For a big repo, take only the directories the task needs:
-   `oak clone ORG/REPO --path apps/web --path libs/ui`, or
-   `oak mount ORG/REPO --path apps/web --path libs/ui ./<slug>`.
+   `oak clone ORG/REPO --path apps/web --path libs/ui`.
 3. If you hit `path_outside_view`, run its `recommended_next_commands`
    (`oak sparse add DIR`). Don't work around it by recreating files.
 4. Before finishing, run `oak owners --branch --json` and name the owner
@@ -297,10 +294,6 @@ an absent requested run or a head mismatch fails closed with `6`.
 
 - [references/commands.md](references/commands.md) — full command and flag
   reference for every subcommand. Read when you need a flag not shown above.
-- [references/mounts.md](references/mounts.md) — lazy
-  virtual-filesystem mounts, the mount finish saga, and Claude Code
-  worktree-hook integration. Read before any `oak mount` work or when
-  working inside a mount.
 - [references/ci-and-merging.md](references/ci-and-merging.md) — workflows
   (`oak workflow`), CI on main, `oak ci` subcommands, protected workflows, `oak merge`
   and approvals, and checkout-free branch review. Read before merging,

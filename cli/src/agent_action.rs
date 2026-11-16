@@ -12,17 +12,12 @@ use crate::output::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentActionContext {
     Checkout,
-    Mount,
     BranchTriage { remote: bool },
 }
 
 impl AgentActionContext {
     fn is_checkout(self) -> bool {
         matches!(self, Self::Checkout)
-    }
-
-    fn is_mount(self) -> bool {
-        matches!(self, Self::Mount)
     }
 
     fn remote_branch_mode(self) -> bool {
@@ -281,9 +276,6 @@ fn risk_notes(input: &AgentActionDetailInput<'_>, kind: ActionKind) -> Vec<Strin
         )
     {
         notes.push("unpushed_commits_remain".to_string());
-    }
-    if input.context.is_mount() && matches!(kind, ActionKind::Finish | ActionKind::Push) {
-        notes.push("mount_state_will_change".to_string());
     }
     notes.extend(input.risk_hints.iter().cloned());
     notes

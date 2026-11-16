@@ -15,8 +15,8 @@ pub mod protocol;
 /// server-side consumer without the `local-repo` feature.
 pub mod sparse;
 pub mod tree;
-/// Views: pruned, hash-verifiable slices of a repository (partial clones and
-/// mounts, restricted readers). Pure tree logic, no I/O.
+/// Views: pruned, hash-verifiable slices of a repository (partial clones,
+/// restricted readers). Pure tree logic, no I/O.
 pub mod view;
 
 // Client-side local repository, gated behind the default `local-repo` feature.

@@ -660,7 +660,7 @@ fn materialize_path_inner(
         {
             // No portable symlink-to-anything on Windows; preserve the data as a
             // regular file holding the target path rather than failing the
-            // checkout. (oak's shipped mount/Windows story is separate.)
+            // checkout.
             crate::atomic_file::write_atomic(file_path, content)?;
         }
     } else {

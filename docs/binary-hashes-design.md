@@ -91,8 +91,7 @@ What this means in practice:
   for `Manifest::new`, so under 1%.
 - **The asymptotics do not change.** Since fixes 1–3, the O(files) paths that
   remain are the ones that still flatten: `get_manifest` cache hits deep-copy
-  the manifest, `oak diff <rev> <rev>` flattens it, and Windows mounts size
-  every blob up front. This change makes each of them about 1.6× cheaper; it
+  the manifest, and `oak diff <rev> <rev>` flattens it. This change makes each of them about 1.6× cheaper; it
   does not remove them.
 
 ## What `Hash` is today
@@ -336,7 +335,7 @@ That gives exactly the lifetimes the binary form will have. Then I ran
 - **12 sites (2%)**, all in the CLI, needed hand edits. Ten keep hashes
   in a `HashSet<&str>` or `HashMap<&str, _>`: merge ancestry walks (7 sites
   in `cli/src/commands/merge.rs:1045–1116`), `mount/core.rs:580`,
-  `mount/repo_cache.rs:95` (since removed) and `sync.rs:1874`. The fix is to key them by
+  `mount/repo_cache.rs:95` (both since removed) and `sync.rs:1874`. The fix is to key them by
   `Hash`. That is better anyway, because the new `Hash` is `Copy` and its
   hashing is cheaper than a string's. The other two are `Option` fallbacks
   such as `.map(..).unwrap_or("none")` (`status.rs:452`, `change.rs:848`).

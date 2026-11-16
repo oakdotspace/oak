@@ -19,7 +19,7 @@
 //! - `oak pull` of the same — `pull::update_working_dir`'s own preflight
 //! - `oak clone` from a server whose metadata-only row makes pull advertise
 //!   the blob with no chunk refs — the shared `pull::fetch_and_store_blobs`
-//! - a mount/pinned-dep blob fetch for the empty hash, and one whose
+//! - a lazy/pinned-dep blob fetch for the empty hash, and one whose
 //!   `blobs/info` reply names it chunkless — `blob_fetch::ensure_blobs_local`
 //! - `oak push` after a `blobs/check` that claims the server has it
 //!
@@ -261,7 +261,7 @@ async fn push_re_sends_the_empty_blob_even_when_the_server_claims_to_have_it() {
     );
 }
 
-/// `oak mount` and the pinned-dependency reader fetch individual blobs by
+/// Lazy hydration and the pinned-dependency reader fetch individual blobs by
 /// hash. Asking the network for the empty blob is both wasteful and, on a
 /// server holding only a metadata-only row, fatal — the fetch would fail for
 /// every blob in the batch. It never leaves the machine: no request is issued

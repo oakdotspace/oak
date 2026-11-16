@@ -8,13 +8,6 @@ use std::path::{Path, PathBuf};
 /// Returns whether the effective HEAD resolved to a present commit with no
 /// disagreements (the exit-0 condition).
 pub fn inspect(cwd: &Path, max_branches: u64, json: bool) -> Result<bool> {
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-    if super::mount::mount_dest_for(cwd)?.is_some() {
-        return Err(OakError::Unsupported {
-            backend: "mount",
-            op: "refs inspect",
-        });
-    }
     let ctx = crate::resolve::resolve(cwd)?;
     if !matches!(ctx.backend, crate::resolve::Backend::Sqlite) {
         return Err(OakError::Unsupported {

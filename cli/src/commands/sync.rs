@@ -1922,15 +1922,13 @@ async fn refresh_stacked_branch(
     // Pull keeps local lifecycle state, so learn whether the parent has
     // landed or closed from the branch itself. It's never the checked-out
     // branch, so adopting a remote close here can't drop local work.
-    if let Ok(info) = super::mount::remote::resolve_branch_info(
-        &remote,
-        &owner,
-        &repo_name,
-        name,
-        api_key.as_deref(),
-    )
-    .await
-    {
+    let identity = super::branch::RemoteIdentity {
+        remote_url: remote.clone(),
+        owner: owner.clone(),
+        repo_name: repo_name.clone(),
+        token: api_key.clone(),
+    };
+    if let Ok(info) = super::branch::fetch_remote_branch(&identity, name).await {
         if info.status == "closed" {
             repo.update_branch_status(name, oak_core::BranchStatus::Closed)?;
         }

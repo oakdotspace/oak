@@ -13,13 +13,6 @@ pub fn inspect(
     output: Option<&Path>,
     json: bool,
 ) -> Result<bool> {
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-    if super::mount::mount_dest_for(cwd)?.is_some() {
-        return Err(OakError::Unsupported {
-            backend: "mount",
-            op: "file inspect",
-        });
-    }
     let ctx = crate::resolve::resolve(cwd)?;
     if !matches!(ctx.backend, crate::resolve::Backend::Sqlite) {
         return Err(OakError::Unsupported {

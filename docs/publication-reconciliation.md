@@ -1,20 +1,18 @@
 # Interrupted publication reconciliation
 
 Status: implemented for ordinary and staged-final branch-head publication from
-checkouts and mounts. Metadata-only publication, merge-created targets, and
+checkouts. Metadata-only publication, merge-created targets, and
 repository creation are not yet covered by durable restart records.
 
 ## Durable boundary
 
 The existing checkout observation `.oak/LAST_PUSHED_HEAD.json` schema 2 is one
 identity-bound, atomically written successful-push or remote-refresh cache row.
-Mounts have a separate pushed-head observation in their mount state. Neither is
-an intent log, and absence of either receipt is not evidence that a request was
+It is not an intent log, and its absence is not evidence that a request was
 rejected.
 
 Before a covered mutation is handed to the HTTP client, Oak creates a private
-record under `.oak/publication-attempts/` or the mount's equivalent state
-directory. Each record has a non-reused UUID and contains only bounded,
+record under `.oak/publication-attempts/`. Each record has a non-reused UUID and contains only bounded,
 redacted evidence: normalized destination identity and its fingerprint,
 repository and branch, expected predecessor, submitted target and desired
 branch-state digest, transport, request digest, timestamps, and state. It does
@@ -43,7 +41,7 @@ directory-fsync semantics. No client can preserve evidence across `SIGKILL`,
 power loss, or storage hardware that does not honor completed flushes with an
 absolute guarantee.
 
-Each checkout or mount has a hard capacity of 4096 records, with 8 KiB per
+Each checkout has a hard capacity of 4096 records, with 8 KiB per
 record. Capacity failure occurs before remote mutation and does not evict
 unresolved or retained evidence.
 
@@ -108,9 +106,7 @@ oak agent publication forget OPERATION_ID --acknowledge-unknown --json
 ```
 
 This command performs no network request, never runs automatically, requires a
-canonical UUID, and refuses a record still owned by a live process. Non-force
-mount teardown preserves mounts with retained publication
-evidence. Force teardown remains the explicit destructive override.
+canonical UUID, and refuses a record still owned by a live process.
 
 ## Evidence limits
 

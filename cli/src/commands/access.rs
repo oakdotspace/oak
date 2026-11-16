@@ -9,7 +9,7 @@
 //!
 //! `oak owners --branch` is the impact block: the boundaries the current
 //! branch touches, with their owner group, approval setting and state. The same
-//! block rides on `oak finish --json`, `oak merge --json` and mount finish.
+//! block rides on `oak finish --json` and `oak merge --json`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -392,8 +392,7 @@ pub async fn owners(target: RepoTarget, path: &str, json: bool) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 /// The boundaries a set of changed paths falls in, with their approval state.
-/// The same block rides on `oak finish --json`, `oak merge --json` and mount
-/// finish.
+/// The same block rides on `oak finish --json` and `oak merge --json`.
 #[derive(Serialize, Debug, Clone, Default)]
 pub struct ImpactJson {
     pub touched_boundaries: Vec<TouchedBoundaryJson>,

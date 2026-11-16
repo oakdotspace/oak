@@ -294,7 +294,7 @@ fn run_external_difftool(
     Ok(())
 }
 
-/// Everything `oak diff` (non-mount) can be asked to do, bundled so the
+/// Everything `oak diff` can be asked to do, bundled so the
 /// dispatcher has one signature. Built in `main.rs` straight from the CLI
 /// flags.
 pub struct DiffRequest {
@@ -330,7 +330,7 @@ pub struct DiffRequest {
     pub line_numbers: bool,
 }
 
-/// Single entry point for `oak diff` outside a mount: resolves revision
+/// Single entry point for `oak diff`: resolves revision
 /// endpoints, validates flag combinations, and routes to the JSON or human
 /// renderers. Returns whether differences were found (for `--exit-code`).
 pub fn dispatch(path: &Path, request: DiffRequest) -> Result<bool> {
@@ -1175,61 +1175,27 @@ fn no_differences_message(filters: &[String]) -> &'static str {
     }
 }
 
-/// Where a diff reads from: a checkout's repository and work tree, or —
-/// inside a mount — the mount cache with the mount point as the work tree.
-/// A mount's working state is its overlay (see
-/// `commit::scan_status`), so every diff form
-/// works the same in both without walking the lazy mount tree.
+/// Where a diff reads from: a checkout's repository and work tree.
 pub(crate) struct DiffWorkspace {
     pub work_tree: std::path::PathBuf,
-    store: DiffStore,
-}
-
-enum DiffStore {
-    Checkout(crate::resolve::RepoContext),
-    #[cfg_attr(
-        not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
-        allow(dead_code)
-    )]
-    Mount(std::path::PathBuf),
+    ctx: crate::resolve::RepoContext,
 }
 
 impl DiffWorkspace {
     pub(crate) fn resolve(path: &Path) -> Result<Self> {
-        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-        {
-            if let Some(dest) = super::mount::mount_dest_for(path)? {
-                let (cfg, state_dir) = super::mount::config_for_dest(&dest)?;
-                let work_tree = std::fs::canonicalize(&cfg.mount_point)
-                    .unwrap_or_else(|_| cfg.mount_point.clone());
-                return Ok(Self {
-                    work_tree,
-                    store: DiffStore::Mount(super::mount::state::cache_db_path(&state_dir)),
-                });
-            }
-        }
         let ctx = crate::resolve::resolve(path)?;
         Ok(Self {
             work_tree: ctx.work_tree.clone(),
-            store: DiffStore::Checkout(ctx),
+            ctx,
         })
     }
 
-    /// The checkout context, or `None` inside a mount.
-    pub(crate) fn checkout_context(&self) -> Option<&crate::resolve::RepoContext> {
-        match &self.store {
-            DiffStore::Checkout(ctx) => Some(ctx),
-            DiffStore::Mount(_) => None,
-        }
+    pub(crate) fn checkout_context(&self) -> &crate::resolve::RepoContext {
+        &self.ctx
     }
 
     pub(crate) fn open(&self) -> Result<Box<dyn Repository>> {
-        match &self.store {
-            DiffStore::Checkout(ctx) => ctx.open(),
-            DiffStore::Mount(cache) => {
-                Ok(Box::new(oak_core::SqliteRepository::open_relaxed(cache)?))
-            }
-        }
+        self.ctx.open()
     }
 }
 
@@ -1330,36 +1296,6 @@ fn manifest_file_map(manifest: &Option<oak_core::Manifest>) -> HashMap<&str, &Ma
         .unwrap_or_default()
 }
 
-/// Render the `--stat` summary: one `<kind> <path>  +added -removed` row per
-/// change and a totals line. Counts are derived from the same old/new bytes and
-/// text-diff rules as the full diff, without building unified diff text first
-/// (binary files show `bin` instead of counts).
-pub(crate) fn render_stat(
-    repo: &dyn Repository,
-    work_tree: &Path,
-    head_files: &HashMap<&str, &ManifestEntry>,
-    changes: &[FileChange],
-) -> Result<Vec<String>> {
-    render_worktree_stat_with_limit(repo, work_tree, head_files, changes, None)
-}
-
-pub(crate) fn render_worktree_stat_with_limit(
-    repo: &dyn Repository,
-    work_tree: &Path,
-    head_files: &HashMap<&str, &ManifestEntry>,
-    changes: &[FileChange],
-    max_rows: Option<usize>,
-) -> Result<Vec<String>> {
-    render_stat_with_limit(
-        repo,
-        work_tree,
-        head_files,
-        changes,
-        max_rows,
-        BlobSource::Worktree,
-    )
-}
-
 fn render_stat_with_worktree_blobs(
     repo: &dyn Repository,
     work_tree: &Path,
@@ -1420,9 +1356,6 @@ fn render_stat_with_limit(
 
 /// Emit an already-formatted (colorized) diff string: through `$PAGER` when
 /// stdout is a terminal, otherwise straight to stdout line by line.
-///
-/// Shared by the regular `oak diff` and the mount-aware `oak diff` so both
-/// paginate and print identically.
 pub(crate) fn print_formatted(formatted: &str) {
     // If stdout is a terminal, pipe through a pager
     if io::stdout().is_terminal() {
@@ -1541,31 +1474,6 @@ pub fn render(repo: &dyn Repository, work_tree: &Path) -> Result<(Vec<FileChange
     Ok((changes, formatted))
 }
 
-/// Render one change into a formatted (colorized) diff block. Always produces
-/// output — a file in the change set is never dropped, even when there's no
-/// textual hunk to show.
-///
-/// This is the colorized wrapper over [`render_change_lines_with_options`]: it takes the raw
-/// per-line block that function produces and runs each line through
-/// [`output::format_diff_line`]. So `oak diff --print` and the interactive
-/// browser render exactly the same lines, just one with ANSI codes and one with
-/// ratatui styles.
-pub(crate) fn render_change(
-    repo: &dyn Repository,
-    work_tree: &Path,
-    head_files: &HashMap<&str, &ManifestEntry>,
-    change: &FileChange,
-) -> Result<String> {
-    render_change_with_options(
-        repo,
-        work_tree,
-        head_files,
-        change,
-        BlobSource::Worktree,
-        RenderOptions::default(),
-    )
-}
-
 fn render_change_with_options(
     repo: &dyn Repository,
     work_tree: &Path,
@@ -1661,7 +1569,7 @@ fn stat_counts_for_change(
 type DiffBytes<'a> = (Cow<'a, [u8]>, Cow<'a, [u8]>);
 
 /// Recorded comparisons use stored objects or bytes captured by their scan.
-/// Live mount/working-tree helpers explicitly opt into reading each current
+/// Live working-tree helpers explicitly opt into reading each current
 /// file, keeping stat memory bounded to one file instead of preloading a tree.
 #[derive(Clone, Copy)]
 enum BlobSource<'a> {
@@ -2085,25 +1993,6 @@ pub(crate) struct FileEntry {
     category: Option<&'static str>,
     /// Net-merge: the merge prediction says this file would conflict.
     conflict: bool,
-}
-
-/// Build the per-file entries the browser navigates from an already-computed
-/// change set. Shared by the working-tree diff ([`run_tui`]) and the mount diff
-/// so both browse identically.
-pub(crate) fn build_entries(
-    repo: &dyn Repository,
-    work_tree: &Path,
-    head_files: &HashMap<&str, &ManifestEntry>,
-    changes: &[FileChange],
-) -> Result<Vec<FileEntry>> {
-    build_entries_with_worktree_blobs(
-        repo,
-        work_tree,
-        head_files,
-        changes,
-        BlobSource::Worktree,
-        RenderOptions::default(),
-    )
 }
 
 fn build_entries_with_worktree_blobs(
@@ -2927,9 +2816,6 @@ mod tests {
         change.old_blob_hash = Some(repo.put_blob(b"old\n".to_vec()).unwrap());
         change.new_blob_hash = Some(oak_core::hash_bytes(b"current checkout\n"));
         let files = HashMap::new();
-        assert!(render_change(&repo, temp.path(), &files, &change)
-            .unwrap()
-            .contains("+current checkout"));
         assert!(render_change_lines_with_context_and_text(
             &repo,
             temp.path(),
@@ -2941,17 +2827,6 @@ mod tests {
         .unwrap()
         .iter()
         .any(|l| l == "+current checkout"));
-        assert!(
-            build_entries(&repo, temp.path(), &files, std::slice::from_ref(&change)).unwrap()[0]
-                .lines
-                .iter()
-                .any(|l| l == "+current checkout")
-        );
-        assert!(
-            render_worktree_stat_with_limit(&repo, temp.path(), &files, &[change], Some(5))
-                .unwrap()[0]
-                .contains("+1 -1")
-        );
     }
 
     /// Rendering must hand the applicator every byte of the line: CRLF

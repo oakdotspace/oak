@@ -1,7 +1,7 @@
 //! The branch an API command points at, and with what credential — shared by
 //! `oak approve` and other repo-scoped commands. Two ways to name the target:
 //!
-//! * from a checkout or mount: the remote, repo, current branch and its head
+//! * from a checkout: the remote, repo, current branch and its head
 //!   come from the workspace;
 //! * from anywhere (a CI job has only a git snapshot): `--repo OWNER/NAME
 //!   --branch NAME`, with `--remote` (default `OAK_REMOTE`, then oak.space).
