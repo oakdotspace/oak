@@ -44,6 +44,9 @@ oak ci wait RUN_ID --commit FULL_HASH --summary --json       # follow the draft
 - Test a change before saving it with `oak workflow try`: a draft run on a
   branch's head that never counts for main and isn't saved.
 - A run records the workflow version it used; Re-run rebuilds that version.
+- `on: workflow_run: {workflows: [build]}` runs a workflow after build passes
+  on main; `on: schedule: [{cron: "0 4 * * *"}]` once a day (daily times
+  only).
 - Keep definitions short: put the work in a script in the repo
   (`run: bash scripts/ci/test.sh`) so code and CI change in the same commit.
   To change how tests run, change the script on a branch and merge it.
