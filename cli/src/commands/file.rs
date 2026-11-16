@@ -450,7 +450,7 @@ pub async fn inspect_remote(
     if let Some(larger) = larger {
         inspection.recommended_next_commands.push(format!(
             "oak file inspect --remote --at {} {} --max-bytes {larger} --json",
-            commit,
+            crate::output::shell_quote(&commit.to_string()),
             crate::commands::review::shell_quote_path(path),
         ));
     }

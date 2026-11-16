@@ -1066,7 +1066,7 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
     // publish preflight above runs first so a missing remote link never changes
     // the tree or HEAD before failing.
     if !no_verify {
-        hooks::run_hook(&work_tree, "pre-commit", true)?;
+        hooks::run_hook(&ctx, "pre-commit", true)?;
     }
 
     let ignore = IgnorePatterns::new(&work_tree)?;
@@ -1348,7 +1348,7 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
     // Post-commit hook (non-blocking — the commit already landed, so a hook
     // failure here only warns).
     if !no_verify {
-        let _ = hooks::run_hook(&work_tree, "post-commit", false);
+        let _ = hooks::run_hook(&ctx, "post-commit", false);
     }
 
     if is_first_commit && !push_after_commit {

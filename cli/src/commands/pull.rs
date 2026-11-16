@@ -151,10 +151,16 @@ async fn fetch_chunk_via_url(client: &reqwest::Client, url: &str) -> Result<Vec<
             tokio::time::sleep(std::time::Duration::from_millis(200 * attempt as u64)).await;
         }
         match client.get(url).send().await {
-            Ok(resp) if resp.status().is_success() => match resp.bytes().await {
-                Ok(b) => return Ok(b.to_vec()),
-                Err(e) => last_err = e.to_string(),
-            },
+            Ok(resp) if resp.status().is_success() => {
+                match crate::http::bytes_capped(resp, crate::http::chunk_download_cap(0), "chunk")
+                    .await
+                {
+                    Ok(b) => return Ok(b),
+                    // Too large is not transient: don't retry it.
+                    Err(e @ OakError::Server(_)) => return Err(e),
+                    Err(e) => last_err = e.to_string(),
+                }
+            }
             Ok(resp) => {
                 let status = resp.status();
                 let body = resp.text().await.unwrap_or_default();
@@ -711,10 +717,12 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
                         .and_then(|v| v.to_str().ok())
                         .unwrap_or("-")
                         .to_string();
-                    let chunk_bytes = chunk_resp
-                        .bytes()
-                        .await
-                        .map_err(|e| OakError::Http(e.to_string()))?;
+                    let chunk_bytes = crate::http::bytes_capped(
+                        chunk_resp,
+                        crate::http::chunk_download_cap(chunk_size),
+                        "chunk",
+                    )
+                    .await?;
                     let dt = t_chunk.elapsed().as_secs_f64();
                     output::vlog(&format!(
                         "pull: chunk {} ({} B) cf-cache={} in {:.3}s ({:.0} KiB/s)",
@@ -725,7 +733,7 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
                         (chunk_bytes.len() as f64 / 1024.0) / dt.max(0.001),
                     ));
                     pb.inc(chunk_size);
-                    Ok((Hash(hash), chunk_bytes.to_vec(), chunk_size))
+                    Ok((Hash(hash), chunk_bytes, chunk_size))
                 });
             } else {
                 pb.finish_and_clear();
@@ -784,10 +792,17 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
                                     crate::http::error_text(resp).await
                                 )));
                             }
-                            let body = resp
-                                .bytes()
-                                .await
-                                .map_err(|e| OakError::Http(e.to_string()))?;
+                            // Each frame: two length prefixes, the hash, the data.
+                            let cap = group
+                                .iter()
+                                .map(|h| {
+                                    crate::http::chunk_download_cap(u64::from(
+                                        *sizes.get(h).unwrap_or(&0),
+                                    )) + 8
+                                        + h.len() as u64
+                                })
+                                .sum();
+                            let body = crate::http::bytes_capped(resp, cap, "chunk batch").await?;
                             decode_chunk_batch(&body)
                         }
                         .await;
@@ -1021,6 +1036,10 @@ pub(crate) struct VerifiedBlob {
 /// the true content. `chunk_decode` does exactly that probe (decompress,
 /// check the hash, pass through unchanged otherwise). Anything else is
 /// corruption and gets a hard error rather than a silent store.
+/// The most a skew repair in [`verify_blob_content`] inflates a blob to, so a
+/// small hostile zstd frame can't exhaust memory before its hash is checked.
+const MAX_REPAIRED_BLOB_BYTES: usize = 2 * 1024 * 1024 * 1024;
+
 pub(crate) fn verify_blob_content(content: Vec<u8>, expected: &Hash) -> Result<VerifiedBlob> {
     if &oak_core::hash_bytes(&content) == expected {
         return Ok(VerifiedBlob {
@@ -1028,7 +1047,7 @@ pub(crate) fn verify_blob_content(content: Vec<u8>, expected: &Hash) -> Result<V
             repaired: false,
         });
     }
-    let decoded = oak_core::chunk_decode(content, expected);
+    let decoded = oak_core::chunk_decode_limited(content, expected, MAX_REPAIRED_BLOB_BYTES);
     if &oak_core::hash_bytes(&decoded) == expected {
         return Ok(VerifiedBlob {
             content: decoded,
@@ -1998,10 +2017,14 @@ async fn run_once(
         recommended_next_commands.insert(0, "oak push --json".to_string());
     }
     if let Some(parked) = parked_ref.as_deref() {
-        recommended_next_commands.insert(0, format!("oak diff {parked} --stat"));
+        recommended_next_commands.insert(
+            0,
+            format!("oak diff {} --stat", output::shell_quote(parked)),
+        );
     }
     if let Some(old) = replaced_head.as_deref() {
-        recommended_next_commands.insert(0, format!("oak diff {old} --stat"));
+        recommended_next_commands
+            .insert(0, format!("oak diff {} --stat", output::shell_quote(old)));
         recommended_next_commands.insert(1, "oak log --json".to_string());
     }
 

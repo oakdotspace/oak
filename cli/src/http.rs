@@ -217,6 +217,44 @@ async fn bounded_publication_body_with_timeout(
     .map_err(|_| PublicationReceiptReadError::TimedOut)?
 }
 
+/// Read a download's body, refusing one larger than `max` bytes — by its
+/// declared Content-Length before reading, or as it streams — so a server
+/// can't make the client buffer more than the object it asked for.
+pub(crate) async fn bytes_capped(
+    mut response: reqwest::Response,
+    max: u64,
+    what: &str,
+) -> oak_core::Result<Vec<u8>> {
+    let oversized = || {
+        OakError::Server(format!(
+            "{what} is larger than the {max} bytes expected; refusing to download it"
+        ))
+    };
+    if response.content_length().is_some_and(|length| length > max) {
+        return Err(oversized());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| OakError::Http(e.to_string()))?
+    {
+        if chunk.len() as u64 > max.saturating_sub(body.len() as u64) {
+            return Err(oversized());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// The most bytes a stored chunk's download may carry: a chunk's plaintext
+/// is at most [`oak_core::chunking::MAX_CHUNK_SIZE`] (or its declared length,
+/// if larger), and the stored zstd form is only ever smaller; the slack
+/// covers framing.
+pub(crate) fn chunk_download_cap(declared: u64) -> u64 {
+    declared.max(oak_core::chunking::MAX_CHUNK_SIZE as u64) + 64 * 1024
+}
+
 /// Default total time bound for read-only diagnostic requests (`oak auth
 /// status`, `oak repo list`). The shared [`api_client`] has no request
 /// timeout so long transfers are never cut off; these small reads opt in per

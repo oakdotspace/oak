@@ -204,8 +204,9 @@ pub async fn run(
         is_public,
         changed,
         recommended_next_commands: vec![format!(
-            "oak repo visibility {} --repo {full}",
-            flip.as_str()
+            "oak repo visibility {} --repo {}",
+            flip.as_str(),
+            output::shell_quote(&full)
         )],
     })
 }

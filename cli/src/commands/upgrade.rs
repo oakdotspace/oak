@@ -277,12 +277,11 @@ async fn download_binary(
         )));
     }
 
-    Ok(download_resp
-        .bytes()
-        .await
-        .map_err(|e| OakError::Http(e.to_string()))?
-        .to_vec())
+    crate::http::bytes_capped(download_resp, MAX_RELEASE_BINARY_BYTES, "release binary").await
 }
+
+/// Far above any real `oak` binary; only stops a runaway download.
+const MAX_RELEASE_BINARY_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Atomically swap `binary_data` into place of the currently running executable,
 /// keeping a `.old` backup until the rename succeeds (and restoring it on

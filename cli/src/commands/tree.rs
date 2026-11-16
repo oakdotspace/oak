@@ -457,6 +457,8 @@ impl StagingWriter {
             || path.starts_with('/')
             || path.contains('\\')
             || path.contains('\0')
+            // A drive prefix (`C:`) would make `join` leave the staging root.
+            || (cfg!(windows) && path.contains(':'))
             || path
                 .split('/')
                 .any(|part| part.is_empty() || part == "." || part == "..")

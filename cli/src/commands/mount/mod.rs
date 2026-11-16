@@ -2065,7 +2065,10 @@ fn head_manifest_for_mount(
 }
 
 fn mount_end_force_command(dest: &Path) -> String {
-    format!("oak mount end --force {}", dest.display())
+    format!(
+        "oak mount end --force {}",
+        output::shell_quote(&dest.display().to_string())
+    )
 }
 
 fn mount_end_refusal_message(
@@ -3644,7 +3647,7 @@ fn mount_finish_auth_missing_error(remote: &str, pending_phases: &[&str]) -> Oak
             "oak mount finish requires credentials for {remote} before it can finalize. Run `oak login -r {remote}` and retry."
         ),
         pending_phases,
-        Some(format!("oak login -r {remote}")),
+        Some(format!("oak login -r {}", output::shell_quote(remote))),
         &[crate::contract::MOUNT_LIST_JSON],
     )
 }
@@ -3662,7 +3665,7 @@ fn mount_finish_remote_preflight_error(
                 "oak mount finish could not authenticate to remote repo {endpoint} at {remote} before mutating local mount state: {error}. Run `oak login -r {remote}` and retry."
             ),
             pending_phases,
-            Some(format!("oak login -r {remote}")),
+            Some(format!("oak login -r {}", output::shell_quote(remote))),
             &[crate::contract::MOUNT_LIST_JSON],
         )
     } else {

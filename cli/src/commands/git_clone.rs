@@ -74,6 +74,8 @@ pub fn run(url: &str, dest: Option<PathBuf>, cwd: &Path) -> Result<()> {
     output::info(&format!("Cloning git repository '{url}'..."));
     let status = Command::new("git")
         .arg("clone")
+        // `--`: a URL starting with `-` must never be read as an option.
+        .arg("--")
         .arg(url)
         .arg(&full_dest)
         .status()

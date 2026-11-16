@@ -92,6 +92,7 @@ pub fn run(
         .arg("init")
         .arg("--quiet")
         .arg(format!("--initial-branch={git_branch_name}"))
+        .arg("--")
         .arg(&dest)
         .status()
         .map_err(|e| {

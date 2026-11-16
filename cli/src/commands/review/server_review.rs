@@ -121,7 +121,7 @@ impl ReviewTarget {
                 && command.contains("--remote")
                 && !command.contains("--repo")
             {
-                command.push_str(&format!(" --repo {spec}"));
+                command.push_str(&format!(" --repo {}", crate::output::shell_quote(spec)));
             }
         }
     }

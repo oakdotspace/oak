@@ -29,10 +29,22 @@ pub fn chunk_encode(content: &[u8]) -> Vec<u8> {
 /// zstd frame that decompresses to content whose hash equals `expected`, return
 /// the decompressed content; otherwise return `bytes` unchanged. Raw/legacy
 /// bytes pass through, so callers can apply it uniformly.
+///
+/// Decompression stops past [`MAX_CHUNK_SIZE`] (no chunk is larger), so a
+/// small hostile frame can't expand into gigabytes before the hash check.
 #[cfg(feature = "local-repo")]
 pub fn chunk_decode(bytes: Vec<u8>, expected: &Hash) -> Vec<u8> {
+    chunk_decode_limited(bytes, expected, MAX_CHUNK_SIZE)
+}
+
+/// [`chunk_decode`] for content that may be larger than one chunk (a whole
+/// reassembled blob): a frame that decompresses to more than `max_len` bytes
+/// is treated as not-compressed and returned unchanged, without ever holding
+/// more than `max_len + 1` decompressed bytes.
+#[cfg(feature = "local-repo")]
+pub fn chunk_decode_limited(bytes: Vec<u8>, expected: &Hash, max_len: usize) -> Vec<u8> {
     if bytes.len() >= 4 && bytes[..4] == CHUNK_ZSTD_MAGIC {
-        if let Ok(d) = zstd::decode_all(&bytes[..]) {
+        if let Some(d) = zstd_decode_bounded(&bytes, max_len) {
             if &hash_bytes(&d) == expected {
                 return d;
             }
@@ -41,12 +53,25 @@ pub fn chunk_decode(bytes: Vec<u8>, expected: &Hash) -> Vec<u8> {
     bytes
 }
 
+/// Decompress every zstd frame in `bytes`, or `None` when that fails or the
+/// output would exceed `max_len`.
+#[cfg(feature = "local-repo")]
+fn zstd_decode_bounded(bytes: &[u8], max_len: usize) -> Option<Vec<u8>> {
+    let decoder = zstd::stream::read::Decoder::new(bytes).ok()?;
+    let mut out = Vec::new();
+    decoder
+        .take((max_len as u64).saturating_add(1))
+        .read_to_end(&mut out)
+        .ok()?;
+    (out.len() <= max_len).then_some(out)
+}
+
 /// Minimum chunk size: 256 KB
 const MIN_CHUNK_SIZE: usize = 256 * 1024;
 /// Average chunk size: 1 MB
 const AVG_CHUNK_SIZE: usize = 1024 * 1024;
 /// Maximum chunk size: 4 MB
-const MAX_CHUNK_SIZE: usize = 4 * 1024 * 1024;
+pub const MAX_CHUNK_SIZE: usize = 4 * 1024 * 1024;
 
 /// Metadata about a single chunk within a blob.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -403,6 +428,28 @@ mod tests {
                 blob_chunk_mapping(declared, large.as_slice()).collect();
             assert!(result.is_err(), "declared {declared} was accepted");
         }
+    }
+
+    #[cfg(feature = "local-repo")]
+    #[test]
+    fn chunk_decode_stops_at_the_max_chunk_size() {
+        // One byte past the largest chunk: a frame of it is a few hundred
+        // bytes, and must not be inflated even though its hash would match.
+        let content = vec![0u8; MAX_CHUNK_SIZE + 1];
+        let hash = hash_bytes(&content);
+        let frame = zstd::encode_all(&content[..], 3).unwrap();
+        assert!(frame.len() < 4096);
+        assert_eq!(chunk_decode(frame.clone(), &hash), frame);
+        // A larger explicit limit decodes it.
+        assert_eq!(
+            chunk_decode_limited(frame, &hash, MAX_CHUNK_SIZE + 1),
+            content
+        );
+        // Exactly the max still decodes.
+        let content = vec![0u8; MAX_CHUNK_SIZE];
+        let hash = hash_bytes(&content);
+        let frame = zstd::encode_all(&content[..], 3).unwrap();
+        assert_eq!(chunk_decode(frame, &hash), content);
     }
 
     #[cfg(feature = "local-repo")]

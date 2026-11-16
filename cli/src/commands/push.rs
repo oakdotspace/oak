@@ -4628,7 +4628,7 @@ fn print_push_receipt(
         .unwrap_or_default();
     recommended_next_commands.push(format!(
         "oak branch review {} --remote --merge-preview --json",
-        outcome.branch
+        output::shell_quote(&outcome.branch)
     ));
 
     output::print_json(&PushJson {

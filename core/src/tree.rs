@@ -248,6 +248,8 @@ pub fn is_metadata_dir_component(component: &str, dir: &str) -> bool {
 ///   would run code on the next `oak commit`.
 /// - No component may be `.git` (git refuses these too) or a nested `.oak`,
 ///   which would also change which repository a subdirectory resolves to.
+/// - No component may be `.oakroot`, the local state file `oak root` reads
+///   to decide where a root directory pulls from and pushes to.
 /// - On Windows, `\` and `:` would be path separators or drive prefixes.
 pub fn worktree_path_problem(path: &str) -> Option<String> {
     let components: Vec<&str> = path.split('/').collect();
@@ -268,6 +270,12 @@ pub fn worktree_path_problem(path: &str) -> Option<String> {
         }
         if is_metadata_dir_component(component, ".git") {
             return Some("'.git' path component is reserved".to_string());
+        }
+        if is_metadata_dir_component(component, crate::ignore::ROOT_STATE_FILE) {
+            // `oak root` trusts the nearest `.oakroot` above the current
+            // directory (which server, repo and root a directory holds), so
+            // repository content must never be able to plant one.
+            return Some("'.oakroot' path component is reserved".to_string());
         }
         if is_metadata_dir_component(component, ".oak") {
             // Only at the repo root, so a tree can't plant a nested repo.
@@ -1761,6 +1769,8 @@ mod tests {
             ".oakignore",
             "docs/.oak-notes",
             ".github/workflows/ci.yml",
+            ".oakroots",
+            "docs/oakroot",
         ] {
             assert!(
                 worktree_path_problem(good).is_none(),
@@ -1786,6 +1796,12 @@ mod tests {
             ".GIT/config",
             "vendor/.git/hooks/post-checkout",
             "a/../b",
+            ".oakroot",
+            ".OakRoot",
+            ".oakroot.",
+            ".oakroot ",
+            "roots/stable/.oakroot",
+            ".oakroot/x",
         ] {
             assert!(
                 worktree_path_problem(bad).is_some(),

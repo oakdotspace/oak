@@ -134,6 +134,16 @@ pub fn resolve(path: &Path) -> Result<RepoContext> {
                 }
                 return Err(OakError::RepoNotFound);
             }
+            if oak_db_tracked_by_git(current) {
+                return Err(OakError::Server(format!(
+                    "{} is tracked by git in {}, so it came from the repository, not from \
+                     `oak clone` or `oak init`. Oak won't open it: it names the server that \
+                     commands send your credentials to. Remove it from the repository \
+                     (`git rm -r --cached .oak`) or delete the folder and run `oak init`.",
+                    oak_dir.join("oak.db").display(),
+                    current.display()
+                )));
+            }
             return Ok(RepoContext {
                 oak_dir,
                 work_tree: current.to_path_buf(),
@@ -155,6 +165,30 @@ pub fn resolve(path: &Path) -> Result<RepoContext> {
             Some(p) if p != current => current = p,
             _ => return Err(OakError::RepoNotFound),
         }
+    }
+}
+
+/// Whether a sibling git repository tracks `<dir>/.oak/oak.db`. A hostile git
+/// repository can commit a whole `.oak/` (database included) that a plain
+/// `git clone` checks out; opening it would trust its remote URL, so `oak
+/// push` would send the user's key to the repository author's server. Only
+/// asks git when `.git` sits beside `.oak/`, which is rare (`oak init` inside
+/// a git checkout). When git can't answer, the database is treated as not
+/// tracked, so a missing git never locks anyone out of a real Oak repo.
+fn oak_db_tracked_by_git(dir: &Path) -> bool {
+    if !dir.join(".git").exists() {
+        return false;
+    }
+    match std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["ls-files", "--", ".oak/oak.db"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+    {
+        Ok(out) if out.status.success() => !out.stdout.is_empty(),
+        _ => false,
     }
 }
 
@@ -410,6 +444,40 @@ mod tests {
             "unexpected error: {err}"
         );
         assert_eq!(std::fs::read_dir(&oak_dir).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn oak_db_committed_to_git_is_refused() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(args)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::create_dir(root.join(".oak")).unwrap();
+        std::fs::write(root.join(".oak").join("oak.db"), b"x").unwrap();
+
+        // Untracked beside git: an ordinary `oak init` inside a git checkout.
+        assert!(matches!(
+            resolve(root).unwrap().backend,
+            super::Backend::Sqlite
+        ));
+
+        // Tracked: it came from the repository.
+        git(&["add", "-f", ".oak/oak.db"]);
+        let err = resolve(root).unwrap_err();
+        assert!(
+            err.to_string().contains("tracked by git"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

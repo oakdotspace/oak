@@ -193,7 +193,8 @@ fn derive_branch_triage_inner(
     let remote_flag = if input.remote { " --remote" } else { "" };
     let next_detail_command = format!(
         "oak branch review {}{} --merge-preview --json",
-        input.branch, remote_flag
+        output::shell_quote(input.branch),
+        remote_flag
     );
 
     let mut missing_data = Vec::new();
@@ -363,6 +364,7 @@ fn recommended_action_detail(
     use output::AgentRecommendedActionKindJson as Kind;
 
     let remote_flag = if input.remote { " --remote" } else { "" };
+    let branch = output::shell_quote(input.branch);
     let refresh_errors = if input.remote_degraded {
         vec!["branch_triage_degraded".to_string()]
     } else {
@@ -371,16 +373,13 @@ fn recommended_action_detail(
     let (kind, command, blocking_reason, risk_notes) = match input.action {
         RecommendedAction::Close => (
             Kind::CloseBranch,
-            format!(
-                "oak close {}{remote_flag} --reason stale --json",
-                input.branch
-            ),
+            format!("oak close {branch}{remote_flag} --reason stale --json"),
             None,
             vec![input.reason.to_string(), "updates_branch_state".to_string()],
         ),
         RecommendedAction::ValidateThenMerge => (
             Kind::Merge,
-            format!("oak merge {}", input.branch),
+            format!("oak merge {branch}"),
             None,
             vec![
                 "updates_parent_branch".to_string(),
@@ -389,7 +388,7 @@ fn recommended_action_detail(
         ),
         RecommendedAction::Resolve => (
             Kind::ResolveConflict,
-            format!("oak switch {}", input.branch),
+            format!("oak switch {branch}"),
             Some("merge_conflicts".to_string()),
             vec![
                 "merge_conflicts_predicted".to_string(),
@@ -420,7 +419,7 @@ fn recommended_action_detail(
         {
             (
                 Kind::ReviewBranch,
-                format!("oak merge --dry-run {} --json", input.branch),
+                format!("oak merge --dry-run {branch} --json"),
                 Some(input.reason.to_string()),
                 vec!["needs_target_head_verification".to_string()],
             )
@@ -1260,8 +1259,10 @@ fn deferred_row(
     missing_data: Vec<String>,
 ) -> BranchTriageRow {
     let remote_flag = if remote { " --remote" } else { "" };
-    let next_detail_command =
-        format!("oak branch review {branch}{remote_flag} --merge-preview --json");
+    let next_detail_command = format!(
+        "oak branch review {}{remote_flag} --merge-preview --json",
+        output::shell_quote(branch)
+    );
     BranchTriageRow {
         branch: branch.to_string(),
         branch_head,

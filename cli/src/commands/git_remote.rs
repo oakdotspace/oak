@@ -115,7 +115,7 @@ fn resolve_remote(ctx: &RepoContext, explicit: Option<&str>, branch: &str) -> Re
 
 /// The URL configured for a named remote (or the remote itself if it's a URL).
 fn remote_url(ctx: &RepoContext, remote: &str) -> Option<String> {
-    git_stdout(&ctx.work_tree, &["remote", "get-url", remote])
+    git_stdout(&ctx.work_tree, &["remote", "get-url", "--", remote])
         .ok()
         .or_else(|| remote.contains(['/', ':']).then(|| remote.to_string()))
 }
@@ -225,6 +225,8 @@ fn push_inner(ctx: &RepoContext, remote: Option<&str>, force: bool) -> Result<Pu
         // Never clobber work someone else pushed since our last fetch.
         args.push("--force-with-lease");
     }
+    // `--`: remote and refspec are never options.
+    args.push("--");
     args.push(&remote);
     args.push(&refspec);
     if !git_streamed(&ctx.work_tree, &args)? {
@@ -276,7 +278,7 @@ pub fn fetch(ctx: &RepoContext, remote: Option<&str>) -> Result<()> {
     let branch = repo.get_current_branch_name()?.unwrap_or_default();
     drop(repo);
     let remote = resolve_remote(ctx, remote, &branch)?;
-    if !git_streamed(&ctx.work_tree, &["fetch", "--prune", &remote])? {
+    if !git_streamed(&ctx.work_tree, &["fetch", "--prune", "--", &remote])? {
         return Err(OakError::Git(format!("`git fetch {remote}` failed")));
     }
     output::success(&format!("Fetched {remote}"));
@@ -315,7 +317,7 @@ pub fn pull(ctx: &RepoContext, remote: Option<&str>, json: bool) -> Result<()> {
         ));
     }
 
-    if !git_streamed(&ctx.work_tree, &["fetch", "--prune", &remote])? {
+    if !git_streamed(&ctx.work_tree, &["fetch", "--prune", "--", &remote])? {
         return Err(OakError::Git(format!("`git fetch {remote}` failed")));
     }
 
@@ -332,7 +334,7 @@ pub fn pull(ctx: &RepoContext, remote: Option<&str>, json: bool) -> Result<()> {
         let message = format!("Merge {upstream} into {branch}");
         let ok = git_streamed(
             &ctx.work_tree,
-            &["merge", "--no-edit", "-m", &message, &upstream],
+            &["merge", "--no-edit", "-m", &message, "--", &upstream],
         )?;
         if !ok {
             let conflicts = git_stdout(&ctx.work_tree, &["diff", "--name-only", "--diff-filter=U"])
@@ -511,6 +513,8 @@ pub fn clone(url: &str, dest: Option<PathBuf>, cwd: &Path) -> Result<()> {
     output::info(&format!("Cloning git repository '{url}'..."));
     let status = Command::new("git")
         .arg("clone")
+        // `--`: a URL starting with `-` must never be read as an option.
+        .arg("--")
         .arg(url)
         .arg(&full_dest)
         .status()
@@ -544,6 +548,7 @@ pub fn init(path: &Path) -> Result<()> {
         .arg("init")
         .arg("--initial-branch")
         .arg(oak_core::DEFAULT_BRANCH)
+        .arg("--")
         .arg(path)
         .stdin(Stdio::null())
         .output()
@@ -571,6 +576,17 @@ pub fn init(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::github_web_url;
+
+    #[cfg(unix)]
+    #[test]
+    fn clone_never_reads_the_url_as_an_option() {
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("ran");
+        let url = format!("--upload-pack=touch {};false", marker.display());
+        let result = super::clone(&url, Some(tmp.path().join("dest")), tmp.path());
+        assert!(result.is_err());
+        assert!(!marker.exists(), "git ran the URL as --upload-pack");
+    }
 
     #[test]
     fn github_web_url_handles_common_spellings() {

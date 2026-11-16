@@ -225,7 +225,8 @@ async fn run_once(
 
     if explicit_branch {
         return Err(OakError::InvalidArgument(format!(
-            "`oak merge {branch_name}` is currently supported only for branches parented to main; run `oak switch {branch_name} --clean` then `oak merge` for local-parent merges"
+            "`oak merge {quoted}` is currently supported only for branches parented to main; run `oak switch {quoted} --clean` then `oak merge` for local-parent merges",
+            quoted = crate::output::shell_quote(&branch_name)
         )));
     }
 

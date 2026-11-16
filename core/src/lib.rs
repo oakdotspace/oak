@@ -38,7 +38,7 @@ pub use chunking::{
     ChunkInfo,
 };
 #[cfg(feature = "local-repo")]
-pub use chunking::{chunk_decode, chunk_encode};
+pub use chunking::{chunk_decode, chunk_decode_limited, chunk_encode};
 pub use diff::{
     binary_or_large_notice, binary_or_oversize_notice, inline_diff_ranges, is_binary, DiffLine,
     FileDiff, FileStatus, Hunk, DEFAULT_CONTEXT_LINES, MAX_TEXT_DIFF_BYTES,

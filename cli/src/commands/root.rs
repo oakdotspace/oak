@@ -570,6 +570,51 @@ fn find_root_dir(start: &Path) -> Option<PathBuf> {
     None
 }
 
+/// The credential to present to `remote`. A remote read from a `.oakroot`
+/// (`chosen` false) is plain data in a directory, so it gets `OAK_API_KEY`
+/// and the checkout's key only when it is the checkout's own remote (or the
+/// default); any other origin gets only a login stored for that origin.
+fn token_for_remote(remote: &str, chosen: bool, cwd: &Path) -> Option<String> {
+    let configured = super::repo_visibility::resolve_remote(cwd, None);
+    if chosen || same_origin(remote, &configured) {
+        effective_token_for_worktree(remote, cwd)
+    } else {
+        super::credentials::get_token_for_server(remote)
+    }
+}
+
+fn same_origin(a: &str, b: &str) -> bool {
+    match (
+        super::credentials::remote_origin(a),
+        super::credentials::remote_origin(b),
+    ) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Refuse a root directory that is the top of a checkout (its own `.oak`
+/// database or `.git`, or the work tree a checkout resolves to). Pulling
+/// there would write a root's files over the checkout's own (and push would
+/// upload the whole checkout); a `.oakroot` that names one was planted.
+fn refuse_checkout_dir(dir: &Path) -> Result<()> {
+    let is_top = |p: &Path| {
+        let canonical = |q: &Path| q.canonicalize().unwrap_or_else(|_| q.to_path_buf());
+        canonical(p) == canonical(dir)
+    };
+    let checkout = dir.join(".git").exists()
+        || dir.join(".oak").join("oak.db").exists()
+        || crate::resolve::resolve(dir).is_ok_and(|ctx| is_top(&ctx.work_tree));
+    if checkout {
+        return Err(OakError::InvalidArgument(format!(
+            "{} is the top of a checkout, not a root directory; a root needs its own \
+             directory (roots/<name>/ inside the checkout by default), so pass --dir",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
 fn absolute(cwd: &Path, p: &Path) -> PathBuf {
     if p.is_absolute() {
         p.to_path_buf()
@@ -590,6 +635,18 @@ struct Located {
 }
 
 async fn locate(
+    cwd: &Path,
+    repo_arg: Option<&str>,
+    remote_arg: Option<&str>,
+    root_arg: Option<&str>,
+    dir_arg: Option<&Path>,
+) -> Result<Located> {
+    let located = locate_dir(cwd, repo_arg, remote_arg, root_arg, dir_arg).await?;
+    refuse_checkout_dir(&located.dir)?;
+    Ok(located)
+}
+
+async fn locate_dir(
     cwd: &Path,
     repo_arg: Option<&str>,
     remote_arg: Option<&str>,
@@ -645,7 +702,7 @@ async fn locate(
         let remote = remote_arg
             .map(|r| r.trim_end_matches('/').to_string())
             .unwrap_or_else(|| state.remote.clone());
-        let token = effective_token_for_worktree(&remote, cwd);
+        let token = token_for_remote(&remote, remote_arg.is_some(), cwd);
         let target = Target {
             remote,
             owner: state.owner.clone(),
@@ -766,12 +823,10 @@ fn command_for(verb: &str, dir: &Path, cwd: &Path, extra: &str) -> String {
         .map(|p| p.display().to_string())
         .filter(|p| !p.is_empty())
         .unwrap_or_else(|| dir.display().to_string());
-    let quoted = if shown.contains(char::is_whitespace) {
-        format!("'{shown}'")
-    } else {
-        shown
-    };
-    format!("oak root {verb} --dir {quoted}{extra}")
+    format!(
+        "oak root {verb} --dir {}{extra}",
+        output::shell_quote(&shown)
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -856,7 +911,8 @@ pub async fn run(
                 output::success(&format!("Created {name}"));
                 print_root(&created.root);
                 output::info(&format!(
-                    "`oak root pull {name}` brings its files into roots/{}/",
+                    "`oak root pull {}` brings its files into roots/{}/",
+                    output::shell_quote(&name),
                     bare_name(&name)
                 ));
             }
@@ -888,10 +944,14 @@ pub async fn run(
 fn target_for(cwd: &Path, repo_arg: Option<&str>, remote_arg: Option<&str>) -> Result<Target> {
     if repo_arg.is_none() {
         if let Some(state) = find_root_dir(cwd).and_then(|d| RootState::read(&d).ok().flatten()) {
+            let token = token_for_remote(
+                remote_arg.unwrap_or(&state.remote),
+                remote_arg.is_some(),
+                cwd,
+            );
             let remote = remote_arg
                 .map(|r| r.trim_end_matches('/').to_string())
                 .unwrap_or(state.remote);
-            let token = effective_token_for_worktree(&remote, cwd);
             return Ok(Target {
                 remote,
                 owner: state.owner,
@@ -1022,38 +1082,40 @@ async fn pull(cwd: &Path, loc: Located, force: bool, json_out: bool) -> Result<i
         );
     }
 
+    // Every path is checked before anything changes: a root's tree comes from
+    // whichever server the directory's `.oakroot` names, so it gets the same
+    // boundary as a checkout's (nothing under `.oak/` but tracked files, no
+    // `.git` or `.oakroot`, no Windows drive or UNC prefixes).
+    for path in plan.steps.keys() {
+        oak_core::validate_worktree_path(path)?;
+    }
+    // A file replacing a directory may only replace what this pull deletes:
+    // anything else under it (a kept local change, an untracked file) refuses.
+    let blocked = directories_blocking_writes(&dir, &plan)?;
+    if !blocked.is_empty() {
+        return refuse(
+            json_out,
+            oak_core::RootRefusal::Conflict,
+            &format!(
+                "{} file(s) here sit where {} puts a file; nothing was changed. \
+                 Move them aside and pull again",
+                blocked.len(),
+                loc.root
+            ),
+            &blocked,
+            &[command_for("pull", &dir, cwd, "")],
+        );
+    }
+
     // Keep the directory out of the checkout before writing anything into it.
     std::fs::create_dir_all(&dir)?;
     let registered = register_root_dir(&dir)?;
 
-    let mut written = Vec::new();
-    let mut deleted = Vec::new();
-    for (path, step) in &plan.steps {
-        oak_core::tree::validate_tree_path(path)?;
-        let file = dir.join(path);
-        match step {
-            Step::Write(hash, mode) => {
-                let content = loc.api.blob(&loc.root, hash.as_str()).await?;
-                crate::materialize::create_parent_dirs(&dir, path)?;
-                if let Ok(meta) = std::fs::symlink_metadata(&file) {
-                    if meta.is_dir() {
-                        std::fs::remove_dir_all(&file)?;
-                    }
-                }
-                crate::materialize::materialize_path(&file, *mode, &content)?;
-                written.push(path.clone());
-            }
-            Step::Delete => {
-                match std::fs::remove_file(&file) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e.into()),
-                }
-                prune_empty_parents(&dir, &file);
-                deleted.push(path.clone());
-            }
-        }
-    }
+    let (deleted, written) = apply_plan(&dir, &plan, |hash| {
+        let (api, root) = (&loc.api, &loc.root);
+        async move { api.blob(root, &hash).await }
+    })
+    .await?;
 
     let state = RootState {
         schema_version: 1,
@@ -1113,6 +1175,106 @@ async fn pull(cwd: &Path, loc: Located, force: bool, json_out: bool) -> Result<i
         }
     }
     Ok(0)
+}
+
+/// Files on disk under a directory that a write in `plan` replaces with a
+/// file, other than ones the plan deletes. Symlinks are never followed.
+fn directories_blocking_writes(dir: &Path, plan: &Plan) -> Result<Vec<String>> {
+    let mut blocked = Vec::new();
+    for (path, step) in &plan.steps {
+        if !matches!(step, Step::Write(..)) {
+            continue;
+        }
+        let parent = Path::new(path).parent().unwrap_or(Path::new(""));
+        if !crate::materialize::real_directory_chain(dir, parent)? {
+            continue;
+        }
+        let target = dir.join(path);
+        if !std::fs::symlink_metadata(&target).is_ok_and(|md| md.is_dir()) {
+            continue;
+        }
+        let mut stack = vec![(target, path.clone())];
+        while let Some((abs, rel)) = stack.pop() {
+            for entry in std::fs::read_dir(&abs)? {
+                let entry = entry?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let child = format!("{rel}/{name}");
+                if entry.file_type()?.is_dir() {
+                    stack.push((entry.path(), child));
+                } else if plan.steps.get(&child) != Some(&Step::Delete) {
+                    blocked.push(child);
+                }
+            }
+        }
+    }
+    blocked.sort();
+    blocked.dedup();
+    Ok(blocked)
+}
+
+/// Apply a pull's steps under `dir`: every delete first, then every write,
+/// so a write that turns `a` into a symlink can never be followed by a
+/// delete of `a/x` through it. Nothing is deleted or written through a
+/// symlinked (or otherwise non-directory) ancestor. Returns (deleted,
+/// written). `fetch` reads a blob's content by hash.
+async fn apply_plan<F, Fut>(
+    dir: &Path,
+    plan: &Plan,
+    mut fetch: F,
+) -> Result<(Vec<String>, Vec<String>)>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<u8>>>,
+{
+    let mut deleted = Vec::new();
+    for (path, step) in &plan.steps {
+        if *step != Step::Delete {
+            continue;
+        }
+        let parent = Path::new(path).parent().unwrap_or(Path::new(""));
+        let file = dir.join(path);
+        // An ancestor that isn't a real directory means the file isn't here
+        // (or is somewhere else entirely): there is nothing of ours to delete.
+        if crate::materialize::real_directory_chain(dir, parent)? {
+            match std::fs::symlink_metadata(&file) {
+                // lstat: remove the file or symlink itself, never its target.
+                Ok(md) if !md.is_dir() => match std::fs::remove_file(&file) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                },
+                _ => {}
+            }
+            prune_empty_parents(dir, &file);
+        }
+        deleted.push(path.clone());
+    }
+
+    let mut written = Vec::new();
+    for (path, step) in &plan.steps {
+        let Step::Write(hash, mode) = step else {
+            continue;
+        };
+        let content = fetch(hash.as_str().to_string()).await?;
+        // Unlinks a symlinked ancestor (never its target), then creates the
+        // real directories above the file.
+        crate::materialize::create_parent_dirs(dir, path)?;
+        let parent = Path::new(path).parent().unwrap_or(Path::new(""));
+        if !crate::materialize::real_directory_chain(dir, parent)? {
+            return Err(OakError::InvalidPath(format!(
+                "refusing to write {path:?}: a directory above it isn't a real directory"
+            )));
+        }
+        let file = dir.join(path);
+        if std::fs::symlink_metadata(&file).is_ok_and(|md| md.is_dir()) {
+            // `directories_blocking_writes` proved everything that was under
+            // it was a file this pull deleted; what's left is empty folders.
+            std::fs::remove_dir_all(&file)?;
+        }
+        crate::materialize::materialize_path(&file, *mode, &content)?;
+        written.push(path.clone());
+    }
+    Ok((deleted, written))
 }
 
 fn prune_empty_parents(top: &Path, file: &Path) {
@@ -1505,5 +1667,112 @@ mod tests {
         assert!(validate_root_arg("stable-1.x").is_ok());
         assert!(validate_root_arg("../x").is_err());
         assert!(validate_root_arg("~").is_err());
+    }
+
+    fn blob_fetcher(
+        blobs: HashMap<String, Vec<u8>>,
+    ) -> impl FnMut(String) -> std::future::Ready<Result<Vec<u8>>> {
+        move |hash| {
+            std::future::ready(
+                blobs
+                    .get(&hash)
+                    .cloned()
+                    .ok_or_else(|| OakError::Server(format!("no blob {hash}"))),
+            )
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pull_never_deletes_through_a_new_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("root");
+        let victim = tmp.path().join("victim");
+        std::fs::create_dir_all(dir.join("a")).unwrap();
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(dir.join("a/.bashrc"), "root's copy").unwrap();
+        std::fs::write(victim.join(".bashrc"), "victim's file").unwrap();
+
+        // `a` becomes a symlink to the victim directory and `a/.bashrc` is
+        // deleted; BTreeMap order puts the write for `a` first.
+        let target = victim.to_str().unwrap().as_bytes().to_vec();
+        let link = Blob::new(target.clone()).hash;
+        let mut plan = Plan::default();
+        plan.steps
+            .insert("a".into(), Step::Write(link.clone(), FileMode::Symlink));
+        plan.steps.insert("a/.bashrc".into(), Step::Delete);
+
+        assert!(directories_blocking_writes(&dir, &plan).unwrap().is_empty());
+        let blobs = HashMap::from([(link.to_string(), target)]);
+        let (deleted, written) = apply_plan(&dir, &plan, blob_fetcher(blobs)).await.unwrap();
+        assert_eq!(deleted, vec!["a/.bashrc".to_string()]);
+        assert_eq!(written, vec!["a".to_string()]);
+        assert!(std::fs::symlink_metadata(dir.join("a"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(victim.join(".bashrc")).unwrap(),
+            "victim's file"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pull_skips_deletes_under_a_symlinked_ancestor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("root");
+        let victim = tmp.path().join("victim");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("x"), "keep").unwrap();
+        std::os::unix::fs::symlink(&victim, dir.join("a")).unwrap();
+        let mut plan = Plan::default();
+        plan.steps.insert("a/x".into(), Step::Delete);
+        apply_plan(&dir, &plan, blob_fetcher(HashMap::new()))
+            .await
+            .unwrap();
+        assert!(victim.join("x").exists());
+    }
+
+    #[test]
+    fn a_file_never_replaces_a_directory_holding_other_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::create_dir_all(dir.join("a/sub")).unwrap();
+        std::fs::write(dir.join("a/tracked"), "x").unwrap();
+        std::fs::write(dir.join("a/sub/mine"), "y").unwrap();
+        let mut plan = Plan::default();
+        plan.steps
+            .insert("a".into(), Step::Write(h(1), FileMode::Regular));
+        plan.steps.insert("a/tracked".into(), Step::Delete);
+        assert_eq!(
+            directories_blocking_writes(dir, &plan).unwrap(),
+            vec!["a/sub/mine".to_string()]
+        );
+        plan.steps.insert("a/sub/mine".into(), Step::Delete);
+        assert!(directories_blocking_writes(dir, &plan).unwrap().is_empty());
+    }
+
+    #[test]
+    fn checkout_tops_are_not_root_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git = tmp.path().join("git");
+        std::fs::create_dir_all(git.join(".git")).unwrap();
+        assert!(refuse_checkout_dir(&git).is_err());
+        let oak = tmp.path().join("oak");
+        std::fs::create_dir_all(oak.join(".oak")).unwrap();
+        std::fs::write(oak.join(".oak/oak.db"), "").unwrap();
+        assert!(refuse_checkout_dir(&oak).is_err());
+        assert!(refuse_checkout_dir(&git.join("roots/stable")).is_ok());
+        assert!(refuse_checkout_dir(&tmp.path().join("plain")).is_ok());
+    }
+
+    #[test]
+    fn origins_compare_by_scheme_host_and_port() {
+        assert!(same_origin("https://oak.space", "https://OAK.space/"));
+        assert!(!same_origin("https://oak.space", "https://evil.example"));
+        assert!(!same_origin("https://oak.space", "http://oak.space"));
+        assert!(!same_origin("not a url", "not a url"));
     }
 }

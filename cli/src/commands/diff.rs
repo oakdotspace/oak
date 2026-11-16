@@ -751,7 +751,9 @@ pub fn branch_diff_human(
         // `oak branch diff` itself has no --print/--hunks surface; point the
         // footer at the `oak diff` endpoint spelling, where both exist.
         command_stub: format!(
-            "oak diff {branch} --against {against} --mode {}",
+            "oak diff {} --against {} --mode {}",
+            output::shell_quote(branch),
+            output::shell_quote(against),
             mode.as_str()
         ),
         conflict_paths: data.conflict_paths,

@@ -202,7 +202,8 @@ fn recommended_commands(status: &str, branch: &str) -> Vec<String> {
             "oak push --json".to_string(),
         ],
         STATUS_UNKNOWN => vec![format!(
-            "oak branch review {branch} --remote --merge-preview --json"
+            "oak branch review {} --remote --merge-preview --json",
+            output::shell_quote(branch)
         )],
         _ => Vec::new(),
     }

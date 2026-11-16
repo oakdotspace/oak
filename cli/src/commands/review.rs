@@ -66,6 +66,45 @@ impl DiffMode {
 mod tests {
     use super::*;
 
+    #[test]
+    fn next_commands_shell_quote_branch_names() {
+        let hostile = "x;touch${IFS}pwned";
+        let quoted = "'x;touch${IFS}pwned'";
+        let commands = merge_next_commands(hostile, false, false, MergeReadiness::Conflicts);
+        assert_eq!(
+            commands,
+            vec![
+                format!("oak switch {quoted}"),
+                "oak pull".to_string(),
+                format!("oak merge {quoted}"),
+            ]
+        );
+        for command in branch_diff_recommendations(hostile, "main", false, DiffMode::Tree)
+            .into_iter()
+            .chain([review_page_command(hostile, true, true, 10, 20)])
+            .chain([diff_page_command(
+                hostile,
+                "m$(id)",
+                false,
+                DiffMode::Tree,
+                1,
+                2,
+            )])
+        {
+            assert!(command.contains(quoted), "{command}");
+            assert!(!command.contains(&format!(" {hostile}")), "{command}");
+        }
+        assert!(
+            diff_page_command("b", "m$(id)", false, DiffMode::Tree, 1, 2)
+                .contains("--against 'm$(id)'")
+        );
+        // Plain names are unchanged.
+        assert_eq!(
+            merge_next_commands("feature-1", true, false, MergeReadiness::Clean),
+            vec!["oak merge feature-1".to_string()]
+        );
+    }
+
     // ---- fork point / merge base certification on partial graphs -----------
 
     use crate::commands::merge::merge_base_fixtures as fx;
@@ -5150,10 +5189,10 @@ pub(crate) fn endpoint_command_stub(
     let mut stub = String::from("oak diff");
     for endpoint in endpoints {
         stub.push(' ');
-        stub.push_str(&endpoint.display());
+        stub.push_str(&output::shell_quote(&endpoint.display()));
     }
     if let Some(against) = against {
-        stub.push_str(&format!(" --against {against}"));
+        stub.push_str(&format!(" --against {}", output::shell_quote(against)));
     }
     if let Some(mode) = mode {
         stub.push_str(&format!(" --mode {}", mode.as_str()));
@@ -5577,14 +5616,15 @@ pub fn merge_preview_branch_json(
             } else {
                 "details in merge_safety.reasons in the --json output"
             };
+            let quoted = output::shell_quote(&branch_name);
             let next = match (&target.source, offline) {
                 (RemoteHeadSource::Unverified { error }, _) => format!(
                     "The target head could not be verified against the remote ({error}); retry \
-                     `oak merge --dry-run {branch_name} --json` once that is resolved"
+                     `oak merge --dry-run {quoted} --json` once that is resolved"
                 ),
                 (RemoteHeadSource::Cached { .. } | RemoteHeadSource::LocalOnly, true) => format!(
                     "--offline skips the remote check that certification needs; re-run `oak merge \
-                     --dry-run {branch_name} --json` without --offline"
+                     --dry-run {quoted} --json` without --offline"
                 ),
                 (
                     RemoteHeadSource::Cached { .. }
@@ -5592,8 +5632,8 @@ pub fn merge_preview_branch_json(
                     | RemoteHeadSource::VerifiedRemote,
                     _,
                 ) => format!(
-                    "Run `oak fetch` and retry `oak merge --dry-run {branch_name} --json` (or `oak \
-                     branch review {branch_name} --remote --merge-preview --json`)"
+                    "Run `oak fetch` and retry `oak merge --dry-run {quoted} --json` (or `oak \
+                     branch review {quoted} --remote --merge-preview --json`)"
                 ),
             };
             OakError::MergePredictionUncertified {
@@ -6130,6 +6170,7 @@ fn diff_page_command(
     limit: usize,
     offset: usize,
 ) -> String {
+    let (branch, against) = (output::shell_quote(branch), output::shell_quote(against));
     let diff_mode_flag = if diff_mode == DiffMode::Tree {
         String::new()
     } else {
@@ -6147,6 +6188,7 @@ fn branch_diff_command_stub(
     remote: bool,
     diff_mode: DiffMode,
 ) -> String {
+    let (branch, against) = (output::shell_quote(branch), output::shell_quote(against));
     let remote_flag = if remote { " --remote" } else { "" };
     let diff_mode_flag = if diff_mode == DiffMode::Tree {
         String::new()
@@ -6163,6 +6205,7 @@ fn review_page_command(
     limit: usize,
     offset: usize,
 ) -> String {
+    let branch = output::shell_quote(branch);
     format!(
         "oak branch review {branch}{}{} --json --changed-files-limit {limit} --changed-files-offset {offset}",
         if remote { " --remote" } else { "" },
@@ -6242,6 +6285,7 @@ pub(crate) fn merge_next_commands(
     remote: bool,
     readiness: MergeReadiness,
 ) -> Vec<String> {
+    let branch = output::shell_quote(branch);
     let remote_flag = if remote { " --remote" } else { "" };
     let review = format!("oak branch review {branch}{remote_flag} --merge-preview --json");
     // `oak pull` syncs the current branch, so it is only ever emitted on
@@ -6311,6 +6355,7 @@ fn review_recommendations_with_remote(
     triage_command: &str,
 ) -> Vec<String> {
     let remote_flag = if remote { " --remote" } else { "" };
+    let quoted = output::shell_quote(branch);
     match triage_action {
         RecommendedAction::Close | RecommendedAction::Rebuild | RecommendedAction::DoNotMerge => {
             return vec![triage_command.to_string()]
@@ -6328,7 +6373,7 @@ fn review_recommendations_with_remote(
             return vec![triage_command.to_string()];
         }
         return vec![format!(
-            "oak branch review {branch}{remote_flag} --merge-preview --json"
+            "oak branch review {quoted}{remote_flag} --merge-preview --json"
         )];
     };
     if preview
@@ -6338,7 +6383,7 @@ fn review_recommendations_with_remote(
     {
         // Never recommend a merge over a predicted invariant violation.
         return vec![format!(
-            "oak branch review {branch}{remote_flag} --merge-preview --json"
+            "oak branch review {quoted}{remote_flag} --merge-preview --json"
         )];
     }
     // Gate on POSITIVE certification, not on the absence of an explicit
@@ -6421,7 +6466,8 @@ fn uncertified_review_recommendations(
         );
     }
     vec![format!(
-        "# bounded remote evidence could not certify this merge; `oak fetch` performs a full ancestry walk and updates local refs, after which run: oak branch review {branch} --merge-preview --json"
+        "# bounded remote evidence could not certify this merge; `oak fetch` performs a full ancestry walk and updates local refs, after which run: oak branch review {} --merge-preview --json",
+        output::shell_quote(branch)
     )]
 }
 
@@ -7072,6 +7118,7 @@ fn branch_diff_recommendations(
     remote: bool,
     diff_mode: DiffMode,
 ) -> Vec<String> {
+    let (branch, against) = (output::shell_quote(branch), output::shell_quote(against));
     let remote_flag = if remote { " --remote" } else { "" };
     let switch_command = format!("oak switch {branch}");
     let mut commands = vec![

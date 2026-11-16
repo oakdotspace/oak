@@ -194,8 +194,9 @@ pub async fn ls_remote(
     let mut recommended_next_commands = Vec::new();
     if let Some(file) = entries.iter().find(|e| e.kind == "blob") {
         recommended_next_commands.push(format!(
-            "oak cat --remote {} --rev {revision} --json",
-            crate::commands::review::shell_quote_path(&file.path)
+            "oak cat --remote {} --rev {} --json",
+            crate::commands::review::shell_quote_path(&file.path),
+            crate::output::shell_quote(revision)
         ));
     }
     if !dir.is_empty() {

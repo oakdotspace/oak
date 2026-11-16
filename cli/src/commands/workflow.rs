@@ -188,7 +188,11 @@ pub fn workflow_file_hints<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<
             let name = workflow_name_for_file(path)?;
             Some(WorkflowFileHint {
                 path: path.to_string(),
-                command: format!("oak workflow set {name} -f {path}"),
+                command: format!(
+                    "oak workflow set {} -f {}",
+                    output::shell_quote(&name),
+                    output::shell_quote(path)
+                ),
             })
         })
         .collect()
@@ -648,7 +652,7 @@ mod tests {
                 WorkflowFileHint {
                     path: ".github/workflows/Release Build.yaml".into(),
                     command:
-                        "oak workflow set release-build -f .github/workflows/Release Build.yaml"
+                        "oak workflow set release-build -f '.github/workflows/Release Build.yaml'"
                             .into(),
                 },
             ]

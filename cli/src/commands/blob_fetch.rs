@@ -955,6 +955,12 @@ async fn ensure_blobs_local_with_legacy_branch(
         let dl_client = download_client(concurrency);
         let mut tasks: JoinSet<Result<(String, Vec<u8>)>> = JoinSet::new();
 
+        // Declared plaintext lengths bound each chunk's download.
+        let declared_lengths: std::collections::HashMap<String, u64> = validated_mappings
+            .iter()
+            .flat_map(|(_, mapping)| mapping.iter())
+            .map(|chunk| (chunk.hash.to_string(), u64::from(chunk.length)))
+            .collect();
         for chunk in dl.chunks {
             if let Some(content) = chunk.content {
                 // Inline content — store immediately, no task needed. R2 chunks
@@ -965,6 +971,7 @@ async fn ensure_blobs_local_with_legacy_branch(
             } else if let Some(url) = chunk.download_url {
                 let client = dl_client.clone();
                 let sem = semaphore.clone();
+                let declared = declared_lengths.get(&chunk.hash).copied().unwrap_or(0);
                 let hash = chunk.hash;
                 tasks.spawn(async move {
                     let _permit = sem
@@ -983,11 +990,13 @@ async fn ensure_blobs_local_with_legacy_branch(
                             resp.text().await.unwrap_or_default()
                         )));
                     }
-                    let bytes = resp
-                        .bytes()
-                        .await
-                        .map_err(|e| OakError::Http(e.to_string()))?;
-                    Ok((hash, bytes.to_vec()))
+                    let bytes = crate::http::bytes_capped(
+                        resp,
+                        crate::http::chunk_download_cap(declared),
+                        "chunk",
+                    )
+                    .await?;
+                    Ok((hash, bytes))
                 });
             } else {
                 return Err(OakError::Server(format!(

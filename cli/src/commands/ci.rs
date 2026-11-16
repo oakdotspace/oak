@@ -1540,7 +1540,10 @@ pub async fn trigger(
 pub async fn cancel(path: &Path, run_id: u64, expected_commit: &str, json: bool) -> Result<()> {
     let api = CiClient::from_repo(path)?;
     let receipt = api.cancel_exact(run_id, expected_commit).await?;
-    let follow = format!("oak ci status --run {run_id} --commit {expected_commit} --json");
+    let follow = format!(
+        "oak ci status --run {run_id} --commit {} --json",
+        output::shell_quote(expected_commit)
+    );
     if json {
         output::print_json(&CancelJson {
             schema_version: SCHEMA_VERSION,
@@ -1762,7 +1765,8 @@ pub async fn cancel_superseded(path: &Path, execute: bool, json: bool) -> Result
     {
         recommended.push(format!(
             "oak ci status --run {} --commit {} --json",
-            candidate.run_id, candidate.commit_hash
+            candidate.run_id,
+            output::shell_quote(&candidate.commit_hash)
         ));
     }
 

@@ -183,9 +183,12 @@ pub async fn list(target: RepoTarget, json: bool) -> Result<()> {
     if json {
         // A template, not a runnable command (DIR and N are placeholders),
         // so it is not offered as a recommended command.
-        let set_command_template = wire
-            .can_edit
-            .then(|| format!("oak retention set DIR --keep N --repo {slug}"));
+        let set_command_template = wire.can_edit.then(|| {
+            format!(
+                "oak retention set DIR --keep N --repo {}",
+                output::shell_quote(&slug)
+            )
+        });
         return output::print_json(&ListJson {
             schema_version: SCHEMA_VERSION,
             repo: slug,
@@ -266,7 +269,10 @@ pub async fn set(target: RepoTarget, path: &str, keep: i64, json: bool) -> Resul
             path: wire.path,
             keep_versions: Some(wire.keep_versions),
             previous_keep_versions: wire.previous_keep_versions,
-            recommended_next_commands: vec![format!("oak retention --repo {slug} --json")],
+            recommended_next_commands: vec![format!(
+                "oak retention --repo {} --json",
+                output::shell_quote(&slug)
+            )],
         });
     }
     output::success(&format!(
@@ -300,7 +306,10 @@ pub async fn remove(target: RepoTarget, path: &str, json: bool) -> Result<()> {
             path,
             keep_versions: None,
             previous_keep_versions: None,
-            recommended_next_commands: vec![format!("oak retention --repo {slug} --json")],
+            recommended_next_commands: vec![format!(
+                "oak retention --repo {} --json",
+                output::shell_quote(&slug)
+            )],
         });
     }
     output::success(&format!(

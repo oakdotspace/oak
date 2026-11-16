@@ -481,7 +481,8 @@ pub async fn checkout_agent_state(
             .insert(0, "oak agent state --refresh --json --compact".to_string());
         if let Some(after) = pending_publications_next_after.as_deref() {
             recommended_next_commands.push(format!(
-                "oak agent state --json --compact --publication-after {after}"
+                "oak agent state --json --compact --publication-after {}",
+                crate::output::shell_quote(after)
             ));
         }
     }
@@ -659,7 +660,8 @@ pub async fn mount_agent_state(
             .insert(0, "oak agent state --refresh --json --compact".to_string());
         if let Some(after) = pending_publications_next_after.as_deref() {
             recommended_next_commands.push(format!(
-                "oak agent state --json --compact --publication-after {after}"
+                "oak agent state --json --compact --publication-after {}",
+                crate::output::shell_quote(after)
             ));
         }
     }
@@ -792,7 +794,10 @@ fn diff_evidence_commands(
     }
     if local_work_commit_count > 0 {
         if let Some(branch) = branch_name {
-            commands.push(format!("oak diff {branch} --json"));
+            commands.push(format!(
+                "oak diff {} --json",
+                crate::output::shell_quote(branch)
+            ));
         }
     }
     commands
@@ -820,7 +825,7 @@ fn checkout_next_commands(
     } else if remote_configured && !remote_auth_configured {
         let mut commands = vec![format!(
             "oak login -r {}",
-            remote_url.unwrap_or("https://oak.space")
+            crate::output::shell_quote(remote_url.unwrap_or("https://oak.space"))
         )];
         if dirty {
             commands.push("oak commit".to_string());

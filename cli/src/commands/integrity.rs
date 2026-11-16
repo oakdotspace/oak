@@ -516,9 +516,10 @@ async fn fetch_report(
         ));
     }
     for command in &mut report.recommended_next_commands {
-        *command = command.replace("<url>", remote);
+        let quoted = crate::output::shell_quote(remote);
+        *command = command.replace("<url>", &quoted);
         if command.starts_with("oak clone ") && !command.contains(" --remote ") {
-            command.push_str(&format!(" --remote {remote}"));
+            command.push_str(&format!(" --remote {quoted}"));
         }
     }
     Ok(FetchResult::Report(Box::new(report)))
