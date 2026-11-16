@@ -463,6 +463,21 @@ fn fetch_remote_branch(
 pub struct BranchCreated {
     /// What the branch actually starts from.
     pub base: BranchBase,
+    /// Why an optional base commit was dropped for main's head (see
+    /// [`BaseRequest::Preferred`]).
+    pub base_dropped: Option<String>,
+}
+
+/// The commit `oak start` asks a new branch to start at instead of main's
+/// head.
+#[derive(Debug, Clone)]
+pub enum BaseRequest {
+    /// Asked for (`oak start --good`): failing to start there fails.
+    Required(Hash),
+    /// The default: if starting there fails before anything is written (the
+    /// commit can't be fetched, or local edits conflict with it), start at
+    /// main's head instead and say why.
+    Preferred(Hash),
 }
 
 /// The commit a new branch starts at, and how that commit is known.
@@ -480,12 +495,59 @@ pub enum BranchBase {
         head: Hash,
         main: RemoteHeadObservation,
     },
+    /// An exact commit on `main` the caller asked for (`oak start --good`:
+    /// the newest commit CI passed), not necessarily its head. The branch
+    /// still parents onto `main`.
+    Commit {
+        head: Hash,
+        main: RemoteHeadObservation,
+    },
+}
+
+impl BranchBase {
+    /// How `main` was observed for this creation.
+    pub fn main(&self) -> &RemoteHeadObservation {
+        match self {
+            BranchBase::Main(main)
+            | BranchBase::CurrentBranch { main, .. }
+            | BranchBase::Commit { main, .. } => main,
+        }
+    }
 }
 
 /// Create a branch and switch to it. This is the implementation behind
 /// `oak switch -c <name>`.
 pub fn create(path: &Path, name: &str, policy: WorktreePolicy) -> Result<BranchCreated> {
-    create_from_main(path, Some(name), policy)
+    create_from_main(path, Some(name), policy, None, &mut false)
+}
+
+/// Create a branch starting at `base`, an exact commit on `main` (fetched
+/// from the remote when it isn't local), and switch to it. Dirty files are
+/// carried the same way as from `main`'s head. `None` is [`create`].
+pub fn create_at(
+    path: &Path,
+    name: &str,
+    policy: WorktreePolicy,
+    base: Option<BaseRequest>,
+) -> Result<BranchCreated> {
+    let (commit, preferred) = match base {
+        Some(BaseRequest::Required(commit)) => (Some(commit), false),
+        Some(BaseRequest::Preferred(commit)) => (Some(commit), true),
+        None => (None, false),
+    };
+    let mut started = false;
+    match create_from_main(path, Some(name), policy, commit.clone(), &mut started) {
+        Err(error) if preferred && !started => {
+            output::vlog(&format!(
+                "start: couldn't start from {}: {error}; using main's head",
+                commit.as_ref().map(ToString::to_string).unwrap_or_default()
+            ));
+            let mut created = create_from_main(path, Some(name), policy, None, &mut started)?;
+            created.base_dropped = Some(error.to_string());
+            Ok(created)
+        }
+        result => result,
+    }
 }
 
 /// Create a generated branch from latest `main` and switch to it.
@@ -494,24 +556,66 @@ pub fn create(path: &Path, name: &str, policy: WorktreePolicy) -> Result<BranchC
 /// request; `main` is fetched only when it moved). When the remote can't be
 /// reached the branch starts from local `main` and says so.
 pub fn fresh(path: &Path, policy: WorktreePolicy) -> Result<BranchCreated> {
-    create_from_main(path, None, policy)
+    create_from_main(path, None, policy, None, &mut false)
 }
 
+/// `started` turns true once the branch or the worktree has been written;
+/// an error before that left everything as it was.
 fn create_from_main(
     path: &Path,
     name: Option<&str>,
     policy: WorktreePolicy,
+    base: Option<Hash>,
+    started: &mut bool,
 ) -> Result<BranchCreated> {
     // A refusal to overwrite local work is advised as a branch creation's:
     // the edit conflicts with the newer main the branch would start from.
-    create_from_main_inner(path, name, policy)
+    create_from_main_inner(path, name, policy, base, started)
         .map_err(|error| error.in_transition(oak_core::WorktreeTransition::CreateBranch))
+}
+
+/// Make `commit` (a commit on `main` the server named) and its tree local,
+/// fetching them when they aren't: a shallow clone holds only recent history.
+fn ensure_commit_available(ctx: &crate::resolve::RepoContext, commit: &Hash) -> Result<()> {
+    let repo = ctx.open()?;
+    if let Some(found) = repo.get_commit(commit)? {
+        if repo.has_tree(&found.manifest_hash)? {
+            return Ok(());
+        }
+    }
+    if !matches!(ctx.backend, Backend::Sqlite) {
+        return Err(OakError::CommitNotFound(commit.to_string()));
+    }
+    let remote = repo
+        .get_metadata(MetadataKey::RemoteUrl)?
+        .map(|r| r.trim_end_matches('/').to_string())
+        .filter(|r| !r.is_empty())
+        .ok_or_else(|| OakError::CommitNotFound(commit.to_string()))?;
+    let (owner, repo_name) = super::read_repo_identity(repo.as_ref())?;
+    let api_key = super::credentials::effective_token_for_repository(&remote, repo.as_ref());
+    drop(repo);
+    let sqlite = SqliteRepository::open(&ctx.db_path()?)?;
+    let rt = tokio::runtime::Runtime::new().map_err(|e| OakError::Http(e.to_string()))?;
+    rt.block_on(super::blob_fetch::ensure_commits_local(
+        &sqlite,
+        &remote,
+        &owner,
+        &repo_name,
+        api_key.as_deref(),
+        std::slice::from_ref(commit),
+    ))?;
+    match sqlite.get_commit(commit)? {
+        Some(found) if sqlite.has_tree(&found.manifest_hash)? => Ok(()),
+        _ => Err(OakError::CommitNotFound(commit.to_string())),
+    }
 }
 
 fn create_from_main_inner(
     path: &Path,
     name: Option<&str>,
     policy: WorktreePolicy,
+    requested_base: Option<Hash>,
+    started: &mut bool,
 ) -> Result<BranchCreated> {
     let ctx = crate::resolve::resolve(path)?;
     // Branch creation changes the current branch and HEAD even when carrying
@@ -548,7 +652,10 @@ fn create_from_main_inner(
     let head_before_refresh = repo_probe.get_head()?;
     drop(repo_probe);
     let base = observe_main_for_branch_creation(&ctx)?;
-    let main_head = base.head.clone();
+    if let Some(commit) = &requested_base {
+        ensure_commit_available(&ctx, commit)?;
+    }
+    let main_head = requested_base.clone().or_else(|| base.head.clone());
 
     // `main` can legitimately have no commits: a local-only repo can never
     // merge into it (merge needs a remote), and a freshly created server
@@ -584,6 +691,11 @@ fn create_from_main_inner(
     let journal = if materialize {
         let seed_root = root_for_head(repo.as_ref(), seed_head.as_ref())?;
         let plan = WorkingDirMove::plan(repo.as_ref(), &holds, &seed_root)?;
+        if requested_base.is_some() {
+            // An older commit than main's head: the files it writes may
+            // never have been fetched into this checkout.
+            ensure_manifest_blobs_available(&ctx, plan.files(), &branch_name)?;
+        }
         // The move could not be planned as a diff from the snapshot the
         // tree was checked out from (that snapshot, or a tree on the way,
         // is not stored), so nothing says which files are the user's
@@ -602,6 +714,8 @@ fn create_from_main_inner(
         {
             return Err(OakError::UncommittedChanges);
         }
+        // `begin` refuses (local work in the way, missing content) before it
+        // writes anything; once it returns, the move is under way.
         let journal = journal::Journal::begin(
             &ctx,
             repo.as_ref(),
@@ -610,6 +724,7 @@ fn create_from_main_inner(
             seed_head.clone(),
             Some(branch.clone()),
         )?;
+        *started = true;
         plan.apply(&lock, &root, repo.as_ref())?.finish();
         Some(journal)
     } else {
@@ -619,6 +734,7 @@ fn create_from_main_inner(
     if let Some(journal) = journal {
         journal.finish(&ctx, repo.as_ref())?;
     } else {
+        *started = true;
         repo.store_branch(&branch)?;
         if let Some(ref head) = seed_head {
             repo.set_branch_head(&branch_name, head)?;
@@ -643,8 +759,12 @@ fn create_from_main_inner(
                 head,
                 main: base,
             },
+            (false, Some(head)) if requested_base.is_some() => {
+                BranchBase::Commit { head, main: base }
+            }
             (true, None) | (false, _) => BranchBase::Main(base),
         },
+        base_dropped: None,
     })
 }
 

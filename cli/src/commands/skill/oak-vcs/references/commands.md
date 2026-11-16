@@ -290,8 +290,9 @@ fetch arbitrary ancestry or all base blob contents: missing ancestry, denied or
 missing objects, budget exhaustion, and missing merge-content bytes remain
 explicit failures/unavailable evidence, never a clean merge certification.
 
-### oak start "SUMMARY" [--name NAME] [--no-push] [--clean] [--json]
-Begin a task in one step: create a branch from latest main (verified against
+### oak start "SUMMARY" [--name NAME] [--no-push] [--clean] [--good[=WORKFLOWS] | --tip] [--json]
+Begin a task in one step: create a branch from main's newest commit CI passed
+(see below; main's head with `--tip`; main verified against
 the remote on every start; the receipt's `base_branch`, `base_head`,
 `base_head_source`, `base_head_observed_at` say what it started from —
 `base_head_source: "verified_remote"`, or `"unverified"` with
@@ -312,6 +313,24 @@ After an empty task follows its parent, the same protocol uses an explicit
 remote head. It refuses branch-owned work and never rewinds an advanced target.
 Initial-only `parent_head_v1` and unknown versions are refused before a head
 publication request; they cannot silently ignore the expected-head fence.
+
+By default the task starts from the newest commit on main that CI passed (a
+"last good commit", see `oak ci last-good`) for the workflows covering the
+checkout (a sparse clone's directories; every workflow for a full checkout).
+That is main's head whenever those workflows pass there. `--good=api,web`
+names the workflows (note the equals sign: a bare `--good` never takes the
+summary as a workflow name). `--tip` starts from main's head and doesn't ask
+CI: use it to fix a break on main, since the fix belongs on top of the commit
+that broke it. The receipt adds `good` (absent with `--tip`): `workflows`,
+`commit`, `behind` (commits behind main's head), or `fallback` when it started
+from main's head instead: `no_good_commit`, `no_workflows`, `not_reported`,
+`unreachable`, `not_linked`, `view_checkout` (an `oak clone --path` view), or
+`base_unavailable` (uncommitted files conflict with the good commit, or it
+couldn't be fetched; with `--good` given that fails the start instead).
+`base_head` is the commit either way. An unknown workflow name is
+`invalid_argument` (exit 2) before any branch is made. Publishing a first head
+older than main needs server capability
+`branch_seed_behind_parent=behind_parent_v1`.
 
 ### oak switch [NAME]
 - `NAME` — switch to a branch (fetched from remote when not local), or with

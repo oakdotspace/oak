@@ -293,7 +293,9 @@ enum Commands {
     ///
     /// Creates a branch named after SUMMARY from latest main (`oak switch -c`
     /// semantics: dirty files are carried over), sets its description to
-    /// SUMMARY, and pushes it (skipped by `--no-push`).
+    /// SUMMARY, and pushes it (skipped by `--no-push`). It starts from the
+    /// newest commit on main that CI passed for this checkout's workflows;
+    /// `--tip` starts from main's head.
     // Args live in their own struct so clap builds them in a separate
     // function: `Commands::augment_subcommands` is one huge stack frame in
     // debug builds, and the parse tests run on 2 MiB test threads.
@@ -1748,6 +1750,21 @@ enum CiCommands {
         json: bool,
     },
 
+    /// Show each workflow's last good commit on main
+    ///
+    /// The newest commit on main where each workflow passes, its pass carried
+    /// over commits that didn't touch its paths. In a monorepo each workflow
+    /// has its own. Name workflows to see the newest commit good for all of
+    /// them, which is what `oak start --good=NAMES` starts from.
+    LastGood {
+        /// Workflows to combine (names, or comma-separated).
+        workflows: Vec<String>,
+
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Wait for CI runs to finish (read-only)
     ///
     /// Wait for exact CI run ids to reach terminal states without mutating
@@ -2570,6 +2587,27 @@ struct StartArgs {
     /// Start from latest main cleanly, discarding working-tree changes.
     #[arg(long)]
     clean: bool,
+
+    /// Which workflows the start commit must be good for. By default a task
+    /// starts from the newest commit on main that CI passed for the
+    /// workflows covering this checkout (every workflow for a full
+    /// checkout), and from main's head when CI can't say. `--good=api,web`
+    /// names the workflows, and a bare `--good` fails instead of falling
+    /// back when that commit can't be used.
+    #[arg(
+        long,
+        value_name = "WORKFLOWS",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "",
+        conflicts_with = "tip"
+    )]
+    good: Option<String>,
+
+    /// Start from main's head even when CI hasn't passed there, e.g. to fix
+    /// what broke.
+    #[arg(long)]
+    tip: bool,
 
     /// Emit a machine-readable receipt.
     #[arg(long)]
@@ -6312,6 +6350,9 @@ fn main() {
                 json,
             )),
             CiCommands::Runs { limit, json } => rt.block_on(commands::ci::runs(&cwd, limit, json)),
+            CiCommands::LastGood { workflows, json } => {
+                rt.block_on(commands::ci::last_good::run(&cwd, &workflows, json))
+            }
             CiCommands::Status {
                 json,
                 head,
@@ -7024,12 +7065,20 @@ fn main() {
             name,
             no_push,
             clean,
+            good,
+            tip,
             json,
         }) => rt.block_on(commands::start::run(
             &cwd,
             &summary,
             name.as_deref(),
-            commands::start::StartOptions { no_push, clean },
+            commands::start::StartOptions {
+                no_push,
+                clean,
+                good_asked: good.is_some(),
+                good: (!tip)
+                    .then(|| commands::ci::last_good::split_names(&[good.unwrap_or_default()])),
+            },
             json,
         )),
     };

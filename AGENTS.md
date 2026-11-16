@@ -40,7 +40,8 @@ oak pull            # bring the current branch up to date
 oak pull --json     # same, one receipt on stdout: heads, parent heads, description, convergence
 oak pull --branch-only # refresh only this branch + description; skips parent sync (status shows parent_sync_deferred)
 
-oak start "task summary"           # start every task here: branch from main, described, pushed
+oak start "task summary"           # start every task here: branch from main's newest commit CI passed, described, pushed
+oak start "task summary" --tip     # same, from main's head even if CI fails there (to fix a break); --good=api,web picks the workflows
 oak init --json                    # create a repository here without prompting; receipt: path, branch
 oak fetch --json                   # refresh local main only; receipt: head_before, head_after, updated
 oak switch -c                      # create a generated branch from latest available main (keeps dirty files that main didn't change; refuses (exit 4) when main changed one)
@@ -82,6 +83,7 @@ oak merge                          # merge the current branch into main, server-
 
 oak ci status                      # each service (workflow) on main: passing / failing since <commit> / running
 oak ci status --head               # the newest run for the current checkout head (branch pushes don't run CI)
+oak ci last-good [WORKFLOW...]     # each workflow's last good commit on main (newest passing, carried over untouched commits)
 oak ci wait RUN_ID [RUN_ID...]     # wait read-only for exact runs; add --commit HASH to fence the head
                                    # (exit 0 success, 1 failure/no runs, 3 still running)
 oak ci wait RUN_ID --commit HASH --summary --json # compact metadata; no embedded logs, explicit detail commands

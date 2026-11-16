@@ -45,8 +45,10 @@ repo creates a second, conflicting source of truth; `git status` just fails.)
    squash-merges the current branch into its parent on the server. Branch
    pushes don't run CI and nothing waits on it: test locally, then merge as
    soon as you're up to date with main. CI then runs each service (workflow)
-   on main; `oak ci status` shows them. If a service breaks on main,
-   fix it on main with a new task. **Workflows live on the server, not in the
+   on main; `oak ci status` shows them, and `oak ci last-good` each one's
+   newest passing commit. If a service breaks on main, fix it on main with
+   a new task started with `oak start "..." --tip` (from main's head; plain
+   `oak start` begins at the newest commit CI passed, before the break). **Workflows live on the server, not in the
    repo**: never add `.oak/workflows/` or `.github/workflows/` files (Oak
    doesn't read them). Read one with `oak workflow show NAME`, save a change
    with `oak workflow set NAME -f FILE --expected-version N`. Path rules that need approval can still
@@ -112,8 +114,9 @@ oak ci status                     # each service on main: passing / failing sinc
 Starting work — **begin every task with `oak start`**:
 
 ```bash
-oak start "fix the auth redirect" # branch from latest main named after the task, description set,
-                                  # and pushed right away (--json for a receipt)
+oak start "fix the auth redirect" # branch from main's newest commit CI passed, named after the task,
+                                  # description set, pushed right away (--json for a receipt)
+oak start "fix main" --tip        # same, from main's head even if CI fails there (to fix a break)
 oak switch -c fix-auth-redirect   # new branch off latest available main (keeps dirty files that main didn't change; refuses (exit 4) when main changed one)
 oak switch -c                     # same, with a generated name
 oak switch -c --clean             # new branch, discard dirty files, fresh main

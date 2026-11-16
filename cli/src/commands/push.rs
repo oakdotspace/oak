@@ -5538,10 +5538,26 @@ async fn publish_inherited_branch_head(
             "server does not advertise branch_seed_protocol=parent_head_cas_v1; the inherited branch head is not published. Metadata may already be synchronized. Retry `oak push --json` after server support is available, or publish an actual work checkpoint".to_string(),
         ));
     }
-    let body = serde_json::to_vec(&serde_json::json!({
+    // A first head older than the parent's (`oak start --good` started the
+    // task at main's last good commit) needs the server to accept a head on
+    // the parent's first-parent line; older servers refuse it either way.
+    let behind_parent = expected_head.is_none()
+        && repo
+            .get_branch_head(parent)?
+            .is_some_and(|parent_head| &parent_head != target);
+    if behind_parent && capability["branch_seed_behind_parent"] != "behind_parent_v1" {
+        return Err(OakError::InvalidArgument(
+            "this branch starts at an older commit than its parent's head, and the server can't publish that (no branch_seed_behind_parent=behind_parent_v1); no head publication was sent. Start the task from main's head instead (`oak start` without --good)".to_string(),
+        ));
+    }
+    let mut request_body = serde_json::json!({
         "name": name, "description": branch.description, "parent_branch": parent,
         "initial_head": target.as_str(), "expected_head": expected_head.map(Hash::as_str),
-    }))?;
+    });
+    if behind_parent {
+        request_body["initial_head_behind_parent"] = serde_json::Value::Bool(true);
+    }
+    let body = serde_json::to_vec(&request_body)?;
     let (reconciliation, note) = publication_reconciliation_context(repo, remote, Some(name))?;
     let request = with_auth(
         client

@@ -8,6 +8,8 @@
 //! - `oak ci status`      → the newest page of that list, grouped
 //!   client-side into each service's state on `main`; `--head` filters it
 //!   to the current branch head instead
+//! - `oak ci last-good`  → `GET  /api/:owner/:repo/ci/last-good` (each
+//!   workflow's last good commit on main; see [`last_good`])
 //! - `oak ci logs <id>`   → `GET  /api/:owner/:repo/ci/runs/:id` (includes
 //!   per-step logs)
 //! - `oak ci rerun <id>`  → `POST /api/:owner/:repo/ci/runs` with
@@ -36,6 +38,7 @@ use serde::{Deserialize, Serialize};
 use crate::output;
 
 pub mod deploy;
+pub mod last_good;
 
 const SCHEMA_VERSION: u32 = 1;
 

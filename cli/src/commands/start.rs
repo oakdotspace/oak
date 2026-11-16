@@ -3,7 +3,10 @@
 //! 1. Name a branch after the summary (slugified; `-2`, `-3`, ... when the
 //!    name is taken locally or on the remote), or use `--name`.
 //! 2. Create it from latest available main with `oak switch -c` semantics
-//!    (dirty files carried over; `--clean` discards them).
+//!    (dirty files carried over; `--clean` discards them), at the newest
+//!    commit on main that CI passed for the workflows that matter here (see
+//!    [`super::ci::last_good`]), or main's head with `--tip` or when CI
+//!    can't say.
 //! 3. Set the branch description to the summary.
 //! 4. Push it immediately so the task is visible on the server (skipped by
 //!    `--no-push`, and when the checkout is not linked to a remote yet).
@@ -24,10 +27,17 @@ use super::switch::BranchBase;
 /// Longest generated branch name (before any `-N` dedupe suffix).
 const MAX_SLUG_LEN: usize = 48;
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct StartOptions {
     pub no_push: bool,
     pub clean: bool,
+    /// Start from the newest commit good for these workflows; an empty list
+    /// means the workflows covering this checkout. `None` (`--tip`): main's
+    /// head.
+    pub good: Option<Vec<String>>,
+    /// `--good` was given: a good commit that can't be used fails the start
+    /// rather than quietly falling back to main's head.
+    pub good_asked: bool,
 }
 
 #[derive(Serialize)]
@@ -66,6 +76,12 @@ pub struct StartJson {
     /// Why `base_head` could not be verified, when it could not.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_head_error: Option<String>,
+    /// With `--good`: the workflows `base_head` had to be good for, the
+    /// commit and how far it is behind main's head, or `fallback` saying why
+    /// the task starts from main's head instead (`no_good_commit`,
+    /// `no_workflows`, `not_reported`, `unreachable`, `not_linked`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub good: Option<super::ci::last_good::GoodBase>,
     pub recommended_next_commands: Vec<String>,
 }
 
@@ -135,6 +151,50 @@ async fn dedupe(repo: &dyn Repository, base: &str) -> Result<String> {
     Ok(format!("{base}-{}", chrono::Utc::now().timestamp()))
 }
 
+/// Ask the remote for the newest commit good for `names`, or for the
+/// workflows covering this checkout's directories when none are named (every
+/// workflow for a full checkout). Never fails the start over CI: anything
+/// but an unknown workflow name falls back to main's head.
+async fn choose_good_base(
+    repo: &dyn Repository,
+    names: &[String],
+) -> Result<super::ci::last_good::GoodBase> {
+    let fallback = |reason| super::ci::last_good::GoodBase {
+        workflows: names.to_vec(),
+        commit: None,
+        behind: None,
+        fallback: Some(reason),
+    };
+    if !linked(repo) {
+        return Ok(fallback("not_linked"));
+    }
+    // A view checkout holds view commits, not main's own, and the server
+    // names a good commit by main's hash.
+    if repo
+        .get_metadata(MetadataKey::ViewSpec)?
+        .is_some_and(|spec| !spec.trim().is_empty())
+    {
+        return Ok(fallback("view_checkout"));
+    }
+    let api = match super::ci::CiClient::from_open_repo(repo) {
+        Ok(api) => api,
+        Err(_) => return Ok(fallback("not_linked")),
+    };
+    let dirs: Vec<String> = oak_core::SparseCone::from_metadata(
+        repo.get_metadata(MetadataKey::SparsePaths)?.as_deref(),
+    )
+    .map(|cone| cone.prefixes().to_vec())
+    .unwrap_or_default();
+    match super::ci::last_good::good_base(&api, names, &dirs).await {
+        Ok(good) => Ok(good),
+        Err(error @ OakError::InvalidArgument(_)) => Err(error),
+        Err(error) => {
+            output::vlog(&format!("start: last good commit unavailable ({error})"));
+            Ok(fallback("unreachable"))
+        }
+    }
+}
+
 fn linked(repo: &dyn Repository) -> bool {
     [
         MetadataKey::RemoteUrl,
@@ -191,20 +251,41 @@ pub async fn run(
             }
         }
     };
+    let good = match &options.good {
+        Some(names) => Some(choose_good_base(repo.as_ref(), names).await?),
+        None => None,
+    };
     drop(repo);
+    let base_commit = good
+        .as_ref()
+        .and_then(|good| good.commit.as_deref())
+        .map(|commit| {
+            let commit = oak_core::Hash(commit.to_string());
+            if options.good_asked {
+                super::switch::BaseRequest::Required(commit)
+            } else {
+                super::switch::BaseRequest::Preferred(commit)
+            }
+        });
 
     // `oak switch -c` runs its own runtime for the main refresh, so it must
     // run off this one's worker threads.
     let policy = super::switch::WorktreePolicy::from_clean_flag(options.clean);
     let created = {
         let (path, branch) = (path.to_path_buf(), branch.clone());
-        tokio::task::spawn_blocking(move || super::switch::create(&path, &branch, policy))
-            .await
-            .map_err(|e| OakError::Io(std::io::Error::other(e)))??
+        tokio::task::spawn_blocking(move || {
+            super::switch::create_at(&path, &branch, policy, base_commit)
+        })
+        .await
+        .map_err(|e| OakError::Io(std::io::Error::other(e)))??
     };
-    let main_observation = match &created.base {
-        BranchBase::Main(main) | BranchBase::CurrentBranch { main, .. } => main,
-    };
+    let mut good = good;
+    if let (Some(good), Some(_)) = (good.as_mut(), &created.base_dropped) {
+        good.commit = None;
+        good.behind = None;
+        good.fallback = Some("base_unavailable");
+    }
+    let main_observation = created.base.main();
     // Failing to verify main is reported even when main turned out not to
     // be the base.
     let base_head_error = match &main_observation.source {
@@ -225,6 +306,13 @@ pub async fn run(
             Some(head.to_string()),
             RemoteHeadSource::LocalOnly.as_str(),
             None,
+        ),
+        // The server named this commit on main as good just now.
+        BranchBase::Commit { head, main } => (
+            Some(main.branch.clone()),
+            Some(head.to_string()),
+            RemoteHeadSource::VerifiedRemote.as_str(),
+            main.observed_at_rfc3339(),
         ),
     };
     let base_description = main_observation.describe();
@@ -249,6 +337,7 @@ pub async fn run(
         base_head_source,
         base_head_observed_at,
         base_head_error,
+        good,
         recommended_next_commands: Vec::new(),
     };
     if is_linked {
@@ -352,7 +441,44 @@ pub async fn run(
             branch.as_deref().unwrap_or("the current head"),
             &head[..head.len().min(8)]
         )),
+        (BranchBase::Commit { .. }, Some(head)) => {
+            let good = receipt.good.as_ref();
+            let behind = match good.and_then(|g| g.behind) {
+                Some(0) | None => "main's head".to_string(),
+                Some(1) => "1 commit behind main".to_string(),
+                Some(n) => format!("{n} commits behind main"),
+            };
+            output::item(&format!(
+                "Based on {} ({behind}), the newest commit good for {}",
+                &head[..head.len().min(8)],
+                good.map(|g| g.workflows.join(", "))
+                    .filter(|names| !names.is_empty())
+                    .unwrap_or_else(|| "every workflow".to_string())
+            ));
+        }
         (_, None) => {}
+    }
+    // By default only the fallbacks that say something about CI are worth a
+    // line; without CI, starting from main's head is just what happens.
+    if let Some(fallback) = receipt
+        .good
+        .as_ref()
+        .and_then(|g| g.fallback)
+        .filter(|f| options.good_asked || matches!(*f, "no_good_commit" | "base_unavailable"))
+    {
+        let dropped = created.base_dropped.as_deref().unwrap_or_default();
+        output::warning(&format!(
+            "Started from main's head, not a good commit: {}",
+            match fallback {
+                "no_good_commit" => "no recent commit on main is good for those workflows",
+                "base_unavailable" => dropped,
+                "no_workflows" => "no workflow covers this checkout",
+                "not_linked" => "this checkout isn't linked to a remote",
+                "unreachable" => "the remote couldn't be asked",
+                "view_checkout" => "a checkout of chosen directories can't start behind main yet",
+                _ => "the remote doesn't report last good commits here",
+            }
+        ));
     }
     if receipt.pushed {
         output::item(&format!(

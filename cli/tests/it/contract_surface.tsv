@@ -24,6 +24,7 @@ change export	json
 checkout	exempt	human shorthand; `oak switch NAME --detach --json` is the receipt form
 ci approve	json	
 ci cancel	json	
+ci last-good	json	
 ci logs	json	
 ci publish	json	
 ci rerun	json	

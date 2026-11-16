@@ -119,6 +119,16 @@ service. Its JSON has `subject: "main_services"`, `branch: "main"`,
 `state` (`success` / `failure` / `running` / `no_runs`), `services`, and
 `runs_scanned`; a service with no run in that page isn't listed.
 
+`oak ci last-good [WORKFLOW...] --json` gives each workflow's last good
+commit: the newest commit on main where it has a settled pass, carried
+forward over commits that didn't touch its paths, so in a monorepo every
+workflow has its own (`workflows[].last_good: {commit, behind}`, `null` when
+none in the last 200 commits). `every_workflow` is the newest commit good for
+all of them; naming workflows adds `selected`, the newest commit good for
+those. That is what `oak start` starts a task from (`--good=NAMES` picks the
+workflows, `--tip` skips it), and what a
+publish that waits on those workflows ships.
+
 Status and logs JSON include the canonical `run_url`. Exact-run status rejects
 a mismatched returned run identity or supplied commit; it reports the observed
 run's branch/commit, not the checkout's. `--commit` requires `--run`.
