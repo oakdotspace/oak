@@ -152,7 +152,7 @@ all-paths set stop fitting in cache.
 | zstd tree rows, one full version | 0.57 MiB | 5.7 MiB | 56.8 MiB |
 | New tree objects per 1-file commit | 5 (5.8 KiB) | 6 (7.5 KiB) | 9 (8.6 KiB) |
 
-The code comment at `postgres.rs:381` sizes the cache for manifests of "a few
+The code comment on the manifest cache (now `postgres/caches.rs`) sizes the cache for manifests of "a few
 hundred small entries". With 10k-file manifests a full cache already exceeds
 1 GiB.
 
