@@ -93,9 +93,13 @@ impl CiClient {
         if !paths.is_empty() {
             query.push(("paths", paths.join(",")));
         }
+        // `oak start` asks this before branching and falls back to main's
+        // head on any error, so a stalled server must not hang it: bound the
+        // request like the head probe that follows it.
         let response = self
             .authed(crate::http::api_client().get(url))
             .query(&query)
+            .timeout(crate::http::head_probe_timeout())
             .send()
             .await
             .map_err(|e| OakError::Http(format!("last good request failed: {e}")))?;
