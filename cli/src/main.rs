@@ -670,8 +670,8 @@ enum Commands {
     /// Keep only the newest versions of files in a directory
     ///
     /// Older versions keep their commits and history, but the server stops
-    /// serving their content and reclaims the storage. Content a branch head, a
-    /// release, or a file outside the rule still uses is always kept. Rules
+    /// serving their content and reclaims the storage. Content an open branch
+    /// head or a file outside the rule still uses is always kept. Rules
     /// live on the server; changing one needs an organization owner or admin.
     Retention {
         #[command(subcommand)]
@@ -867,12 +867,13 @@ enum Commands {
     ///
     /// CI runs on main, after a branch merges, never on branch pushes, and
     /// it never holds a merge back: test locally, merge once you're up to
-    /// date with main, and fix main if a service breaks. Each workflow file
-    /// is a service that passes or fails on its own; `oak ci status` shows
-    /// each one on main. Channels publish the newest commit that is good
-    /// for the services they wait for (`oak ci publish` authorizes one
-    /// publish by hand). The other subcommands list runs, read step logs,
-    /// and re-dispatch a run that failed for infra reasons.
+    /// date with main, and fix main if a workflow breaks. Each workflow
+    /// passes or fails on its own; `oak ci status` shows each one on main.
+    /// Publish workflows publish the newest commit that is good for the
+    /// workflows they wait for (`oak ci publish` authorizes one publish by
+    /// hand). The other subcommands list runs, read step logs, and
+    /// re-dispatch a run that failed for infra reasons. Definitions live on
+    /// the server: see `oak workflow`.
     Ci {
         #[command(subcommand)]
         action: CiCommands,
@@ -1032,7 +1033,8 @@ enum Commands {
     /// Add it to a client as the command `oak mcp`, started in the repo. Tools
     /// are read-only by default. Merging and closing are never exposed.
     Mcp {
-        /// Also offer the tools that commit, set the description, and push
+        /// Also offer the tools that commit, set the description, push, and
+        /// save or try a workflow
         #[arg(long)]
         allow_write: bool,
     },
@@ -7368,6 +7370,7 @@ fn help_groups() -> Vec<HelpGroup> {
             BLUE,
             vec![
                 ("ci", "CI runs on main, logs, and protected publishes"),
+                ("workflow", "Read and change this repo's CI workflows"),
                 ("site", "Oak Pages sites served at https://NAME.oak.page/"),
             ],
         ),

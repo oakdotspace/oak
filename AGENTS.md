@@ -2,9 +2,10 @@
 
 Guidance for AI coding agents working in this repository.
 
-Oak is version control built for people and their agents. This repo is its
-open-source core: the reusable VCS library plus the `oak` CLI. Agents are
-among the CLI's main users, so you're working on a tool you also use.
+Oak is version control built for people and their agents. This repo holds
+the reusable VCS library, the `oak` CLI, and the server behind oak.space
+(`server/`). Agents are among the CLI's main users, so you're working on a
+tool you also use.
 
 ## This repo uses Oak, not Git
 
@@ -57,7 +58,7 @@ oak root pull|push stable [--json]  # its files in roots/stable/, ignored by the
 oak site create NAME --dir public  # Oak Pages: serve a folder of main at https://NAME.oak.page/ (list|show|set|rename|rm|deploys|redeploy|rollback|check)
 oak site domain add NAME example.com # serve the site on your own domain too (verify|primary|rm|list)
 oak auth status --json             # credential source (never the secret), identity, admin reachability
-oak mcp [--allow-write]             # MCP server over stdio: read-only tools; the flag adds commit, desc, push. Never merges or closes
+oak mcp [--allow-write]             # MCP server over stdio: read-only tools; the flag adds commit, desc, push, workflow set/try. Never merges or closes
 oak access --json                   # path rules (server-side): dir, owner group, approval, readers/writers
 oak retention set build/out --keep 3 # keep only the newest 3 versions of files there (list|set|remove, --json)
 oak owners PATH --json              # the deepest boundary covering a path
@@ -79,7 +80,7 @@ oak reset --force --json           # discard uncommitted changes (restore PATH -
 oak whoami --json                  # {remote, username} for the stored credential
 oak merge                          # merge the current branch into main, server-side (test locally first; CI runs on main after)
 
-oak ci status                      # each service (workflow file) on main: passing / failing since <commit> / running
+oak ci status                      # each service (workflow) on main: passing / failing since <commit> / running
 oak ci status --head               # the newest run for the current checkout head (branch pushes don't run CI)
 oak ci wait RUN_ID [RUN_ID...]     # wait read-only for exact runs; add --commit HASH to fence the head
                                    # (exit 0 success, 1 failure/no runs, 3 still running)
@@ -220,11 +221,11 @@ Use `oak mount list` to see active mounts and their virtual branches, and
 
 ## Working on the Oak source in this repo
 
-This repository *is* the Oak CLI. When changing it:
+This repository *is* the Oak CLI, and holds its server too. When changing it:
 
 - It's an Oak repo — use `oak`, never `git` (see the rules at the top).
-- Do not mutate canonical checkouts such as `/Users/mrmrs/o/oak`,
-  `/Users/mrmrs/o/benchmarks`, or `/Users/mrmrs/o/oakspace`. Work in an
+- Do not mutate canonical checkouts such as `/Users/mrmrs/o/oak` or
+  `/Users/mrmrs/o/benchmarks`. Work in an
   isolated `worker-mrmrs-*` checkout and report the full worker path with
   every branch, commit, and validation result.
 - The `oak-vcs` agent skill (what `oak skill install` writes into
@@ -234,6 +235,11 @@ This repository *is* the Oak CLI. When changing it:
   workflows change. Its eval suite lives next to it (`evals/`, not shipped).
 - Build with `cargo build -p oakvcs-cli`; the package is `oakvcs-cli`,
   not `oak-cli`.
+- `server/` is a separate Cargo workspace (not a member of the root one):
+  run `cargo`/`make` from `server/`, and follow
+  [server/CLAUDE.md](server/CLAUDE.md) for changes there. A protocol change
+  to `cli/` or `core/` should also pass the CLI's end-to-end tests,
+  `cargo nextest run -p oak-cli-tests` from `server/`.
 
 ### Starting a task
 

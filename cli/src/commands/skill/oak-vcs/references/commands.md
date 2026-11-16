@@ -5,27 +5,31 @@ First compiled from `oak <command> --help` at v0.101 and updated incrementally s
 ## Contents
 
 - [Create or get a repo](#create-or-get-a-repo): init, clone
-- [Working tree](#working-tree): status, diff, commit, restore, reset, change capture/export
-- [Branches & tasks](#branches--tasks): branch, start, switch, stacked branches, desc, finish, close, split
+- [Working tree](#working-tree): status, diff, commit, restore, reset, conflict, change capture/export
+- [Branches & tasks](#branches--tasks): branch, start, switch, checkout, stacked branches, desc, finish, close, split
 - [Review & merge](#review--merge): merge (approvals: [Groups](#approvals))
 - [History & inspection](#history--inspection): log, hash, info, agent state, file/tree/refs inspect
 - [Sparse checkouts](#sparse-checkouts): sparse, restricted content
 - [Sync with the server](#sync-with-the-server): push, pull, fetch
-- [Account & repos](#account--repos): login/logout/whoami, repo visibility
+- [Account & repos](#account--repos): login/logout/whoami, auth status, repo list, repo visibility
 - [Groups and path rules](#groups-and-path-rules): groups, group, access, owners, approve, partial checkouts, repo move/adopt
 - [Roots](#roots): root list, show, create, archive, pull, push (separate timelines, release lines)
 - [Sites](#sites): Oak Pages
 - [Retention](#retention): retention list, set, remove; expired history versions
 - [Repo health](#repo-health): doctor, blob info
-- [More](#more): export, environment, archive, open, feedback, completions, upgrade
+- [More](#more): export, environment, archive, open, feedback, completions, upgrade, maintenance, skill
+- Elsewhere: workflows and `oak ci` in [ci-and-merging.md](ci-and-merging.md), `oak mount` in [mounts.md](mounts.md)
 - [MCP server](#mcp-server): oak mcp
 
 ## Create or get a repo
 
-### oak init [PATH] [--json]
+### oak init [PATH] [--json] [--git]
 Initialize a repository in the current (or given) directory. `--json` never
 prompts and prints one receipt (`kind: init`, `path`, `branch`,
-`imported_commit_count`).
+`imported_commit_count`). `--git` creates a plain git repository that Oak
+reads and writes directly, so it can be hosted on any git server (`oak push` /
+`oak pull` go through `git`; see `docs/git-backend.md`). It can't be combined
+with `--json`.
 
 ### oak clone [ORG/REPO] [DEST]
 Clone from the server. Bare `repo` defaults to your personal org. Omitting
@@ -80,6 +84,9 @@ the repo opens an interactive picker — always pass it when unattended.
   `selected_branch_snapshot_bound: true`. `--detached` still cannot be
   combined with `--branch`, and `--branch main` stays refused.
 - `-r, --remote URL` — server URL
+- A git URL instead of `ORG/REPO` imports that repository's history into Oak;
+  add `--git` to keep the clone git-backed (Oak works on its `.git`, and
+  `oak push` / `oak pull` talk to the same git host)
 
 ## Working tree
 
@@ -170,6 +177,12 @@ Discard uncommitted changes (whole tree, or one path). `-f` skips
 confirmation. `-f --json` prints one receipt (`kind: reset`: `changed`, the
 paths actually `reverted` and `deleted`).
 
+### oak conflict status|show|take
+Inspect or mechanically resolve an in-progress merge/pull conflict:
+`status [--json]` summarizes it, `show --json` gives per-path facts, and
+`take PATH --ours|--theirs [--json]` resolves one file by taking a side. See
+[conflicts-and-recovery.md](conflicts-and-recovery.md).
+
 ### Immutable working-tree change capture
 
 #### oak change capture --json [PATHS...]
@@ -239,7 +252,7 @@ not migrate or backfill them.
 
 ## Branches & tasks
 
-### oak branch [list|show|diff|review|triage|rename|close] [--json]
+### oak branch [list|show|diff|review|triage|train|rename|close] [--json]
 - bare / `list` — list branches; `--show-current` prints the current name
 - `show NAME` — one branch
 - `diff NAME` — checkout-free diff summary; `--remote` pins the remote heads,
@@ -251,6 +264,9 @@ not migrate or backfill them.
   conflict prediction; `--remote` reviews the remote branch without switching
 - `triage` — batch analysis over many branches (`--against`, `--status`,
   `--only BUCKET`, `--limit`, `--analysis-depth`)
+- `train A B ... --against main --json` — cumulative read-only preview of
+  sibling branches landing in that order (see
+  [ci-and-merging.md](ci-and-merging.md#reviewing-branches-without-switching))
 - `rename OLD NEW`
 - `close [NAME]` — alias for `oak close` with the same arguments, output and
   exit codes
@@ -314,6 +330,10 @@ publication request; they cannot silently ignore the expected-head fence.
   clean tree, or `--clean`); `--parent main` is an ordinary branch
 - Bare `oak switch` is an interactive picker — avoid unattended
 
+### oak checkout HASH
+Detach HEAD at a commit (full hash or unique prefix of at least 4 hex
+characters). `oak switch -d HASH` also detaches; `oak switch BRANCH` comes back.
+
 ### Recovering an interrupted switch
 
 A switch records durable recovery intent before changing files and updates
@@ -346,9 +366,13 @@ work builds on unmerged work.
 - `oak merge --into-parent` folds a stacked branch into its parent locally
   instead.
 
-### oak desc [TEXT] | --file FILE
+### oak desc [TEXT] | --file FILE [--append] [--json]
 Set the current branch description (`-` for stdin). This becomes the
-squash-merge message.
+squash-merge message. `--append` adds the text after a blank line instead
+of replacing it, and refuses (`description_stale`) when the local
+description is pending or stale against the remote. `--json` prints a
+receipt: `branch`, `description`, `local_saved`, `remote_synced` (`true`,
+`false`, `"unknown"` or `"not_linked"`).
 
 ### oak finish [--desc TEXT | --desc-file FILE] [--json]
 Finalize the branch: preflight, save description, checkpoint dirty work,
@@ -418,9 +442,16 @@ or fold it into its parent locally with `--into-parent`. See
 ## History & inspection
 
 ### oak log [PATHS]
-- `-n N`, `--oneline`, `-v` (changed files), `--json`
+- `-n N`, `--oneline`, `-v` (changed files), `--json` (`--oneline` can't be
+  combined with `-v` or `--json`)
 - `-S TERM` — commits changing occurrence count of a literal (git log -S)
-- `-G PATTERN` — commits whose changed lines match a regex (git log -G)
+- `-G PATTERN` — commits whose changed lines match a regex (git log -G);
+  not together with `-S`
+- `--remote --json` — a remote branch's first-parent history without
+  fetching it (hash-verified; `merge_source_branch`, `feedback_refs`; `-n`
+  defaults to 20, max 200). `--branch NAME` walks another branch (default
+  `main`); `--from FULL_HASH` continues from a commit (the page's
+  `next_command`). Requires `--json`; no paths, `-v`, `--oneline`, `-S`/`-G`
 
 ### oak hash
 Print the current HEAD commit hash.
@@ -583,6 +614,8 @@ withheld files.
   result (regular checkouts)
 - `--repo ORG/REPO` (env `OAK_REPO`) — link a fresh repo on first push
   without the interactive org picker (repo is created if missing)
+- `--plan --json` — read-only: what push would send (outgoing commits, blobs
+  the server already has, `transport`, `publication_blocked`); never mutates
 - `-r URL` remote override (env `OAK_REMOTE`)
 
 ### oak pull
@@ -600,6 +633,11 @@ is fetched from the remote first. If it has landed or closed, the branch is
 restacked onto that parent's parent, and that is what gets merged in.
 - `-f` — discard local commits not on remote; sync to remote HEAD
 - `--continue` / `--abort` — resume/abandon a conflicted parent-sync
+- `--json` — one receipt: heads before/after, parent heads, description,
+  convergence (conflicts carry `error`, exit 5)
+- `--branch-only` — refresh only this branch and its description; the parent
+  is not merged in (status shows `parent_sync_deferred`)
+- `-r URL` remote override
 
 ### oak fetch [--json]
 Refresh local `main` only; never touches the working tree or merges.
@@ -609,7 +647,14 @@ Refresh local `main` only; never touches the working tree or merges.
 ## Account & repos
 
 ### oak login / logout / whoami [-r URL]
-Authenticate against an Oak server; `whoami` prints the logged-in username.
+Authenticate against an Oak server; `whoami` prints the logged-in username
+(`--json`: `remote`, `username`).
+
+### oak auth status [-r URL] [--json]
+Which credential is in use (its source, never the secret) and who you are.
+
+### oak repo list [--org ORG] [--limit N] [-r URL] [--json]
+Repositories visible to you on the remote (`owner`, `name`, `full_name`).
 
 ### oak repo visibility [public|private] [--repo ORG/REPO] [-r URL] [--json]
 With no argument, print whether the repo is public or private. `public` or
@@ -879,9 +924,9 @@ Server errors exit `6` with the server's message; bad names exit `2`.
 A repo can keep only the newest versions of the files under a directory.
 Older versions keep their commits, trees
 and history, so every hash still verifies, but the server stops serving
-their content and later reclaims the storage. Content that a branch head, a
-release, or a file outside the rule still uses is always kept, so the
-current tree is never affected.
+their content and later reclaims the storage. Content that an open branch
+head or a file outside the rule still uses is always kept, so the current
+tree is never affected.
 
 ### oak retention [list|set|remove] [--repo ORG/REPO] [-r URL] [--json]
 ```bash
@@ -1014,8 +1059,8 @@ the server capability endpoint. An omitted field (the server's disabled
 response) or numeric zero means unavailable, not malformed. Unknown schema or
 protocol versions are unsupported; invalid JSON or wrong field types are invalid.
 Unsupported/disabled/unauthorized/malformed capabilities cause no mutation.
-Use the authorized feedback web interface while unavailable, or ask the server
-operator about rollout; the CLI does not activate this feature.
+Use the authorized feedback web interface while unavailable (an older
+server); current servers always offer it to platform admins.
 Resolution uses bounded redacted detail,
 never the legacy private export. Credentials remain scoped to that remote;
 redirects are not followed. Reads and mutation responses have 30-second
@@ -1042,8 +1087,8 @@ Do not infer a safe replay from a nonzero exit code.
 `UNCONFIRMED`: it may have committed. Neither case is automatically retried;
 never blindly substitute a refreshed token. The command prints the exact
 read-only refresh invocation. Exit codes are0 confirmed,1 remote/unconfirmed
-failure,2 invalid arguments or missing credentials. CLI release does not
-activate the globally gated server feature. No batch or incremental feed is implied.
+failure,2 invalid arguments or missing credentials. No batch or incremental
+feed is implied.
 
 ### oak feedback link ITEM / oak feedback unlink ITEM
 
@@ -1107,13 +1152,22 @@ is live; rerun after unmounting. `oak environment --json` reports the channel
 (`background_network.update_check.channel`) and a nightly binary's
 `oak_build_channel` / `oak_build_id`.
 
+### oak maintenance compact
+Compact the local database (convert to the compact storage format and
+reclaim space).
+
+### oak skill install [--global]
+Install this agent skill into the repo's `.claude/skills/` (or
+`~/.claude/skills/` with `--global`). Re-run after `oak upgrade` to refresh it.
+
 Mount commands: see [mounts.md](mounts.md).
-CI commands: see [ci-and-merging.md](ci-and-merging.md).
+CI and workflow commands (`oak ci`, `oak workflow`): see [ci-and-merging.md](ci-and-merging.md).
 
 ## MCP server
 
 `oak mcp` serves Oak's read tools over stdio to an MCP client, run from the
-repo. `oak mcp --allow-write` adds `oak_commit`, `oak_desc` and `oak_push`.
+repo. `oak mcp --allow-write` adds `oak_commit`, `oak_desc`, `oak_push`,
+`oak_workflow_set` and `oak_workflow_try`.
 Merging and closing are not exposed. Use the CLI when you have a shell: the
 tools wrap the same `--json` commands.
 

@@ -3,9 +3,10 @@
 Core version-control primitives for [Oak](https://oak.space).
 
 `oak-core` is the shared foundation used by both the Oak CLI and the Oak
-server. It is deliberately free of any storage, network, or server
-concerns so the same content model and hashing rules are used on both
-sides of a `push`/`pull`.
+server. It is free of network and server concerns so the same content model
+and hashing rules are used on both sides of a `push`/`pull`. Its only storage
+is the optional client-side local repository (the default `local-repo`
+feature: SQLite and git backends), which the server leaves off.
 
 ## What's in here
 
@@ -28,7 +29,7 @@ but the library is imported as `oak_core`:
 
 ```toml
 [dependencies]
-oakvcs-core = "0.111.0"
+oakvcs-core = "0.113.0"
 ```
 
 ```rust
@@ -40,9 +41,9 @@ SQLite/git layer:
 
 ```toml
 [dependencies]
-oakvcs-core = { version = "0.111.0", default-features = false }
+oakvcs-core = { version = "0.113.0", default-features = false }
 ```
 
 ## License
 
-Licensed under the [Apache License, Version 2.0](LICENSE).
+Licensed under the [Apache License, Version 2.0](../LICENSE).

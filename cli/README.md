@@ -5,38 +5,37 @@ control built for you and your agents. It has branch-per-session work, local
 checkpoints, explicit publishing, content-addressed storage, large-file
 support, and lazy mounts.
 
-This repository contains the **client** side of Oak: the `oak` binary and
-the local crates it builds on. The hosted server and web UI are not part
-of this repository.
+This folder is the `oakvcs-cli` package, the crate that defines the `oak`
+binary. It sits in the workspace at the repository root next to the library
+it builds on; the server and web UI are in `../server/`.
 
 ## Structure
 
-This repository **is** the `oakvcs-cli` package — the repo root is the crate
-that defines the `oak` binary. It has a single dependency of note:
-
 | Crate                        | Description                                                                 |
 | ---------------------------- | --------------------------------------------------------------------------- |
-| `oakvcs-cli` (this repo's root) | The `oak` command-line application (clap-based). Defines the `oak` binary.  |
-| [`oakvcs-core`](https://crates.io/crates/oakvcs-core) (external) | Core VCS logic **and** the client-side local repository: BLAKE3 hashing, content-defined chunking, diff/merge, the `Blob`/`Manifest`/`Commit`/`Tree` data model, and the `Repository` trait with its local SQLite + read-only git backends. Published on crates.io (imported as `oak_core`) and shared with the Oak server. |
+| `oakvcs-cli` (this folder) | The `oak` command-line application (clap-based). Defines the `oak` binary.  |
+| [`oakvcs-core`](../core/) | Core VCS logic **and** the client-side local repository: BLAKE3 hashing, content-defined chunking, diff/merge, the `Blob`/`Manifest`/`Commit`/`Tree` data model, and the `Repository` trait with its local SQLite + git backends. Published on crates.io (imported as `oak_core`) and shared with the Oak server. |
 
-`oakvcs-core` is consumed from crates.io. The storage it provides is
+`oakvcs-core` is the sibling `../core` crate, linked by path inside the
+workspace (and by version on crates.io). The storage it provides is
 **client-only** — it depends on neither `sqlx` nor any server data model.
-Oak's server-side async/PostgreSQL storage lives in a separate, private tree.
+Oak's server-side PostgreSQL storage lives in `../server/crates/oak-storage`.
 
 ## Installing
 
-Oak is in **public beta** (v0.111.0). Install the prebuilt `oak` binary:
+Oak is in **public beta** (v0.113.0). Install the prebuilt `oak` binary:
 
 ```bash
 curl -fsSL oak.space/install | sh
 ```
 
-Supported platforms: **macOS (Apple Silicon)** and **Linux (x86_64)**. After
+The installer supports **macOS (Apple Silicon and Intel)** and **Linux
+(x86_64)**; Windows has `irm https://oak.space/install.ps1 | iex`. After
 install, run `oak upgrade` to update in place.
 
 ### From source
 
-Requires a Rust toolchain (see [`rust-toolchain.toml`](rust-toolchain.toml)).
+Requires a Rust toolchain (see [`rust-toolchain.toml`](../rust-toolchain.toml)).
 
 ```bash
 cargo install --path .             # build and install the `oak` binary to ~/.cargo/bin
@@ -60,11 +59,13 @@ selects a platform-native backend at compile time:
   kernel extension** — no macFUSE, no `libfuse`. Requires macOS 26+ and the
   signed **Oak Mount** app (which carries the `OakFS` file-system extension)
   installed and enabled once in System Settings → General → Login Items &
-  Extensions → File System Extensions. Build it with `make macos-app` (see
-  `macos/OakFS/README.md`).
+  Extensions → File System Extensions. Build it with `make macos-app` from the
+  repository root (see `macos/OakFS/README.md`).
 - **Linux** — FUSE via the `fusermount3` helper from the `fuse3` package
   (no `libfuse` link). Needs `/dev/fuse`. The release binaries are built on a
   native Linux host (the libfuse-free `fuser` build does not cross-compile).
+- **Windows** — the Projected File System (ProjFS), an optional Windows
+  feature enabled once per machine.
 
 ## Default server
 

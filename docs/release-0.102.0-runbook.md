@@ -1,5 +1,8 @@
 # Release 0.102.0 Runbook
 
+> Historical: 0.102.0 has shipped, and releases no longer use the GitHub
+> workflows below; the current process is [release-on-oak-ci.md](release-on-oak-ci.md).
+
 Status: the version bump (`0.101.0` → `0.102.0`) is prepared on a branch; the
 steps below are what remains AFTER that branch merges to `main`. Nothing here
 has been executed. Follow the standing process in

@@ -126,8 +126,8 @@ it**, and the two producers do not offer the same guarantee:
 - **This CLI (local classification).** `oak` classifies the whole predicted
   tree from local data, caps nothing and filters nothing, so every path it
   judged a violation is in the list. Reading it as exhaustive is correct.
-- **oakspace's server-side merge-preview / checkout-free review API**
-  (`docs/checkout-free-review-api.md`). The same-named response field is
+- **The server's merge-preview / checkout-free review API**
+  ([`server/docs/checkout-free-review-api.md`](../server/docs/checkout-free-review-api.md)). The same-named response field is
   explicitly **not** complete: it is capped (10,000 paths) and filtered by
   path policy, so paths the caller may not read are omitted. It carries an
   `invariant_violations_truncated` flag saying when the list is short of the
@@ -184,7 +184,7 @@ combination) still emits the standard JSON error envelope on stdout.
 
 Detection in the CLI is advisory by construction: it runs against whatever
 target head the client can see. Enforcement must live where the merge
-actually happens, in oakspace's squash-merge path (`finalize_squash_merge`),
+actually happens, in the server's squash-merge path (`finalize_squash_merge`),
 and ships as a **separate deployable** from CLI detection so either side can
 roll forward or back independently.
 
@@ -211,7 +211,7 @@ the exact `(branch_head, target_head)` pair it was computed for *and* to a
 byte-exactly because the server mints and verifies the digest while the
 client derives the token: two repositories must produce identical bytes.
 
-**oakspace's `docs/checkout-free-review-api.md` §C is normative** for this
+**[`server/docs/checkout-free-review-api.md`](../server/docs/checkout-free-review-api.md) §C is normative** for this
 contract. Where this document states any of it loosely, it defers to that
 text; nothing here may be read as a variant of it.
 
@@ -476,7 +476,7 @@ through a merge against a newer target.
 
 This is what makes `classified_sets` complete and the digest
 principal-independent — the reason the digest can safely bind paths the caller
-may never see. oakspace's `docs/checkout-free-review-api.md` §2 is normative;
+may never see. `server/docs/checkout-free-review-api.md` §2 is normative;
 the rule has two halves and both are stated here because the merge side must
 state them identically.
 
@@ -539,7 +539,7 @@ merely a different choice: "determinable" is principal-relative, so it breaks
 the principal-independence the keyed MAC's security argument rests on (two
 callers at the same heads would receive different digests, and a caller could
 narrow their own view to obtain an acknowledgement covering a smaller set).
-§2 of the oakspace document records the full comparison.
+§2 of the server document records the full comparison.
 
 Rollout: detection (this changeset) first, observe `invariant_violations`
 in the wild; then server-side rejection; acknowledgement flow last.

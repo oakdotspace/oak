@@ -1,8 +1,8 @@
 //! `oak ci` — the CLI surface over the server's native-CI runs API.
 //!
 //! CI runs on `main` after a branch merges, never on branch pushes, and it
-//! never holds a merge back. Each workflow file is a service that passes or
-//! fails on its own. The subcommands map onto the endpoints:
+//! never holds a merge back. Each workflow (a service) passes or fails on its
+//! own. The subcommands map onto the endpoints:
 //!
 //! - `oak ci runs`        → `GET  /api/:owner/:repo/ci/runs?limit=N`
 //! - `oak ci status`      → the newest page of that list, grouped

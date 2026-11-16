@@ -8,7 +8,8 @@ land on a **virtual branch** that exists only locally until pushed.
 
 Platform notes: macOS uses Apple FSKit (macOS 26+, signed "Oak Mount" app
 installed and enabled — no kernel extension). Linux uses FUSE
-(`fusermount3` from the `fuse3` package).
+(`fusermount3` from the `fuse3` package). Windows uses the Projected File
+System (ProjFS) optional feature.
 
 ## Mount lifecycle
 
@@ -17,7 +18,8 @@ oak mount ORG/REPO [DEST]     # mount at DEST (default ./REPO); returns once liv
 oak mount ORG/REPO [DEST] --branch NAME   # mount an existing remote branch
 oak mount list                # active mounts and their virtual branches
 oak mount end [DEST] [-f]     # unmount, drop state, remove dir (no DEST: all under ~/oaktree)
-oak mount forget [--force]    # drop a stale registry entry (crash/reboot leftovers)
+oak mount forget [DEST] [-f]  # drop a stale registry entry (crash/reboot leftovers)
+oak mount forget --orphaned   # drop every entry whose mount directory is gone
 ```
 
 Each mount runs as a detached background daemon. Inside the mount directory,
@@ -71,9 +73,8 @@ real disk:
 - Anything with a `target/`, `dist/`, `build/`, or cache dir: send it to
   `/tmp`
 
-Also: the filesystem refuses `symlink(2)` and `link(2)` with `EPERM` — steps
-that lay down symlinks/hardlinks (`npm`/`bun install`, some codegen) must run
-off-mount.
+Also: the filesystem refuses `link(2)` (hard links) — steps that lay down
+hardlinks (some package managers and codegen) must run off-mount.
 
 ## Claude Code worktree hooks
 

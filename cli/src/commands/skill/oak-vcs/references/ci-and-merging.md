@@ -436,7 +436,8 @@ Do not run `oak close`, repeat the merge, or change the checkout merely to
 answer whether an earlier merge happened.
 
 `oak log HASH` treats HASH as a path; use the remote log's pagination command
-or `oak log --from HASH` for history from a specific commit.
+or `oak log --remote --json --from FULL_HASH` for history from a specific
+commit (`--from` works only with `--remote`).
 
 ## Reviewing branches without switching
 

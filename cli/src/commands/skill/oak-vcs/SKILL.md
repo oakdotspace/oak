@@ -263,7 +263,7 @@ Details: [references/commands.md](references/commands.md#groups-and-path-rules).
   repo's current state and the next useful actions.
 - Feedback administrators should read `oak feedback show ITEM --json` before
   `oak feedback transition ITEM --expected-revision TOKEN ...`. The latter
-  requires server capability activation, never falls back to unconditional
+  requires the server's `feedback_transition_v1` capability, never falls back to unconditional
   writes, and never retries conflicts or UNCONFIRMED outcomes automatically.
   An omitted capability means unavailable, not malformed; JSON errors identify
   whether a transition was attempted and whether its outcome is unconfirmed.
@@ -298,10 +298,10 @@ an absent requested run or a head mismatch fails closed with `6`.
   virtual-filesystem mounts, the mount finish saga, and Claude Code
   worktree-hook integration. Read before any `oak mount` work or when
   working inside a mount.
-- [references/ci-and-merging.md](references/ci-and-merging.md) — the CI merge
-  gate, `oak ci` subcommands, waiting out or bypassing the gate, and
-  checkout-free branch review. Read before merging or when a merge is
-  refused.
+- [references/ci-and-merging.md](references/ci-and-merging.md) — workflows
+  (`oak workflow`), CI on main, `oak ci` subcommands, publishing, `oak merge`
+  and approvals, and checkout-free branch review. Read before merging,
+  changing a workflow, or when a merge is refused.
 - [references/json-and-automation.md](references/json-and-automation.md) —
   the machine-readable output contract, `oak agent state`, porcelain output,
   env vars (`OAK_REMOTE`, `OAK_API_KEY`, `OAK_NO_UPDATE_CHECK`, ...; `oak environment

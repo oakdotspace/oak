@@ -3,7 +3,7 @@
 //! Rules live on the server (`/api/:owner/:name/retention`): a directory and how many versions of each file under it keep their
 //! content. Older versions keep their commits and history, but the server
 //! stops serving their bytes and reclaims the storage after a grace window.
-//! Content a branch head, a release, or a file outside the rule still uses is
+//! Content an open branch head or a file outside the rule still uses is
 //! always kept. Changing a rule needs an owner or admin of the repo's
 //! organization.
 //!

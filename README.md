@@ -1,8 +1,9 @@
 # Oak
 
-This repository is the open-source part of [Oak](https://oak.space), version
-control built for you and your agents. It's a Cargo workspace: a reusable VCS
-library and the `oak` command-line client.
+This repository is [Oak](https://oak.space), version control built for you
+and your agents. The root is a Cargo workspace: a reusable VCS library and the
+`oak` command-line client. The server, web app and public site live in
+[`server/`](server/), a workspace of its own.
 
 Oak doesn't run agents. Bring your own (Claude Code, Codex, Cursor, …) and it
 works through the `oak` CLI. A branch is one unit of work, usually one agent
@@ -22,7 +23,7 @@ hashing (no SQLite/git) with default features off:
 
 ```toml
 [dependencies]
-oakvcs-core = { version = "0.111.0", default-features = false }
+oakvcs-core = { version = "0.113.0", default-features = false }
 ```
 
 The crate is published as `oakvcs-core` but imported as `oak_core`.
@@ -155,24 +156,26 @@ claude mcp add oak -- oak mcp
 ```
 
 The tools are read-only: status, diffs, history, branch triage and review, CI
-runs and logs, and findings. `oak mcp --allow-write` adds
-commit, set description, and push. Merging and closing a branch are never
+runs and logs, and reading workflows. `oak mcp --allow-write` adds
+commit, set description, push, and saving or trying a workflow. Merging and closing a branch are never
 offered, so they stay a deliberate step.
 
 ## CI on main
 
-An Oak server runs CI natively from workflow files at `.oak/workflows/*.yml`.
-CI runs on `main`, after a branch merges — never on branch pushes, and it
-never holds a merge back. Test locally, merge once you're up to date with
-main, and fix main if it breaks. Each workflow file is a service that passes
-or fails on its own, and channels publish the newest commit that is good for
-the services they wait for. The CLI is the visibility and recovery surface:
+An Oak server runs CI natively. Workflows (GitHub Actions YAML) live on the
+server, not in the repo: edit them with `oak workflow list|show|set|edit|try`
+or in the web UI. CI runs on `main`, after a branch merges — never on branch
+pushes, and it never holds a merge back. Test locally, merge once you're up
+to date with main, and fix main if it breaks. Each workflow is a service that
+passes or fails on its own, and publish workflows publish the newest commit
+that is good for the services they wait for. The CLI is the visibility and
+recovery surface:
 
 ```bash
 oak ci status              # each service on main: passing / failing since <commit> / running — exit 0, 1, 3
 oak ci runs [--limit N]    # recent runs: id, workflow, branch, commit, status, duration
 oak ci logs <run-id>       # step-by-step logs
-oak ci rerun <run-id>      # re-dispatch at the same commit, for infra flakes
+oak ci rerun <run-id>      # re-run, for infra flakes (the commit isn't guaranteed)
 oak ci cancel RUN_ID --commit HASH --json # exact ordinary push/merge run only
 oak ci approve RUN_ID --commit HASH        # release a run held because path rules restrict its author
 ```
@@ -256,7 +259,8 @@ oak feedback -m "oak diff --print panics on a closed pipe" --json
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE).
+Apache-2.0. See [LICENSE](LICENSE). The server in [`server/`](server/) is
+AGPL-3.0-only; see [server/LICENSE](server/LICENSE).
 
 ## AI
 

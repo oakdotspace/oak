@@ -25,8 +25,7 @@ OakFS.appex (Swift, this dir, App-Sandboxed)  ← loaded by fskitd
 
 The extension is intentionally thin: the sandbox can't make oak's network
 calls or read `~/.oak`, so all logic stays in the unsandboxed daemon and the
-extension just forwards. See the migration plan in `FSKIT_MIGRATION.md` at the
-repo root.
+extension just forwards.
 
 ## Requirements
 
@@ -90,7 +89,7 @@ sandbox **ON**:
 The `Op`/`Reply` wire contract (`Wire.swift` ⇄ `protocol.rs`) is identical on
 both hops — only the byte transport differs.
 
-> **Validation status:** `oak __fskit-broker-ping` proves launchd vends the
+> **Validation status:** `oak mount __fskit-broker-ping` proves launchd vends the
 > service and the XPC round-trip works, but it exercises the *echo* path (no
 > `socket` key). The full chain through a **signed, sandboxed** `OakFS.appex`
 > still needs an on-device run before shipping.

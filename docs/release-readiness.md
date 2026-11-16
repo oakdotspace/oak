@@ -38,9 +38,10 @@ fine but is the wrong keypair fails the proof — artifacts it signed would be
 refused by `oak upgrade` and first-run `oak mount` installs.
 
 Without `REQUIRE_RELEASE_SIGNING=1`, the proof warns and skips the signing
-smoke when no key is available. Release CI still fails closed: `.oak/workflows/release.yml`
-requires `MINISIGN_SECKEY`, signs every client-installed artifact, and uploads
-the signed bundle as a workflow artifact on dry runs.
+smoke when no key is available. Release CI still fails closed: the `release` workflow
+requires `MINISIGN_SECKEY` for anything but a dry run, signs every
+client-installed artifact, and copies a signed run of `main`, dry runs
+included, to the runner's outbox (Oak CI has no artifact storage).
 
 Publish order for crates.io remains:
 
