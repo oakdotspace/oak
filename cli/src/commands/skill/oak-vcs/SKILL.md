@@ -44,9 +44,9 @@ repo creates a second, conflicting source of truth; `git status` just fails.)
 5. **Merging is server-side; CI runs on main after it.** `oak merge`
    squash-merges the current branch into its parent on the server. Branch
    pushes don't run CI and nothing waits on it: test locally, then merge as
-   soon as you're up to date with main. CI then runs each service (workflow)
-   on main; `oak ci status` shows them, and `oak ci last-good` each one's
-   newest passing commit. If a service breaks on main, fix it on main with
+   soon as you're up to date with main. CI then runs each workflow on main;
+   `oak ci status` shows them, and `oak ci last-good` each one's newest
+   passing commit. If a workflow breaks on main, fix it on main with
    a new task started with `oak start "..." --tip` (from main's head; plain
    `oak start` begins at the newest commit CI passed, before the break). **Workflows live on the server, not in the
    repo**: never add `.oak/workflows/` or `.github/workflows/` files (Oak
@@ -108,7 +108,7 @@ oak push --json                   # publish with exact branch/head receipt; merg
 oak push --plan --json            # read-only preview of what push would send (no mutation); `transport` says how,
                                   # `publication_blocked` says push would refuse (exit 6 push_capability_unavailable)
 oak merge                         # squash-merge into main (test locally first; CI runs on main after)
-oak ci status                     # each service on main: passing / failing since <commit> / running
+oak ci status                     # each workflow on main: passing / failing since <commit> / running
 ```
 
 Starting work — **begin every task with `oak start`**:
@@ -302,7 +302,7 @@ an absent requested run or a head mismatch fails closed with `6`.
   worktree-hook integration. Read before any `oak mount` work or when
   working inside a mount.
 - [references/ci-and-merging.md](references/ci-and-merging.md) — workflows
-  (`oak workflow`), CI on main, `oak ci` subcommands, publishing, `oak merge`
+  (`oak workflow`), CI on main, `oak ci` subcommands, protected workflows, `oak merge`
   and approvals, and checkout-free branch review. Read before merging,
   changing a workflow, or when a merge is refused.
 - [references/json-and-automation.md](references/json-and-automation.md) —

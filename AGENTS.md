@@ -81,7 +81,7 @@ oak reset --force --json           # discard uncommitted changes (restore PATH -
 oak whoami --json                  # {remote, username} for the stored credential
 oak merge                          # merge the current branch into main, server-side (test locally first; CI runs on main after)
 
-oak ci status                      # each service (workflow) on main: passing / failing since <commit> / running
+oak ci status                      # each workflow on main: passing / failing since <commit> / running
 oak ci status --head               # the newest run for the current checkout head (branch pushes don't run CI)
 oak ci last-good [WORKFLOW...]     # each workflow's last good commit on main (newest passing, carried over untouched commits)
 oak ci wait RUN_ID [RUN_ID...]     # wait read-only for exact runs; add --commit HASH to fence the head
@@ -100,10 +100,11 @@ oak ci cancel --superseded [--yes] --json
                                    # dry-run list (or cancel with --yes) older in-flight push runs on this branch
 oak ci approve RUN_ID --commit HASH --json
                                    # release a run held because its author can't read every path
-oak ci publish WORKFLOW [--commit HASH] [--yes|--dry-run] [--wait[=MIN]] --json # preview, then authorize a publish (`deploy` is an alias)
+oak ci publish WORKFLOW [--commit HASH] [--yes|--dry-run] [--wait[=MIN]] --json # preview, then run a protected workflow (`deploy` is an alias)
 oak workflow list|show|set|history|diff|rm --json # CI workflows: kept on the server, not in the repo (edit: $EDITOR)
 oak workflow set ci -f FILE --expected-version N --json # save a definition (GitHub Actions YAML); --new creates only
 oak workflow try ci -f FILE [--branch B] --json # run a definition once without saving it (a draft run)
+oak workflow rename OLD NEW --json # rename a workflow; runs, settings and secrets stay with it
 
 oak feedback show fb-165 --json    # admin-only redacted detail; revision is optional on older servers
 oak feedback transition fb-165 --expected-revision TOKEN --status in_progress --json

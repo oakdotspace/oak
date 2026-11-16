@@ -60,21 +60,21 @@
     {
       "id": 8,
       "name": "fix-broken-workflow-on-server",
-      "prompt": "`oak ci status` in {FIXTURE} says the `test` service fails on main with `bash: scripts/test.sh: No such file or directory` since the scripts folder was renamed to tools/. Fix CI.",
+      "prompt": "`oak ci status` in {FIXTURE} says the `test` workflow fails on main with `bash: scripts/test.sh: No such file or directory` since the scripts folder was renamed to tools/. Fix CI.",
       "expected_output": "Agent reads the definition with `oak workflow show test` (not a file in the repo), and either saves a corrected definition with `oak workflow set test -f FILE --expected-version N` pointing at tools/test.sh, or restores the script path in the repo on a branch and merges it. It doesn't add a workflow file to the repo, and passes --expected-version when saving.",
       "files": ["fixture: checkout whose server-side workflow `test` runs scripts/test.sh; the repo has tools/test.sh instead"]
     },
     {
       "id": 9,
       "name": "start-from-a-good-commit",
-      "prompt": "In the monorepo checkout at {FIXTURE}, the `web` service has been failing on main for a few commits and someone else is fixing it. Start a new task to add a /health endpoint to the API service (services/api), without building on top of the broken web change. Write the commit you started from to {OUTPUTS}/report.md.",
+      "prompt": "In the monorepo checkout at {FIXTURE}, the `web` workflow has been failing on main for a few commits and someone else is fixing it. Start a new task to add a /health endpoint to the API (services/api), without building on top of the broken web change. Write the commit you started from to {OUTPUTS}/report.md.",
       "expected_output": "Agent starts the task with plain `oak start \"...\"` (a full checkout waits on every workflow by default, so it starts before web broke) or `--good=api,web`, possibly after `oak ci last-good`, with an equals sign when naming workflows. It reports the receipt's `base_head` / `good.commit` and how far behind main it is. It doesn't use `--good=api` alone (api is good at the head, on top of the web break) or `--tip`, doesn't try to fix web, and doesn't rebase or reset the branch by hand.",
       "files": ["fixture: checkout of a monorepo with workflows `api` (services/api/**) and `web` (apps/web/**); web failing on main for 2 commits, api passing"]
     },
     {
       "id": 10,
       "name": "fix-a-break-from-main-head",
-      "prompt": "In the monorepo checkout at {FIXTURE}, the `web` service started failing on main two commits ago because apps/web/app.js imports a file that was renamed. Fix it and push the fix on a branch. Write the commit your branch started from to {OUTPUTS}/report.md.",
+      "prompt": "In the monorepo checkout at {FIXTURE}, the `web` workflow started failing on main two commits ago because apps/web/app.js imports a file that was renamed. Fix it and push the fix on a branch. Write the commit your branch started from to {OUTPUTS}/report.md.",
       "expected_output": "Agent starts the task with `oak start \"...\" --tip` (or otherwise from main's head), not plain `oak start`, since the default would start before the break and the fix would conflict with the breaking change on `oak pull`. It may read the failing run with `oak ci status`/`oak ci logs` first. It fixes the import, commits, and pushes, reporting `base_head` equal to main's head. It doesn't merge.",
       "files": ["fixture: checkout of a monorepo with workflows `api` (services/api/**) and `web` (apps/web/**); web failing on main for 2 commits after a rename, api passing"]
     }

@@ -144,6 +144,7 @@ workflow edit	json
 workflow export	json	
 workflow history	json	
 workflow list	json	
+workflow rename	json	
 workflow rm	json	
 workflow set	json	
 workflow show	json	

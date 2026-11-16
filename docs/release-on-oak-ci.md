@@ -1,7 +1,7 @@
 # Releasing on Oak CI
 
 A stable `oak` release builds, signs and publishes on Oak's own CI, on one
-Apple Silicon Mac: oak/oak's `release` workflow (`oak workflow show release`),
+Apple Silicon Mac: oak/oak's `cli-release` workflow (`oak workflow show cli-release --repo oak/oak`),
 which runs the phases of [`scripts/release-oak-ci.sh`](../scripts/release-oak-ci.sh).
 One run produces everything a release ships:
 
@@ -21,8 +21,8 @@ notes are `docs/release-X.Y.Z.md` in this repo, and the README links each
 platform's latest download (`https://oak.space/api/releases/latest/<platform>`).
 Nothing else is published: there's no release page and no GitHub release. All
 of this lives in the Makefile and `scripts/release-oak-ci.sh`, so it needs no
-change to the `release` or `nightly` workflow and no re-pin. crates.io publishing
-(the `publish-crates` workflow)
+change to the `cli-release` or `cli-nightly` workflow and no re-pin. crates.io publishing
+(the `cli-publish-crate` workflow)
 and the nightly channel (below) run on the same Mac.
 
 CLIs at 0.106.0 and older check GitHub's latest release for updates, which no
@@ -30,8 +30,8 @@ longer moves, so they need the installer once to reach a current version.
 
 ## Nightly builds
 
-The `nightly` workflow builds the
-newest verified commit on `main` once a day on the release runner, with the same script
+The `cli-nightly` workflow builds the
+newest good commit on `main` once a day on the release runner, with the same script
 (`RELEASE_CHANNEL=nightly`). It ships every target and the notarized app,
 stamped `OAK_BUILD_CHANNEL=nightly` and
 `OAK_BUILD_ID=YYYYMMDD.<first 8 hex of the Oak commit>`, and minisigned with
@@ -47,18 +47,18 @@ its trusted comment, and installs the binary only after it verifies against
 that signature. A nightly binary's first `oak mount` on a Mac installs the
 nightly OakMount app.
 
-`nightly.yml` publishes itself on a daily timer at 10:17 UTC (one-time
+`cli-nightly` runs itself on a daily timer at 10:17 UTC (one-time
 setup step 4). Timers are in UTC, so this doesn't move with daylight saving. The
-timer picks the newest commit on `main` that passed Verify and skips the day when
+timer picks the newest commit on `main` where the workflows it waits for passed, and skips the day when
 that commit has already been published, so a red `main` means an older nightly
 or none. When every platform already serves a nightly of the commit, the run
-stops after the preflight. To publish one now:
+stops after the preflight. To run one now:
 
 ```sh
-oak ci publish nightly --yes
+oak ci publish cli-nightly --yes
 ```
 
-Set the variable `NIGHTLY_FORCE=true` on nightly.yml's settings and publish by hand to
+Set the variable `NIGHTLY_FORCE=true` in `cli-nightly`'s workflow settings and run it by hand to
 rebuild an unchanged `main`, or `RELEASE_DRY_RUN=true` to build and sign without publishing.
 
 ## One-time setup
@@ -82,18 +82,18 @@ online runner.
 
 The runner runs jobs as your user, directly on the Mac. That's acceptable
 because it is bound to the release workflows (next steps): a bound runner takes no
-ordinary CI, so it only ever runs this reviewed workflow from `main`, at a
-commit someone approved.
+other workflow's jobs, so it only ever runs these protected workflows from `main`, at a
+commit someone approved or their timer picked.
 
-### 2. Publish settings for `release.yml`
+### 2. Workflow settings for `cli-release`
 
-Each publish workflow has its own settings: secrets, variables, reviewers and
-runners belong to the file. In oak.space → `oak/oak` → **Settings → CI** (an
-org owner or admin), open `release.yml`'s settings (named `production`, the
-name its channel had), or **Set up publishing** for it:
+Each protected workflow has its own settings: secrets, variables, approvers and
+runners belong to the workflow. In oak.space → `oak/oak` → **Settings → CI** (an
+org owner or admin), open `cli-release`'s settings (named `production`, the
+name they had before workflows had their own settings), or **Protect a workflow** for it:
 
 - **Runners:** bind the uuid the setup script printed.
-- **Pin:** optional. If you pin the file, pin it again after every change.
+- **Pin:** optional. If you pin the definition, pin it again after every change.
 - **Secrets**:
 
   | Secret | Value |
@@ -109,35 +109,35 @@ name its channel had), or **Set up publishing** for it:
 - **Variables** (all optional): `RELEASE_DRY_RUN=true` to build and sign
   without publishing; `OAK_URL` and `RELEASE_OUTBOX`.
 
-`publish-crates.yml` gets its own settings the same way, with only
+`cli-publish-crate` gets its own settings the same way, with only
 `CARGO_REGISTRY_TOKEN` (crates.io → Account Settings → API Tokens, with
 `publish-update` on `oakvcs-core` and `oakvcs-cli`) and the optional
-`CRATES_DRY_RUN=true`. When the channels were split into workflows it
+`CRATES_DRY_RUN=true`. When the shared settings were split per workflow it
 received a copy of every `production` secret; delete the ones it doesn't use,
-and delete `CARGO_REGISTRY_TOKEN` from `release.yml`'s settings.
+and delete `CARGO_REGISTRY_TOKEN` from `cli-release`'s settings.
 
-None of these may also be a repository secret used by every Verify workflow:
-those reach every workflow on every branch.
+None of these may also be a repository secret with an empty **Used by**:
+those reach every workflow that isn't protected, and anyone who can push could print them.
 
-### 3. Publish settings for `nightly.yml`
+### 3. Workflow settings for `cli-nightly`
 
-In the same place, open (or set up) `nightly.yml`:
+In the same place, open (or protect) `cli-nightly`:
 
-- **Required reviewers:** keep it on and add whoever may publish a nightly by
+- **Required reviewers:** keep it on and add whoever may run a nightly by
   hand.
-- **Runners:** bind the same runner uuid. A runner can serve several publish
+- **Runners:** bind the same runner uuid. A runner can serve several protected
   workflows; it still runs one job at a time.
-- **Secrets:** the same values as `release.yml`: `OAK_ADMIN_API_KEY`,
+- **Secrets:** the same values as `cli-release`: `OAK_ADMIN_API_KEY`,
   `MINISIGN_SECKEY`, `MINISIGN_PASSWORD`, and every `MACOS_*` secret. Instead
   of two copies, they can be repository secrets whose **Used by** is
-  `release.yml, nightly.yml`.
+  `cli-release, cli-nightly`.
 - **Variables** (optional): `NIGHTLY_FORCE`, `RELEASE_DRY_RUN`, `OAK_URL`.
 
 ### 4. The nightly schedule
 
-In **Settings → CI**, open `nightly.yml`'s settings, pick **Daily timer**, and
-set the time in UTC. The timer publishes as whoever saves this, so
-that person must keep write access to the repo. **Pause auto-publish** in the
+In **Settings → CI**, open `cli-nightly`'s settings, pick **Daily timer**, and
+set the time in UTC. The timer runs as whoever saves this, so
+that person must keep write access to the repo. **Pause** in the
 same place stops it without changing anything else.
 
 A release Mac set up before the timer may still have the
@@ -149,7 +149,7 @@ A release Mac set up before the timer may still have the
 1. **Bump** `[workspace.package].version` in `Cargo.toml`, add the release
    notes as `docs/release-X.Y.Z.md` (they become the release's notes), and
    merge to `main`.
-2. **Optionally rehearse:** set `RELEASE_DRY_RUN=true` on `release.yml`'s settings,
+2. **Optionally rehearse:** set `RELEASE_DRY_RUN=true` in `cli-release`'s settings,
    deploy (next step), and check the signed bundle in the runner's outbox
    (`~/oak-runner/releases/<version>/`). Then delete the variable.
 3. **Deploy:**
@@ -158,9 +158,9 @@ A release Mac set up before the timer may still have the
    oak ci publish production --wait 150
    ```
 
-   (`oak ci publish release` names the same workflow.) It previews the head
+   (`oak ci publish cli-release` names the same workflow.) It previews the head
    of `main`, the workflow and its settings, asks for confirmation, and then
-   waits for the run. **Publish** on the repo's Run tab does the same from
+   waits for the run. **Run** on the repo's Run tab does the same from
    the browser. Follow the run with `oak ci logs <run-id>`.
 4. **Verify distribution:** `curl -fsSL https://oak.space/install | sh` on a
    clean machine, `oak upgrade` from the previous version, and
@@ -169,7 +169,7 @@ A release Mac set up before the timer may still have the
 5. **Publish the crates:**
 
    ```sh
-   oak ci publish publish-crates --wait 60
+   oak ci publish cli-publish-crate --wait 60
    ```
 
    It uploads `oakvcs-core`, waits for crates.io's index to show it, then

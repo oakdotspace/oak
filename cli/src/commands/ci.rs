@@ -2363,13 +2363,13 @@ pub async fn services_status(path: &Path, json: bool) -> Result<i32> {
 
     if services.is_empty() {
         output::warning(&format!(
-            "No CI runs on main in the last {} runs. CI runs on main after a branch merges; each workflow file under .oak/workflows/ is a service. List recent runs with `oak ci runs --limit {SERVICES_SCAN_LIMIT}`.",
+            "No CI runs on main in the last {} runs. CI runs each workflow on main after a branch merges (`oak workflow list` names them). List recent runs with `oak ci runs --limit {SERVICES_SCAN_LIMIT}`.",
             runs.len()
         ));
         return Ok(state.exit_code());
     }
 
-    output::print_line("Services on main:");
+    output::print_line("Workflows on main:");
     let width = services.iter().map(|s| s.name.len()).max().unwrap_or(0);
     for service in &services {
         let word = service.word().replace('_', " ");
@@ -2401,11 +2401,11 @@ pub async fn services_status(path: &Path, json: bool) -> Result<i32> {
     }
     if runs.len() >= SERVICES_SCAN_LIMIT {
         output::info(&format!(
-            "Read the newest {SERVICES_SCAN_LIMIT} runs; a service with no run among them isn't listed."
+            "Read the newest {SERVICES_SCAN_LIMIT} runs; a workflow with no run among them isn't listed."
         ));
     }
     match state {
-        CiGateState::Success => output::success("Every service passes on main."),
+        CiGateState::Success => output::success("Every workflow passes on main."),
         CiGateState::Running => output::info(&format!(
             "Still running — wait read-only with `{}`.",
             recommended.last().cloned().unwrap_or_default()

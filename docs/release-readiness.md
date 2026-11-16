@@ -12,7 +12,7 @@ make release-proof
 
 The proof runs the source gates (`cargo build --release`, workspace tests,
 clippy), verifies `oakvcs-core` with `cargo publish --dry-run`, and then checks
-the CLI the same way the `publish-crates` workflow does.
+the CLI the same way the `cli-publish-crate` workflow does.
 
 `oakvcs-cli` depends on `oakvcs-core` by version. Before a real release,
 `oakvcs-core <version>` is not yet visible on crates.io, so a local
@@ -38,7 +38,7 @@ fine but is the wrong keypair fails the proof — artifacts it signed would be
 refused by `oak upgrade` and first-run `oak mount` installs.
 
 Without `REQUIRE_RELEASE_SIGNING=1`, the proof warns and skips the signing
-smoke when no key is available. Release CI still fails closed: the `release` workflow
+smoke when no key is available. Release CI still fails closed: the `cli-release` workflow
 requires `MINISIGN_SECKEY` for anything but a dry run, signs every
 client-installed artifact, and copies a signed run of `main`, dry runs
 included, to the runner's outbox (Oak CI has no artifact storage).

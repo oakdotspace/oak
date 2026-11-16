@@ -344,7 +344,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "oak_ci_status",
-        description: "Each CI service (workflow) on main: passing, failing since a commit, or running. CI runs on main after merges.",
+        description: "Each CI workflow on main: passing, failing since a commit, or running. CI runs on main after merges.",
         params: &[],
         write: false,
         // 1 is failed or no runs, 3 is still running: both are the answer.

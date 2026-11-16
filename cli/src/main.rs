@@ -122,7 +122,7 @@ enum Commands {
     /// mirrored locally. There is no later `oak push` step. The branch
     /// description becomes the squash commit message. CI doesn't hold the
     /// merge back: it runs on main after the merge (`oak ci status` shows
-    /// each service there). Path rules that need approval can refuse the
+    /// each workflow there). Path rules that need approval can refuse the
     /// merge until an owner approves. A branch stacked on another feature branch can't
     /// land directly: merge the bottom of the stack first and the server
     /// restacks the rest onto main (`--into-parent` folds it into its parent
@@ -871,11 +871,11 @@ enum Commands {
     /// it never holds a merge back: test locally, merge once you're up to
     /// date with main, and fix main if a workflow breaks. Each workflow
     /// passes or fails on its own; `oak ci status` shows each one on main.
-    /// Publish workflows publish the newest commit that is good for the
-    /// workflows they wait for (`oak ci publish` authorizes one publish by
-    /// hand). The other subcommands list runs, read step logs, and
-    /// re-dispatch a run that failed for infra reasons. Definitions live on
-    /// the server: see `oak workflow`.
+    /// A protected workflow (one with settings of its own) runs when
+    /// someone approves it (`oak ci publish`), or on the newest commit that
+    /// is good for the workflows it waits for. The other subcommands list
+    /// runs, read step logs, and re-dispatch a run that failed for infra
+    /// reasons. Definitions live on the server: see `oak workflow`.
     Ci {
         #[command(subcommand)]
         action: CiCommands,
@@ -1723,21 +1723,21 @@ enum CiCommands {
         json: bool,
     },
 
-    /// Show each CI service's state on main
+    /// Show each CI workflow's state on main
     ///
-    /// Each service (workflow file) on main: passing, failing since a commit,
-    /// or running. Exit codes: 0 every service passing; 1 a service failing (or
-    /// no runs on main); 3 a service still running and none failing (retry
+    /// Each workflow on main: passing, failing since a commit, or running.
+    /// Exit codes: 0 every workflow passing; 1 a workflow failing (or no
+    /// runs on main); 3 a workflow still running and none failing (retry
     /// later) — distinct so scripts can branch without parsing output. `--head`
     /// reports the current checkout head instead, and `--run` one exact run.
     Status {
         /// Report the newest run for the current checkout head instead of
-        /// the services on main (branch pushes don't run CI, so a branch
+        /// the workflows on main (branch pushes don't run CI, so a branch
         /// head usually has none).
         #[arg(long, conflicts_with = "run")]
         head: bool,
 
-        /// Inspect this exact run instead of the services on main.
+        /// Inspect this exact run instead of the workflows on main.
         #[arg(long)]
         run: Option<u64>,
 
@@ -1911,12 +1911,12 @@ enum CiCommands {
         json: bool,
     },
 
-    /// Publish main's head with one publish workflow
+    /// Run a protected workflow on main's head
     ///
-    /// WORKFLOW is a workflow file set up to publish in the repo's Settings
-    /// → CI: its name (`release`), file name (`release.yml`) or path.
-    /// Previews the exact values the server would authorize (main's head,
-    /// the workflow's blob hash, its settings version), its reviewers,
+    /// WORKFLOW is a protected workflow (one with settings in the repo's
+    /// Settings → CI), by name (`release`); an old file name or path works
+    /// too. Previews the exact values the server would authorize (main's
+    /// head, the definition's hash, its settings version), its reviewers,
     /// runner state, and any problems; asks for confirmation (or --yes);
     /// then authorizes exactly those values. The server refuses if any of
     /// them moved since the preview. Exit codes: 0 authorized (or --dry-run
@@ -1926,7 +1926,7 @@ enum CiCommands {
     /// cannot approve this workflow.
     #[command(name = "publish", visible_alias = "deploy")]
     Deploy {
-        /// The publish workflow: name, file name or path.
+        /// The protected workflow: its name (or an old file name or path).
         #[arg(value_name = "WORKFLOW", required_unless_present = "environment")]
         target: Option<String>,
 
@@ -1945,17 +1945,17 @@ enum CiCommands {
         #[arg(long, value_name = "NAME", hide = true)]
         workflow: Option<String>,
 
-        /// Publishes are from main; kept for older scripts.
+        /// Protected runs are from main; kept for older scripts.
         #[arg(long, hide = true)]
         branch: Option<String>,
 
-        /// Republish this older commit (full hash) instead of the head. It
-        /// must be on main and have passed Verify.
+        /// Run this older commit (full hash) instead of the head. It must be
+        /// on main and have passed the workflows this one waits for.
         #[arg(long, value_name = "HASH")]
         commit: Option<String>,
 
-        /// With --commit, also pause the workflow's auto-publish, so the
-        /// next merge or timer doesn't replace the commit you republished.
+        /// With --commit, also pause the workflow's automatic runs, so the
+        /// next merge or timer doesn't replace the commit you ran.
         #[arg(long, requires = "commit")]
         pause_auto_publish: bool,
 
@@ -3009,9 +3009,9 @@ enum WorkflowCommands {
     /// Run a definition once without saving it (a draft)
     ///
     /// Runs FILE (or stdin, with `-f -`) as the workflow NAME on a branch's
-    /// head, without saving it. The draft run never counts for a service on
-    /// main and can't be re-run. Follow it with `oak ci wait`. Not for a
-    /// workflow that publishes.
+    /// head, without saving it. The draft run never counts for the workflow
+    /// on main and can't be re-run. Follow it with `oak ci wait`. Not for a
+    /// protected workflow.
     Try {
         name: String,
 
@@ -3069,6 +3069,20 @@ enum WorkflowCommands {
         /// Delete without asking
         #[arg(long)]
         yes: bool,
+
+        #[command(flatten)]
+        target: WorkflowTargetArgs,
+    },
+
+    /// Rename a workflow
+    ///
+    /// Only the name changes: its runs, settings and secrets stay with it.
+    /// Refused when NEW is taken, or while another workflow's
+    /// `on.workflow_run.workflows` names it.
+    Rename {
+        name: String,
+
+        new_name: String,
 
         #[command(flatten)]
         target: WorkflowTargetArgs,
@@ -3142,6 +3156,11 @@ impl WorkflowCommands {
             WorkflowCommands::Rm { name, yes, target } => {
                 (target, WorkflowAction::Rm { name }, yes)
             }
+            WorkflowCommands::Rename {
+                name,
+                new_name,
+                target,
+            } => (target, WorkflowAction::Rename { name, new_name }, true),
             WorkflowCommands::Export { dir, target } => {
                 (target, WorkflowAction::Export { dir }, true)
             }

@@ -342,7 +342,7 @@ impl CiClient {
                 return Err(unconfirmed(&message));
             }
             let hint = if status == reqwest::StatusCode::CONFLICT {
-                ". Something changed since the preview (main's head, the workflow file, or its publish settings) or you cannot approve it; run `oak ci publish` again to review the current values"
+                ". Something changed since the preview (main's head, the workflow, or its settings) or you cannot approve it; run `oak ci publish` again to review the current values"
             } else {
                 ""
             };

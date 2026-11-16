@@ -55,6 +55,10 @@ pub enum WorkflowAction {
     Rm {
         name: String,
     },
+    Rename {
+        name: String,
+        new_name: String,
+    },
     Export {
         dir: PathBuf,
     },
@@ -342,6 +346,12 @@ pub async fn run(
                 return Err(OakError::InvalidArgument("name a workflow".to_string()));
             }
         }
+        WorkflowAction::Rename { name, new_name } => {
+            if name.is_empty() {
+                return Err(OakError::InvalidArgument("name a workflow".to_string()));
+            }
+            validate_workflow_name(new_name)?;
+        }
         WorkflowAction::Set { name, .. } => validate_workflow_name(name)?,
         WorkflowAction::List | WorkflowAction::Export { .. } => {}
     }
@@ -591,6 +601,22 @@ pub async fn run(
                 }))?;
             } else {
                 output::success(&format!("Deleted workflow {name}"));
+            }
+            Ok(0)
+        }
+        WorkflowAction::Rename { name, new_name } => {
+            let value = api
+                .send(
+                    Method::POST,
+                    &format!("/{name}/rename"),
+                    Some(&json!({ "name": new_name })),
+                )
+                .await?;
+            if json {
+                output::print_json(&value)?;
+            } else {
+                output::success(&format!("Renamed workflow {name} to {new_name}"));
+                output::info("Its runs, settings and secrets stay with it.");
             }
             Ok(0)
         }

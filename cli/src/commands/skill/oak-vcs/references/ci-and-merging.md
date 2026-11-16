@@ -9,13 +9,13 @@ holds a merge back.** The flow:
 1. Test locally (the project's own test commands).
 2. Merge as soon as the branch is up to date with main (`oak pull`, then
    `oak merge`).
-3. CI runs each service on main. A **service** is one workflow; services
-   pass and fail on their own. Workflows are stored on the server, not in the
-   repo (see "Workflows" below).
-4. If a service breaks on main, an agent fixes it on main: start a new task,
+3. CI runs each workflow on main; workflows pass and fail on their own.
+   Workflows are stored on the server, not in the repo (see "Workflows"
+   below).
+4. If a workflow breaks on main, an agent fixes it on main: start a new task,
    fix, test locally, merge.
-5. Publish workflows publish the newest commit that is good for the
-   services they wait for, so a broken main doesn't ship.
+5. Protected workflows that ship automatically take the newest commit that
+   is good for the workflows they wait for, so a broken main doesn't ship.
 
 ## Workflows: oak workflow
 
@@ -34,6 +34,7 @@ oak workflow set ci -f /tmp/ci.yml --expected-version 3 --json
 oak workflow set lint -f /tmp/lint.yml --new --json   # create; refuses if it exists
 oak workflow diff ci                           # what the last save changed
 oak workflow history ci --json
+oak workflow rename ci cli-test                # new name; runs, settings and secrets follow
 oak workflow try ci -f /tmp/ci.yml --branch my-task --json   # run once, unsaved
 oak ci wait RUN_ID --commit FULL_HASH --summary --json       # follow the draft
 ```
@@ -53,8 +54,12 @@ oak ci wait RUN_ID --commit FULL_HASH --summary --json       # follow the draft
 - A saved workflow runs on the next commit that lands on main (and by hand).
   Saving is immediate and isn't part of any branch, so tell the user what you
   saved.
-- A publish workflow (one with publish settings) can only be changed by the
-  organization's owners and admins. Its `on:` says when it publishes:
+- `oak workflow rename OLD NEW` is refused while another workflow's
+  `on: workflow_run` names it; change that definition first. Runs, workflow
+  settings and secrets' Used by follow the workflow's path, not its name.
+- A protected workflow (one with workflow settings: its own secrets,
+  approvers, bound runners, pin) can only be changed by the organization's
+  owners and admins. Its `on:` says when it runs:
   `workflow_run: {workflows: [api]}` after those pass on main,
   `schedule: [{cron: "30 3 * * *"}]` once a day, neither = on approval.
 
@@ -84,7 +89,7 @@ changes main.
 ## oak ci — the visibility and recovery surface
 
 ```bash
-oak ci status             # each service on main: passing / failing since <commit> / running
+oak ci status             # each workflow on main: passing / failing since <commit> / running
 oak ci status --head      # the newest run for the current checkout head (branch pushes usually have none)
 oak ci status --run RUN_ID --commit HASH --json # inspect an exact run, independent of checkout head
 oak ci wait RUN_ID...     # wait read-only for those exact runs to finish
@@ -102,32 +107,34 @@ oak ci cancel RUN_ID --commit HASH --json # exact ordinary push/merge run only
 oak ci cancel --superseded --json      # dry run: older in-flight push runs on this branch
 oak ci cancel --superseded --yes --json # cancel those, each via the exact-run path
 oak ci approve RUN_ID --commit HASH --json # release a run held for approval (path permissions)
-oak ci publish WORKFLOW --dry-run --json  # preview a publish; never authorizes
+oak ci publish WORKFLOW --dry-run --json  # preview a protected workflow's run; never authorizes
 oak ci publish WORKFLOW --yes --json      # authorize exactly the previewed values (add --wait[=MIN])
-oak ci publish WORKFLOW --commit HASH --pause-auto-publish --yes  # republish an older verified commit
+oak ci publish WORKFLOW --commit HASH --pause-auto-publish --yes  # run it at an older good commit
 ```
 
 All take `--json`.
 
 `oak ci status` with no flags reads the newest page of runs (200) and groups
-the runs on `main` by workflow. Each service's state is its newest run:
+the runs on `main` by workflow. Each workflow's state is its newest run:
 `running`, `queued` or `awaiting_approval` while in flight (with `was`, what
 the run before it said), otherwise `passing`, `failing` (with
 `failing_since`, the commit and run where it started failing since its last
-pass) or `cancelled`. Publish runs and skipped runs say nothing about a
-service. Its JSON has `subject: "main_services"`, `branch: "main"`,
-`state` (`success` / `failure` / `running` / `no_runs`), `services`, and
-`runs_scanned`; a service with no run in that page isn't listed.
+pass) or `cancelled`. Runs of protected workflows and skipped runs say
+nothing about a workflow's state. Its JSON has `subject: "main_services"`,
+`branch: "main"`, `state` (`success` / `failure` / `running` / `no_runs`),
+`services` (one entry per workflow; the field names are older than the
+wording), and `runs_scanned`; a workflow with no run in that page isn't
+listed.
 
 `oak ci last-good [WORKFLOW...] --json` gives each workflow's last good
 commit: the newest commit on main where it has a settled pass, carried
-forward over commits that didn't touch its paths, so in a monorepo every
+forward over commits its `paths` filter skipped, so in a monorepo every
 workflow has its own (`workflows[].last_good: {commit, behind}`, `null` when
 none in the last 200 commits). `every_workflow` is the newest commit good for
 all of them; naming workflows adds `selected`, the newest commit good for
 those. That is what `oak start` starts a task from (`--good=NAMES` picks the
 workflows, `--tip` skips it), and what a
-publish that waits on those workflows ships.
+protected workflow that waits on those workflows ships.
 
 Status and logs JSON include the canonical `run_url`. Exact-run status rejects
 a mismatched returned run identity or supplied commit; it reports the observed
@@ -163,9 +170,9 @@ complete diagnostic archive. For the full context use the run URL or increase
 the byte budget. New retry logic must not infer safe retries from log filtering.
 
 `oak ci status` exit codes are script-friendly without parsing:
-- `0` — every service passing (`--head`/`--run`: the run concluded success)
-- `1` — a service failing or cancelled, or no runs found
-- `3` — a service still running and none failing (retry later)
+- `0` — every workflow passing (`--head`/`--run`: the run concluded success)
+- `1` — a workflow failing or cancelled, or no runs found
+- `3` — a workflow still running and none failing (retry later)
 
 `oak ci wait` uses `0` for passed, `1` for a completed failure, and `3` for a
 timeout. It never dispatches or re-runs work. An absent requested run, a
@@ -260,7 +267,7 @@ It never falls back to legacy dispatch. Supply a full lowercase commit hash and
 a stable 1–128 non-space ASCII key; keep the key **and the entire request**
 unchanged on retry. `--branch` defaults to the current branch, so durable agent
 workflows should pass it explicitly. Optional `--workflow STEM` narrows selection;
-omitted selects all ordinary workflows. Protected deployment workflows are excluded
+omitted selects every workflow that isn't protected. Protected workflows are excluded
 server-side; this command does not issue release authorizations
 (`oak ci publish` does).
 
@@ -327,7 +334,7 @@ repo's secrets. So when a run's author (the pusher, or whoever triggered it)
 can't read every path, the server creates the run but **holds** it: no
 snapshot, no runner, no secrets. The run reads `queued` with
 `"awaiting_approval": true`, and it counts as running: `oak ci status` shows
-the service as `awaiting_approval` and exits `3` until the run is approved and
+the workflow as `awaiting_approval` and exits `3` until the run is approved and
 passes.
 
 `oak ci status` says when a run is held. `oak ci wait`
@@ -354,22 +361,23 @@ not blindly retried. Network errors, HTTP 408, 5xx, redirects, and malformed suc
 responses are likewise unconfirmed. Diagnostics never echo response bodies or
 redirect targets because those can contain credentials or private logs.
 
-## oak ci publish — publishing with a workflow
+## oak ci publish — running a protected workflow
 
 ```bash
 oak ci publish WORKFLOW [--commit HASH [--pause-auto-publish]] [--yes|--dry-run] [--wait[=MIN]] [--json]
 ```
 
-A publish workflow is a workflow the repo has set up to publish (Settings
-→ CI): its secrets, runners, reviewers and mode belong to it, on the
-server. It runs only through a release authorization, never on a push, and
-only from `main`. It can also auto-publish on its own, after each verified
-commit or on a daily timer; this command is for manual-publish and for
-rollback. WORKFLOW is its name (`release`; the file name or path it had as a
+A protected workflow is a workflow with workflow settings of its own
+(Settings → CI → the workflow): its secrets and variables, approvers, bound
+runners, an optional pin and its trigger mode belong to it, on the server.
+It runs exactly one job at an exact commit on `main`, through a release
+authorization, never on a push. It can also run on its own, through
+`on: workflow_run` after the workflows it waits for pass, or `on: schedule`
+once a day; this command is for approved runs and for rollback. WORKFLOW is its name (`release`; the file name or path it had as a
 file still works); the older `-e NAME` still works. `oak ci
 deploy` is an alias. `oak ci publish` first fetches the server's release
 preview — `main`'s head commit, the workflow definition's hash, the event, the
-settings' policy version, its reviewers, whether a bound runner is online,
+settings' policy version, its approvers, whether a bound runner is online,
 and any `problems` — then, after confirmation, POSTs those exact values. The
 server refuses (409) if the head, the file, or the settings moved since the
 preview, so what was shown is what runs. API keys need the explicit `release`
@@ -388,7 +396,7 @@ scope (the server's refusal is surfaced as-is).
 - Exit codes: `0` authorized (or a dry run that would proceed); `1` not
   ready (see `problems`), declined, or the waited run failed; `2`
   confirmation needed; `3` wait timed out; `6` server/auth refusal, including
-  `can_authorize: false` (the caller is not one of the reviewers).
+  `can_authorize: false` (the caller is not one of the approvers).
 - The POST is not idempotent and never retried. A network loss, 408, 5xx
   (other than the deliberate 503 "no runner online"), redirect, or unreadable
   receipt is an unconfirmed outcome: inspect `oak ci runs` before deploying
@@ -404,10 +412,10 @@ release.** Use `--dry-run --json` to report what would ship.
 oak finish --desc-file /tmp/desc.txt --json   # describe + publish
 oak pull                                       # up to date with main
 oak merge --json                               # land it; nothing waits on CI
-oak ci status                                  # afterwards: each service on main (0 passing, 3 running, 1 failing)
+oak ci status                                  # afterwards: each workflow on main (0 passing, 3 running, 1 failing)
 ```
 
-When a service fails on main: `oak ci logs <run-id>` → start a task → fix →
+When a workflow fails on main: `oak ci logs <run-id>` → start a task → fix →
 test locally → merge; or `oak ci rerun <run-id>` if the failure was
 infrastructure. If push or merge reports an unconfirmed publication, inspect
 the exact remote branch with the emitted read-only command before deciding
