@@ -23,7 +23,7 @@ Oak's server-side PostgreSQL storage lives in `../server/crates/oak-storage`.
 
 ## Installing
 
-Oak is in **public beta** (v0.113.0). Install the prebuilt `oak` binary:
+Oak is in **public beta** (v0.114.0). Install the prebuilt `oak` binary:
 
 ```bash
 curl -fsSL oak.space/install | sh

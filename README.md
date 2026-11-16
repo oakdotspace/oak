@@ -23,7 +23,7 @@ hashing (no SQLite/git) with default features off:
 
 ```toml
 [dependencies]
-oakvcs-core = { version = "0.113.0", default-features = false }
+oakvcs-core = { version = "0.114.0", default-features = false }
 ```
 
 The crate is published as `oakvcs-core` but imported as `oak_core`.
@@ -33,7 +33,7 @@ Add the default `local-repo` feature when you also want the on-disk
 
 ## Installing the CLI
 
-Oak is in **public beta** (v0.113.0). The quickest way in is the prebuilt
+Oak is in **public beta** (v0.114.0). The quickest way in is the prebuilt
 `oak` binary:
 
 ```bash
@@ -74,7 +74,7 @@ Each link serves the latest stable `oak` for that platform:
 | Windows x86_64 | [oak-windows-x86_64.exe](https://oak.space/api/releases/latest/windows-x86_64) |
 
 Add `/sha256` or `/minisig` to a link for its checksum or minisign signature,
-and swap `latest` for a version (`v0.113.0`) to pin one. Make the file
+and swap `latest` for a version (`v0.114.0`) to pin one. Make the file
 executable, rename it `oak` (`oak.exe` on Windows) and put it on your `PATH`.
 What changed in each release is in [`docs/`](docs/) as `release-X.Y.Z.md`.
 
