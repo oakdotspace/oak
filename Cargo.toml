@@ -5,16 +5,10 @@
 #                         standalone — e.g. a Unity integration depends on just
 #                         this with `default-features = false`)
 #   cli/  → oakvcs-cli   (the `oak` binary)
-#   engine/ → oakvcs-engine (the C library the editor extensions load; never
-#                         published, see docs/engine-contract.md)
 #
 # The server isn't a member of this workspace, and nothing here depends on it.
 [workspace]
-members = ["core", "cli", "engine"]
-# A plain `cargo build` leaves the engine library out. It must build on its own
-# (`-p oakvcs-engine`): built alongside the CLI, feature unification would turn
-# oak-core's `local-repo` on for it.
-default-members = ["core", "cli"]
+members = ["core", "cli"]
 resolver = "2"
 
 [workspace.package]

@@ -2,7 +2,6 @@ pub mod capabilities;
 pub mod change_set;
 pub mod chunking;
 pub mod diff;
-pub mod engine;
 pub mod error;
 pub mod hash;
 pub mod hash_format;
@@ -44,7 +43,6 @@ pub use diff::{
     binary_or_large_notice, binary_or_oversize_notice, inline_diff_ranges, is_binary, DiffLine,
     FileDiff, FileStatus, Hunk, DEFAULT_CONTEXT_LINES, MAX_TEXT_DIFF_BYTES,
 };
-pub use engine::{detect_engine, GameEngine};
 pub use error::{
     CommitPhaseError, DescriptionStaleState, ErrorCode, ExitCode, FinishBlocker, FinishPhaseError,
     FinishPreflightError, MissingApproval, OakError, OakErrorKind, Result, RootRefusal,

@@ -1,9 +1,8 @@
 # Oak CLI — build / install / release.
 #
-# Run from the workspace root. This repo is a Cargo workspace with three members:
-# `core/` (oakvcs-core), `cli/` (oakvcs-cli, which produces the `oak` binary) and
-# `engine/` (oakvcs-engine, the library the editor extensions load, built only
-# with an explicit `-p`; see the root Cargo.toml). The CLI depends on `oak-core` via an in-workspace path, so no
+# Run from the workspace root. This repo is a Cargo workspace with two members:
+# `core/` (oakvcs-core) and `cli/` (oakvcs-cli, which produces the `oak` binary).
+# The CLI depends on `oak-core` via an in-workspace path, so no
 # `[patch.crates-io]` is needed — a plain build resolves core from ./core.
 
 CARGO ?= $(shell if command -v cargo >/dev/null 2>&1; then command -v cargo; elif [ -x "$(HOME)/.cargo/bin/cargo" ]; then printf '%s\n' "$(HOME)/.cargo/bin/cargo"; else printf '%s\n' cargo; fi)
@@ -73,11 +72,7 @@ NOTARY_PROFILE ?= oak-notary
 # Release version, e.g. v0.94.0 — derived from the workspace package version.
 VERSION ?= v$(shell awk '/^\[workspace.package\]/{f=1} f&&/^version *=/{gsub(/[" ]/,"");split($$0,a,"=");print a[2];exit}' Cargo.toml)
 
-# The line-coverage floor for oakvcs-engine: docs/engine-contract.md's bar.
-ENGINE_COVERAGE_MIN ?= 90
-
 .PHONY: build install test fmt lint check ci macos-app \
-        engine-pure engine-coverage \
         release-proof test-release-scripts \
         build-release-all build-release-macos build-release-linux \
         build-release-windows build-release-windows-xwin \
@@ -138,26 +133,10 @@ check: fmt lint test
 # under nextest so each test gets its own process — the mount tests share a
 # process-global OAK_MOUNTS_ROOT env var and race under `cargo test`'s in-process
 # threads, but pass cleanly when isolated. Needs `cargo install cargo-nextest`.
-ci: engine-pure engine-coverage
+ci:
 	$(CARGO) fmt --all --check
 	$(CARGO) clippy --workspace --all-targets -- -D warnings
 	$(CARGO) nextest run --workspace
-
-# oakvcs-engine links no storage, async runtime or network stack. A dependency
-# that brings one in is a contract change, not a Cargo.lock detail.
-engine-pure:
-	@tree="$$($(CARGO) tree -p oakvcs-engine -e normal --prefix none)"; \
-	if printf '%s\n' "$$tree" | grep -E '^(rusqlite|gix|tokio|reqwest|hyper|rayon|zstd) '; then \
-		echo "Error: oakvcs-engine must stay pure; the crates above must not be in its dependency tree."; \
-		exit 1; \
-	fi
-
-# The merge gate's coverage check, also in .oak/workflows/ci.yml. Counts only
-# engine/: oak-core has its own tests. Needs `cargo install cargo-llvm-cov` and
-# `rustup component add llvm-tools-preview`.
-engine-coverage:
-	$(CARGO) llvm-cov -p oakvcs-engine --summary-only --fail-under-lines $(ENGINE_COVERAGE_MIN) \
-		--ignore-filename-regex '(^|/)(core|cli)/'
 
 # Non-mutating launch/release readiness proof. This mirrors the source checks
 # and crates.io dry-run semantics in .oak/workflows/publish-crates.yml:

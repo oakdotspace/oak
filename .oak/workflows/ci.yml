@@ -1,7 +1,6 @@
 # Native-CI checks for the oak CLI workspace (oakvcs-core + oakvcs-cli) —
 # the same suite as `make ci` and the GitHub Actions workflow
-# (.github/workflows/ci.yml): fmt -> clippy -> nextest -> doctests, then the
-# oakvcs-engine purity and coverage gates (these two are native CI only), on a
+# (.github/workflows/ci.yml): fmt -> clippy -> nextest -> doctests, on a
 # self-hosted Linux x86_64 runner carrying the `oak-ci` label. Oak runs this
 # file as GitHub Actions syntax; the runner image is oakspace's
 # infra/ci-runner (Rust 1.94 + rustfmt/clippy + nextest), so the install steps
@@ -59,8 +58,6 @@ jobs:
       # nextest is baked into the image; the guard covers a stale image.
       - name: install nextest
         run: bash scripts/bootstrap-ci-tool.sh cargo-nextest
-      - name: install cargo-llvm-cov
-        run: bash scripts/bootstrap-ci-tool.sh cargo-llvm-cov
       - name: fmt
         run: . "$HOME/.cargo/env" && cargo fmt --all -- --check
       - name: clippy
@@ -75,12 +72,5 @@ jobs:
       # stay gated (none exist today; this keeps future ones honest).
       - name: doctests
         run: . "$HOME/.cargo/env" && cargo test --workspace --doc
-      # The engine library's bar (docs/engine-contract.md): pure dependencies
-      # and 90% line coverage of engine/. llvm-cov rebuilds with its own
-      # instrumented profile, so this runs on its own package only.
-      - name: engine stays pure
-        run: . "$HOME/.cargo/env" && make engine-pure
-      - name: engine coverage
-        run: . "$HOME/.cargo/env" && make engine-coverage
       - name: disk after build
         run: df -h . && du -sh target "$HOME/.cargo/registry" "$HOME/.cargo/git" 2>/dev/null || true

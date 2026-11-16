@@ -3,7 +3,7 @@ use std::io::IsTerminal;
 use std::path::Path;
 
 use dialoguer::Confirm;
-use oak_core::{detect_engine, Branch, MetadataKey, OakError, Result};
+use oak_core::{Branch, MetadataKey, OakError, Result};
 use oak_core::{Repository, SqliteRepository};
 
 use crate::output;
@@ -163,27 +163,6 @@ pub fn run_reporting(path: &Path, interactive: bool) -> Result<InitOutcome> {
             branch_name,
             output::colors::RESET,
         ));
-    }
-
-    // Detect game engine and offer to create .oakignore
-    if let Some(engine) = detect_engine(path) {
-        let oakignore_path = path.join(".oakignore");
-        if !oakignore_path.exists() && interactive {
-            let create = Confirm::new()
-                .with_prompt(format!(
-                    "Detected {engine} project. Create .oakignore with recommended ignore patterns? (highly recommended)"
-                ))
-                .default(true)
-                .interact()
-                .map_err(|e| OakError::Io(std::io::Error::other(e)))?;
-
-            if create {
-                fs::write(&oakignore_path, engine.oakignore_contents())?;
-                if !quiet_stdout {
-                    output::success("Created .oakignore with recommended ignore patterns");
-                }
-            }
-        }
     }
 
     // Offer to write an AGENTS.md so coding agents know this is an Oak repo.
