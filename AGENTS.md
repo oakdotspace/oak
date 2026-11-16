@@ -100,6 +100,7 @@ oak ci approve RUN_ID --commit HASH --json
 oak ci publish WORKFLOW [--commit HASH] [--yes|--dry-run] [--wait[=MIN]] --json # preview, then authorize a publish (`deploy` is an alias)
 oak workflow list|show|set|history|diff|rm --json # CI workflows: kept on the server, not in the repo (edit: $EDITOR)
 oak workflow set ci -f FILE --expected-version N --json # save a definition (GitHub Actions YAML); --new creates only
+oak workflow try ci -f FILE [--branch B] --json # run a definition once without saving it (a draft run)
 
 oak feedback show fb-165 --json    # admin-only redacted detail; revision is optional on older servers
 oak feedback transition fb-165 --expected-revision TOKEN --status in_progress --json

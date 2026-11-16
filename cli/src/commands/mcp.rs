@@ -7,8 +7,9 @@
 //! reach the protocol stream.
 //!
 //! Tools are read-only unless the server was started with `--allow-write`, and
-//! even then only commit, describe and push. Merging and closing change what
-//! the team sees and aren't exposed: those stay a deliberate CLI step.
+//! even then only commit, describe, push, and saving or trying a CI workflow.
+//! Merging and closing change what the team sees and aren't exposed: those
+//! stay a deliberate CLI step.
 
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
@@ -343,7 +344,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "oak_ci_status",
-        description: "Each CI service (workflow file) on main: passing, failing since a commit, or running. CI runs on main after merges.",
+        description: "Each CI service (workflow) on main: passing, failing since a commit, or running. CI runs on main after merges.",
         params: &[],
         write: false,
         // 1 is failed or no runs, 3 is still running: both are the answer.
@@ -382,6 +383,99 @@ const TOOLS: &[Tool] = &[
                 .arg("--json")
                 .flag("--failed", !boolean(args, "all_steps")?.unwrap_or(false))
                 .option("--max-bytes", Some(max_bytes.to_string())))
+        },
+    },
+    Tool {
+        name: "oak_workflow_list",
+        description: "The repo's CI workflows: name, version, what starts each. Workflows are \
+                      kept on the server, not in the repo's files.",
+        params: &[],
+        write: false,
+        ok_codes: JSON_OK,
+        shape: None,
+        build: |_| Ok(Invocation::new(&["workflow", "list", "--json"])),
+    },
+    Tool {
+        name: "oak_workflow_show",
+        description: "One CI workflow with its GitHub Actions YAML definition and version.",
+        params: &[
+            required("name", "string", "The workflow's name"),
+            param("version", "integer", "An older version instead of the current one"),
+        ],
+        write: false,
+        ok_codes: JSON_OK,
+        shape: None,
+        build: |args| {
+            let name = require(string(args, "name")?, "name")?;
+            Ok(Invocation::new(&["workflow", "show"])
+                .arg(name)
+                .arg("--json")
+                .option("--version", numeric(args, "version")?))
+        },
+    },
+    Tool {
+        name: "oak_workflow_set",
+        description: "Save a CI workflow's definition (GitHub Actions YAML) as its next version, \
+                      or create it. Pass expected_version (from oak_workflow_show) so a \
+                      concurrent save isn't overwritten, or new to create only. It runs on main \
+                      from the next merge.",
+        params: &[
+            required("name", "string", "The workflow's name"),
+            required("definition", "string", "The whole YAML definition"),
+            param("expected_version", "integer", "Save only if it is at this version now"),
+            param("new", "boolean", "Create only: refuse if the workflow exists"),
+        ],
+        write: true,
+        ok_codes: JSON_OK,
+        shape: None,
+        // The YAML goes over stdin.
+        build: |args| {
+            let name = require(string(args, "name")?, "name")?;
+            let definition = match args.get("definition") {
+                Some(Value::String(text)) if !text.trim().is_empty() => text.clone(),
+                _ => return Err("definition is required".to_string()),
+            };
+            let invocation = Invocation::new(&["workflow", "set"])
+                .arg(name)
+                .arg("-f")
+                .arg("-")
+                .arg("--json")
+                .option("--expected-version", numeric(args, "expected_version")?)
+                .flag("--new", boolean(args, "new")?.unwrap_or(false));
+            Ok(Invocation {
+                stdin: Some(definition),
+                ..invocation
+            })
+        },
+    },
+    Tool {
+        name: "oak_workflow_try",
+        description: "Run a CI workflow definition once on a branch's head without saving it \
+                      (a draft). Returns the run to follow with oak_ci_logs.",
+        params: &[
+            required("name", "string", "The workflow's name"),
+            required("definition", "string", "The whole YAML definition"),
+            param("branch", "string", "The branch to run on (default: main)"),
+        ],
+        write: true,
+        ok_codes: JSON_OK,
+        shape: None,
+        build: |args| {
+            let name = require(string(args, "name")?, "name")?;
+            let definition = match args.get("definition") {
+                Some(Value::String(text)) if !text.trim().is_empty() => text.clone(),
+                _ => return Err("definition is required".to_string()),
+            };
+            let invocation = Invocation::new(&["workflow", "try"])
+                .arg(name)
+                .arg("-f")
+                .arg("-")
+                .arg("--json")
+                .option("--branch", string(args, "branch")?);
+            Ok(Invocation {
+                stdin: Some(definition),
+                ..invocation
+            })
         },
     },
     Tool {
@@ -792,6 +886,37 @@ mod tests {
     }
 
     #[test]
+    fn workflow_tools_pass_the_definition_on_stdin() {
+        let args = |name: &str, value: Value| build(name, value).unwrap().args.join(" ");
+        assert_eq!(args("oak_workflow_list", json!({})), "workflow list --json");
+        assert_eq!(
+            args("oak_workflow_show", json!({ "name": "ci", "version": 2 })),
+            "workflow show ci --json --version 2"
+        );
+        let set = build(
+            "oak_workflow_set",
+            json!({ "name": "ci", "definition": "on: [push]\n", "expected_version": 3 }),
+        )
+        .unwrap();
+        assert_eq!(
+            set.args.join(" "),
+            "workflow set ci -f - --json --expected-version 3"
+        );
+        assert_eq!(set.stdin.as_deref(), Some("on: [push]\n"));
+        let tried = build(
+            "oak_workflow_try",
+            json!({ "name": "ci", "definition": "jobs: {}", "branch": "fix" }),
+        )
+        .unwrap();
+        assert_eq!(
+            tried.args.join(" "),
+            "workflow try ci -f - --json --branch fix"
+        );
+        assert!(build("oak_workflow_set", json!({ "name": "ci" })).is_err());
+        assert!(build("oak_workflow_show", json!({ "name": "--all" })).is_err());
+    }
+
+    #[test]
     fn write_tools_are_hidden_and_refused_by_default() {
         let names = |server: &Server| -> Vec<String> {
             ask(
@@ -827,7 +952,7 @@ mod tests {
     fn nothing_that_lands_or_closes_a_branch_is_exposed() {
         for tool in TOOLS {
             let invocation = (tool.build)(&json!({
-                "branch": "x", "run_id": 1, "description": "x",
+                "branch": "x", "run_id": 1, "description": "x", "name": "x", "definition": "x",
             }))
             .unwrap();
             for word in ["merge", "close", "reset"] {
@@ -839,9 +964,18 @@ mod tests {
     }
 
     #[test]
-    fn write_tools_are_exactly_commit_describe_and_push() {
+    fn write_tools_are_exactly_commit_describe_push_and_workflows() {
         let writes: Vec<_> = TOOLS.iter().filter(|t| t.write).map(|t| t.name).collect();
-        assert_eq!(writes, ["oak_commit", "oak_desc", "oak_push"]);
+        assert_eq!(
+            writes,
+            [
+                "oak_workflow_set",
+                "oak_workflow_try",
+                "oak_commit",
+                "oak_desc",
+                "oak_push"
+            ]
+        );
     }
 
     #[test]

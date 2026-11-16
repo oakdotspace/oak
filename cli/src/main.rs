@@ -2966,6 +2966,31 @@ enum WorkflowCommands {
         target: WorkflowTargetArgs,
     },
 
+    /// Run a definition once without saving it (a draft)
+    ///
+    /// Runs FILE (or stdin, with `-f -`) as the workflow NAME on a branch's
+    /// head, without saving it. The draft run never counts for a service on
+    /// main and can't be re-run. Follow it with `oak ci wait`. Not for a
+    /// workflow that publishes.
+    Try {
+        name: String,
+
+        /// The YAML file, or `-` for stdin
+        #[arg(short = 'f', long = "file", value_name = "FILE")]
+        file: PathBuf,
+
+        /// The branch to run on (default: main)
+        #[arg(long, value_name = "BRANCH")]
+        branch: Option<String>,
+
+        /// Run only if the branch's head is still this commit
+        #[arg(long, value_name = "HASH")]
+        expected_commit: Option<String>,
+
+        #[command(flatten)]
+        target: WorkflowTargetArgs,
+    },
+
     /// List a workflow's saved versions
     History {
         name: String,
@@ -3047,6 +3072,22 @@ impl WorkflowCommands {
             WorkflowCommands::Edit { name, target } => {
                 (target, WorkflowAction::Edit { name }, true)
             }
+            WorkflowCommands::Try {
+                name,
+                file,
+                branch,
+                expected_commit,
+                target,
+            } => (
+                target,
+                WorkflowAction::Try {
+                    name,
+                    file,
+                    branch,
+                    expected_commit,
+                },
+                true,
+            ),
             WorkflowCommands::History {
                 name,
                 limit,

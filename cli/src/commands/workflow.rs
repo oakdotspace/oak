@@ -37,6 +37,12 @@ pub enum WorkflowAction {
     Edit {
         name: String,
     },
+    Try {
+        name: String,
+        file: PathBuf,
+        branch: Option<String>,
+        expected_commit: Option<String>,
+    },
     History {
         name: String,
         limit: Option<i64>,
@@ -91,6 +97,16 @@ struct VersionWire {
     created_at: String,
     #[serde(default)]
     definition: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TryWire {
+    run_id: i64,
+    workflow: String,
+    branch: String,
+    commit: String,
+    #[serde(default)]
+    awaiting_approval: bool,
 }
 
 #[derive(Deserialize)]
@@ -312,6 +328,7 @@ pub async fn run(
     match &action {
         WorkflowAction::Show { name, .. }
         | WorkflowAction::Edit { name }
+        | WorkflowAction::Try { name, .. }
         | WorkflowAction::History { name, .. }
         | WorkflowAction::Diff { name, .. }
         | WorkflowAction::Rm { name } => {
@@ -357,7 +374,7 @@ pub async fn run(
             for w in &list.workflows {
                 let what = match &w.error {
                     Some(error) => format!("doesn't parse: {error}"),
-                    None => w.triggers.join(", "),
+                    None => format!("runs {}", w.triggers.join(", and ")),
                 };
                 let by = w
                     .updated_by
@@ -467,6 +484,47 @@ pub async fn run(
                     Err(error)
                 }
             }
+        }
+        WorkflowAction::Try {
+            name,
+            file,
+            branch,
+            expected_commit,
+        } => {
+            let definition = read_definition(&file)?;
+            let mut body = json!({ "definition": definition });
+            if let Some(branch) = branch {
+                body["branch"] = json!(branch);
+            }
+            if let Some(commit) = expected_commit {
+                body["expected_commit"] = json!(commit);
+            }
+            let value = api
+                .send(Method::POST, &format!("/{name}/try"), Some(&body))
+                .await?;
+            if json {
+                output::print_json(&value)?;
+                return Ok(0);
+            }
+            let run: TryWire = decode(&value)?;
+            output::success(&format!(
+                "Started draft run {} of {} on {} at {}",
+                run.run_id,
+                run.workflow,
+                run.branch,
+                &run.commit[..run.commit.len().min(12)]
+            ));
+            if run.awaiting_approval {
+                output::info("It waits for approval: a writer who can read the whole repo approves it on its page.");
+            }
+            output::info(&format!(
+                "Nothing was saved. Follow it with `oak ci wait {} --commit {}`; save the definition with `oak workflow set {} -f {}`.",
+                run.run_id,
+                run.commit,
+                run.workflow,
+                file.display()
+            ));
+            Ok(0)
         }
         WorkflowAction::History { name, limit } => {
             let path = match limit {

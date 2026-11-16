@@ -146,3 +146,4 @@ workflow list	json
 workflow rm	json	
 workflow set	json	
 workflow show	json	
+workflow try	json	

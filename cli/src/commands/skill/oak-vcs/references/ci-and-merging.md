@@ -34,11 +34,16 @@ oak workflow set ci -f /tmp/ci.yml --expected-version 3 --json
 oak workflow set lint -f /tmp/lint.yml --new --json   # create; refuses if it exists
 oak workflow diff ci                           # what the last save changed
 oak workflow history ci --json
+oak workflow try ci -f /tmp/ci.yml --branch my-task --json   # run once, unsaved
+oak ci wait RUN_ID --commit FULL_HASH --summary --json       # follow the draft
 ```
 
 - Always pass `--expected-version N` (or `--new`) so you never overwrite
   someone else's save; a mismatch is refused with the current version.
 - A definition that doesn't parse is refused with the reason; fix and retry.
+- Test a change before saving it with `oak workflow try`: a draft run on a
+  branch's head that never counts for main and isn't saved.
+- A run records the workflow version it used; Re-run rebuilds that version.
 - Keep definitions short: put the work in a script in the repo
   (`run: bash scripts/ci/test.sh`) so code and CI change in the same commit.
   To change how tests run, change the script on a branch and merge it.
@@ -46,7 +51,9 @@ oak workflow history ci --json
   Saving is immediate and isn't part of any branch, so tell the user what you
   saved.
 - A publish workflow (one with publish settings) can only be changed by the
-  organization's owners and admins.
+  organization's owners and admins. Its `on:` says when it publishes:
+  `workflow_run: {workflows: [api]}` after those pass on main,
+  `schedule: [{cron: "30 3 * * *"}]` once a day, neither = on approval.
 
 ## oak merge
 
