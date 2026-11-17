@@ -691,7 +691,7 @@ pub(super) enum Commands {
     /// List a repo's path rules and the groups that own them
     ///
     /// List a repo's ownership boundaries: each directory or file with its
-    /// owner team, whether a change there needs that team's approval
+    /// owner group, whether a change there needs that group's approval
     /// (`required`, `advisory` or `off`), and who may read and write it.
     /// Boundaries live on the server; ones over paths you can't read aren't
     /// listed.
@@ -713,7 +713,7 @@ pub(super) enum Commands {
     ///
     /// Who owns a path: the deepest ownership boundary covering it. With
     /// --branch, the boundaries the current branch touches, with their owner
-    /// teams, approval settings and approval state (the same block rides on
+    /// groups, approval settings and approval state (the same block rides on
     /// `oak finish --json` and `oak merge --json`). Read-only.
     Owners {
         /// A repo-relative path.
@@ -858,7 +858,7 @@ pub(super) enum Commands {
     ///
     /// Where a boundary's approval setting is `required`, `oak merge` is
     /// refused (HTTP 409, `approvals_required`) until someone in its owner
-    /// team, who didn't work on the branch, approves the branch's changes
+    /// group, who didn't work on the branch, approves the branch's changes
     /// there. Editing them needs a new approval; other pushes keep it.
     ///
     /// An approval comes from a person: use the branch page, or an API key
