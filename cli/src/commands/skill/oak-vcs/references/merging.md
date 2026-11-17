@@ -1,7 +1,7 @@
 # Merging and marks
 
-Merging in Oak is a server-side squash of the current branch into its parent
-(normally `main`). The branch description becomes the merge message.
+Merging in Oak is a server-side squash of the current branch into `main`. The
+branch description becomes the merge message.
 
 **Oak runs none of your code on the server, before or after a merge.** The
 flow:
@@ -22,7 +22,7 @@ saying so and exit non-zero.
 ## oak merge
 
 ```bash
-oak merge [BRANCH]        # merge (defaults to current branch) into its parent
+oak merge [BRANCH]        # merge (defaults to current branch) into main
 oak merge --dry-run --json  # merge prediction certified against remote main; no push or file changes
                             # (one head request; fetches main only if it moved; --offline: no request, exit 7)
 oak merge --json          # machine-readable server merge result
@@ -49,14 +49,14 @@ bots move to record what has passed what (`server-good`, `server-prod`,
 `cli-released`). It moves forward along main only, and only once every mark
 it `requires` is at or past the commit; rolling back takes a repo admin (or
 the owners, with `allow_group_rollback`). Its owner group's members move it;
-service accounts on that group count.
+org agents on that group count.
 
 ```bash
 oak mark list --json                          # each mark, its commit, how far behind main
 oak mark show server-prod --json
 oak mark move server-good main --note "tests pass" --json
 oak mark log server-prod -n 20 --json         # moves with their reports
-oak mark report main --name tests --body "412 passed"
+oak report main --name tests --body "412 passed"   # `oak report main` lists them
 ```
 
 **Agent norm: never move a mark that deploys (`server-prod`, `cli-released`)
@@ -90,9 +90,8 @@ oak branch show BRANCH --remote --json
 oak log --remote --branch main --json -n 20
 ```
 
-Use the actual parent instead of `main` for a stacked branch. The remote
-branch's `closed` status confirms closure, not why it closed. Look for the
-parent log's `merge_parent` matching the exact published branch head and its
+The remote branch's `closed` status confirms closure, not why it closed. Look
+for the parent log's `merge_parent` matching the exact published branch head and its
 `merge_source_branch` matching the branch. This is squash provenance even
 though the new commit hash differs. If the record is outside the page, follow
 `next_command` until found or `complete` is true. A truncated page without a
@@ -112,13 +111,6 @@ or `oak log --remote --json --from FULL_HASH` for history from a specific
 commit (`--from` works only with `--remote`).
 
 ## Reviewing branches without switching
-
-`oak branch train A B --against main --json` previews independent sibling
-contributions cumulatively in the supplied order; `--remote` pins remote heads
-and checks for movement afterward. Each candidate has its own tree identity
-and still needs validation. It does not publish or supply landing authority.
-Stacked/shared-unlanded ancestry is unsupported; missing data stops prediction.
-See `docs/branch-train-preview.md` for the contract and limits.
 
 ```bash
 oak branch review NAME [--merge-preview] [--remote [--repo OWNER/NAME]] [--json]
@@ -201,3 +193,18 @@ still reported as such (`merge_conflicts` / `target_risk_unknown`), ahead of
 "uncertified". Every recommended merge command names its branch
 (`oak merge BRANCH`; `oak switch BRANCH` before `oak pull`), so running the
 advice for a branch you are not on never lands the current one.
+
+### Reading review evidence
+
+`--json --hunks --line-numbers` adds structured `hunks` (`old_line`/`new_line`
+per line), and `--print --line-numbers` numbers the patch. Branch diff and
+review JSON says what its rows prove with `evidence_kind` (`snapshot`,
+`contribution`, `predicted_merge`). In snapshot rows,
+`basis: "snapshot_absence"` means "absent on the branch", not "the branch
+deleted it". `ancestry_diagnostic` names missing ancestry edges and whether
+they can matter for the merge base (`below_proven_base: true|"unknown"`).
+When a verified straight ancestry path proves one compared tip is the base,
+older ancestry diagnostics are bounded. `residual_scan_complete: false` with
+`truncated: true` means gap counts cover only the inspected sample; it does
+not mean all old history is present. The merge-base proof itself is complete.
+Divergent or uncertain ancestry still requires the full certification walk.

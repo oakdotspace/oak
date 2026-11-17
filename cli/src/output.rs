@@ -1180,10 +1180,6 @@ pub struct StatusJson {
     pub branch: Option<String>,
     pub branch_description: Option<String>,
     pub parent: Option<String>,
-    /// Present only for a stacked branch: its stack from the trunk up,
-    /// ending with this branch (`["main", "a", "b"]`).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub stack: Option<Vec<String>>,
     pub head: Option<String>,
     pub branch_status: Option<String>,
     pub unmerged_commit_count: usize,
@@ -1254,10 +1250,6 @@ pub struct StatusCompactJson {
     pub branch: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
-    /// Present only for a stacked branch: its stack from the trunk up,
-    /// ending with this branch (`["main", "a", "b"]`).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub stack: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1293,32 +1285,6 @@ pub struct StatusChangeCountsJson {
     pub modified: usize,
     pub deleted: usize,
     pub renamed: usize,
-}
-
-#[derive(Debug, Serialize)]
-pub struct InfoJson {
-    pub schema_version: u32,
-    pub branch: Option<String>,
-    pub branch_description: Option<String>,
-    pub parent: Option<String>,
-    /// Present only for a stacked branch: its stack from the trunk up,
-    /// ending with this branch (`["main", "a", "b"]`).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub stack: Option<Vec<String>>,
-    pub head: Option<String>,
-    pub branch_status: Option<String>,
-    pub repo_owner: Option<String>,
-    pub repo_name: Option<String>,
-    pub remote_url: Option<String>,
-    pub merge_in_progress: bool,
-    pub sync_in_progress: bool,
-    pub progress_state: ProgressStateJson,
-    /// Absolute working-tree root (informational only).
-    pub repository_root: Option<String>,
-    /// Repository web page; null when no remote is linked.
-    pub web_url: Option<String>,
-    /// Current branch's web page; null when no remote is linked or detached.
-    pub review_url: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Clone)]
@@ -2446,7 +2412,7 @@ mod tests {
         assert_eq!(envelope.error.conflict_paths, Vec::<String>::new());
         assert_eq!(
             envelope.error.recommended_next_commands,
-            vec!["oak info --json".to_string()]
+            vec!["oak status --json".to_string()]
         );
 
         let envelope = JsonErrorEnvelope::from_error(&oak_core::OakError::RepoNotLinked(
@@ -2464,7 +2430,7 @@ mod tests {
             envelope.error.recommended_next_commands,
             vec![
                 crate::commands::push::PUSH_REPO_PLACEHOLDER_COMMAND.to_string(),
-                "oak info --json".to_string()
+                "oak status --json".to_string()
             ]
         );
 

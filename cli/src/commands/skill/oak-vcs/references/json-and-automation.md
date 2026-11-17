@@ -96,14 +96,13 @@ still appear there.)
   In both cases the document has one advice list: `error.
   recommended_next_commands` repeats the document's top-level list.
 - So for the commands above and every envelope, a non-zero exit has
-  `error.code`. Three kinds of document are deliberately different:
+  `error.code`. Two kinds of document are deliberately different:
   - commands that answer through the exit code (`oak diff --exit-code`,
     `--check`, `--verify-fingerprint`,
-    `oak file|refs|tree inspect`, `oak branch train`, `oak close --remote`
+    `oak doctor file|refs|tree`, `oak close --remote`
     with several branches): the document has no `error`; the code is the
     answer;
-  - `oak doctor --json` exit 6/8: the report's `outcome` is the answer;
-  - a git-backed checkout's `oak pull --json` conflict receipt.
+  - `oak doctor --json` exit 6/8: the report's `outcome` is the answer.
 - `oak feedback` keeps its own exit codes (usage 2, failed request 1).
   `oak feedback transition` failures add `error.feedback_transition`.
 

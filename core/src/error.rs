@@ -287,7 +287,7 @@ pub enum OakError {
 
     /// The named branch is the trunk, which exists only on the server and is
     /// never checked out locally.
-    #[error("IO error: {0}")]
+    #[error("{0}")]
     TrunkIsServerOnly(String),
 
     /// No stored credential for `remote`. Nothing was sent.

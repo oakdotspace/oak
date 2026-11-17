@@ -13,7 +13,6 @@ use crate::commands::merge_tree::{Removed, WorktreeDiff};
 use crate::materialize::{ApplyReport, MissingBlobs};
 use crate::output;
 use crate::remote_head::{self, ObserveOptions, RemoteHeadObservation, RemoteHeadSource};
-use crate::resolve::Backend;
 use crate::workdir_lock::WorkdirLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,19 +90,16 @@ pub fn run_with_policy(
     let name = name.as_str();
 
     // `main` only exists on the server. Locally users always work on a
-    // feature/personal branch, so reject any attempt to switch to it. A
-    // git-backed repo is the exception: there `main` is an ordinary local
-    // branch that `oak pull` keeps current and the git host merges into.
-    let git_backed = matches!(ctx.backend, crate::resolve::Backend::Git { .. });
-    if !detach && name == "main" && !git_backed {
+    // feature/personal branch, so reject any attempt to switch to it.
+    if !detach && name == "main" {
         return Err(OakError::TrunkIsServerOnly(
             "`main` only exists on the server — work on a personal/feature branch and let the server squash-merge your branch description onto main".to_string(),
         ));
     }
 
     if detach {
-        // --detach: treat name as a commit hash
-        let hash = Hash::from_hex(name)?;
+        // --detach: treat name as a commit hash or a unique prefix of one
+        let hash = resolve_commit_ref(repo.as_ref(), name)?;
         let commit = repo
             .get_commit(&hash)?
             .ok_or_else(|| OakError::CommitNotFound(hash.to_string()))?;
@@ -255,10 +251,6 @@ fn ensure_manifest_blobs_available(
     manifest: &Manifest,
     target: &str,
 ) -> Result<()> {
-    if !matches!(ctx.backend, Backend::Sqlite) {
-        return Ok(());
-    }
-
     let repo = SqliteRepository::open(&ctx.db_path()?)?;
     // Blobs the server withheld under path-based permissions can't be
     // hydrated — leave them out of the fetch (the working-dir update skips
@@ -349,10 +341,6 @@ fn fetch_remote_branch(
     lock: &WorkdirLock,
     name: &str,
 ) -> Result<bool> {
-    // Only the SQLite backend can ingest a pull response.
-    if !matches!(ctx.backend, Backend::Sqlite) {
-        return Ok(false);
-    }
     let repo = SqliteRepository::open(&ctx.db_path()?)?;
     let Some(remote) = repo
         .get_metadata(MetadataKey::RemoteUrl)?
@@ -463,21 +451,6 @@ fn fetch_remote_branch(
 pub struct BranchCreated {
     /// What the branch actually starts from.
     pub base: BranchBase,
-    /// Why an optional base commit was dropped for main's head (see
-    /// [`BaseRequest::Preferred`]).
-    pub base_dropped: Option<String>,
-}
-
-/// The commit `oak start` asks a new branch to start at instead of main's
-/// head.
-#[derive(Debug, Clone)]
-pub enum BaseRequest {
-    /// Asked for (`oak start --good`): failing to start there fails.
-    Required(Hash),
-    /// The default: if starting there fails before anything is written (the
-    /// commit can't be fetched, or local edits conflict with it), start at
-    /// main's head instead and say why.
-    Preferred(Hash),
 }
 
 /// The commit a new branch starts at, and how that commit is known.
@@ -495,22 +468,13 @@ pub enum BranchBase {
         head: Hash,
         main: RemoteHeadObservation,
     },
-    /// An exact commit on `main` the caller asked for, not necessarily its
-    /// head. The branch
-    /// still parents onto `main`.
-    Commit {
-        head: Hash,
-        main: RemoteHeadObservation,
-    },
 }
 
 impl BranchBase {
     /// How `main` was observed for this creation.
     pub fn main(&self) -> &RemoteHeadObservation {
         match self {
-            BranchBase::Main(main)
-            | BranchBase::CurrentBranch { main, .. }
-            | BranchBase::Commit { main, .. } => main,
+            BranchBase::Main(main) | BranchBase::CurrentBranch { main, .. } => main,
         }
     }
 }
@@ -518,36 +482,7 @@ impl BranchBase {
 /// Create a branch and switch to it. This is the implementation behind
 /// `oak switch -c <name>`.
 pub fn create(path: &Path, name: &str, policy: WorktreePolicy) -> Result<BranchCreated> {
-    create_from_main(path, Some(name), policy, None, &mut false)
-}
-
-/// Create a branch starting at `base`, an exact commit on `main` (fetched
-/// from the remote when it isn't local), and switch to it. Dirty files are
-/// carried the same way as from `main`'s head. `None` is [`create`].
-pub fn create_at(
-    path: &Path,
-    name: &str,
-    policy: WorktreePolicy,
-    base: Option<BaseRequest>,
-) -> Result<BranchCreated> {
-    let (commit, preferred) = match base {
-        Some(BaseRequest::Required(commit)) => (Some(commit), false),
-        Some(BaseRequest::Preferred(commit)) => (Some(commit), true),
-        None => (None, false),
-    };
-    let mut started = false;
-    match create_from_main(path, Some(name), policy, commit.clone(), &mut started) {
-        Err(error) if preferred && !started => {
-            output::vlog(&format!(
-                "start: couldn't start from {}: {error}; using main's head",
-                commit.as_ref().map(ToString::to_string).unwrap_or_default()
-            ));
-            let mut created = create_from_main(path, Some(name), policy, None, &mut started)?;
-            created.base_dropped = Some(error.to_string());
-            Ok(created)
-        }
-        result => result,
-    }
+    create_from_main(path, Some(name), policy)
 }
 
 /// Create a generated branch from latest `main` and switch to it.
@@ -556,66 +491,24 @@ pub fn create_at(
 /// request; `main` is fetched only when it moved). When the remote can't be
 /// reached the branch starts from local `main` and says so.
 pub fn fresh(path: &Path, policy: WorktreePolicy) -> Result<BranchCreated> {
-    create_from_main(path, None, policy, None, &mut false)
+    create_from_main(path, None, policy)
 }
 
-/// `started` turns true once the branch or the worktree has been written;
-/// an error before that left everything as it was.
 fn create_from_main(
     path: &Path,
     name: Option<&str>,
     policy: WorktreePolicy,
-    base: Option<Hash>,
-    started: &mut bool,
 ) -> Result<BranchCreated> {
     // A refusal to overwrite local work is advised as a branch creation's:
     // the edit conflicts with the newer main the branch would start from.
-    create_from_main_inner(path, name, policy, base, started)
+    create_from_main_inner(path, name, policy)
         .map_err(|error| error.in_transition(oak_core::WorktreeTransition::CreateBranch))
-}
-
-/// Make `commit` (a commit on `main` the server named) and its tree local,
-/// fetching them when they aren't: a shallow clone holds only recent history.
-fn ensure_commit_available(ctx: &crate::resolve::RepoContext, commit: &Hash) -> Result<()> {
-    let repo = ctx.open()?;
-    if let Some(found) = repo.get_commit(commit)? {
-        if repo.has_tree(&found.manifest_hash)? {
-            return Ok(());
-        }
-    }
-    if !matches!(ctx.backend, Backend::Sqlite) {
-        return Err(OakError::CommitNotFound(commit.to_string()));
-    }
-    let remote = repo
-        .get_metadata(MetadataKey::RemoteUrl)?
-        .map(|r| r.trim_end_matches('/').to_string())
-        .filter(|r| !r.is_empty())
-        .ok_or_else(|| OakError::CommitNotFound(commit.to_string()))?;
-    let (owner, repo_name) = super::read_repo_identity(repo.as_ref())?;
-    let api_key = super::credentials::effective_token_for_repository(&remote, repo.as_ref());
-    drop(repo);
-    let sqlite = SqliteRepository::open(&ctx.db_path()?)?;
-    let rt = tokio::runtime::Runtime::new().map_err(|e| OakError::Http(e.to_string()))?;
-    rt.block_on(super::blob_fetch::ensure_commits_local(
-        &sqlite,
-        &remote,
-        &owner,
-        &repo_name,
-        api_key.as_deref(),
-        std::slice::from_ref(commit),
-    ))?;
-    match sqlite.get_commit(commit)? {
-        Some(found) if sqlite.has_tree(&found.manifest_hash)? => Ok(()),
-        _ => Err(OakError::CommitNotFound(commit.to_string())),
-    }
 }
 
 fn create_from_main_inner(
     path: &Path,
     name: Option<&str>,
     policy: WorktreePolicy,
-    requested_base: Option<Hash>,
-    started: &mut bool,
 ) -> Result<BranchCreated> {
     let ctx = crate::resolve::resolve(path)?;
     // Branch creation changes the current branch and HEAD even when carrying
@@ -652,10 +545,7 @@ fn create_from_main_inner(
     let head_before_refresh = repo_probe.get_head()?;
     drop(repo_probe);
     let base = observe_main_for_branch_creation(&ctx)?;
-    if let Some(commit) = &requested_base {
-        ensure_commit_available(&ctx, commit)?;
-    }
-    let main_head = requested_base.clone().or_else(|| base.head.clone());
+    let main_head = base.head.clone();
 
     // `main` can legitimately have no commits: a local-only repo can never
     // merge into it (merge needs a remote), and a freshly created server
@@ -691,11 +581,6 @@ fn create_from_main_inner(
     let journal = if materialize {
         let seed_root = root_for_head(repo.as_ref(), seed_head.as_ref())?;
         let plan = WorkingDirMove::plan(repo.as_ref(), &holds, &seed_root)?;
-        if requested_base.is_some() {
-            // An older commit than main's head: the files it writes may
-            // never have been fetched into this checkout.
-            ensure_manifest_blobs_available(&ctx, plan.files(), &branch_name)?;
-        }
         // The move could not be planned as a diff from the snapshot the
         // tree was checked out from (that snapshot, or a tree on the way,
         // is not stored), so nothing says which files are the user's
@@ -724,7 +609,6 @@ fn create_from_main_inner(
             seed_head.clone(),
             Some(branch.clone()),
         )?;
-        *started = true;
         plan.apply(&lock, &root, repo.as_ref())?.finish();
         Some(journal)
     } else {
@@ -734,7 +618,6 @@ fn create_from_main_inner(
     if let Some(journal) = journal {
         journal.finish(&ctx, repo.as_ref())?;
     } else {
-        *started = true;
         repo.store_branch(&branch)?;
         if let Some(ref head) = seed_head {
             repo.set_branch_head(&branch_name, head)?;
@@ -746,9 +629,8 @@ fn create_from_main_inner(
     if std::io::stdout().is_terminal() {
         output::success(&format!("Created branch '{branch_name}' (parent: 'main')"));
     } else {
-        // `oak switch -c` always parents onto main (stacking is the separate
-        // `--stack` path), so "from 'main'" carries no information for a
-        // piped reader — drop it.
+        // `oak switch -c` always parents onto main, so "from 'main'" carries
+        // no information for a piped reader — drop it.
         output::print_line(&format!("Created branch '{branch_name}'"));
     }
 
@@ -759,212 +641,9 @@ fn create_from_main_inner(
                 head,
                 main: base,
             },
-            (false, Some(head)) if requested_base.is_some() => {
-                BranchBase::Commit { head, main: base }
-            }
             (true, None) | (false, _) => BranchBase::Main(base),
         },
-        base_dropped: None,
     })
-}
-
-/// Which branch `oak switch -c --stack` / `--parent` stacks onto.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StackParent {
-    /// `--stack`: the current branch.
-    Current,
-    /// `--parent BRANCH`.
-    Named(String),
-}
-
-impl StackParent {
-    /// `None` means an ordinary, unstacked branch off main (including an
-    /// explicit `--parent main`).
-    pub fn from_flags(stack: bool, parent: Option<String>) -> Option<Self> {
-        match parent {
-            Some(p) if p == oak_core::DEFAULT_BRANCH => None,
-            Some(p) => Some(Self::Named(p)),
-            None if stack => Some(Self::Current),
-            None => None,
-        }
-    }
-}
-
-/// Look up a local branch row for [`oak_core::validate_stack_parent`].
-pub fn local_stack_node(repo: &dyn Repository, name: &str) -> Option<oak_core::StackNode> {
-    repo.get_branch(name)
-        .ok()
-        .flatten()
-        .map(|b| oak_core::StackNode {
-            parent_branch: b.parent_branch,
-            open: b.status == BranchStatus::Open,
-        })
-}
-
-/// The chain of parents from `branch` down to the trunk, tip first:
-/// `["b", "a", "main"]` for `main <- a <- b`. Stops at a branch that isn't
-/// known locally, and is bounded by [`oak_core::MAX_STACK_DEPTH`].
-pub fn stack_chain(repo: &dyn Repository, branch: &str) -> Vec<String> {
-    let mut chain = vec![branch.to_string()];
-    let mut next = repo
-        .get_branch(branch)
-        .ok()
-        .flatten()
-        .and_then(|b| b.parent_branch);
-    while let Some(name) = next {
-        if chain.contains(&name) || chain.len() > oak_core::MAX_STACK_DEPTH {
-            break;
-        }
-        next = if name == oak_core::DEFAULT_BRANCH {
-            None
-        } else {
-            repo.get_branch(&name)
-                .ok()
-                .flatten()
-                .and_then(|b| b.parent_branch)
-        };
-        chain.push(name);
-    }
-    chain
-}
-
-/// The stack to show for `branch`, trunk first (`["main", "a", "b"]`), or
-/// `None` when it isn't stacked (it parents straight onto main, or has no
-/// parent).
-pub fn stack_for_display(repo: &dyn Repository, branch: &str) -> Option<Vec<String>> {
-    let mut chain = stack_chain(repo, branch);
-    if chain.len() < 3 {
-        return None;
-    }
-    chain.reverse();
-    Some(chain)
-}
-
-/// Create a branch stacked on another open branch and switch to it. This is
-/// `oak switch -c [NAME] --stack` (stack on the current branch) and
-/// `oak switch -c [NAME] --parent BRANCH`.
-///
-/// The new branch starts at the parent's head and records the parent as its
-/// `parent_branch`, so `oak pull` syncs from the parent, `oak diff --branch`
-/// shows only this branch's own work, and the server restacks it onto the
-/// parent's parent once the parent lands.
-pub fn create_stacked(
-    path: &Path,
-    name: Option<&str>,
-    parent: StackParent,
-    policy: WorktreePolicy,
-) -> Result<()> {
-    let ctx = crate::resolve::resolve(path)?;
-    let lock = WorkdirLock::acquire(&ctx.oak_dir)?;
-    let root = ctx.work_tree.clone();
-    let repo = ctx.open()?;
-    let current = repo.get_current_branch_name()?;
-
-    let parent_name = match parent {
-        StackParent::Named(name) => name,
-        StackParent::Current => match current.clone() {
-            Some(c) if c != oak_core::DEFAULT_BRANCH => c,
-            _ => {
-                return Err(OakError::InvalidArgument(
-                    "--stack stacks the new branch on the current branch, but you're not on a \
-                     feature branch; use `oak switch -c` for a branch off main"
-                        .to_string(),
-                ))
-            }
-        },
-    };
-
-    if repo.get_branch(&parent_name)?.is_none() {
-        return Err(OakError::InvalidArgument(format!(
-            "can't stack on '{parent_name}': no such local branch. Run `oak switch \
-             {parent_name}` once to fetch it, then come back and stack on it"
-        )));
-    }
-    let branch_name = match name {
-        Some(name) => {
-            super::branch::validate_branch_name(name)?;
-            if repo.get_branch(name)?.is_some() {
-                return Err(OakError::BranchAlreadyExists(name.to_string()));
-            }
-            name.to_string()
-        }
-        None => super::merge::next_open_personal_branch_name(repo.as_ref())?,
-    };
-    oak_core::validate_stack_parent(&branch_name, Some(&parent_name), |n| {
-        local_stack_node(repo.as_ref(), n)
-    })
-    .map_err(|e| OakError::InvalidArgument(format!("can't stack '{branch_name}': {e}")))?;
-
-    let stacking_on_current = current.as_deref() == Some(parent_name.as_str());
-    let parent_head = repo.get_branch_head(&parent_name)?;
-    let seed_head = if stacking_on_current {
-        // The worktree is the parent's state (plus any edits, which carry
-        // over exactly like `oak switch -c`). HEAD is the parent's head.
-        repo.get_head()?.or(parent_head)
-    } else {
-        parent_head
-    };
-    let Some(seed_head) = seed_head else {
-        return Err(OakError::InvalidArgument(format!(
-            "'{parent_name}' has no commits yet; commit on it before stacking a branch on it"
-        )));
-    };
-
-    let branch = oak_core::Branch::new(branch_name.clone(), None, Some(parent_name.clone()));
-    let mut journal = None;
-    if !stacking_on_current {
-        // Moving to another branch's snapshot: carrying dirty edits across an
-        // unrelated tree would misattribute them, so require a clean tree
-        // unless the caller asked to discard.
-        let holds = if policy == WorktreePolicy::Discard {
-            WorktreeHolds::Unknown
-        } else if worktree_is_clean_without_storing_blobs(repo.as_ref(), &root)? {
-            WorktreeHolds::after_clean_guard(repo.as_ref())?
-        } else {
-            return Err(OakError::UncommittedChanges);
-        };
-        let seed_root = root_for_head(repo.as_ref(), Some(&seed_head))?;
-        let plan = WorkingDirMove::plan(repo.as_ref(), &holds, &seed_root)?;
-        plan.require_blobs(repo.as_ref())?;
-        journal = Some(journal::Journal::begin(
-            &ctx,
-            repo.as_ref(),
-            &plan,
-            &branch_name,
-            Some(seed_head.clone()),
-            Some(branch.clone()),
-        )?);
-        plan.apply(&lock, &root, repo.as_ref())?.finish();
-    } else if policy == WorktreePolicy::Discard {
-        let seed_root = root_for_head(repo.as_ref(), Some(&seed_head))?;
-        let plan = WorkingDirMove::plan(repo.as_ref(), &WorktreeHolds::Unknown, &seed_root)?;
-        journal = Some(journal::Journal::begin(
-            &ctx,
-            repo.as_ref(),
-            &plan,
-            &branch_name,
-            Some(seed_head.clone()),
-            Some(branch.clone()),
-        )?);
-        plan.apply(&lock, &root, repo.as_ref())?.finish();
-    }
-
-    if let Some(journal) = journal {
-        journal.finish(&ctx, repo.as_ref())?;
-    } else {
-        repo.store_branch(&branch)?;
-        repo.set_branch_head(&branch_name, &seed_head)?;
-        repo.set_head(&seed_head)?;
-        repo.set_current_branch(&branch_name)?;
-    }
-
-    let mut chain = stack_chain(repo.as_ref(), &branch_name);
-    chain.reverse();
-    output::success(&format!(
-        "Created branch '{branch_name}' stacked on '{parent_name}' ({})",
-        chain.join(" <- ")
-    ));
-    Ok(())
 }
 
 /// Observe `main` for branch creation: the remote is always asked for its
@@ -975,30 +654,15 @@ pub fn create_stacked(
 fn observe_main_for_branch_creation(
     ctx: &crate::resolve::RepoContext,
 ) -> Result<RemoteHeadObservation> {
-    let observation = match &ctx.backend {
-        Backend::Sqlite => {
-            let sqlite_repo = SqliteRepository::open(&ctx.db_path()?)?;
-            let rt = tokio::runtime::Runtime::new().map_err(|e| OakError::Http(e.to_string()))?;
-            // Branch creation only needs main's head; the first merge-base
-            // caller (sync/pull/push re-parent) links the full ancestry.
-            rt.block_on(remote_head::observe(
-                &sqlite_repo,
-                ObserveOptions::default(),
-            ))?
-        }
-        Backend::Git { .. } => {
-            let repo = ctx.open()?;
-            let observation = remote_head::on_record(repo.as_ref())?;
-            if repo
-                .get_metadata(MetadataKey::RemoteUrl)?
-                .is_some_and(|remote| !remote.trim().is_empty())
-            {
-                output::warning(
-                    "Remote refresh for git-backed repos is unsupported; using local main",
-                );
-            }
-            observation
-        }
+    let observation = {
+        let sqlite_repo = SqliteRepository::open(&ctx.db_path()?)?;
+        let rt = tokio::runtime::Runtime::new().map_err(|e| OakError::Http(e.to_string()))?;
+        // Branch creation only needs main's head; the first merge-base
+        // caller (sync/pull/push re-parent) links the full ancestry.
+        rt.block_on(remote_head::observe(
+            &sqlite_repo,
+            ObserveOptions::default(),
+        ))?
     };
     if let RemoteHeadSource::Unverified { .. } = &observation.source {
         output::warning(&format!(
@@ -1091,16 +755,17 @@ fn select_branch_interactive(repo: &dyn Repository) -> Result<String> {
     Ok(branches[idx].name.clone())
 }
 
-/// Prompt the user to create the missing branch and pick its parent
-/// (current branch vs server's `main`). Used by `oak switch <name>` when
-/// `<name>` doesn't exist yet.
+/// Prompt the user to create the missing branch off main. Used by `oak
+/// switch <name>` when `<name>` doesn't exist yet.
 fn prompt_create_and_switch(
     path: &Path,
     ctx: &crate::resolve::RepoContext,
     name: &str,
 ) -> Result<()> {
     let create = Confirm::new()
-        .with_prompt(format!("Branch '{name}' doesn't exist. Create it?"))
+        .with_prompt(format!(
+            "Branch '{name}' doesn't exist. Create it off main?"
+        ))
         .default(true)
         .interact()
         .map_err(|e| OakError::Io(std::io::Error::other(e)))?;
@@ -1111,82 +776,36 @@ fn prompt_create_and_switch(
         )));
     }
 
-    // Re-open the repo to read current branch + remote metadata. Cheap; the
-    // db handle is just an in-process file lock.
+    // Re-open the repo to read remote metadata. Cheap; the db handle is just
+    // an in-process file lock.
     let repo = ctx.open()?;
-    let current = repo.get_current_branch_name().ok().flatten();
     let has_remote = repo
         .get_metadata(MetadataKey::RemoteUrl)
         .ok()
         .flatten()
         .is_some();
-    // Only the SQLite backend can materialize main from the server today —
-    // that path needs a `SqliteRepository` to write commit/manifest/blob rows.
-    let can_fetch_main = has_remote && matches!(ctx.backend, Backend::Sqlite);
+    let can_fetch_main = has_remote;
     drop(repo);
 
-    enum ParentKind {
-        Current,
-        ServerMain,
+    if !can_fetch_main {
+        return super::branch::new_branch(path, name, None, None);
     }
 
-    let mut options: Vec<String> = Vec::new();
-    let mut kinds: Vec<ParentKind> = Vec::new();
-    if let Some(ref c) = current {
-        options.push(format!("Stack on the current branch ('{c}')"));
-        kinds.push(ParentKind::Current);
-    }
-    if can_fetch_main {
-        options.push("Server's main branch".to_string());
-        kinds.push(ParentKind::ServerMain);
-    }
-
-    if options.is_empty() {
-        return Err(OakError::Io(std::io::Error::other(
-            "no parent available — not on a branch and no remote configured",
-        )));
-    }
-
-    let idx = if options.len() == 1 {
-        0
-    } else {
-        Select::new()
-            .with_prompt("Branch off of?")
-            .items(&options)
-            .default(0)
-            .interact()
-            .map_err(|e| OakError::Io(std::io::Error::other(e)))?
-    };
-
-    match kinds[idx] {
-        ParentKind::Current => match current.as_deref() {
-            Some(c) if c != oak_core::DEFAULT_BRANCH => create_stacked(
-                path,
-                Some(name),
-                StackParent::Current,
-                WorktreePolicy::Carry,
-            ),
-            _ => super::branch::new_branch(path, name, None, None, None),
-        },
-        ParentKind::ServerMain => {
-            // Fetch main's head + manifest + missing blobs into local
-            // storage, then create the branch parented onto `main` and
-            // seeded at that head — `branch::new_branch` will rewrite the
-            // working tree to match.
-            let db_path = ctx.db_path()?;
-            let sqlite_repo = SqliteRepository::open(&db_path)?;
-            let rt = tokio::runtime::Runtime::new().map_err(|e| OakError::Http(e.to_string()))?;
-            let head = rt
-                .block_on(super::sync::fetch_parent_from_server(
-                    &sqlite_repo,
-                    "main",
-                    super::sync::AncestryNeed::HeadOnly,
-                ))?
-                .ok_or_else(|| OakError::Server("Server has no commits on main yet".to_string()))?;
-            drop(sqlite_repo);
-            super::branch::new_branch(path, name, None, Some(head.as_str()), Some("main"))
-        }
-    }
+    // Fetch main's head + manifest + missing blobs into local storage, then
+    // create the branch parented onto `main` and seeded at that head —
+    // `branch::new_branch` will rewrite the working tree to match.
+    let db_path = ctx.db_path()?;
+    let sqlite_repo = SqliteRepository::open(&db_path)?;
+    let rt = tokio::runtime::Runtime::new().map_err(|e| OakError::Http(e.to_string()))?;
+    let head = rt
+        .block_on(super::sync::fetch_parent_from_server(
+            &sqlite_repo,
+            "main",
+            super::sync::AncestryNeed::HeadOnly,
+        ))?
+        .ok_or_else(|| OakError::Server("Server has no commits on main yet".to_string()))?;
+    drop(sqlite_repo);
+    super::branch::new_branch(path, name, None, Some(head.as_str()))
 }
 
 /// What a working-tree move may assume is on disk.
@@ -1495,6 +1114,47 @@ pub(crate) fn apply_skipping_withheld(
         }
     }
     Ok(())
+}
+
+/// Resolve a hash-or-prefix to a full commit hash. Errors if no commit
+/// matches or if the prefix is ambiguous.
+pub fn resolve_commit_ref(repo: &dyn Repository, reference: &str) -> Result<Hash> {
+    if reference.is_empty() {
+        return Err(OakError::InvalidHash(reference.to_string()));
+    }
+
+    // Full hash: try directly.
+    if let Ok(h) = Hash::from_hex(reference) {
+        if repo.get_commit(&h)?.is_some() {
+            return Ok(h);
+        }
+        return Err(OakError::CommitNotFound(reference.to_string()));
+    }
+
+    // Short prefix: scan local commits for a unique match.
+    if reference.len() < 4 {
+        return Err(OakError::InvalidHash(format!(
+            "'{reference}' too short — use at least 4 hex chars"
+        )));
+    }
+    if !reference.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(OakError::InvalidHash(reference.to_string()));
+    }
+
+    let mut matches: Vec<Hash> = repo
+        .get_all_commits()?
+        .into_iter()
+        .map(|c| c.hash)
+        .filter(|h| h.as_str().starts_with(reference))
+        .collect();
+
+    match matches.len() {
+        0 => Err(OakError::CommitNotFound(reference.to_string())),
+        1 => Ok(matches.pop().unwrap()),
+        n => Err(OakError::InvalidHash(format!(
+            "'{reference}' matches {n} commits — use a longer prefix"
+        ))),
+    }
 }
 
 #[cfg(test)]

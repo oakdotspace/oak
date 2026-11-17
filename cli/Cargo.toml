@@ -29,7 +29,7 @@ path = "src/lib.rs"
 # once in the workspace root's [workspace.dependencies] so the published version
 # lives in a single place; see there for why both version and path are set.
 # oak-core also carries the client storage layer (the former oak-storage):
-# Repository, SqliteRepository, GitRepository, BulkImporter, StatCacheEntry.
+# Repository, SqliteRepository, BulkImporter, StatCacheEntry.
 oak-core = { workspace = true }
 # `color` (on top of the workspace's derive+env) lets clap colorize its
 # auto-generated `oak <cmd> --help`, matching the hand-rolled `oak --help`
@@ -84,7 +84,7 @@ regex = { workspace = true }
 libc = "0.2"
 
 # Used by `oak clone <git-url>` to walk the cloned git history and replay it
-# as oak commits. Same feature flags as oak-storage so we share the build.
+# as oak commits (also `oak init` inside a git checkout).
 gix = { workspace = true, features = ["max-performance"] }
 
 # Win32 bindings, Windows only: process liveness for the work-dir lock.

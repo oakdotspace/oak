@@ -949,7 +949,7 @@ fn resolve_revision(repo: &dyn Repository, arg: &str) -> Result<Option<Endpoint>
     }
     let hex_like = arg.len() >= 4 && arg.chars().all(|c| c.is_ascii_hexdigit());
     if hex_like {
-        if let Ok(hash) = super::checkout::resolve_commit_ref(repo, arg) {
+        if let Ok(hash) = super::switch::resolve_commit_ref(repo, arg) {
             return Ok(Some(Endpoint::Commit(hash)));
         }
     }

@@ -35,14 +35,40 @@ pub struct InitOutcome {
     pub branch: String,
     /// Commits imported from an existing git repository (0 when none).
     pub imported_commits: usize,
+    /// What the git import brought across and left out, when one ran.
+    pub import: Option<crate::commands::git_clone::ImportReport>,
+}
+
+/// Undo a repository `oak init` just created: its database files, and the
+/// `.oak/` directory itself when init made it and nothing else is in it.
+fn remove_new_repository(oak_dir: &Path, oak_dir_existed: bool) {
+    for name in ["oak.db", "oak.db-wal", "oak.db-shm", "oak.db-journal"] {
+        let _ = fs::remove_file(oak_dir.join(name));
+    }
+    if !oak_dir_existed {
+        let _ = fs::remove_dir(oak_dir);
+    }
+}
+
+/// What `oak init` does with an existing `.git` directory in the target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitHistory {
+    /// Ask on a terminal. Without one, refuse rather than guess: starting
+    /// empty beside a git history would make the first `oak commit` one
+    /// commit holding every file, with the history left behind.
+    Ask,
+    /// Import the git history (`--import-git`).
+    Import,
+    /// Start empty and leave `.git` alone (`--no-import-git`).
+    Skip,
 }
 
 pub fn run(path: &Path, interactive: bool) -> Result<()> {
-    run_reporting(path, interactive).map(|_| ())
+    run_reporting(path, interactive, GitHistory::Ask).map(|_| ())
 }
 
 /// [`run`], returning what was created (for the `--json` receipt).
-pub fn run_reporting(path: &Path, interactive: bool) -> Result<InitOutcome> {
+pub fn run_reporting(path: &Path, interactive: bool, git: GitHistory) -> Result<InitOutcome> {
     let oak_dir = path.join(".oak");
 
     // `<home>/.oak` is Oak's global state directory (credentials),
@@ -73,15 +99,41 @@ pub fn run_reporting(path: &Path, interactive: bool) -> Result<InitOutcome> {
     // `oak clone <git-url>` uses — we just point it at the local work tree
     // instead of cloning first.
     let git_dir = path.join(".git");
-    let import_git = git_dir.exists()
-        && interactive
-        && Confirm::new()
-            .with_prompt("Detected an existing git repository here. Import its history into oak?")
-            .default(true)
-            .interact()
-            .map_err(|e| OakError::Io(std::io::Error::other(e)))?;
+    let import_git = if !git_dir.exists() {
+        if git == GitHistory::Import {
+            return Err(OakError::InvalidArgument(format!(
+                "--import-git: {} has no .git to import",
+                path.display()
+            )));
+        }
+        false
+    } else {
+        match git {
+            GitHistory::Import => true,
+            GitHistory::Skip => false,
+            GitHistory::Ask if interactive => Confirm::new()
+                .with_prompt(
+                    "Detected an existing git repository here. Import its history into oak?",
+                )
+                .default(true)
+                .interact()
+                .map_err(|e| OakError::Io(std::io::Error::other(e)))?,
+            GitHistory::Ask => {
+                return Err(OakError::InvalidArgument(format!(
+                    "{} is a git repository. Run `oak init --import-git` to bring its history into Oak, or `oak init --no-import-git` to start an empty repository beside it.",
+                    path.display()
+                )));
+            }
+        }
+    };
+    // Read the git history before creating anything, so a repository Oak
+    // can't open (or a corrupt one) leaves no half-made `.oak/` behind.
+    if import_git {
+        crate::commands::git_clone::check_importable(path)?;
+    }
 
     // Create .oak directory
+    let oak_dir_existed = oak_dir.exists();
     fs::create_dir_all(&oak_dir)?;
 
     // Initialize SQLite database
@@ -103,37 +155,39 @@ pub fn run_reporting(path: &Path, interactive: bool) -> Result<InitOutcome> {
     repo.store_branch(&default_branch)?;
     repo.set_current_branch(&branch_name)?;
 
-    let imported = if import_git {
+    let report = if import_git {
         // Create the local `main` row that `convert_history` writes into, then
-        // replay every git commit onto it. Afterwards fast-forward the user's
-        // personal branch to the same tip so they start where git left off.
-        let main_branch = Branch::new("main".to_string(), None, None);
-        repo.store_branch(&main_branch)?;
-
-        let converted = crate::commands::git_clone::convert_history(path, &repo)?;
-        if converted > 0 {
+        // replay every git commit onto it, and point the personal branch at
+        // the same tip so work starts where git left off.
+        //
+        // The working tree is left exactly as it is: this is the user's own
+        // checkout, and rewriting it from the imported tip would discard
+        // uncommitted git changes and delete untracked files. Anything that
+        // differs from the last git commit shows up in `oak status` instead.
+        let imported = (|| -> Result<crate::commands::git_clone::ImportReport> {
+            let main_branch = Branch::new("main".to_string(), None, None);
+            repo.store_branch(&main_branch)?;
+            let report = crate::commands::git_clone::convert_history(path, &repo)?;
             if let Some(tip) = repo.get_branch_head("main")? {
                 repo.set_branch_head(&branch_name, &tip)?;
                 repo.set_head(&tip)?;
-
-                // Materialize the working tree from oak's manifest so the very
-                // first `oak status` is clean. git left the tree as it checked
-                // it out (`.gitattributes` smudge filters applied, submodule
-                // dirs populated), but the manifest is built from git's raw
-                // blobs with gitlinks dropped — see the matching note in
-                // `git_clone::run`.
-                if let Some(commit) = repo.get_commit(&tip)? {
-                    if let Some(manifest) = repo.get_manifest(&commit.manifest_hash)? {
-                        let lock = crate::workdir_lock::WorkdirLock::acquire(&oak_dir)?;
-                        crate::commands::switch::update_working_dir(&lock, path, &repo, &manifest)?;
-                    }
-                }
+            }
+            Ok(report)
+        })();
+        match imported {
+            Ok(report) => Some(report),
+            Err(e) => {
+                // Leave no half-imported repository behind: a retry of
+                // `oak init` would otherwise refuse it as already existing.
+                drop(repo);
+                remove_new_repository(&oak_dir, oak_dir_existed);
+                return Err(e);
             }
         }
-        converted
     } else {
-        0
+        None
     };
+    let imported = report.as_ref().map_or(0, |r| r.commits);
 
     let quiet_stdout = !std::io::stdout().is_terminal();
 
@@ -163,6 +217,9 @@ pub fn run_reporting(path: &Path, interactive: bool) -> Result<InitOutcome> {
             branch_name,
             output::colors::RESET,
         ));
+    }
+    if let Some(report) = &report {
+        report.warn_about_skips();
     }
 
     // Offer to write an AGENTS.md so coding agents know this is an Oak repo.
@@ -225,15 +282,19 @@ pub fn run_reporting(path: &Path, interactive: bool) -> Result<InitOutcome> {
     Ok(InitOutcome {
         branch: branch_name,
         imported_commits: imported,
+        import: report,
     })
 }
 
 fn oak_agents_md_contents(branch_name: &str) -> String {
     format!(
-        r#"# Oak Repository
+        r#"# Oak repository
 
-This project uses [Oak](https://oak.space) for version control — **not Git**.
-Do not run `git` commands. Use `oak` instead.
+This project uses [Oak](https://oak.space) for version control, not Git.
+Do not run `git` commands here. Use `oak`.
+
+For the full guide, install the agent skill (`oak skill install`) or read it
+with `oak skill show`.
 
 ## Every task
 
@@ -241,44 +302,39 @@ Do not run `git` commands. Use `oak` instead.
 oak start "<one-line task summary>"   # new branch from latest main, described and pushed
 # ...work, `oak commit` as you go...
 oak pull                              # merge in the latest main; on a CONFLICT: `oak conflict status`, fix, `oak pull --continue`
+oak diff --branch --stat              # confirm the branch changes only your files
 oak finish --desc-file <file> --json  # describe, checkpoint, publish
 ```
+
+## How it differs from Git
+
+- No staging area: `oak commit` checkpoints every change (or the paths given).
+- Commits have no message (`-m` is refused). The branch description
+  (`oak desc "..."`) is the narrative and becomes the squash-merge message.
+- Commits stay local until `oak push`, `oak commit --push` or `oak finish`.
+- No stash: `oak switch -c NAME` carries uncommitted files to the new branch,
+  and `oak switch -c --clean` starts from fresh main without them.
+- Prefer `--json`: every payload lists `recommended_next_commands`.
+- Use the non-interactive forms: `oak diff --print` (bare `oak diff` opens a
+  browser UI), and always give `oak switch` a branch name.
 
 ## Key commands
 
 ```bash
-oak status          # show changed files
-oak diff            # show changes vs HEAD
-oak commit          # snapshot the working directory (no message needed)
-oak log             # show commit history
-oak push            # push commits to the remote server
-oak pull            # pull latest commits from the remote server
+oak status --json --compact # what changed
+oak diff --print            # changes vs HEAD as text
+oak log -n 10               # history
+oak switch my-feature       # switch to an existing branch
+oak agent state --json      # where am I, and what next
 ```
 
-## Branching
-
+Don't land your own work unless asked:
 ```bash
-oak switch -c               # create a generated branch from latest available main (keeps dirty files)
-oak switch -c my-feature    # create a named branch from latest available main (keeps dirty files)
-oak switch -c --clean       # create a clean generated branch, discarding dirty files
-oak desc "what this branch does"   # set the current branch's description
-oak switch                  # pick a branch interactively
-oak switch my-feature       # switch to an existing branch (fetched from the remote when not local)
-oak merge                   # merge current branch into its parent
+oak merge                   # squash-merge this branch into main, on the server
 ```
 
-You are currently on branch **{branch_name}** (parented onto `main`).
-Commit freely — your changes are isolated until you `oak merge` or open a PR
-on oak.space.
-
-## What Oak is
-
-Oak is a version control system designed for AI-assisted workflows.
-Every session gets its own branch. Commits have no messages; the branch
-description is the narrative. Large binary files are handled natively via
-content-defined chunking — no LFS required.
-
-See `oak --help` for the full command reference.
+You are on branch **{branch_name}** (parented onto `main`). Run
+`oak --help` for every command.
 "#,
         branch_name = branch_name,
     )

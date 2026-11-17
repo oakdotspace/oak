@@ -1812,7 +1812,6 @@ mod pickaxe_tests {
 #[cfg(test)]
 mod key_tests {
     use super::*;
-    use crate::resolve::Backend;
     use crossterm::event::KeyModifiers;
     use std::path::PathBuf;
 
@@ -1835,7 +1834,6 @@ mod key_tests {
         let ctx = RepoContext {
             oak_dir: PathBuf::from("/nonexistent/.oak"),
             work_tree: PathBuf::from("/nonexistent"),
-            backend: Backend::Sqlite,
         };
         App::new(commits, Some("main".to_string()), ctx)
     }

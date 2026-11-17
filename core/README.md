@@ -6,7 +6,7 @@ Core version-control primitives for [Oak](https://oak.space).
 server. It is free of network and server concerns so the same content model
 and hashing rules are used on both sides of a `push`/`pull`. Its only storage
 is the optional client-side local repository (the default `local-repo`
-feature: SQLite and git backends), which the server leaves off.
+feature: a SQLite backend), which the server leaves off.
 
 ## What's in here
 

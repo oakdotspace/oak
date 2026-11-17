@@ -1,80 +1,48 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use oak_core::{GitRepository, Repository, SqliteRepository};
 use oak_core::{OakError, Result};
-
-/// Which storage backend `RepoContext` is wired to.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Backend {
-    /// Native Oak repo: state lives in `.oak/oak.db`.
-    Sqlite,
-    /// Git-backed repo: state lives in `<git_dir>` (refs, objects), with Oak-only
-    /// sidecar files in `<git_dir>/oak/`.
-    Git {
-        /// The `.git` directory (or bare repo path).
-        git_dir: PathBuf,
-    },
-}
+use oak_core::{Repository, SqliteRepository};
 
 /// Context for repo operations.
 ///
-/// `oak_dir` is the path reserved for Oak-internal sidecar files (workdir lock,
-/// MERGE_HEAD, etc.). For the SQLite backend it's `.oak/`; for the git backend
-/// it's `<git_dir>/oak/` and may not exist until a write path needs it.
+/// `oak_dir` is the repository's `.oak/` directory: the SQLite database plus
+/// Oak-internal sidecar files (workdir lock, MERGE_HEAD, etc.).
 #[derive(Debug, Clone)]
 pub struct RepoContext {
     pub oak_dir: PathBuf,
     pub work_tree: PathBuf,
-    pub backend: Backend,
 }
 
 impl RepoContext {
-    /// Path to the SQLite database. Errors if the backend isn't SQLite — this
-    /// guards against commands that bypass `open()` and accidentally create an
-    /// empty `oak.db` inside a git-backed repo's sidecar dir.
+    /// Path to the SQLite database.
     pub fn db_path(&self) -> Result<PathBuf> {
         crate::commands::switch::ensure_no_pending(&self.oak_dir)?;
-        match &self.backend {
-            Backend::Sqlite => Ok(self.oak_dir.join("oak.db")),
-            Backend::Git { .. } => Err(OakError::Unsupported {
-                backend: "git",
-                op: "db_path",
-            }),
-        }
+        Ok(self.oak_dir.join("oak.db"))
     }
 
     /// Open the underlying `Repository` for this context.
-    ///
-    /// Returns a `Box<dyn Repository>` so callers don't need to branch on backend.
-    /// Methods a backend doesn't support return `OakError::Unsupported`.
     pub fn open(&self) -> Result<Box<dyn Repository>> {
         crate::commands::switch::ensure_no_pending(&self.oak_dir)?;
         self.open_for_switch()
     }
 
     pub(crate) fn open_for_switch(&self) -> Result<Box<dyn Repository>> {
-        match &self.backend {
-            Backend::Sqlite => Ok(Box::new(SqliteRepository::open(
-                &self.oak_dir.join("oak.db"),
-            )?)),
-            Backend::Git { git_dir } => Ok(Box::new(GitRepository::open(git_dir, &self.oak_dir)?)),
-        }
+        Ok(Box::new(SqliteRepository::open(
+            &self.oak_dir.join("oak.db"),
+        )?))
     }
 }
 
 /// Resolve the repository context from the given path.
 ///
 /// Walks up the directory tree from `path`, returning the first ancestor that
-/// contains a repository marker. At each ancestor, resolution prefers a
-/// native Oak repo over a git-backed one:
-/// 1. `<ancestor>/.oak/` — native Oak repo.
-/// 2. `<ancestor>/.git/` — git-backed repo; Oak sidecar dir is `<ancestor>/.git/oak/`.
-///
-/// This lets users invoke oak commands from any subdirectory of a repo, the
-/// same way `git` does. Git-backed resolution returns the sidecar path without
-/// creating it, so read-only commands stay filesystem-pure. Returns
-/// `RepoNotFound` if no ancestor has either marker.
+/// contains an `.oak/` repository. This lets users invoke oak commands from
+/// any subdirectory of a repo, the same way `git` does. A plain git checkout
+/// (`.git` with no `.oak/`) stops the walk: it is not an Oak repository, and
+/// a command run inside it must not land in an Oak repository further up
+/// ([`git_checkout_root`] names it so callers can point at `oak init`, which
+/// imports its history). Returns `RepoNotFound` if no repository is found.
 pub fn resolve(path: &Path) -> Result<RepoContext> {
     // Canonicalize so `..` and symlinks don't confuse the walk. If the exact
     // path doesn't exist, anchor resolution at the nearest existing ancestor
@@ -90,23 +58,13 @@ pub fn resolve(path: &Path) -> Result<RepoContext> {
     let mut current: &Path = &start;
     loop {
         let oak_dir = current.join(".oak");
-        // A home directory's `.oak/` is skipped and the walk continues (a
-        // sibling `.git` below still resolves, as for any directory).
+        // A home directory's `.oak/` is skipped and the walk continues.
         if oak_dir.is_dir() && !homes.iter().any(|home| home == current) {
             // A `.oak/` holding global-only state is never opened as a repo.
-            // Like an incomplete marker, it stops the walk (so a command can
-            // never silently land in an outer repository) and only a sibling
-            // `.git` can still resolve here.
+            // Like an incomplete marker, it stops the walk so a command can
+            // never silently land in an outer repository.
             if let Some(marker) = global_state_marker(&oak_dir) {
                 warn_skipped_global_state(current, &oak_dir, marker);
-                if current.join(".git").exists() {
-                    let git_dir = current.join(".git");
-                    return Ok(RepoContext {
-                        oak_dir: git_dir.join("oak"),
-                        work_tree: current.to_path_buf(),
-                        backend: Backend::Git { git_dir },
-                    });
-                }
                 return Err(OakError::RepoNotFound);
             }
             if oak_dir.join("CLONE_IN_PROGRESS").exists() {
@@ -120,17 +78,8 @@ pub fn resolve(path: &Path) -> Result<RepoContext> {
             // marker, not a repository. Opening it would *create* `oak.db`,
             // so even read-only commands like `oak status` would mutate the
             // directory and then report a healthy-looking empty repo. Treat it
-            // as not-a-repo here (a sibling `.git` still resolves as a
-            // git-backed repo below) and never walk past it to a parent repo.
+            // as not-a-repo here and never walk past it to a parent repo.
             if !oak_dir.join("oak.db").is_file() {
-                if current.join(".git").exists() {
-                    let git_dir = current.join(".git");
-                    return Ok(RepoContext {
-                        oak_dir: git_dir.join("oak"),
-                        work_tree: current.to_path_buf(),
-                        backend: Backend::Git { git_dir },
-                    });
-                }
                 return Err(OakError::RepoNotFound);
             }
             if oak_db_tracked_by_git(current) {
@@ -146,18 +95,11 @@ pub fn resolve(path: &Path) -> Result<RepoContext> {
             return Ok(RepoContext {
                 oak_dir,
                 work_tree: current.to_path_buf(),
-                backend: Backend::Sqlite,
             });
         }
 
-        let git_dir = current.join(".git");
-        if git_dir.exists() {
-            let sidecar = git_dir.join("oak");
-            return Ok(RepoContext {
-                oak_dir: sidecar,
-                work_tree: current.to_path_buf(),
-                backend: Backend::Git { git_dir },
-            });
+        if current.join(".git").exists() {
+            return Err(OakError::RepoNotFound);
         }
 
         match current.parent() {
@@ -165,6 +107,23 @@ pub fn resolve(path: &Path) -> Result<RepoContext> {
             _ => return Err(OakError::RepoNotFound),
         }
     }
+}
+
+/// The plain git checkout that made [`resolve`] stop with `RepoNotFound`:
+/// the nearest ancestor of `path` (inclusive) with a `.git` and no `.oak/`
+/// repository at or below it. `oak init` there imports its history.
+pub fn git_checkout_root(path: &Path) -> Option<PathBuf> {
+    let start = canonical_resolution_start(path).ok()?;
+    let homes = global_state_homes();
+    for current in start.ancestors() {
+        if current.join(".oak").is_dir() && !homes.iter().any(|home| home == current) {
+            return None;
+        }
+        if current.join(".git").exists() {
+            return Some(current.to_path_buf());
+        }
+    }
+    None
 }
 
 /// Whether a sibling git repository tracks `<dir>/.oak/oak.db`. A hostile git
@@ -396,7 +355,8 @@ fn canonical_resolution_start(path: &Path) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::{
-        canonical_resolution_start, is_global_state_root, resolve, GLOBAL_STATE_ONLY_ENTRIES,
+        canonical_resolution_start, git_checkout_root, is_global_state_root, resolve,
+        GLOBAL_STATE_ONLY_ENTRIES,
     };
     use oak_core::OakError;
 
@@ -465,10 +425,7 @@ mod tests {
         std::fs::write(root.join(".oak").join("oak.db"), b"x").unwrap();
 
         // Untracked beside git: an ordinary `oak init` inside a git checkout.
-        assert!(matches!(
-            resolve(root).unwrap().backend,
-            super::Backend::Sqlite
-        ));
+        assert!(resolve(root).is_ok());
 
         // Tracked: it came from the repository.
         git(&["add", "-f", ".oak/oak.db"]);
@@ -480,14 +437,37 @@ mod tests {
     }
 
     #[test]
-    fn empty_oak_dir_beside_git_resolves_git_backend() {
+    fn empty_oak_dir_beside_git_is_not_a_repo() {
         let temp = tempfile::TempDir::new().unwrap();
         std::fs::create_dir(temp.path().join(".oak")).unwrap();
         std::fs::create_dir(temp.path().join(".git")).unwrap();
 
-        let ctx = resolve(temp.path()).unwrap();
+        let err = resolve(temp.path()).unwrap_err();
 
-        assert!(matches!(ctx.backend, super::Backend::Git { .. }));
+        assert!(
+            matches!(err, OakError::RepoNotFound),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn plain_git_checkout_is_not_a_repo_and_stops_the_walk() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let outer = std::fs::canonicalize(temp.path()).unwrap();
+        std::fs::create_dir(outer.join(".oak")).unwrap();
+        std::fs::write(outer.join(".oak").join("oak.db"), b"x").unwrap();
+        let inner = outer.join("vendor");
+        std::fs::create_dir_all(inner.join(".git")).unwrap();
+        std::fs::create_dir(inner.join("src")).unwrap();
+
+        let err = resolve(&inner.join("src")).unwrap_err();
+
+        assert!(
+            matches!(err, OakError::RepoNotFound),
+            "unexpected error: {err}"
+        );
+        assert_eq!(git_checkout_root(&inner.join("src")), Some(inner.clone()));
+        assert_eq!(git_checkout_root(&outer), None);
     }
 
     #[test]

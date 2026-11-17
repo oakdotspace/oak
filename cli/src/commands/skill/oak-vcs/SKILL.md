@@ -1,302 +1,167 @@
 ---
 name: oak-vcs
 description: >-
-  Work with repositories version-controlled by Oak (the `oak` CLI from
-  oak.space), which those repos use instead of git. Use this skill for
-  ANY version-control operation (status, diff, commit, branch, push, pull,
-  merge, clone, log, worktree-style parallel tasks) in a repo tracked by Oak,
-  and before starting any task in one (`oak start`).
-  An Oak repo has a `.oak/` directory and NO `.git` — if `.git` is missing but
-  `.oak/` exists, git commands will fail or corrupt state; use `oak` instead.
-  Also use whenever the user mentions Oak or oak.space, and when
-  finishing/publishing agent work in such a repo.
+  Version control in repos tracked by Oak (the `oak` CLI from oak.space)
+  instead of git. Use for ANY version-control step in such a repo (status,
+  diff, commit, branch, push, pull, merge, clone, log, parallel checkouts),
+  before starting or finishing a task there, and whenever the user mentions
+  Oak or oak.space. An Oak repo has a `.oak/` directory and no `.git`; git
+  commands fail there, so use `oak`.
 ---
 
 # Oak VCS
 
-Oak is a version control system. It replaces git in repos it
-tracks. The mental model is close to git but simpler, and several habits from
-git actively don't apply — read the differences below before running anything.
+Oak replaces git in the repos it tracks. The model is close to git but
+simpler, and several git habits don't apply. Read the differences before
+running anything.
 
-**Never run `git` in an Oak repo.** An Oak repo has a `.oak/` directory at its
-root and no `.git`. Check with `ls .oak` or `oak info`. (`git init` in an Oak
-repo creates a second, conflicting source of truth; `git status` just fails.)
+**Never run `git` in an Oak repo.** It has `.oak/` at its root and no `.git`.
+Check with `ls .oak` or `oak status`.
 
 ## How Oak differs from git
 
-1. **No staging area.** There is no `add`/index. `oak commit` checkpoints
-   every change in the working tree, or only the given paths
-   (`oak commit src/ docs/README.md`).
+1. **No staging area.** `oak commit` checkpoints every change, or only the
+   given paths (`oak commit src/ docs/README.md`).
 2. **Commits carry no message.** `oak commit -m` is refused. The **branch
-   description** is the narrative of the work: set it with
-   `oak desc "..."` or `oak desc --file <f>` (or `-` for stdin). It becomes
-   the squash-merge message when the branch lands on main.
-3. **Branches parent onto `main` unless you stack them.** `oak switch -c`
-   always branches off `main`. To build on unmerged work, stack explicitly:
-   `oak switch -c NAME --stack` (on the current branch) or `--parent BRANCH`.
-   Stacks land bottom-up: `oak merge` the bottom branch; the server restacks
-   the branches above it onto `main`, and `oak pull` in each brings it up to
-   date. `oak merge` on a stacked branch refuses and names the branch to land
-   first. Details: [references/commands.md](references/commands.md#stacked-branches).
-4. **Commits are local until you publish.** `oak commit` never pushes.
-   Publishing is explicit: `oak push`, `oak commit --push`, or `oak finish`.
-5. **Merging is server-side, and nothing runs on the server.** `oak merge`
-   squash-merges the current branch into its parent on the server. Oak runs
-   none of your code: test locally, then merge as soon as you're up to date
-   with main. Teams record what passed with **marks** (`oak mark move
-   server-good <commit>`), named pointers on main; a deploy is a mark a
-   machine follows. If something breaks on main, fix it on main with a new
-   task (`oak start "..."` branches from main's head). Path rules that need
-   approval can still refuse a merge until an owner approves. (`oak ci` and
-   `oak workflow` were removed with Oak CI.)
-   Details: [references/merging.md](references/merging.md).
-   To answer whether a branch already landed, use that reference's "Did this
-   branch land?" recipe: remote closure plus squash provenance, never stale
-   local open status or branch/main hash equality.
-6. **No stash.** `oak switch -c` keeps your dirty files that main didn't
-   change and carries them onto the new branch; it refuses (exit 4) when main
-   changed one. Add `--clean` to discard them and start from fresh main.
-7. **Worktree-style parallelism uses shallow clones.** Give each parallel
-   task its own `oak clone ORG/REPO --shallow ./<slug>`: the newest commit
-   only, with a full working tree, so it's quick even for a big repo. Add
-   `--path DIR` to take only the directories the task needs.
-8. **Clone proof is bounded and structural.** Clone negotiates a metadata-only
-   preflight even when credentials are present, then hash-verifies transferred
-   objects during pull. Budget-only exhaustion is *inconclusive* (exit `8`),
-   not evidence of loss: prefer the recommended `--shallow` retry, or pass the
-   explicit `--allow-unverified-integrity` escape hatch. Clone never falls back
-   on its own, and confirmed corruption is never waivable.
-   Scoped legacy fallback uses `--allow-legacy-scope` and waives only the
-   pre-download proof. See [references/commands.md](references/commands.md).
-   On capable servers, `oak clone --branch NAME` binds the selected open
-   branch to the pull and materializes it directly; older servers retain the
-   legacy clone-then-fetch behavior for an unpinned branch.
-   For reproducible acquisition, `oak clone --branch NAME --expected-head FULL`
-   requires an exact server-bound open branch/head and never falls back or
-   adopts a moved head; it remains full-history unless `--shallow` is added.
-   `oak clone --detached --expected-head FULL` pins main the same way for a
-   read-only checkout: detached HEAD at exactly that head, no personal branch.
-   For automation, add `--json` to a named Oak clone. It emits one bounded
-   receipt separating requested scope, proof disposition, observed object and
-   materialization counts, and explicitly unknown transport facts.
-   `oak doctor --verify metadata` is the cheap default diagnostic; physical
-   `existence`/`bytes` proofs require authentication and explicit bounded
-   budgets. Platform admins can inspect one target with `oak blob info HASH`;
-   `--depth N [--branch NAME]` selects a bounded history scope.
+   description** is the narrative: `oak desc "..."`, `oak desc --file F`
+   (`-` for stdin). It becomes the squash-merge message on main.
+3. **Branches are flat: every branch parents onto `main`.** `oak switch -c`
+   and `oak start` always branch off `main`, and a branch lands on `main`.
+   To break a large branch into pieces that land separately, use `oak split`
+   ([references/conflicts-and-recovery.md](references/conflicts-and-recovery.md#untangling-a-branch-oak-split)).
+4. **Commits are local until published** with `oak push`,
+   `oak commit --push` or `oak finish`.
+5. **Merging is a server-side squash** (`oak merge`), and nothing runs on the
+   server: test locally first. Teams record what passed by moving **marks**,
+   named pointers on main (`oak mark move server-good <commit>`), and deploy
+   machines follow marks. Path rules can require an owner's approval before
+   a merge. There is no `oak ci` or `oak workflow`. See
+   [references/merging.md](references/merging.md).
+6. **No stash.** `oak switch -c` carries dirty files that main didn't change
+   onto the new branch, and refuses (exit 4) when main changed one. `--clean`
+   discards them and starts from fresh main.
+7. **Parallel tasks use shallow clones**, one per task:
+   `oak clone ORG/REPO --shallow ./<slug>` (add `--path DIR` to take only some
+   directories).
 
-## Core loop
+## Start, work, finish
 
 ```bash
-oak status                        # what changed (add --json for machines)
-oak diff                          # working tree vs HEAD (--print for stdout)
-oak diff --branch                 # the whole branch vs its fork point on main
-oak diff --branch --json --hunks  # committed contribution plus local edits; honors hunk/page budgets
-oak change capture --json         # immutable local change objects; no commit/ref update
-oak change export CAPTURE_ID --output FILE --json  # local self-contained archive; no overwrite/network
-oak commit                        # local checkpoint (no message, never pushes)
-oak desc "add rate limiting"      # set the branch narrative
-oak desc --file f.md --json       # receipt: local_saved + remote_synced (true/false/"unknown"/"not_linked")
-oak desc --append "follow-up"      # append after a blank line; refuses (exit 5) if local desc is stale vs remote
-oak open --print                  # print the branch/repo web URL (no browser); --json adds identity
-oak push                          # publish the branch to the server
-oak push --json                   # publish with exact branch/head receipt; merge_check reports conflicts with main
-oak push --plan --json            # read-only preview of what push would send (no mutation); `transport` says how,
-                                  # `publication_blocked` says push would refuse (exit 6 push_capability_unavailable)
-oak merge                         # squash-merge into main (test locally first)
-oak mark list                     # marks: what has passed what on main, and what's deployed
+oak start "fix the auth redirect"   # every task starts here: branch from main's head, described, pushed
+oak status --json --compact         # what changed
+oak diff --print                    # working tree vs HEAD as text
+oak diff --branch --stat            # what the whole branch changes vs main
+oak commit                          # local checkpoint (no message, never pushes)
+oak pull                            # fetch this branch, then merge in main
+oak log --remote --json -n 20       # remote main's history
 ```
 
-Starting work — **begin every task with `oak start`**:
-
-```bash
-oak start "fix the auth redirect" # branch from main's head, named after the task,
-                                  # description set, pushed right away (--json for a receipt)
-oak switch -c fix-auth-redirect   # new branch off latest available main (keeps dirty files that main didn't change; refuses (exit 4) when main changed one)
-oak switch -c                     # same, with a generated name
-oak switch -c --clean             # new branch, discard dirty files, fresh main
-oak switch -c part-2 --stack      # new branch stacked on the current branch (not main)
-oak switch my-feature             # switch to an existing branch (fetches if remote-only)
-oak pull                          # update current branch: fetch it, then merge in parent
-oak pull --json                   # same, one receipt: heads before/after, description, convergence
-oak pull --branch-only            # refresh only this branch + desc; parent NOT synced (status says so)
-oak fetch                         # refresh local main only; touches nothing else
-```
-
-Inspecting without switching (checkout-free):
-
-```bash
-oak branch list                   # branches (--json available)
-oak branch --show-current         # like git branch --show-current
-oak diff <branch>                 # a branch's contribution vs its fork point
-oak diff <rev> <rev> -- <paths>   # any two revisions; unique hash prefixes ok
-oak diff --remote OLD NEW --json  # two exact remote commits (full hashes); --hunks/--print; no ref changes
-oak log -n 10 --oneline           # history; -S/-G search like git log
-oak log --remote --json -n 20     # remote main's first-parent history: merge_source_branch, feedback_refs
-```
-
-Review evidence: `--json --hunks --line-numbers` adds structured `hunks`
-(`old_line`/`new_line` per line) and `--print --line-numbers` numbers the
-patch. Branch diff/review JSON says what its rows prove with `evidence_kind`
-(`snapshot`, `contribution`, `predicted_merge`); in snapshot rows,
-`basis: "snapshot_absence"` means "absent on the branch", not "the branch
-deleted it". `ancestry_diagnostic` names missing ancestry edges and whether
-they can matter for the merge base (`below_proven_base: true|"unknown"`).
-When a verified straight ancestry path proves one compared tip is the base,
-older ancestry diagnostics are bounded. `residual_scan_complete: false` with
-`truncated: true` means gap counts cover only the inspected sample; it does
-not mean all old history is present. The merge-base proof itself is complete.
-Divergent or uncertain ancestry still requires the full certification walk.
-
-## Staying up to date with main
-
-Nothing merges main into your branch for you: run `oak pull` when main has
-moved (`oak status` says so). If it reports a **CONFLICT**, resolve it
-**immediately**, before anything else: `oak conflict status`, edit each listed
-file to remove the markers, then `oak pull --continue` (or `oak pull --abort`).
-
-If a command exits 4 with `error.code: "interrupted_worktree_update"` (an
-`oak pull` or other tree update was killed part-way), run `oak pull --abort
---json` and read its receipt — never commit around it or delete the record.
-See `references/conflicts-and-recovery.md`.
-
-If `oak start`, `oak switch -c` or `oak pull` exits 4 with `error.code` (or a
-pull receipt's `parent_sync_error_code`) `"local_changes_would_be_overwritten"`,
-a file you changed without committing is one the update also changes (or
-something of yours is in the way of it); the paths are listed and nothing was
-written. Follow `recommended_next_commands`: for `oak pull`, `oak commit` then
-`oak pull` (the overlap is merged or reported as a conflict); for `oak start` /
-`oak switch -c`, either keep the edit on the current branch (`oak commit`, then
-`oak pull` there) or rerun the same command with `--clean` (discards the edit).
-When only `oak status --json` is offered, the path must be moved aside first.
-
-## git → oak translation
-
-| git habit | oak equivalent |
-|---|---|
-| `git status` | `oak status` |
-| `git add` | nothing — no staging area |
-| `git commit -m "msg"` | `oak commit`, then `oak desc "msg"` for the branch |
-| `git checkout -b foo` / `git switch -c foo` | `oak switch -c foo` |
-| `git diff` | `oak diff --print` (bare `oak diff` opens an interactive browser) |
-| `git diff main...HEAD` | `oak diff --branch` |
-| `git log` / `git log -S term` | `oak log` / `oak log -S term` |
-| `git push` | `oak push` (first push of a new repo: `oak push --repo ORG/REPO`) |
-| `git pull` | `oak pull` |
-| `git fetch` | `oak fetch` |
-| merge a PR | `oak merge` (squash, server-side) |
-| `git restore <p>` / `git reset --hard` | `oak restore <p>` / `oak reset -f` |
-| `git stash` | not needed — `oak switch -c` carries dirty files that main didn't change (refuses, exit 4, when main changed one) |
-| `git rebase -i` (reorder/drop/split) | `oak split --plan <file>` |
-| `git worktree add` | `oak clone ORG/REPO --shallow ./dir` |
-| `git clone org/repo` | `oak clone org/repo` (`--shallow`, `--path <prefix>` sparse) |
-| `git branch --show-current` | `oak branch --show-current` |
-| escape hatch to git | `oak export <dest>` — replays history into a fresh git repo |
-
-`oak restore --source HEAD <p>` is equivalent to omitting `--source`: it
-restores from the current branch's HEAD without creating a commit. A full
-commit hash selects historical content instead. Noninteractive discards
-require `--force`.
-
-## Finishing a task (agents)
-
-When your work on a branch is done, leave it reviewable and server-visible.
-The one-shot way:
+Finish by writing the description to a file and publishing in one step:
 
 ```bash
 cat > /tmp/oak-desc.txt <<'EOF'
-What this branch does and why, a few sentences. This becomes the
-squash-merge message.
+What this branch does and why, in a few sentences.
 EOF
+oak diff --branch --stat            # confirm it lists only your files
 oak finish --desc-file /tmp/oak-desc.txt --json
 ```
 
-`oak finish` preflights, sets the branch description, checkpoints any dirty
-work, and publishes — retryably. If a phase fails, the JSON names the
-completed phase and the exact next command; run it rather than improvising.
+`oak finish` preflights, sets the description, checkpoints dirty work and
+publishes. If a phase fails, its JSON names the exact next command: run that.
 
-**Do not `oak merge` your own branch unless the user explicitly asked you to
-land it.** Pushing makes work reviewable; merging changes main.
+**Don't `oak merge` your own branch unless the user asked you to land it.**
+Pushing makes work reviewable; merging changes main.
+
+## Staying up to date
+
+Run `oak pull` when `oak status` says main has moved. If it reports a
+**CONFLICT**, resolving it is your next action: `oak conflict status`, edit
+each listed file to remove the markers, then `oak pull --continue` (or
+`oak pull --abort`).
+
+If `oak start`, `oak switch -c` or `oak pull` exits 4 with `error.code`
+`local_changes_would_be_overwritten`, an uncommitted edit of yours touches a
+file the update changes. Nothing was written. Follow
+`recommended_next_commands`. Exit 4 with `interrupted_worktree_update` means
+an earlier update was killed part-way: run `oak pull --abort --json`, never
+commit around it. Details:
+[references/conflicts-and-recovery.md](references/conflicts-and-recovery.md).
+
+## git → oak
+
+| git | oak |
+|---|---|
+| `git add` + `git commit -m "msg"` | `oak commit`, then `oak desc "msg"` |
+| `git switch -c foo` | `oak switch -c foo` |
+| `git diff` | `oak diff --print` |
+| `git diff main...HEAD` | `oak diff --branch` |
+| `git log -S term` | `oak log -S term` |
+| `git push` | `oak push` (first push of a new repo: `oak push --repo ORG/REPO`) |
+| `git pull` / `git fetch` | `oak pull` / `oak fetch` (main only) |
+| merge a PR | `oak merge` (squash, server-side) |
+| `git restore p` / `git reset --hard` | `oak restore p -f` / `oak reset -f` |
+| `git stash` | not needed: `oak switch -c` carries dirty files |
+| `git rebase -i` | `oak split --plan FILE` |
+| `git worktree add` | `oak clone ORG/REPO --shallow ./dir` |
+| `git branch --show-current` | `oak branch --show-current` |
+| look at a branch without checking it out | `oak diff BRANCH`, `oak branch review BRANCH --json` |
+| escape hatch | `oak export DEST` replays history into a git repo |
 
 ## Groups, path rules and partial checkouts
 
-Who can reach a repo is set by **groups**: an org gives a group Read or
-Write on a repo, and everyone in it (and the agent keys made for it) gets
-that. `oak groups` lists the groups you're in. A repo can also have **path
-rules** (ownership boundaries), set on the server, not in the tree: a
-directory, the group that owns it (`@group/web`), whether a change there
-needs that group's approval (`required`, `advisory` or `off`), and who may
-read and write it. You see everything you can read; directories you
-can't read are simply absent. Recipe:
+Repo access comes from **groups**. A repo can also have **path rules** on
+directories: an owner group, whether changes there need its approval, and who
+may read or write. Directories you can't read are simply absent.
 
-1. `oak access --json` lists the boundaries; `oak owners PATH --json` names
-   the one covering a path. Peek with `oak ls|cat|grep --remote` before
-   cloning more than you need.
-2. For a big repo, take only the directories the task needs:
-   `oak clone ORG/REPO --path apps/web --path libs/ui`.
-3. If you hit `path_outside_view`, run its `recommended_next_commands`
-   (`oak sparse add DIR`). Don't work around it by recreating files.
-4. Before finishing, run `oak owners --branch --json` and name the owner
-   groups whose approval is needed in the branch description and your final
-   report.
-5. Finish as usual. Never try to approve your own branch.
+- `oak access --json` lists the rules; `oak owners PATH --json` names the one
+  covering a path. `oak ls|cat|grep --remote` peeks without cloning.
+- On `path_outside_view`, run its `recommended_next_commands`
+  (`oak sparse add DIR`). Don't recreate the files by hand.
+- Before finishing, `oak owners --branch --json` names the groups whose
+  approval is needed. Put them in the description and your report. Never try
+  to approve your own branch.
 
 Details: [references/commands.md](references/commands.md#groups-and-path-rules).
 
 ## Rules for agents
 
-- Prefer `--json` on `status`, `diff`, `log`, `commit`, `push`, `merge`,
-  `mark`, `finish`, `agent state`. Payloads include `recommended_next_commands` with
-  exact invocations for the natural next step — run one of those instead of
-  guessing flags. Full contract: [references/json-and-automation.md](references/json-and-automation.md).
-- Some bare commands are interactive and will hang without a TTY:
-  `oak diff` (browser UI — use `--print`, `--stat`, or `--json`),
-  `oak switch` with no name, `oak clone` with no repo, `oak split` without
-  `--plan`. Always pass the non-interactive form.
-- `oak reset` and `oak restore` prompt for confirmation; pass `-f` when
-  running unattended — but only after `oak status` confirms what you are
-  discarding.
-- Lost? `oak agent state --json --compact` prints one document with the
-  repo's current state and the next useful actions.
-- Feedback administrators should read `oak feedback show ITEM --json` before
-  `oak feedback transition ITEM --expected-revision TOKEN ...`. The latter
-  requires the server's `feedback_transition_v1` capability, never falls back to unconditional
-  writes, and never retries conflicts or UNCONFIRMED outcomes automatically.
-  An omitted capability means unavailable, not malformed; JSON errors identify
-  whether a transition was attempted and whether its outcome is unconfirmed.
-  Refresh and reconcile first; details are in the command reference.
-  Feedback list/show/link/unlink also return standard JSON error envelopes
-  with `--json`; their established numeric exit codes remain unchanged.
-- Start each task with `oak start "<summary>"` and end it with `oak finish`.
-  If `oak pull` reports a CONFLICT, resolving it is your next action.
-- A conflicted or half-finished operation (merge, pull) is never a dead end:
-  `oak conflict status` tells you where you are, and every in-progress
-  operation has `--continue` / `--abort`. See
-  [references/conflicts-and-recovery.md](references/conflicts-and-recovery.md).
+- Prefer `--json`. Every payload has `recommended_next_commands` with exact
+  invocations, and every failure is one JSON document with an `error.code`.
+  Run a recommended command rather than guessing flags. Contract:
+  [references/json-and-automation.md](references/json-and-automation.md).
+- Always pass the non-interactive form. Bare `oak diff` opens a browser UI in
+  a terminal (use `--print`, `--stat` or `--json`); `oak switch` needs a name,
+  `oak clone` a repo, `oak split` a `--plan`.
+- `oak reset` and `oak restore` ask for confirmation. Pass `-f` only after
+  `oak status` shows what you'd discard.
+- Lost? `oak agent state --json --compact` prints the repo's state and the
+  next useful actions.
+- A half-finished merge or pull is never a dead end: `oak conflict status`,
+  then `--continue` or `--abort`.
+- In a clone that's behind main, check `oak diff --branch --stat` before every
+  push. It should list only your files.
 
 ## Exit codes
 
-`0` success · `1` generic failure · `2` usage · `3` repo locked ·
-`4` dirty working tree blocked the operation · `5` conflicts ·
-`6` network/server/auth · `7` merge prediction uncertified ·
-`8` integrity proof inconclusive (budget ran out; not evidence of missing
-content).
+`0` ok · `1` failure · `2` usage · `3` repo locked · `4` dirty tree blocked
+it · `5` conflicts · `6` network/server/auth · `7` merge prediction
+uncertified · `8` integrity proof inconclusive (retry with `--shallow`; not
+data loss).
 
-## Reference files — read when the task needs them
+## Reference files: read when the task needs them
 
-- [references/commands.md](references/commands.md) — full command and flag
-  reference for every subcommand, `oak mark` (marks: what has passed what,
-  and deploys that follow them) included. Read when you need a flag not shown
-  above.
-- [references/merging.md](references/merging.md) — `oak merge` and
-  approvals, marks, checkout-free branch review, and whether a branch landed.
-  Read before merging, moving a mark, or when a merge is refused.
-- [references/json-and-automation.md](references/json-and-automation.md) —
-  the machine-readable output contract, `oak agent state`, porcelain output,
-  env vars (`OAK_REMOTE`, `OAK_API_KEY`, `OAK_NO_UPDATE_CHECK`, ...; `oak environment
-  --json` lists all), scripting patterns.
-- [references/conflicts-and-recovery.md](references/conflicts-and-recovery.md)
-  — resolving conflicts, aborting/continuing operations, discarding or
-  restoring work, force pull, splitting branches, exporting to git.
+- [references/commands.md](references/commands.md): every command and flag,
+  including clone integrity options, marks, sites, roots, retention and
+  feedback administration.
+- [references/merging.md](references/merging.md): merging, approvals, marks,
+  checkout-free review, and "did this branch land?". Read before merging or
+  moving a mark.
+- [references/json-and-automation.md](references/json-and-automation.md):
+  the JSON contract, `oak agent state`, environment variables
+  (`oak environment --json` lists them), scripting.
+- [references/conflicts-and-recovery.md](references/conflicts-and-recovery.md):
+  conflicts, aborting and continuing, discarding work, `oak split`, export to
+  git.
 
-Run `oak <command> --help` for anything not covered — the help text is
-thorough. Docs: https://oak.space/docs
+`oak <command> --help` covers anything else. Docs: https://oak.space/docs
+(all pages in one file: https://oak.space/docs/llms-full.txt).

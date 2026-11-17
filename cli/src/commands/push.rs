@@ -4214,7 +4214,7 @@ struct EndpointPushOutcome {
     repo_created: bool,
 }
 
-const REMOTE_OVERRIDE_RECONCILIATION_NOTE: &str = "the mutation used a remote override that is not the checkout's configured remote, so `oak branch show --remote` would inspect a different server; `oak info --json` only identifies the configured local context";
+const REMOTE_OVERRIDE_RECONCILIATION_NOTE: &str = "the mutation used a remote override that is not the checkout's configured remote, so `oak branch show --remote` would inspect a different server; `oak status --json` only identifies the configured local context";
 
 fn shell_quote_recommendation_arg(value: &str) -> String {
     let plain = !value.is_empty()
@@ -4249,14 +4249,14 @@ fn publication_reconciliation_context(
         .and_then(|value| normalize_remote_url(&value));
     if actual_remote != configured_remote {
         return Ok((
-            vec!["oak info --json".to_string()],
+            vec!["oak status --json".to_string()],
             Some(REMOTE_OVERRIDE_RECONCILIATION_NOTE),
         ));
     }
     Ok((
         branch_name
             .map(|branch| vec![publication_branch_reconciliation_command(branch)])
-            .unwrap_or_else(|| vec!["oak info --json".to_string()]),
+            .unwrap_or_else(|| vec!["oak status --json".to_string()]),
         None,
     ))
 }
@@ -4498,9 +4498,6 @@ pub async fn run(
     force: bool,
     repo_spec: Option<&str>,
 ) -> Result<()> {
-    if let Some(ctx) = super::git_remote::git_backend(path) {
-        return super::git_remote::push(&ctx, remote_url, force, false);
-    }
     let remote = resolve_push_remote(path, remote_url)?;
     run_resolved_with_outcome(path, &remote.url, remote.persist, force, repo_spec).await?;
     Ok(())
@@ -4526,9 +4523,6 @@ pub async fn run_with_merge_check(
     force: bool,
     repo_spec: Option<&str>,
 ) -> Result<()> {
-    if let Some(ctx) = super::git_remote::git_backend(path) {
-        return super::git_remote::push(&ctx, remote_url, force, false);
-    }
     let remote = resolve_push_remote(path, remote_url)?;
     let outcome =
         run_resolved_with_outcome(path, &remote.url, remote.persist, force, repo_spec).await?;
@@ -4595,9 +4589,6 @@ pub async fn run_json(
     force: bool,
     repo_spec: Option<&str>,
 ) -> Result<()> {
-    if let Some(ctx) = super::git_remote::git_backend(path) {
-        return super::git_remote::push(&ctx, remote_url, force, true);
-    }
     let remote = resolve_push_remote(path, remote_url)?;
     // Resolve every local preflight before capture begins. If resolution
     // fails, main can still emit the single JSON error envelope; starting a
@@ -4752,12 +4743,6 @@ pub struct PushPlanBlockedJson {
 /// mutating request. Never persists a remote, links a repository, creates
 /// one, re-parents, or writes local state.
 pub async fn plan_json(path: &Path, remote_url: Option<&str>, force: bool) -> Result<()> {
-    if super::git_remote::git_backend(path).is_some() {
-        return Err(OakError::Unsupported {
-            backend: "git",
-            op: "push --plan",
-        });
-    }
     output::route_narration_to_stderr();
     let remote = resolve_push_remote(path, remote_url)?;
     let remote_url = remote.url;
@@ -5474,16 +5459,16 @@ async fn publish_inherited_branch_head(
             "server does not advertise branch_seed_protocol=parent_head_cas_v1; the inherited branch head is not published. Metadata may already be synchronized. Retry `oak push --json` after server support is available, or publish an actual work checkpoint".to_string(),
         ));
     }
-    // A first head older than the parent's (`oak start --good` started the
-    // task at main's last good commit) needs the server to accept a head on
-    // the parent's first-parent line; older servers refuse it either way.
+    // A first head older than the parent's (the branch started from a local
+    // `main` that has since moved) needs the server to accept a head on the
+    // parent's first-parent line; older servers refuse it either way.
     let behind_parent = expected_head.is_none()
         && repo
             .get_branch_head(parent)?
             .is_some_and(|parent_head| &parent_head != target);
     if behind_parent && capability["branch_seed_behind_parent"] != "behind_parent_v1" {
         return Err(OakError::InvalidArgument(
-            "this branch starts at an older commit than its parent's head, and the server can't publish that (no branch_seed_behind_parent=behind_parent_v1); no head publication was sent. Start the task from main's head instead (`oak start` without --good)".to_string(),
+            "this branch starts at an older commit than its parent's head, and the server can't publish that (no branch_seed_behind_parent=behind_parent_v1); no head publication was sent. Start the task again from main's head with `oak start`".to_string(),
         ));
     }
     let mut request_body = serde_json::json!({
@@ -5722,18 +5707,6 @@ async fn push_async_with_endpoint_outcome(
         },
     } = fetch_push_boundaries(&client, remote, endpoint_path, branch_name, api_key).await?;
     let mut repo_needs_creation = repo_needs_creation;
-    if let Some(name) = branch_name {
-        require_stacked_parent_published(
-            &client,
-            repo,
-            remote,
-            endpoint_path,
-            name,
-            repo_needs_creation,
-            api_key,
-        )
-        .await?;
-    }
     if let Some(batch) = &preplanned_batch {
         if remote_head != batch.expected_head {
             return Err(OakError::RemoteCommitsNotInLocalHistory);
@@ -7284,38 +7257,6 @@ async fn self_heal_diverged_push(
 /// duplicating the per-branch GET that `push_async_with_endpoint`
 /// already does internally, and by `oak switch` to resolve the head of a
 /// remote branch that has no commits of its own.
-/// A stacked branch carries its parent's commits, which the server can only
-/// admit once the parent itself is published. Refuse up front with the next
-/// step instead of a history-proof error from the server.
-async fn require_stacked_parent_published(
-    client: &reqwest::Client,
-    repo: &SqliteRepository,
-    remote: &str,
-    endpoint_path: &str,
-    branch_name: &str,
-    repo_needs_creation: bool,
-    api_key: Option<&str>,
-) -> Result<()> {
-    let Some(parent) = repo
-        .get_branch(branch_name)?
-        .and_then(|branch| branch.parent_branch)
-        .filter(|parent| parent != oak_core::DEFAULT_BRANCH && parent != branch_name)
-    else {
-        return Ok(());
-    };
-    let published = !repo_needs_creation
-        && fetch_remote_branch_head(client, remote, endpoint_path, &parent, api_key)
-            .await?
-            .is_some();
-    if published {
-        return Ok(());
-    }
-    Err(OakError::InvalidArgument(format!(
-        "'{branch_name}' is stacked on '{parent}', which isn't on the remote yet. \
-         Push '{parent}' first (`oak switch {parent} && oak push`), then push '{branch_name}'."
-    )))
-}
-
 pub(crate) async fn fetch_remote_branch_head(
     client: &reqwest::Client,
     remote: &str,
@@ -8436,7 +8377,7 @@ mod tests {
         let (commands, note) =
             publication_reconciliation_context(&repo, "https://override.example", Some("feature"))
                 .unwrap();
-        assert_eq!(commands, ["oak info --json"]);
+        assert_eq!(commands, ["oak status --json"]);
         let note = note.expect("a non-persisted override needs an explicit warning");
         assert!(note.contains("different server"));
         assert!(!note.contains("configured.example"));

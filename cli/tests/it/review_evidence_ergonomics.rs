@@ -734,7 +734,7 @@ async fn fb432_unknown_from_is_a_typed_error_and_never_a_self_loop() {
     Mock::given(method("POST"))
         .and(path("/api/oak/oak/commits/info"))
         .and(wiremock::matchers::body_json(
-            serde_json::json!({"hashes": [unknown.clone()]}),
+            serde_json::json!({"hashes": [unknown.clone()], "metadata_only": true}),
         ))
         .respond_with(
             ResponseTemplate::new(200).set_body_json(serde_json::json!({"commits":[],"trees":[]})),
@@ -757,7 +757,7 @@ async fn fb432_unavailable_parent_truncates_without_a_retry_command() {
     Mock::given(method("POST"))
         .and(path("/api/oak/oak/commits/info"))
         .and(wiremock::matchers::body_json(
-            serde_json::json!({"hashes": hashes}),
+            serde_json::json!({"hashes": hashes, "metadata_only": true}),
         ))
         .respond_with(
             ResponseTemplate::new(200)

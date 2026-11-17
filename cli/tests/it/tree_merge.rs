@@ -24,13 +24,14 @@ fn init_repo(dir: &Path) -> SqliteRepository {
     let repo = SqliteRepository::open(&oak_dir.join("oak.db")).unwrap();
     repo.set_metadata(MetadataKey::RepoName, "tree-merge-test")
         .unwrap();
-    // A local (non-main) parent keeps every flow offline.
+    // `feature` parents onto main; the tests sync it from the local `dev`
+    // branch (`sync_from_local_branch`), which keeps every flow offline.
     repo.store_branch(&oak_core::Branch::new("dev".to_string(), None, None))
         .unwrap();
     repo.store_branch(&oak_core::Branch::new(
         "feature".to_string(),
         None,
-        Some("dev".to_string()),
+        Some("main".to_string()),
     ))
     .unwrap();
     repo.set_current_branch("feature").unwrap();
@@ -155,7 +156,7 @@ async fn sync_conflicting_symlinks_keep_branch_target_without_text_markers() {
     commit(&repo, "dev", Some(&base), vec![link("parent-target")]);
     check_out_feature(temp.path(), &repo);
     drop(repo);
-    let err = oak_cli::commands::sync::sync_from_parent(temp.path())
+    let err = oak_cli::commands::sync::sync_from_local_branch(temp.path(), "dev")
         .await
         .unwrap_err();
     assert!(matches!(err, OakError::MergeConflict(1)), "{err}");
@@ -207,7 +208,7 @@ async fn sync_content_edit_against_file_to_symlink_change_remains_a_conflict() {
     );
     check_out_feature(temp.path(), &repo);
     drop(repo);
-    let err = oak_cli::commands::sync::sync_from_parent(temp.path())
+    let err = oak_cli::commands::sync::sync_from_local_branch(temp.path(), "dev")
         .await
         .unwrap_err();
     assert!(matches!(err, OakError::MergeConflict(1)), "{err}");
@@ -248,7 +249,7 @@ async fn sync_combines_content_edit_with_parent_executable_bit_change() {
         let parent = commit(&repo, "dev", Some(&base), vec![file(base_blob, new_mode)]);
         check_out_feature(temp.path(), &repo);
         drop(repo);
-        oak_cli::commands::sync::sync_from_parent(temp.path())
+        oak_cli::commands::sync::sync_from_local_branch(temp.path(), "dev")
             .await
             .unwrap();
         let repo = open_repo(temp.path());
@@ -319,7 +320,7 @@ async fn sync_merges_without_reading_untouched_directories() {
     delete_rows(temp.path(), "blobs", &untouched_blobs);
     drop(repo);
 
-    oak_cli::commands::sync::sync_from_parent(temp.path())
+    oak_cli::commands::sync::sync_from_local_branch(temp.path(), "dev")
         .await
         .unwrap();
 
@@ -358,60 +359,11 @@ async fn sync_merges_without_reading_untouched_directories() {
 
     // Pulling again is a no-op: the parent is now the merge base.
     drop(repo);
-    oak_cli::commands::sync::sync_from_parent(temp.path())
+    oak_cli::commands::sync::sync_from_local_branch(temp.path(), "dev")
         .await
         .unwrap();
     let repo = open_repo(temp.path());
     assert_eq!(repo.get_branch_head("feature").unwrap().unwrap(), head);
-}
-
-/// `oak merge` into a local parent: a clean merge commits the merged root on
-/// the parent (the flat merge's tree, with the flat diff's file rows) and
-/// moves the working tree by the diff.
-#[tokio::test(flavor = "current_thread")]
-async fn local_merge_moves_worktree_by_tree_diff() {
-    let temp = TempDir::new().unwrap();
-    let repo = init_repo(temp.path());
-    let base_entries = wide(&repo);
-    let base = commit(&repo, "dev", None, base_entries.clone());
-
-    let branch_blob = repo.put_blob(b"branch\n".to_vec()).unwrap();
-    let feature_entries = without(&with(&base_entries, "d1/f0.txt", &branch_blob), "d4/f0.txt");
-    let feature_head = commit(&repo, "feature", Some(&base), feature_entries.clone());
-    let parent_blob = repo.put_blob(b"parent\n".to_vec()).unwrap();
-    let dev_head = commit(
-        &repo,
-        "dev",
-        Some(&base),
-        with(&base_entries, "d7/f3.txt", &parent_blob),
-    );
-    check_out_feature(temp.path(), &repo);
-    drop(repo);
-
-    oak_cli::commands::merge::run(temp.path(), false, false, None, false, false)
-        .await
-        .unwrap();
-
-    let repo = open_repo(temp.path());
-    assert_eq!(
-        repo.get_current_branch_name().unwrap().as_deref(),
-        Some("dev")
-    );
-    let head = repo.get_branch_head("dev").unwrap().unwrap();
-    let merged = repo.get_commit(&head).unwrap().unwrap();
-    assert_eq!(merged.parent_hash.as_ref(), Some(&dev_head));
-    assert_eq!(merged.merge_parent_hash.as_ref(), Some(&feature_head));
-    let expected = with(&feature_entries, "d7/f3.txt", &parent_blob);
-    assert_eq!(
-        merged.manifest_hash,
-        oak_core::build_tree(&expected).unwrap().root_hash
-    );
-    let mut changed: Vec<&str> = merged.files.iter().map(|f| f.path.as_str()).collect();
-    changed.sort_unstable();
-    assert_eq!(changed, ["d1/f0.txt", "d4/f0.txt"]);
-    assert_eq!(read(temp.path(), "d1/f0.txt"), "branch\n");
-    assert_eq!(read(temp.path(), "d7/f3.txt"), "parent\n");
-    assert!(!temp.path().join("d4/f0.txt").exists());
 }
 
 /// A content conflict pauses the sync with the tree-level result recorded:
@@ -458,7 +410,7 @@ async fn sync_conflict_records_tree_result_and_continue_commits_it() {
     let feature_head = repo.get_branch_head("feature").unwrap().unwrap();
     drop(repo);
 
-    let err = oak_cli::commands::sync::sync_from_parent(temp.path())
+    let err = oak_cli::commands::sync::sync_from_local_branch(temp.path(), "dev")
         .await
         .unwrap_err();
     assert!(matches!(err, OakError::MergeConflict(1)), "got {err}");
@@ -551,7 +503,7 @@ async fn sparse_sync_writes_only_in_cone_changes() {
     delete_rows(temp.path(), "blobs", &[x, y]);
     drop(repo);
 
-    oak_cli::commands::sync::sync_from_parent(temp.path())
+    oak_cli::commands::sync::sync_from_local_branch(temp.path(), "dev")
         .await
         .unwrap();
 
@@ -597,7 +549,7 @@ async fn sync_fails_before_moving_anything_when_a_written_blob_is_missing() {
     check_out_feature(temp.path(), &repo);
     drop(repo);
 
-    let err = oak_cli::commands::sync::sync_from_parent(temp.path())
+    let err = oak_cli::commands::sync::sync_from_local_branch(temp.path(), "dev")
         .await
         .unwrap_err();
     assert!(
@@ -641,7 +593,7 @@ async fn sync_conflict_with_missing_base_blob_names_the_conflict() {
     delete_rows(temp.path(), "blobs", &[base_blob]);
     drop(repo);
 
-    let err = oak_cli::commands::sync::sync_from_parent(temp.path())
+    let err = oak_cli::commands::sync::sync_from_local_branch(temp.path(), "dev")
         .await
         .unwrap_err();
     assert!(
@@ -688,7 +640,7 @@ async fn sync_reports_a_missing_tree_it_needs() {
     delete_rows(temp.path(), "trees", std::slice::from_ref(&dev_d1));
     drop(repo);
 
-    let err = oak_cli::commands::sync::sync_from_parent(temp.path())
+    let err = oak_cli::commands::sync::sync_from_local_branch(temp.path(), "dev")
         .await
         .unwrap_err();
     assert!(
@@ -707,25 +659,18 @@ async fn sync_reports_a_missing_tree_it_needs() {
 }
 
 /// `oak merge`'s dirty guard proves a clean tree by tree hash, so the merge
-/// runs when HEAD's untouched directories are missing locally: `d5`'s tree
-/// and the blobs of `d5` and `d6`. `oak status` keeps its stricter check
+/// gets past it when HEAD's untouched directories are missing locally: `d5`'s
+/// tree and the blobs of `d5` and `d6`. `oak status` keeps its stricter check
 /// (every in-cone HEAD blob local) and still refuses that snapshot.
 #[tokio::test(flavor = "current_thread")]
-async fn local_merge_guard_proves_clean_without_reading_head() {
+async fn merge_guard_proves_clean_without_reading_head() {
     let temp = TempDir::new().unwrap();
     let repo = init_repo(temp.path());
     let base_entries = wide(&repo);
     let base = commit(&repo, "dev", None, base_entries.clone());
     let branch_blob = repo.put_blob(b"branch\n".to_vec()).unwrap();
     let feature_entries = with(&base_entries, "d1/f0.txt", &branch_blob);
-    let feature_head = commit(&repo, "feature", Some(&base), feature_entries.clone());
-    let parent_blob = repo.put_blob(b"parent\n".to_vec()).unwrap();
-    let dev_head = commit(
-        &repo,
-        "dev",
-        Some(&base),
-        with(&base_entries, "d7/f3.txt", &parent_blob),
-    );
+    let feature_head = commit(&repo, "feature", Some(&base), feature_entries);
     check_out_feature(temp.path(), &repo);
     let d5 = subtree(&repo, &root_of(&repo, &feature_head), "d5");
     let untouched: Vec<Hash> = base_entries
@@ -740,21 +685,17 @@ async fn local_merge_guard_proves_clean_without_reading_head() {
     oak_cli::commands::commit::get_status(temp.path())
         .expect_err("status still requires HEAD complete locally");
 
-    oak_cli::commands::merge::run(temp.path(), false, false, None, false, false)
+    // Past the guard, the merge needs the remote that holds `main`.
+    let err = oak_cli::commands::merge::run(temp.path(), false, false, None, false, false)
         .await
-        .unwrap();
+        .expect_err("no remote to land on");
+    assert!(
+        !matches!(err, oak_core::OakError::DirtyWorkingTree(_)),
+        "the guard proved the tree clean, got {err:?}"
+    );
 
     let repo = open_repo(temp.path());
-    let head = repo.get_branch_head("dev").unwrap().unwrap();
-    let merged = repo.get_commit(&head).unwrap().unwrap();
-    assert_eq!(merged.parent_hash.as_ref(), Some(&dev_head));
-    assert_eq!(merged.merge_parent_hash.as_ref(), Some(&feature_head));
-    let expected = with(&feature_entries, "d7/f3.txt", &parent_blob);
-    assert_eq!(
-        merged.manifest_hash,
-        oak_core::build_tree(&expected).unwrap().root_hash
-    );
-    assert_eq!(read(temp.path(), "d7/f3.txt"), "parent\n");
+    assert_eq!(repo.get_branch_head("feature").unwrap(), Some(feature_head));
     assert_eq!(read(temp.path(), "d5/f0.txt"), "d5f0\n");
     assert!(repo.get_tree(&d5).unwrap().is_none(), "nothing read d5");
 }
@@ -763,7 +704,7 @@ async fn local_merge_guard_proves_clean_without_reading_head() {
 /// through to the status comparison, so an untracked file or an edit still
 /// refuses the merge before anything moves.
 #[tokio::test(flavor = "current_thread")]
-async fn local_merge_guard_refuses_untracked_and_edited_files() {
+async fn merge_guard_refuses_untracked_and_edited_files() {
     let temp = TempDir::new().unwrap();
     let repo = init_repo(temp.path());
     let base_entries = wide(&repo);
@@ -890,7 +831,7 @@ async fn sparse_sync_conflict_continues_without_out_of_cone_bytes() {
     delete_rows(temp.path(), "blobs", std::slice::from_ref(&x));
     drop(repo);
 
-    let err = oak_cli::commands::sync::sync_from_parent(temp.path())
+    let err = oak_cli::commands::sync::sync_from_local_branch(temp.path(), "dev")
         .await
         .unwrap_err();
     assert!(matches!(err, OakError::MergeConflict(1)), "got {err}");
@@ -939,7 +880,7 @@ async fn sync_conflict_on_restricted_content_names_the_access_problem() {
     delete_rows(temp.path(), "blobs", std::slice::from_ref(&secret));
     drop(repo);
 
-    let err = oak_cli::commands::sync::sync_from_parent(temp.path())
+    let err = oak_cli::commands::sync::sync_from_local_branch(temp.path(), "dev")
         .await
         .unwrap_err();
     assert!(matches!(err, OakError::RestrictedContent(_)), "got {err:?}");
@@ -969,7 +910,7 @@ async fn sync_binary_conflicts_preserve_branch_bytes_including_nul_utf8() {
         commit(&repo, "dev", Some(&base), vec![file(theirs)]);
         check_out_feature(temp.path(), &repo);
         drop(repo);
-        let err = oak_cli::commands::sync::sync_from_parent(temp.path())
+        let err = oak_cli::commands::sync::sync_from_local_branch(temp.path(), "dev")
             .await
             .unwrap_err();
         assert!(matches!(err, OakError::MergeConflict(1)), "{err}");
@@ -1006,7 +947,7 @@ async fn criss_cross_ambiguous_resolutions_conflict_but_identical_resolutions_me
             })
             .unwrap();
         let original = vec![entry("file", &a_blob)];
-        let a = commit(&repo, "dev", None, original.clone());
+        let a = commit(&repo, "main", None, original.clone());
         let mut b_entries = vec![entry("file", &b_blob)];
         let mut c_entries = if matches!(variant, "delete" | "same-delete" | "mode") {
             vec![]
@@ -1030,7 +971,7 @@ async fn criss_cross_ambiguous_resolutions_conflict_but_identical_resolutions_me
             b_entries[0].mode = FileMode::Symlink;
             c_entries[0].mode = FileMode::Symlink;
         }
-        let b = commit(&repo, "dev", Some(&a), b_entries.clone());
+        let b = commit(&repo, "main", Some(&a), b_entries.clone());
         let c = commit(&repo, "feature", Some(&a), c_entries.clone());
         let mut ours = if variant == "same" {
             b_entries.clone()
@@ -1063,7 +1004,7 @@ async fn criss_cross_ambiguous_resolutions_conflict_but_identical_resolutions_me
             tip
         };
         let tip = make_tip("feature", &b, &c, ours);
-        make_tip("dev", &c, &b, theirs);
+        make_tip("main", &c, &b, theirs);
         check_out_feature(temp.path(), &repo);
         drop(repo);
         let counts = || {
@@ -1098,7 +1039,7 @@ async fn criss_cross_ambiguous_resolutions_conflict_but_identical_resolutions_me
             review["merge_preview"]["clean"], !conflict,
             "{variant}: {review}"
         );
-        let result = oak_cli::commands::sync::sync_from_parent(temp.path()).await;
+        let result = oak_cli::commands::sync::sync_from_local_branch(temp.path(), "main").await;
         let repo = open_repo(temp.path());
         if conflict {
             assert!(result.is_err(), "{variant}");
@@ -1129,8 +1070,8 @@ async fn criss_cross_clean_base_edits_preserve_either_later_revert() {
         let first = repo.put_blob(b"first1\nmiddle\nlast0\n".to_vec()).unwrap();
         let last = repo.put_blob(b"first0\nmiddle\nlast1\n".to_vec()).unwrap();
         let both = repo.put_blob(b"first1\nmiddle\nlast1\n".to_vec()).unwrap();
-        let a = commit(&repo, "dev", None, vec![entry("file", &initial)]);
-        let b = commit(&repo, "dev", Some(&a), vec![entry("file", &first)]);
+        let a = commit(&repo, "main", None, vec![entry("file", &initial)]);
+        let b = commit(&repo, "main", Some(&a), vec![entry("file", &first)]);
         let c = commit(&repo, "feature", Some(&a), vec![entry("file", &last)]);
         let make_merge = |name: &str, p: &Hash, mp: &Hash, entries: Vec<ManifestEntry>| {
             let root = repo.put_manifest(entries).unwrap();
@@ -1155,9 +1096,9 @@ async fn criss_cross_clean_base_edits_preserve_either_later_revert() {
             &c,
             vec![entry("file", &both), entry("ours", &initial)],
         );
-        let merged = make_merge("dev", &c, &b, vec![entry("file", &both)]);
+        let merged = make_merge("main", &c, &b, vec![entry("file", &both)]);
         let expected = if revert_first { &last } else { &first };
-        commit(&repo, "dev", Some(&merged), vec![entry("file", expected)]);
+        commit(&repo, "main", Some(&merged), vec![entry("file", expected)]);
         let expected_bytes = repo.get_blob(expected).unwrap().unwrap().content;
         check_out_feature(temp.path(), &repo);
         drop(repo);
@@ -1189,7 +1130,7 @@ async fn criss_cross_clean_base_edits_preserve_either_later_revert() {
             before_counts,
             "virtual base prediction must not write objects"
         );
-        oak_cli::commands::sync::sync_from_parent(temp.path())
+        oak_cli::commands::sync::sync_from_local_branch(temp.path(), "main")
             .await
             .unwrap();
         assert_eq!(

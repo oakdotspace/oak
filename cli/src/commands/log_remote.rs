@@ -26,16 +26,25 @@ use crate::output;
 const DEFAULT_LIMIT: usize = 20;
 const MAX_LIMIT: usize = 200;
 
+/// `metadata_only` keeps trees out of the answer (the walk never used
+/// them), and lets a reader with hidden directories walk too: the server
+/// then leaves out the commits they can't see. `first_parent` (newer
+/// servers) walks from the one hash past those commits.
 #[derive(Serialize)]
 struct CommitInfoRequest<'a> {
     hashes: &'a [String],
+    metadata_only: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    first_parent: Option<usize>,
 }
 
-/// Only the commit rows are decoded; the trees the endpoint always attaches
-/// are counted against the byte budget and discarded.
 #[derive(Deserialize)]
 struct CommitInfoResponse {
     commits: Vec<oak_core::protocol::CommitData>,
+    /// Present only when a `first_parent` walk was asked for and the
+    /// server knows it.
+    #[serde(default)]
+    first_parent: Option<serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -122,19 +131,46 @@ impl Walker<'_> {
         }
         missing.sort();
         missing.dedup();
+        let info = match self.fetch(&missing, None).await? {
+            Ok(info) => info,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        for data in &info.commits {
+            if !missing.contains(&data.hash) {
+                return Err(OakError::Server(format!(
+                    "remote log: commits/info returned unrequested commit {}",
+                    data.hash
+                )));
+            }
+            let commit = oak_core::protocol::commit_data_to_core(data)
+                .map_err(|e| OakError::Server(format!("invalid commit object from server: {e}")))?;
+            // Rehydration re-derived the claimed hash from the content.
+            self.budget.record_verified_object();
+            self.known.insert(commit.hash.clone(), commit);
+        }
+        Ok(Ok(()))
+    }
+    /// One `commits/info` request within the budget. The inner `Err` names
+    /// the budget that ran out.
+    async fn fetch(
+        &mut self,
+        hashes: &[String],
+        first_parent: Option<usize>,
+    ) -> Result<std::result::Result<CommitInfoResponse, &'static str>> {
         if self.budget.remaining().is_zero() {
             self.budget.record_exhaustion("time");
             return Ok(Err("time_budget"));
         }
-        self.budget.record_commit_request(missing.len());
+        self.budget.record_commit_request(hashes.len());
         let url = format!(
             "{}/api/{}/{}/commits/info",
             self.remote.remote_url, self.remote.owner, self.remote.repo_name
         );
-        let mut request = self
-            .client
-            .post(&url)
-            .json(&CommitInfoRequest { hashes: &missing });
+        let mut request = self.client.post(&url).json(&CommitInfoRequest {
+            hashes,
+            metadata_only: true,
+            first_parent,
+        });
         if let Some(token) = self.remote.token.as_deref() {
             request = request.bearer_auth(token);
         }
@@ -170,22 +206,33 @@ impl Walker<'_> {
             self.budget.record_downloaded_bytes(frame.len());
             bytes.extend_from_slice(&frame);
         }
-        let info: CommitInfoResponse =
-            serde_json::from_slice(&bytes).map_err(|e| OakError::Http(e.to_string()))?;
-        for data in &info.commits {
-            if !missing.contains(&data.hash) {
-                return Err(OakError::Server(format!(
-                    "remote log: commits/info returned unrequested commit {}",
-                    data.hash
-                )));
-            }
-            let commit = oak_core::protocol::commit_data_to_core(data)
-                .map_err(|e| OakError::Server(format!("invalid commit object from server: {e}")))?;
-            // Rehydration re-derived the claimed hash from the content.
-            self.budget.record_verified_object();
-            self.known.insert(commit.hash.clone(), commit);
+        serde_json::from_slice(&bytes)
+            .map(Ok)
+            .map_err(|e| OakError::Http(e.to_string()))
+    }
+
+    /// `hash` wasn't served: on a server that can, walk from it to the
+    /// nearest first-parent ancestor this credential may see (commits that
+    /// touch hidden directories are left out). Answers that ancestor, now
+    /// known and verified, or `None` (an older server, or nothing left).
+    async fn skip_hidden(&mut self, hash: &Hash) -> Result<Option<Hash>> {
+        // Any failure (an older server, a view checkout, a budget) leaves
+        // the parent unavailable, as before.
+        let Ok(Ok(info)) = self.fetch(&[hash.to_string()], Some(1)).await else {
+            return Ok(None);
+        };
+        if info.first_parent.is_none() {
+            return Ok(None);
         }
-        Ok(Ok(()))
+        let Some(data) = info.commits.first() else {
+            return Ok(None);
+        };
+        let commit = oak_core::protocol::commit_data_to_core(data)
+            .map_err(|e| OakError::Server(format!("invalid commit object from server: {e}")))?;
+        self.budget.record_verified_object();
+        let found = commit.hash.clone();
+        self.known.insert(found.clone(), commit);
+        Ok(Some(found))
     }
 }
 
@@ -282,14 +329,22 @@ pub async fn run_json(
             "remote log: {reason} ran out before commit {head} could be read; nothing was returned"
         )));
     }
-    if !walker.known.contains_key(&head) {
+    // A head this credential can't see (it changed a hidden directory)
+    // starts the walk at the newest commit it can.
+    let mut skipped_hidden = false;
+    let start = if walker.known.contains_key(&head) {
+        head.clone()
+    } else if let Some(found) = walker.skip_hidden(&head).await? {
+        skipped_hidden = true;
+        found
+    } else {
         return Err(OakError::Server(format!(
             "remote log: commit {head} is not available on the remote (unknown, or not readable with this credential)"
         )));
-    }
+    };
 
     let mut rows: Vec<RemoteLogCommitJson> = Vec::new();
-    let mut cursor = Some(head.clone());
+    let mut cursor = Some(start);
     let mut truncation: Option<&'static str> = None;
     let mut next: Option<Hash> = None;
     let mut complete = false;
@@ -303,11 +358,23 @@ pub async fn run_json(
             next = Some(hash);
             break;
         }
-        let Some(commit) = walker.known.get(&hash).cloned() else {
-            // The server did not supply this parent. Re-running from it
-            // would fail the same way, so there is no continuation.
-            truncation = Some("commit_unavailable");
-            break;
+        let commit = match walker.known.get(&hash).cloned() {
+            Some(commit) => commit,
+            None => match walker.skip_hidden(&hash).await? {
+                // Commits this credential can't see were left out between
+                // the last row and this one.
+                Some(found) => {
+                    skipped_hidden = true;
+                    walker.known[&found].clone()
+                }
+                None => {
+                    // The server did not supply this parent. Re-running
+                    // from it would fail the same way, so there is no
+                    // continuation.
+                    truncation = Some("commit_unavailable");
+                    break;
+                }
+            },
         };
         // One request carries the merge parent (for this row's source) and
         // the next first parent (only when another row is still wanted).
@@ -358,9 +425,9 @@ pub async fn run_json(
         "In acquisition, objects_verified counts commit objects fetched and verified against their hashes; commits_reused were already in the local store."
             .to_string(),
     );
-    if walker.budget.acquisition().commit_info_requests > 0 {
+    if skipped_hidden {
         caveats.push(
-            "commits/info returns each commit's trees too; bytes_downloaded counts them."
+            "Commits that change directories this credential can't read are left out, so the chain has gaps; each row's parent may be a commit that isn't listed."
                 .to_string(),
         );
     }

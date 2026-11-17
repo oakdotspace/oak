@@ -140,32 +140,6 @@ pub fn run_porcelain(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Show repository/branch metadata as one compact JSON document on stdout.
-pub fn run_info_json(path: &Path) -> Result<()> {
-    let ctx = crate::resolve::resolve(path)?;
-    let repo = ctx.open()?;
-    let branch_name = repo.get_current_branch_name().ok().flatten();
-    let head = match branch_name.as_deref() {
-        Some(name) => crate::commands::commit::resolve_effective_head(repo.as_ref(), name)?,
-        None => repo.get_head()?,
-    };
-
-    print_info_json(repo.as_ref(), &ctx, head, branch_name)
-}
-
-/// Show repository/branch metadata as a concise human-readable summary.
-pub fn run_info(path: &Path) -> Result<()> {
-    let ctx = crate::resolve::resolve(path)?;
-    let repo = ctx.open()?;
-    let branch_name = repo.get_current_branch_name().ok().flatten();
-    let head = match branch_name.as_deref() {
-        Some(name) => crate::commands::commit::resolve_effective_head(repo.as_ref(), name)?,
-        None => repo.get_head()?,
-    };
-
-    print_info(repo.as_ref(), &ctx, head, branch_name)
-}
-
 /// Show the single preflight document agents can use before acting.
 pub async fn run_agent_state_json(
     path: &Path,
@@ -239,14 +213,10 @@ fn print_status_json(
         if let Some(deferred) = &parent_sync_deferred {
             recommended_next_commands.push(deferred.sync_command.clone());
         }
-        let stack = branch_name
-            .as_deref()
-            .and_then(|b| super::switch::stack_for_display(repo, b));
         output::print_json(&output::StatusCompactJson {
             schema_version: crate::work_state::SCHEMA_VERSION,
             branch: branch_name,
             parent: branch.as_ref().and_then(|b| b.parent_branch.clone()),
-            stack,
             head: head.map(|h| h.to_string()),
             branch_status: branch.as_ref().map(|b| b.status.as_str().to_string()),
             dirty: change_count > 0,
@@ -279,15 +249,11 @@ fn print_status_json(
         Some(&ctx.work_tree),
         branch_name.as_deref(),
     )?;
-    let stack = branch_name
-        .as_deref()
-        .and_then(|b| super::switch::stack_for_display(repo, b));
     output::print_json(&output::StatusJson {
         schema_version: crate::work_state::SCHEMA_VERSION,
         branch: branch_name,
         branch_description: branch.as_ref().and_then(|b| b.description.clone()),
         parent: branch.as_ref().and_then(|b| b.parent_branch.clone()),
-        stack,
         head: head.map(|h| h.to_string()),
         branch_status: branch.as_ref().map(|b| b.status.as_str().to_string()),
         unmerged_commit_count,
@@ -353,136 +319,6 @@ fn has_linked_remote(repo: &dyn Repository) -> Result<bool> {
     Ok(repo.get_metadata(MetadataKey::RemoteUrl)?.is_some()
         && repo.get_metadata(MetadataKey::RepoOwner)?.is_some()
         && repo.get_metadata(MetadataKey::RepoName)?.is_some())
-}
-
-fn short_hash(hash: Option<&oak_core::Hash>) -> String {
-    hash.map(|h| {
-        let full = h.to_string();
-        full[..12.min(full.len())].to_string()
-    })
-    .unwrap_or_else(|| "(none)".to_string())
-}
-
-fn branch_description_summary(description: Option<&String>) -> String {
-    let Some(description) = description else {
-        return "(none)".to_string();
-    };
-    let first_line = description
-        .lines()
-        .find(|line| !line.trim().is_empty())
-        .unwrap_or("");
-    if first_line.is_empty() {
-        return "(empty)".to_string();
-    }
-    const MAX_DESCRIPTION_CHARS: usize = 120;
-    let mut chars = first_line.chars();
-    let summary: String = chars.by_ref().take(MAX_DESCRIPTION_CHARS).collect();
-    if chars.next().is_some() {
-        format!("{summary}...")
-    } else {
-        summary
-    }
-}
-
-fn print_info(
-    repo: &dyn Repository,
-    ctx: &crate::resolve::RepoContext,
-    head: Option<oak_core::Hash>,
-    branch_name: Option<String>,
-) -> Result<()> {
-    let branch = match branch_name.as_deref() {
-        Some(name) => repo.get_branch(name)?,
-        None => None,
-    };
-    let progress = crate::work_state::checkout_progress_state(ctx);
-    let owner = repo.get_metadata(MetadataKey::RepoOwner)?;
-    let name = repo.get_metadata(MetadataKey::RepoName)?;
-    let repo_label = match (owner.as_deref(), name.as_deref()) {
-        (Some(owner), Some(name)) => format!("{owner}/{name}"),
-        _ => "(unlinked)".to_string(),
-    };
-
-    output::print_line(&format!("Repository: {repo_label}"));
-    output::print_line(&format!(
-        "Remote: {}",
-        repo.get_metadata(MetadataKey::RemoteUrl)?
-            .unwrap_or_else(|| "(none)".to_string())
-    ));
-    output::print_line(&format!(
-        "Branch: {}",
-        branch_name.unwrap_or_else(|| "(detached)".to_string())
-    ));
-    output::print_line(&format!(
-        "Parent: {}",
-        branch
-            .as_ref()
-            .and_then(|b| b.parent_branch.clone())
-            .unwrap_or_else(|| "(none)".to_string())
-    ));
-    output::print_line(&format!("Head: {}", short_hash(head.as_ref())));
-    output::print_line(&format!(
-        "Status: {}",
-        branch
-            .as_ref()
-            .map(|b| b.status.as_str().to_string())
-            .unwrap_or_else(|| "(unknown)".to_string())
-    ));
-    output::print_line(&format!(
-        "Description: {}",
-        branch_description_summary(branch.as_ref().and_then(|b| b.description.as_ref()))
-    ));
-    if progress.merge_in_progress || progress.sync_in_progress || progress.json.in_progress {
-        output::print_line(&format!(
-            "Progress: {}",
-            progress
-                .json
-                .kind
-                .unwrap_or_else(|| "operation in progress".to_string())
-        ));
-    } else {
-        output::print_line("Progress: none");
-    }
-    Ok(())
-}
-
-fn print_info_json(
-    repo: &dyn Repository,
-    ctx: &crate::resolve::RepoContext,
-    head: Option<oak_core::Hash>,
-    branch_name: Option<String>,
-) -> Result<()> {
-    let branch = match branch_name.as_deref() {
-        Some(name) => repo.get_branch(name)?,
-        None => None,
-    };
-    let progress = crate::work_state::checkout_progress_state(ctx);
-    let identity = crate::commands::RepoIdentityJson::from_repo(
-        repo,
-        Some(&ctx.work_tree),
-        branch_name.as_deref(),
-    )?;
-
-    let stack = branch_name
-        .as_deref()
-        .and_then(|b| super::switch::stack_for_display(repo, b));
-    output::print_json(&output::InfoJson {
-        schema_version: crate::work_state::SCHEMA_VERSION,
-        branch: branch_name,
-        branch_description: branch.as_ref().and_then(|b| b.description.clone()),
-        parent: branch.as_ref().and_then(|b| b.parent_branch.clone()),
-        stack,
-        head: head.map(|h| h.to_string()),
-        branch_status: branch.as_ref().map(|b| b.status.as_str().to_string()),
-        repo_owner: identity.repo_owner,
-        repo_name: identity.repo_name,
-        remote_url: identity.remote_url,
-        merge_in_progress: progress.merge_in_progress,
-        sync_in_progress: progress.sync_in_progress,
-        progress_state: progress.json,
-        repository_root: identity.repository_root,
-        web_url: identity.web_url,
-        review_url: identity.review_url,
-    })
 }
 
 fn print_status_porcelain(changes: &[oak_core::FileChange]) {
@@ -563,9 +399,6 @@ fn print_status(
             }
             if let Some(parent) = branch.parent_branch.as_deref() {
                 output::print_line(&format!("Parent: {parent}"));
-            }
-            if let Some(stack) = super::switch::stack_for_display(repo, name) {
-                output::print_line(&format!("Stack: {}", stack.join(" <- ")));
             }
             if let Some(deferred) = output::ParentSyncDeferredJson::for_branch(repo, Some(name)) {
                 output::print_line(&format!(
@@ -689,6 +522,17 @@ fn not_a_repo(path: &Path) -> Result<()> {
         ));
         output::info(&format!(
             "Run `oak init` in {} to create a repository there (existing .oak/ files are kept), or `oak clone <org>/<repo>` into a new directory.",
+            root.display()
+        ));
+        return Ok(());
+    }
+    if let Some(root) = crate::resolve::git_checkout_root(path) {
+        output::warning(&format!(
+            "Not an Oak repository: {} is a git repository.",
+            root.display()
+        ));
+        output::info(&format!(
+            "Run `oak init --import-git` in {} to import its history into Oak, or `oak clone <git-url>` to import a remote one into a new directory.",
             root.display()
         ));
         return Ok(());

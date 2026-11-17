@@ -3,8 +3,7 @@
 # runs every phase in order for each move of oak/oak's `cli-released` mark
 # (server/ops/marks/cli-release-follow.sh, run by `oak mark follow`), and for
 # the nightly timer (server/ops/marks/cli-nightly.sh). docs/releasing.md has
-# the whole procedure. (The name and the OAK_CI_* variables are from when Oak
-# CI ran it; the follower fills them from the move.)
+# the whole procedure. (The name is from when Oak CI ran it.)
 #
 # The whole release is ONE run on ONE machine: the release Mac (Apple
 # Silicon) builds every artifact, signs it, and publishes, so nothing is
@@ -64,7 +63,9 @@
 # Anything else (a dry run, a local run) builds and signs, then stops. A dry run may also lack
 # the signing secrets: it then builds ad-hoc-signed binaries.
 #
-# Environment: OAK_CI_* (filled by `oak mark follow` from the move),
+# Environment: OAK_COMMIT, OAK_MOVE_ID and OAK_LINE (set by `oak mark follow`
+# for the move, or by cli-nightly.sh; the deprecated OAK_CI_COMMIT,
+# OAK_CI_RUN_ID and OAK_CI_BRANCH are read when they are unset),
 # RELEASE_CHANNEL (stable, the
 # default, or nightly), NIGHTLY_FORCE, RELEASE_DRY_RUN, RELEASE_VERSION
 # (optional vX.Y.Z check), OAK_URL, RELEASE_OUTBOX, SIGNING_KEYCHAIN (from
@@ -107,8 +108,15 @@ NIGHTLY_VERSION=nightly
 
 is_nightly() { [ "$CHANNEL" = nightly ]; }
 
+# The move this build is for. `oak mark follow` sets OAK_COMMIT, OAK_MOVE_ID
+# and OAK_LINE (`main` for a mark on main); the OAK_CI_* names are the
+# deprecated ones older followers and installed wrappers set.
+MOVE_COMMIT="${OAK_COMMIT:-${OAK_CI_COMMIT:-}}"
+MOVE_RUN_ID="${OAK_MOVE_ID:-${OAK_CI_RUN_ID:-}}"
+MOVE_LINE="${OAK_LINE:-${MOVE_LINE:-}}"
+
 is_dry_run() {
-  [ "${RELEASE_DRY_RUN:-false}" = "true" ] || [ "${OAK_CI_BRANCH:-}" != "main" ]
+  [ "${RELEASE_DRY_RUN:-false}" = "true" ] || [ "${MOVE_LINE:-}" != "main" ]
 }
 
 state_put() { mkdir -p "$STATE_DIR"; printf '%s\n' "$2" > "$STATE_DIR/$1"; }
@@ -208,7 +216,7 @@ phase_prepare() {
     rustc --version
   } >&2
   echo "CARGO_HOME=$scratch/cargo-home"
-  echo "SIGNING_KEYCHAIN=$scratch/oak-signing-${OAK_CI_RUN_ID:-local}.keychain-db"
+  echo "SIGNING_KEYCHAIN=$scratch/oak-signing-${MOVE_RUN_ID:-local}.keychain-db"
 }
 
 phase_preflight() {
@@ -237,11 +245,11 @@ phase_preflight() {
     preflight_nightly "$version"
     return 0
   fi
-  echo "Release $version from Oak commit ${OAK_CI_COMMIT:-(local)} on branch ${OAK_CI_BRANCH:-(local)}, run ${OAK_CI_RUN_ID:-(local)}"
+  echo "Release $version from Oak commit ${MOVE_COMMIT:-(local)} on branch ${MOVE_LINE:-(local)}, run ${MOVE_RUN_ID:-(local)}"
 
   if is_dry_run; then
     state_put mode fresh
-    echo "Dry run (RELEASE_DRY_RUN=${RELEASE_DRY_RUN:-unset}, branch ${OAK_CI_BRANCH:-unset}): build and sign only; nothing is published."
+    echo "Dry run (RELEASE_DRY_RUN=${RELEASE_DRY_RUN:-unset}, branch ${MOVE_LINE:-unset}): build and sign only; nothing is published."
     return 0
   fi
 
@@ -293,15 +301,15 @@ phase_preflight() {
 # nightly needs, and whether oak.space already serves a nightly of this commit.
 preflight_nightly() {
   local version="$1" commit build
-  commit="${OAK_CI_COMMIT:-local}"
+  commit="${MOVE_COMMIT:-local}"
   build="$(date -u +%Y%m%d).${commit:0:8}"
   state_put commit "$commit"
   state_put build "$build"
-  echo "Nightly $build ($version) from Oak commit $commit on branch ${OAK_CI_BRANCH:-(local)}, run ${OAK_CI_RUN_ID:-(local)}"
+  echo "Nightly $build ($version) from Oak commit $commit on branch ${MOVE_LINE:-(local)}, run ${MOVE_RUN_ID:-(local)}"
 
   if is_dry_run; then
     state_put mode fresh
-    echo "Dry run (RELEASE_DRY_RUN=${RELEASE_DRY_RUN:-unset}, branch ${OAK_CI_BRANCH:-unset}): build and sign only; nothing is published."
+    echo "Dry run (RELEASE_DRY_RUN=${RELEASE_DRY_RUN:-unset}, branch ${MOVE_LINE:-unset}): build and sign only; nothing is published."
     return 0
   fi
 
@@ -487,12 +495,12 @@ phase_deliver() {
     echo "Unsigned dry run: not delivered."
     return 0
   fi
-  if [ "${OAK_CI_BRANCH:-}" != main ]; then
-    echo "Run from branch '${OAK_CI_BRANCH:-(local)}': only main is delivered."
+  if [ "${MOVE_LINE:-}" != main ]; then
+    echo "Run from branch '${MOVE_LINE:-(local)}': only main is delivered."
     return 0
   fi
   local outbox="${RELEASE_OUTBOX:-$HOME/oak-runner/releases}"
-  local dest="$outbox/$version/$OAK_CI_COMMIT-run$OAK_CI_RUN_ID" incoming f files
+  local dest="$outbox/$version/$MOVE_COMMIT-run$MOVE_RUN_ID" incoming f files
   [ ! -e "$dest" ] || die "$dest already exists; refusing to overwrite a delivered release."
   mkdir -p "$outbox/$version"
   incoming="$(mktemp -d "$outbox/.incoming.XXXXXX")"
@@ -507,10 +515,10 @@ phase_deliver() {
   jq -n \
     --arg version "$version" \
     --arg repository "${GITHUB_REPOSITORY:-}" \
-    --arg oak_commit "$OAK_CI_COMMIT" \
+    --arg oak_commit "$MOVE_COMMIT" \
     --arg git_sha "${GITHUB_SHA:-}" \
-    --arg branch "$OAK_CI_BRANCH" \
-    --arg run_id "$OAK_CI_RUN_ID" \
+    --arg branch "$MOVE_LINE" \
+    --arg run_id "$MOVE_RUN_ID" \
     --arg signing_identity "$(state_get sign_identity)" \
     --arg dry_run "$(is_dry_run && echo true || echo false)" \
     --arg rustc "$(rustc --version)" \

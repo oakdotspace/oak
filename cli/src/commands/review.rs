@@ -28,7 +28,6 @@ pub(crate) mod hunks;
 pub(crate) mod remote_content;
 mod remote_endpoint;
 pub mod server_review;
-pub mod train;
 
 pub use remote_endpoint::remote_endpoint_diff;
 
@@ -1209,7 +1208,7 @@ async fn prepare_remote_branch_review(
 }
 
 /// Bounded frontier hydration for one pinned review pair.
-/// Batch triage/train retain their existing failure-isolation behavior.
+/// Batch triage retains its existing failure-isolation behavior.
 async fn prepare_remote_review_ancestry(
     repo: &oak_core::SqliteRepository,
     remote: &crate::commands::branch::RemoteIdentity,
@@ -2520,22 +2519,21 @@ pub fn merge_preview_branch_json(
             .ok_or_else(|| OakError::BranchNotFound("no current branch set".to_string()))?,
     };
     // The head request is made only when its answer is used: a branch
-    // stacked on another local branch is assessed against that branch.
+    // without a parent has no `main` target to verify.
     let targets_main = repo
         .get_branch(&branch_name)?
         .and_then(|branch| branch.parent_branch)
         .is_some_and(|parent| parent == DEFAULT_BRANCH);
-    let target = match (targets_main, &ctx.backend, offline) {
-        (true, crate::resolve::Backend::Sqlite, false) => rt.block_on(remote_head::observe(
+    let target = if targets_main && !offline {
+        rt.block_on(remote_head::observe(
             repo.as_ref(),
             ObserveOptions {
                 remote_override: None,
                 quiet: true,
             },
-        ))?,
-        (true, crate::resolve::Backend::Sqlite, true)
-        | (true, crate::resolve::Backend::Git { .. }, _)
-        | (false, _, _) => remote_head::on_record(repo.as_ref())?,
+        ))?
+    } else {
+        remote_head::on_record(repo.as_ref())?
     };
     let mut preview = merge_preview_for_branch(repo.as_ref(), &branch_name, &target)?;
     // `oak merge` is recommended only when the evidence in hand says it
@@ -2660,8 +2658,7 @@ pub fn merge_preview_branch_json(
 /// Merge preview for `branch` from local data, with the caller's observation
 /// of `main` deciding how much authority the classification can claim: only
 /// an observation verified by this invocation certifies a `main` target; a
-/// cached or failed one is classified and reported uncertified. The
-/// observation says nothing about a branch stacked on another local branch.
+/// cached or failed one is classified and reported uncertified.
 pub(crate) fn merge_preview_for_branch(
     repo: &dyn Repository,
     branch: &str,

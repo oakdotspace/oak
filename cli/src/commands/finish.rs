@@ -34,22 +34,6 @@ pub struct FinishJson {
 }
 
 pub async fn run(path: &Path, description: &str) -> Result<()> {
-    if let Some(ctx) = super::git_remote::git_backend(path) {
-        let result = super::git_remote::finish(&ctx, description)?;
-        output::success(&format!(
-            "Finished '{}': {} and pushed",
-            result.branch,
-            if result.committed {
-                "checkpointed"
-            } else {
-                "nothing new to checkpoint"
-            }
-        ));
-        if let Some(url) = &result.branch_url {
-            output::item(&format!("Open a pull request: {url}"));
-        }
-        return Ok(());
-    }
     let finished = run_inner(path, description).await?;
     if let Some(check) = &finished.merge_check {
         check.report(&finished.branch);
@@ -58,12 +42,6 @@ pub async fn run(path: &Path, description: &str) -> Result<()> {
 }
 
 pub async fn run_json(path: &Path, description: &str) -> Result<FinishJson> {
-    if let Some(ctx) = super::git_remote::git_backend(path) {
-        output::begin_capture();
-        let result = super::git_remote::finish(&ctx, description);
-        let _captured = output::end_capture();
-        return result;
-    }
     output::begin_capture();
     let result = run_inner(path, description).await;
     let _captured = output::end_capture();
@@ -406,7 +384,7 @@ fn require_finish_remote_preconditions(
             oak_core::FinishBlocker::RemoteNotConfigured,
             "oak finish requires a linked remote before it can finalize. Run `oak push --repo <org>/<repo>` once to link this checkout, or run `oak push` if it is already configured.",
             Some(crate::commands::push::PUSH_REPO_PLACEHOLDER_COMMAND.to_string()),
-            &["oak info --json"],
+            &["oak status --json"],
         ));
     }
     let remote_url = remote.url.trim_end_matches('/').to_string();
@@ -415,7 +393,7 @@ fn require_finish_remote_preconditions(
             oak_core::FinishBlocker::RemoteIdentityMissing,
             "oak finish requires a linked remote owner before it can finalize. Run `oak push --repo <org>/<repo>` once to link this checkout.",
             Some(crate::commands::push::PUSH_REPO_PLACEHOLDER_COMMAND.to_string()),
-            &["oak info --json"],
+            &["oak status --json"],
         )
     })?;
     let repo_name = repo.get_metadata(MetadataKey::RepoName)?.ok_or_else(|| {
@@ -423,7 +401,7 @@ fn require_finish_remote_preconditions(
             oak_core::FinishBlocker::RemoteIdentityMissing,
             "oak finish requires a linked remote repository name before it can finalize. Run `oak push --repo <org>/<repo>` once to link this checkout.",
             Some(crate::commands::push::PUSH_REPO_PLACEHOLDER_COMMAND.to_string()),
-            &["oak info --json"],
+            &["oak status --json"],
         )
     })?;
     // Credentials are checked in `preflight_finish_remote_status`, before any

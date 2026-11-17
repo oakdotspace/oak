@@ -14,7 +14,7 @@ it builds on; the server and web UI are in `../server/`.
 | Crate                        | Description                                                                 |
 | ---------------------------- | --------------------------------------------------------------------------- |
 | `oakvcs-cli` (this folder) | The `oak` command-line application (clap-based). Defines the `oak` binary.  |
-| [`oakvcs-core`](../core/) | Core VCS logic **and** the client-side local repository: BLAKE3 hashing, content-defined chunking, diff/merge, the `Blob`/`Manifest`/`Commit`/`Tree` data model, and the `Repository` trait with its local SQLite + git backends. Published on crates.io (imported as `oak_core`) and shared with the Oak server. |
+| [`oakvcs-core`](../core/) | Core VCS logic **and** the client-side local repository: BLAKE3 hashing, content-defined chunking, diff/merge, the `Blob`/`Manifest`/`Commit`/`Tree` data model, and the `Repository` trait with its local SQLite backend. Published on crates.io (imported as `oak_core`) and shared with the Oak server. |
 
 `oakvcs-core` is the sibling `../core` crate, linked by path inside the
 workspace (and by version on crates.io). The storage it provides is

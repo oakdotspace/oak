@@ -29,7 +29,7 @@ oakvcs-core = { version = "0.114.0", default-features = false }
 The crate is published as `oakvcs-core` but imported as `oak_core`.
 
 Add the default `local-repo` feature when you also want the on-disk
-`Repository` (SQLite + git) backends. See [docs/git-backend.md](docs/git-backend.md) for hosting Oak repos on GitHub or any git server.
+`Repository` (SQLite) backend.
 
 ## Installing the CLI
 
@@ -113,8 +113,8 @@ Or write the script wherever your shell loads completions from, e.g.
 
 Oak bundles an agent skill in the open [Agent
 Skills](https://code.claude.com/docs/en/skills) format — a `SKILL.md` plus
-reference files that tell a coding agent how Oak differs from git (branches
-off main that stack on request, messageless commits, branch descriptions, marks) so it
+reference files that tell a coding agent how Oak differs from git (flat
+branches off main, messageless commits, branch descriptions, marks) so it
 stops reaching for `git status`:
 
 ```bash
@@ -161,9 +161,12 @@ commit before it moves there, and a deploy is a mark a machine follows.
 oak mark list                                   # each mark and how far behind main it is
 oak mark move server-good main --note "tests pass"
 oak mark follow server-prod --run scripts/deploy.sh   # on the deploy machine
+oak report main --name tests --body "412 passed"      # say how it went
 ```
 
-See [the marks docs](https://oak.space/docs/marks).
+A report is free text about a commit under a name; its first line shows on
+History. See [the marks docs](https://oak.space/docs/marks) and
+[reports](https://oak.space/docs/reports).
 
 ## Working with large monorepos
 
@@ -206,7 +209,7 @@ snapshot pin for that inconclusive proof, it also offers the explicit
 completeness while the pull still verifies transferred hashes. `--allow-legacy-scope` is the separate, explicit compatibility waiver
 for an accessible older server that cannot prove branch/depth/sparse scope.
 Use `oak doctor --repo ORG/REPO --verify metadata --json` for a cheap bounded
-diagnostic and the platform-admin `oak blob info HASH --repo ORG/REPO --json`
+diagnostic and the platform-admin `oak doctor blob HASH --repo ORG/REPO --json`
 for bounded target byte evidence (`--depth N --branch NAME` selects a wider
 explicit history scope).
 

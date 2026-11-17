@@ -25,9 +25,10 @@ its daily update check and both installers read it. The release notes are
 latest download (`https://oak.space/api/releases/latest/<platform>`). Nothing
 else is published: there's no release page and no GitHub release.
 
-The script keeps its old name and its `OAK_CI_*` variables: the follower
-fills them from the move (`OAK_CI_COMMIT` is the commit, `OAK_CI_RUN_ID` the
-move's id), the way Oak CI used to.
+The script keeps its old name. It reads `OAK_COMMIT`, `OAK_MOVE_ID` and
+`OAK_LINE`, which the follower sets for the move, and falls back to the
+deprecated `OAK_CI_COMMIT`, `OAK_CI_RUN_ID` and `OAK_CI_BRANCH` that older
+followers set.
 
 CLIs at 0.106.0 and older check GitHub's latest release for updates, which no
 longer moves, so they need the installer once to reach a current version.

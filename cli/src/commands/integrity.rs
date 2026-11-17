@@ -615,7 +615,7 @@ async fn admission_refusal(
         }
         Some("integrity_busy_server") => "the server is at its integrity proof capacity".to_string(),
         Some("integrity_busy_diagnostic") => {
-            "the server is running its maximum number of diagnostic integrity proofs (doctor / blob info)"
+            "the server is running its maximum number of diagnostic integrity proofs (doctor / doctor blob)"
                 .to_string()
         }
         _ if message.is_empty() => "the server is busy (HTTP 429)".to_string(),

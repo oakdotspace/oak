@@ -71,7 +71,7 @@ pub trait Repository: Send + Sync {
     /// The hash this backend would assign `content` via [`Self::put_blob`],
     /// computed without storing anything. Read-only paths (`oak status`,
     /// `restore` previews) compare working files against manifest entries
-    /// with this; BLAKE3 by default, the git blob OID on the git backend.
+    /// with this; BLAKE3 by default.
     fn hash_blob_content(&self, content: &[u8]) -> Hash {
         crate::hash_bytes(content)
     }
@@ -95,8 +95,7 @@ pub trait Repository: Send + Sync {
     //
     // Defaults are intentionally inefficient — they emulate trees on top of the
     // flat manifest tables so backends can opt in incrementally. SQLite/Postgres
-    // override these with native tree-table implementations; the git backend
-    // overrides them to use git's native tree objects.
+    // override these with native tree-table implementations.
     fn store_tree(&self, tree: &Tree) -> Result<()> {
         let _ = tree;
         Err(crate::OakError::Unsupported {
@@ -190,15 +189,6 @@ pub trait Repository: Send + Sync {
         })
     }
     fn update_branch_description(&self, name: &str, description: &str) -> Result<()>;
-    /// Re-parent an existing branch (restacking it). Unlike `store_branch`,
-    /// which never touches an existing row, this overwrites `parent_branch`.
-    fn set_branch_parent(&self, name: &str, parent: Option<&str>) -> Result<()> {
-        let _ = (name, parent);
-        Err(crate::OakError::Unsupported {
-            backend: "default",
-            op: "set_branch_parent",
-        })
-    }
     /// Record user-authored text separately from server/import metadata updates.
     fn edit_branch_description(&self, name: &str, description: &str) -> Result<()> {
         self.update_branch_description(name, description)
@@ -358,8 +348,7 @@ pub trait Repository: Send + Sync {
     //
     // These hash and store in one shot, returning the canonical hash assigned by the
     // backend. SQLite/Postgres backends compute BLAKE3 (matches their storage primary
-    // key); the git backend writes the object via gix and returns the git OID, which
-    // is unrelated to the BLAKE3 a caller might have precomputed.
+    // key).
     //
     // Default impls preserve the existing two-step (Blob::new + store_blob) behavior
     // for backends that haven't overridden them — that means the input data is
@@ -390,7 +379,7 @@ pub trait Repository: Send + Sync {
     }
 
     /// Build and store a manifest from the given entries. Returns the backend's
-    /// canonical hash for the manifest (a tree OID on the git backend).
+    /// canonical hash for the manifest.
     fn put_manifest(&self, entries: Vec<ManifestEntry>) -> Result<Hash> {
         let manifest = Manifest::new(entries);
         let hash = manifest.hash.clone();
@@ -399,11 +388,6 @@ pub trait Repository: Send + Sync {
     }
 
     /// Build and store a commit. Returns the backend's canonical commit hash.
-    ///
-    /// Note: the `branch_name` and `files` fields are part of Oak's commit model
-    /// but have no representation on the git backend (git commits know nothing
-    /// about branches and derive file lists from tree diffs). The git backend
-    /// will drop them on write.
     #[allow(clippy::too_many_arguments)]
     fn put_commit(
         &self,
@@ -521,7 +505,7 @@ pub trait Repository: Send + Sync {
     // Current branch convenience.
     //
     // The detached-HEAD state is recorded by writing an empty string into the
-    // CurrentBranch metadata (see `oak switch -d` / `oak checkout`). All
+    // CurrentBranch metadata (see `oak switch -d`). All
     // callers want to treat that the same as "no branch", so we collapse
     // `Some("")` to `None` here at the read boundary instead of forcing
     // every caller to remember the convention.

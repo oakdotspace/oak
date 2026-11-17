@@ -70,7 +70,7 @@ pub(crate) fn max_concurrent_downloads() -> usize {
 /// counterpart of the upload client in `push.rs`.
 pub(crate) fn download_client(concurrency: usize) -> reqwest::Client {
     crate::http::ensure_crypto_provider();
-    reqwest::Client::builder()
+    crate::http::stall_bounds(reqwest::Client::builder())
         .user_agent(crate::http::USER_AGENT)
         .http1_only()
         .pool_max_idle_per_host(concurrency)
@@ -1177,14 +1177,6 @@ pub async fn run_with_options(
     continue_after_conflict: bool,
     abort: bool,
 ) -> Result<()> {
-    if let Some(ctx) = super::git_remote::git_backend(path) {
-        if continue_after_conflict || abort {
-            return Err(OakError::InvalidArgument(
-                "git-backed repo: finish a conflicted pull with `git commit --no-edit`, or cancel it with `git merge --abort`".to_string(),
-            ));
-        }
-        return super::git_remote::pull(&ctx, remote_url, false);
-    }
     let Some(pull) =
         run_resolving_remote(path, remote_url, options, continue_after_conflict, abort).await?
     else {
@@ -1208,9 +1200,6 @@ pub async fn run_with_options(
 /// other parent-sync failure) still prints the receipt, then exits with the
 /// same non-zero code as the human command.
 pub async fn run_json(path: &Path, remote_url: Option<&str>, options: PullOptions) -> Result<()> {
-    if let Some(ctx) = super::git_remote::git_backend(path) {
-        return super::git_remote::pull(&ctx, remote_url, true);
-    }
     output::route_narration_to_stderr();
     let Some(pull) = run_resolving_remote(path, remote_url, options, false, false).await? else {
         return Err(OakError::InvalidArgument(
@@ -1356,11 +1345,6 @@ pub struct PullJson {
     pub head_before: Option<String>,
     pub head_after: Option<String>,
     pub parent: Option<String>,
-    /// Set when the pull restacked the branch: its parent landed or closed
-    /// and it now sits on `parent`. Names the parent it had before. Then
-    /// `parent_head_before` is that old parent's head.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub restacked_from: Option<String>,
     /// Local parent head before the pull (the last observed remote head).
     pub parent_head_before: Option<String>,
     /// Local parent head after the pull. Equals `parent_head_before` when
@@ -1695,11 +1679,6 @@ struct PullContinueJson {
 /// `oak pull --continue --json`: complete the paused parent sync and print
 /// one receipt of what the sync committed. Narration goes to stderr.
 pub async fn run_continue_json(path: &Path) -> Result<()> {
-    if super::git_remote::git_backend(path).is_some() {
-        return Err(OakError::InvalidArgument(
-            "git-backed repo: finish a conflicted pull with `git commit --no-edit`".to_string(),
-        ));
-    }
     output::route_narration_to_stderr();
     // A working-tree update that was killed part-way is recovered first,
     // exactly as the human command does.
@@ -1736,11 +1715,6 @@ struct PullAbortJson {
 
 /// `oak pull --abort --json`: one receipt on stdout.
 pub async fn run_abort_json(path: &Path) -> Result<()> {
-    if super::git_remote::git_backend(path).is_some() {
-        return Err(OakError::InvalidArgument(
-            "git-backed repo: cancel a conflicted pull with `git merge --abort`".to_string(),
-        ));
-    }
     output::route_narration_to_stderr();
     let aborted = abort_interrupted_or_sync(path).await?;
     let ctx = crate::resolve::resolve(path)?;
@@ -2036,10 +2010,6 @@ async fn run_once(
             .map(|(owner, name)| format!("{owner}/{name}"))
     };
 
-    // Same branch, different parent: the pull restacked it.
-    let restacked =
-        before.branch == after.branch && before.parent.is_some() && after.parent != before.parent;
-
     let receipt = PullJson {
         schema_version: crate::work_state::SCHEMA_VERSION,
         remote: (!remote_url.is_empty())
@@ -2049,12 +2019,7 @@ async fn run_once(
         branch_after: after.branch.clone(),
         head_before: hex(before.head.as_ref()),
         head_after: hex(after.head.as_ref()),
-        parent: if restacked {
-            after.parent.clone()
-        } else {
-            before.parent.clone().or_else(|| after.parent.clone())
-        },
-        restacked_from: restacked.then(|| before.parent.clone()).flatten(),
+        parent: before.parent.clone().or_else(|| after.parent.clone()),
         parent_head_before: hex(before.parent_head.as_ref()),
         parent_head_after: hex(after.parent_head.as_ref()),
         commits_fetched,

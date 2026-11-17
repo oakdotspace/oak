@@ -1154,15 +1154,10 @@ pub async fn switch(
 }
 
 /// Write a file only its owner can read (it holds a key).
+/// Created 0600 and renamed into place, so it is never readable by others or
+/// left half-written.
 fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    std::fs::write(path, bytes).map_err(OakError::Io)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            .map_err(OakError::Io)?;
-    }
-    Ok(())
+    crate::atomic_file::write_atomic_private(path, bytes)
 }
 
 #[cfg(test)]

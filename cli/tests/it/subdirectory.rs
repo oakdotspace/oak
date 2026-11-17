@@ -9,7 +9,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use oak_cli::resolve::Backend;
 use oak_core::OakError;
 use oak_core::{Repository, SqliteRepository};
 use tempfile::TempDir;
@@ -127,57 +126,23 @@ fn resolve_picks_nearest_oak_when_nested_repos_exist() {
 }
 
 #[test]
-fn resolve_git_repo_does_not_create_oak_sidecar() {
+fn plain_git_repo_is_not_an_oak_repo() {
     let temp = TempDir::new().unwrap();
-    fs::create_dir(temp.path().join(".git")).unwrap();
+    init_git_repo_with_commit(temp.path());
+    let sub = make_nested(temp.path(), &["sub"]);
 
-    let ctx = oak_cli::resolve::resolve(temp.path()).unwrap();
+    let err = oak_cli::resolve::resolve(&sub).unwrap_err();
 
     assert!(
-        matches!(ctx.backend, Backend::Git { .. }),
-        "expected git backend, got {:?}",
-        ctx.backend
+        matches!(err, OakError::RepoNotFound),
+        "unexpected error: {err}"
     );
     assert_eq!(
-        ctx.oak_dir,
-        fs::canonicalize(temp.path()).unwrap().join(".git/oak")
+        oak_cli::resolve::git_checkout_root(&sub),
+        Some(fs::canonicalize(temp.path()).unwrap())
     );
-    assert!(
-        !ctx.oak_dir.exists(),
-        "Git-backed read-only resolution must not create Oak sidecar state"
-    );
-}
-
-#[test]
-fn git_backed_read_commands_do_not_create_oak_sidecar() {
-    let temp = TempDir::new().unwrap();
-    init_git_repo_with_commit(temp.path());
-    let sidecar = temp.path().join(".git/oak");
-
-    oak_cli::commands::status::run(temp.path(), false).unwrap();
-    oak_cli::commands::diff::run(temp.path(), &[], false, false, false).unwrap();
-    oak_cli::commands::log::run(temp.path(), Some(1), false, true, &[], None, None).unwrap();
-
-    assert!(
-        !sidecar.exists(),
-        "Git-backed read commands must not create Oak sidecar state"
-    );
-}
-
-#[test]
-fn git_backed_commit_creates_oak_sidecar_on_write() {
-    let temp = TempDir::new().unwrap();
-    init_git_repo_with_commit(temp.path());
-    let sidecar = temp.path().join(".git/oak");
-    assert!(!sidecar.exists());
-    write_file(temp.path(), "tracked.txt", "changed by oak\n");
-
-    oak_cli::commands::commit::run(temp.path()).unwrap();
-
-    assert!(
-        sidecar.is_dir(),
-        "Git-backed writes must create the Oak sidecar on demand"
-    );
+    assert!(!temp.path().join(".git/oak").exists());
+    assert!(!temp.path().join(".oak").exists());
 }
 
 #[test]
@@ -237,8 +202,7 @@ fn branch_operations_from_subdirectory() {
 
     let sub = make_nested(temp.path(), &["pkg"]);
 
-    oak_cli::commands::branch::new_branch(&sub, "feature", Some("from subdir"), None, None)
-        .unwrap();
+    oak_cli::commands::branch::new_branch(&sub, "feature", Some("from subdir"), None).unwrap();
 
     let repo = open_repo(temp.path());
     let current = repo.get_current_branch_name().unwrap().unwrap();

@@ -440,24 +440,12 @@ async fn fetch_clone_choices(remote: &str) -> Result<Vec<CloneChoice>> {
 /// `remote`) is used as the owner, so `oak clone foo` works for repos in your
 /// personal organization.
 pub async fn clone_repo(remote: &str, spec: &str, dest: &Path, shallow: bool) -> Result<()> {
-    clone_repo_sparse(remote, spec, dest, shallow, None).await
+    clone_repo_sparse_on_branch(remote, spec, dest, shallow, None, None).await
 }
 
 /// Clone, optionally scoping the working tree to a [`SparseCone`] (a
-/// Perforce-style partial clone). `sparse: None` is a full checkout; `Some`
-/// stores the cone in the repo and asks the server to ship only the blobs
-/// reachable from those paths.
-pub async fn clone_repo_sparse(
-    remote: &str,
-    spec: &str,
-    dest: &Path,
-    shallow: bool,
-    sparse: Option<SparseCone>,
-) -> Result<()> {
-    clone_repo_sparse_on_branch(remote, spec, dest, shallow, sparse, None).await
-}
-
-/// Clone with an optional branch selection. Capable servers bind and
+/// Perforce-style partial clone; `None` is a full checkout), with an optional
+/// branch selection. Capable servers bind and
 /// materialize that branch directly; legacy servers retain the original
 /// clone-then-fetch behavior. For shallow clones it also selects the single
 /// history root fetched from the server.
@@ -1108,17 +1096,6 @@ fn resolve_clone_spec(
     };
 
     super::parse_owner_repo(&resolved)
-}
-
-/// Resolve a repo spec — `<org>/<repo>` verbatim, or a bare `<repo>` filled in
-/// with the logged-in username as the owner — into a canonical `<owner>/<repo>`
-/// string. This is the resolution `oak clone` uses, so `oak clone foo`
-/// targets that repo in your personal org. Errors when
-/// a bare repo is given but you're not logged in to `remote`.
-pub fn resolve_repo_spec(remote: &str, spec: &str) -> Result<String> {
-    let username = super::credentials::get_username_for_server(remote);
-    let (owner, name) = resolve_clone_spec(remote, spec, username.as_deref())?;
-    Ok(format!("{owner}/{name}"))
 }
 
 /// Clone a single repo from the server.
@@ -2141,8 +2118,18 @@ fn write_working_directory(
     head: &Hash,
     repo_dir: &Path,
 ) -> Result<CloneMaterializationCounts> {
-    let commit = repo.get_commit(head)?.unwrap();
-    let manifest = repo.get_manifest(&commit.manifest_hash)?.unwrap();
+    let commit = repo.get_commit(head)?.ok_or_else(|| {
+        OakError::Server(format!(
+            "the server did not send commit {} needed for the working tree",
+            head.short()
+        ))
+    })?;
+    let manifest = repo.get_manifest(&commit.manifest_hash)?.ok_or_else(|| {
+        OakError::Server(format!(
+            "the server did not send the file list for commit {}",
+            head.short()
+        ))
+    })?;
 
     // A sparse clone scopes the working tree to the active cone: out-of-cone
     // blobs were never shipped by the server, so we neither write them nor

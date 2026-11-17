@@ -1,7 +1,7 @@
-//! `oak refs inspect` (fb-460): every local ref from one pinned SQLite read
+//! `oak doctor refs` (fb-460): every local ref from one pinned SQLite read
 //! transaction, with disagreements flagged. Read-only; no network, no
 //! hydration, no migration.
-use oak_core::{sqlite::file_inspect::InspectionStatus, OakError, Result, SqliteRepository};
+use oak_core::{sqlite::file_inspect::InspectionStatus, Result, SqliteRepository};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
@@ -9,12 +9,6 @@ use std::path::{Path, PathBuf};
 /// disagreements (the exit-0 condition).
 pub fn inspect(cwd: &Path, max_branches: u64, json: bool) -> Result<bool> {
     let ctx = crate::resolve::resolve(cwd)?;
-    if !matches!(ctx.backend, crate::resolve::Backend::Sqlite) {
-        return Err(OakError::Unsupported {
-            backend: "git",
-            op: "refs inspect",
-        });
-    }
     let repo = SqliteRepository::open_read_only(&ctx.db_path()?)?;
     let refs = repo.inspect_refs(max_branches)?;
     let consistent =
@@ -33,14 +27,14 @@ pub fn inspect(cwd: &Path, max_branches: u64, json: bool) -> Result<bool> {
     let mut next = Vec::new();
     if refs.branches_truncated {
         next.push(format!(
-            "oak refs inspect --json --max-branches {}",
+            "oak doctor refs --json --max-branches {}",
             refs.branch_count
                 .min(oak_core::sqlite::refs_inspect::MAX_REFS_MAX_BRANCHES)
         ));
     }
     if let Some(commit) = refs.effective_head.commit.as_deref() {
         if refs.effective_head.commit_present == Some(true) {
-            next.push(format!("oak tree inspect --at {commit} --json"));
+            next.push(format!("oak doctor tree --at {commit} --json"));
         }
     }
     if json {

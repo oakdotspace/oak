@@ -7,8 +7,8 @@
 //! requires are already at or past the commit; moving it back is a rollback,
 //! which takes a repo admin (or its owners, when the mark allows it). Every
 //! move is signed with the server's release grant key, and `oak mark follow`
-//! hands the grant to its script along with the `OAK_CI_*` variables the
-//! deploy scripts read.
+//! hands the grant to its script (`OAK_GRANT`, `OAK_GRANT_SIGNATURE`) along
+//! with `OAK_COMMIT`, `OAK_MOVE_ID` and the rest.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -23,6 +23,7 @@ use serde_json::{json, Value};
 
 use super::access::RepoTarget;
 use super::branch_target::bounded_body;
+use super::report::{post_report, ReportArgs};
 use crate::output;
 
 pub const SCHEMA_VERSION: u32 = 1;
@@ -32,7 +33,15 @@ const LOG_TAIL_BYTES: usize = 64 * 1024;
 
 /// The variables a follower's script may get from the server, besides the
 /// ones `oak` sets itself. Anything else a server sends is ignored.
-pub const FOLLOW_ENV_NAMES: [&str; 13] = [
+/// `OAK_GRANT` is the move's signed grant (base64), `OAK_GRANT_SIGNATURE`
+/// its minisign signature (base64) and `OAK_REPO_ID` the repo's numeric id.
+pub const FOLLOW_ENV_NAMES: [&str; 3] = ["OAK_REPO_ID", "OAK_GRANT", "OAK_GRANT_SIGNATURE"];
+
+/// Deprecated: the names the deploy scripts read when marks replaced Oak
+/// CI. Still passed through (and filled in from the new names) because a
+/// deploy machine may run a script installed outside the repo, or roll back
+/// to a commit whose scripts read them. Remove once nothing reads them.
+pub const DEPRECATED_FOLLOW_ENV_NAMES: [&str; 13] = [
     "OAK_CI_REPO_ID",
     "OAK_CI_COMMIT",
     "OAK_CI_BRANCH",
@@ -46,6 +55,24 @@ pub const FOLLOW_ENV_NAMES: [&str; 13] = [
     "OAK_CI_POLICY_VERSION",
     "OAK_CI_RELEASE_GRANT",
     "OAK_CI_RELEASE_GRANT_SIGNATURE",
+];
+
+/// Each new name and the deprecated one carrying the same value.
+const RENAMED_FOLLOW_ENV: [(&str, &str); 3] = [
+    ("OAK_REPO_ID", "OAK_CI_REPO_ID"),
+    ("OAK_GRANT", "OAK_CI_RELEASE_GRANT"),
+    ("OAK_GRANT_SIGNATURE", "OAK_CI_RELEASE_GRANT_SIGNATURE"),
+];
+
+/// Names `oak mark follow` sets itself.
+const OWN_FOLLOW_ENV_NAMES: [&str; 7] = [
+    "OAK_COMMIT",
+    "OAK_MARK",
+    "OAK_MOVE_ID",
+    "OAK_MOVE_KIND",
+    "OAK_LINE",
+    "OAK_REPO",
+    "OAK_REMOTE",
 ];
 
 /// One mark, as the server describes it.
@@ -125,7 +152,7 @@ fn error_for(target: &RepoTarget, status: reqwest::StatusCode, body: &[u8]) -> O
     OakError::Server(message)
 }
 
-async fn send(target: &RepoTarget, req: reqwest::RequestBuilder) -> Result<Value> {
+pub(crate) async fn send(target: &RepoTarget, req: reqwest::RequestBuilder) -> Result<Value> {
     let response = req
         .send()
         .await
@@ -267,7 +294,9 @@ pub async fn show(target: RepoTarget, mark: &str, json: bool) -> Result<()> {
         output::print_line(&format!("Followers: {}", m.followers.join(", ")));
     }
     if m.legacy_identity.is_some() {
-        output::print_line("Grants: legacy identity (verified by an existing deploy box)");
+        output::print_line(
+            "Grants: carry a fixed identity set through the API (an existing deploy box checks it)",
+        );
     }
     if let Ok(mv) = serde_json::from_value::<MoveWire>(value["current_move"].clone()) {
         output::print_line(&format!(
@@ -296,21 +325,8 @@ pub struct CreateArgs {
     pub requires: Vec<String>,
     pub approvers: Vec<String>,
     pub allow_group_rollback: bool,
-    pub legacy: Option<LegacyArgs>,
     pub description: Option<String>,
     pub followers: Vec<String>,
-}
-
-/// A legacy grant identity for `oak mark create`: what the old protected
-/// deploy workflow's grants carried, so the box that verifies them accepts
-/// the mark's.
-#[derive(Debug)]
-pub struct LegacyArgs {
-    pub environment_id: i64,
-    pub environment_name: String,
-    pub workflow_path: String,
-    pub workflow_hash: String,
-    pub policy_version: i64,
 }
 
 /// `oak mark create NAME`.
@@ -333,15 +349,6 @@ pub async fn create(target: RepoTarget, args: CreateArgs, json: bool) -> Result<
     }
     if args.allow_group_rollback {
         body["allow_group_rollback"] = json!(true);
-    }
-    if let Some(l) = &args.legacy {
-        body["legacy_identity"] = json!({
-            "environment_id": l.environment_id,
-            "environment_name": l.environment_name,
-            "workflow_path": l.workflow_path,
-            "workflow_hash": l.workflow_hash,
-            "policy_version": l.policy_version,
-        });
     }
     if let Some(d) = &args.description {
         body["description"] = json!(d);
@@ -512,62 +519,6 @@ pub async fn log(target: RepoTarget, mark: &str, limit: u32, json: bool) -> Resu
     Ok(())
 }
 
-/// What `oak mark report` files.
-#[derive(Debug, Default, Clone)]
-pub struct ReportArgs {
-    pub commit: String,
-    pub name: String,
-    /// Free text; its first line is the headline.
-    pub body: String,
-    pub url: Option<String>,
-    pub move_id: Option<i64>,
-}
-
-async fn post_report(target: &RepoTarget, args: &ReportArgs) -> Result<Value> {
-    let mut body = json!({ "name": args.name, "body": args.body });
-    if let Some(u) = &args.url {
-        body["url"] = json!(u);
-    }
-    if let Some(m) = args.move_id {
-        body["move_id"] = json!(m);
-    }
-    send(
-        target,
-        target
-            .request(
-                reqwest::Method::POST,
-                target.url(&format!(
-                    "commits/{}/reports",
-                    urlencoding::encode(&args.commit)
-                )),
-                REQUEST_TIMEOUT,
-            )
-            .json(&body),
-    )
-    .await
-}
-
-/// `oak mark report COMMIT --name N --body TEXT`.
-pub async fn report(target: RepoTarget, args: ReportArgs, json: bool) -> Result<()> {
-    let value = post_report(&target, &args).await?;
-    if json {
-        let doc = json!({
-            "schema_version": SCHEMA_VERSION,
-            "repo": target.slug(),
-            "report": value,
-            "recommended_next_commands": Vec::<String>::new(),
-        });
-        return output::print_json(&doc);
-    }
-    output::success(&format!(
-        "Reported {} on {}: {}",
-        args.name,
-        short(value["commit"].as_str().unwrap_or(&args.commit)),
-        value["headline"].as_str().unwrap_or("")
-    ));
-    Ok(())
-}
-
 // ---------------------------------------------------------------------------
 // Following
 // ---------------------------------------------------------------------------
@@ -582,8 +533,8 @@ pub struct FollowArgs {
     pub state_file: Option<PathBuf>,
     pub once: bool,
     pub checkout: bool,
-    /// Run the script even when the server sends no grant or `OAK_CI_*`
-    /// environment (this credential isn't one of the mark's followers).
+    /// Run the script even when the server sends no grant or move
+    /// variables (this credential isn't one of the mark's followers).
     pub no_grant: bool,
     pub report_name: Option<String>,
     /// Seconds each request waits (tests shorten it).
@@ -686,8 +637,10 @@ pub struct FollowWire {
 }
 
 /// The environment a follower's script runs with: `OAK_COMMIT`,
-/// `OAK_MARK`, `OAK_MOVE_ID`, `OAK_MOVE_KIND`, `OAK_REPO`, and the
-/// allow-listed `OAK_CI_*` variables the server sent for the move.
+/// `OAK_MARK`, `OAK_MOVE_ID`, `OAK_MOVE_KIND`, `OAK_LINE`, `OAK_REPO`,
+/// `OAK_REMOTE`, and the allow-listed variables the server sent for the
+/// move (`OAK_REPO_ID`, `OAK_GRANT`, `OAK_GRANT_SIGNATURE`, and the
+/// deprecated `OAK_CI_*` aliases).
 pub fn follow_env(
     target: &RepoTarget,
     wire: &FollowWire,
@@ -696,13 +649,34 @@ pub fn follow_env(
     let mut env: BTreeMap<String, String> = wire
         .env
         .iter()
-        .filter(|(k, v)| FOLLOW_ENV_NAMES.contains(&k.as_str()) && !v.contains('\0'))
+        .filter(|(k, v)| {
+            (FOLLOW_ENV_NAMES.contains(&k.as_str())
+                || DEPRECATED_FOLLOW_ENV_NAMES.contains(&k.as_str()))
+                && !v.contains('\0')
+        })
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
+    // A server from before the rename sends only the deprecated names, and
+    // a later one may send only the new ones: fill in whichever is missing.
+    for (new, old) in RENAMED_FOLLOW_ENV {
+        match (env.get(new).cloned(), env.get(old).cloned()) {
+            (None, Some(v)) => {
+                env.insert(new.into(), v);
+            }
+            (Some(v), None) => {
+                env.insert(old.into(), v);
+            }
+            _ => {}
+        }
+    }
     env.insert("OAK_COMMIT".into(), mv.to.clone());
     env.insert("OAK_MARK".into(), wire.mark.clone());
     env.insert("OAK_MOVE_ID".into(), mv.id.to_string());
     env.insert("OAK_MOVE_KIND".into(), mv.kind.clone());
+    env.insert(
+        "OAK_LINE".into(),
+        wire.line.clone().unwrap_or_else(|| "main".to_string()),
+    );
     env.insert("OAK_REPO".into(), target.slug());
     env.insert("OAK_REMOTE".into(), target.remote.clone());
     env
@@ -786,7 +760,11 @@ fn run_script(
     let mut cmd = Command::new(&resolved);
     cmd.args(args).current_dir(dir);
     // Never let a stale value from the follower's own environment through.
-    for name in FOLLOW_ENV_NAMES {
+    for name in FOLLOW_ENV_NAMES
+        .iter()
+        .chain(DEPRECATED_FOLLOW_ENV_NAMES.iter())
+        .chain(OWN_FOLLOW_ENV_NAMES.iter())
+    {
         cmd.env_remove(name);
     }
     cmd.envs(env);
@@ -1012,14 +990,14 @@ async fn handle_move(
     if wire.env.is_empty() && !wire.grant_expired {
         if !args.no_grant {
             return Err(OakError::InvalidArgument(format!(
-                "the server sent move #{} of {} without a grant or OAK_CI_* environment: this \
+                "the server sent move #{} of {} without a grant or move variables: this \
                  credential isn't one of the mark's followers (or can't see that commit). Use a \
                  follower's key, or pass --no-grant if the script doesn't need them",
                 mv.id, wire.mark
             )));
         }
         output::warning(&format!(
-            "--no-grant: the script for {} gets no OAK_CI_* variables or grant",
+            "--no-grant: the script for {} gets no grant or OAK_REPO_ID",
             wire.mark
         ));
     }
@@ -1120,7 +1098,8 @@ mod tests {
             "mark": "server-prod",
             "move": {"id": 7, "mark": "server-prod", "kind": "forward", "to": "c".repeat(64),
                      "mover": "bot", "created_at": "2026-11-16T00:00:00Z"},
-            "env": {"OAK_CI_RUN_ID": "7", "LD_PRELOAD": "/evil.so", "PATH": "/evil"},
+            "env": {"OAK_CI_RUN_ID": "7", "OAK_GRANT": "Zw==", "OAK_REPO_ID": "42",
+                    "LD_PRELOAD": "/evil.so", "PATH": "/evil"},
             "line": "main",
         }))
         .unwrap();
@@ -1130,8 +1109,31 @@ mod tests {
         assert_eq!(env["OAK_MOVE_ID"], "7");
         assert_eq!(env["OAK_MARK"], "server-prod");
         assert_eq!(env["OAK_REPO"], "acme/demo");
+        assert_eq!(env["OAK_LINE"], "main");
+        assert_eq!(env["OAK_GRANT"], "Zw==");
+        // The deprecated aliases are filled in from the new names.
+        assert_eq!(env["OAK_CI_RELEASE_GRANT"], "Zw==");
+        assert_eq!(env["OAK_CI_REPO_ID"], "42");
         assert!(!env.contains_key("LD_PRELOAD"));
         assert!(!env.contains_key("PATH"));
+    }
+
+    #[test]
+    fn follow_env_fills_new_names_from_an_older_server() {
+        let wire: FollowWire = serde_json::from_value(json!({
+            "mark": "server-prod",
+            "move": {"id": 9, "mark": "server-prod", "kind": "forward", "to": "d".repeat(64),
+                     "mover": "bot", "created_at": "2026-11-16T00:00:00Z"},
+            "env": {"OAK_CI_REPO_ID": "42", "OAK_CI_RELEASE_GRANT": "Zw==",
+                    "OAK_CI_RELEASE_GRANT_SIGNATURE": "cw=="},
+        }))
+        .unwrap();
+        let mv = wire.mv.clone().unwrap();
+        let env = follow_env(&target(), &wire, &mv);
+        assert_eq!(env["OAK_REPO_ID"], "42");
+        assert_eq!(env["OAK_GRANT"], "Zw==");
+        assert_eq!(env["OAK_GRANT_SIGNATURE"], "cw==");
+        assert_eq!(env["OAK_CI_RELEASE_GRANT"], "Zw==");
     }
 
     #[test]

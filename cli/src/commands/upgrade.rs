@@ -65,7 +65,7 @@ pub(crate) fn release_url(version: &str, platform: &str) -> String {
 /// Cloudflare's bot rules reject UA-less requests.
 fn download_client() -> Result<reqwest::Client> {
     crate::http::ensure_crypto_provider();
-    reqwest::Client::builder()
+    crate::http::stall_bounds(reqwest::Client::builder())
         .user_agent(crate::http::USER_AGENT)
         .build()
         .map_err(|e| OakError::Http(e.to_string()))
@@ -400,6 +400,9 @@ async fn run_stable(platform: &str, force: bool, current_version: &str) -> Resul
     output::success(&format!(
         "Successfully upgraded oak from {current} to {latest_version}!"
     ));
+    if let Some(hint) = crate::commands::skill::upgrade_hint() {
+        output::info(&hint);
+    }
 
     Ok(())
 }
@@ -445,6 +448,9 @@ async fn run_nightly(platform: &str, force: bool, current_version: &str) -> Resu
     output::success(&format!(
         "Successfully upgraded oak from {current} to {latest}!"
     ));
+    if let Some(hint) = crate::commands::skill::upgrade_hint() {
+        output::info(&hint);
+    }
 
     Ok(())
 }
@@ -486,6 +492,9 @@ async fn run_canary(platform: &str, force: bool) -> Result<()> {
         "Installed {latest}. `oak upgrade` returns you to the {} channel.",
         update_channel::selected().as_str()
     ));
+    if let Some(hint) = crate::commands::skill::upgrade_hint() {
+        output::info(&hint);
+    }
 
     Ok(())
 }

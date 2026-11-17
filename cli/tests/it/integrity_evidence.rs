@@ -66,7 +66,7 @@ async fn blob_info_rejects_evidence_for_another_blob() {
     report["blob_evidence"] = json!([{
         "hash": "bb".repeat(32), "metadata_present": true, "mapping_present": true
     }]);
-    let output = diagnostic(report, &["blob", "info", &"aa".repeat(32)]).await;
+    let output = diagnostic(report, &["doctor", "blob", &"aa".repeat(32)]).await;
     assert!(!output.status.success(), "{:?}", output);
     let body: Value = serde_json::from_slice(&output.stdout).expect("one JSON result");
     assert_ne!(body["healthy"], json!(true));
@@ -92,7 +92,7 @@ async fn blob_info_success_requires_exactly_one_target_evidence_record() {
                     "recoverability": "requires_authoritative_bytes", "detail": "bounded history"
                 }]);
             }
-            let output = diagnostic(report, &["blob", "info", &target]).await;
+            let output = diagnostic(report, &["doctor", "blob", &target]).await;
             assert!(!output.status.success(), "{:?}", output);
             let body: Value = serde_json::from_slice(&output.stdout).expect("one JSON result");
             assert!(body["error"]["message"].as_str().unwrap().contains("blob"));
@@ -242,7 +242,7 @@ async fn diagnostic_success_cannot_silently_change_requested_history_scope() {
     report["blob_evidence"] = json!([{
         "hash": target, "metadata_present": true, "mapping_present": true
     }]);
-    let output = diagnostic(report, &["blob", "info", &target, "--depth", "2"]).await;
+    let output = diagnostic(report, &["doctor", "blob", &target, "--depth", "2"]).await;
     assert!(!output.status.success(), "{:?}", output);
 }
 
@@ -280,7 +280,7 @@ async fn diagnostic_legacy_defaults_and_incomplete_evidence_remain_usable() {
     report["blob_evidence"] = json!([{
         "hash": hash, "metadata_present": true, "mapping_present": true
     }]);
-    let output = diagnostic(report.clone(), &["blob", "info", &hash]).await;
+    let output = diagnostic(report.clone(), &["doctor", "blob", &hash]).await;
     assert!(output.status.success(), "{:?}", output);
 
     report["healthy"] = json!(false);
@@ -291,7 +291,7 @@ async fn diagnostic_legacy_defaults_and_incomplete_evidence_remain_usable() {
         "code": "target_history_budget_exhausted", "recoverability": "unknown",
         "detail": "verified target, bounded history"
     }]);
-    let output = diagnostic(report.clone(), &["blob", "info", &hash]).await;
+    let output = diagnostic(report.clone(), &["doctor", "blob", &hash]).await;
     assert!(output.status.success(), "{:?}", output);
     assert_eq!(
         serde_json::from_slice::<Value>(&output.stdout).unwrap()["complete"],
@@ -301,7 +301,7 @@ async fn diagnostic_legacy_defaults_and_incomplete_evidence_remain_usable() {
     // Wall-time exhaustion may occur before any target evidence exists.
     report["blob_evidence"] = json!([]);
     report["findings"][0]["code"] = json!("target_wall_budget_exhausted");
-    let output = diagnostic(report, &["blob", "info", &hash]).await;
+    let output = diagnostic(report, &["doctor", "blob", &hash]).await;
     assert!(!output.status.success());
     let body: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(
@@ -368,7 +368,7 @@ async fn blob_success_cannot_contradict_explicit_negative_target_evidence() {
         let mut report = healthy_report();
         report["verification"] = json!("bytes");
         report["blob_evidence"] = json!([evidence]);
-        let output = diagnostic(report, &["blob", "info", &hash]).await;
+        let output = diagnostic(report, &["doctor", "blob", &hash]).await;
         assert!(!output.status.success(), "{negative}: {:?}", output);
     }
 }

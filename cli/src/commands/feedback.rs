@@ -482,14 +482,6 @@ impl FeedbackLinkError {
             Self::Usage(msg) | Self::Failed(msg) => msg,
         }
     }
-
-    /// The exit code this failure ends the process with.
-    pub fn exit_code(&self) -> i32 {
-        match self {
-            Self::Usage(_) => 2,
-            Self::Failed(_) => 1,
-        }
-    }
 }
 
 impl std::fmt::Display for FeedbackLinkError {
@@ -1511,7 +1503,10 @@ mod tests {
     fn parse_item_ref_rejects_nonsense() {
         for raw in ["", "fb-", "fb-abc", "not an item", "fb-165-x", "abc"] {
             let err = parse_item_ref(raw).expect_err("should not parse as a feedback item");
-            assert_eq!(err.exit_code(), 2, "{raw:?} is a usage error");
+            assert!(
+                matches!(err, FeedbackLinkError::Usage(_)),
+                "{raw:?} is a usage error"
+            );
         }
     }
 
@@ -1596,7 +1591,7 @@ mod tests {
     #[test]
     fn missing_credential_is_a_usage_error_naming_the_effective_remote() {
         let err = missing_credential("https://not-your-server.example");
-        assert_eq!(err.exit_code(), 2);
+        assert!(matches!(err, FeedbackLinkError::Usage(_)));
         assert!(err.message().contains("https://not-your-server.example"));
         assert!(err.message().contains("oak login"));
         assert!(
@@ -1632,7 +1627,7 @@ mod tests {
         let nowhere = Path::new("/nonexistent-oak-checkout");
         let err = resolve_unlink_selector(nowhere, &unlink_options(None, None, None))
             .expect_err("nothing names a link");
-        assert_eq!(err.exit_code(), 2);
+        assert!(matches!(err, FeedbackLinkError::Usage(_)));
         assert!(err.message().contains("--link-id"));
         assert!(err.message().contains("--commit"));
         assert!(err.message().contains("--branch"));
@@ -1714,7 +1709,7 @@ mod tests {
         let selector = UnlinkSelector::Branch("my-branch".to_string());
         let err = choose_link(&links, &selector, Some(&repo), "fb-165", None)
             .expect_err("two links match, so it must refuse to guess");
-        assert_eq!(err.exit_code(), 1);
+        assert!(matches!(err, FeedbackLinkError::Failed(_)));
         let msg = err.message();
         assert!(
             msg.contains("fb-165 has 2 links to mrmrs/oak@my-branch"),
@@ -1739,7 +1734,7 @@ mod tests {
         let selector = UnlinkSelector::Branch("my-branch".to_string());
         let err = choose_link(&links, &selector, Some(&repo), "fb-165", None)
             .expect_err("nothing matches");
-        assert_eq!(err.exit_code(), 1);
+        assert!(matches!(err, FeedbackLinkError::Failed(_)));
         assert!(err.message().contains("has no link to mrmrs/oak@my-branch"));
         assert!(err.message().contains("It is linked to:"));
         assert!(err.message().contains("other-branch"));

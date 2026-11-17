@@ -143,7 +143,7 @@ impl SqliteRepository {
     /// [`Self::inspect_pinned_file`], streaming the decoded logical bytes
     /// into `sink` as they are hashed. The sink sees unverified bytes: a
     /// caller must discard them unless the returned status is `verified`
-    /// (see `oak file inspect --output`, which stages into a temp file and
+    /// (see `oak doctor file --output`, which stages into a temp file and
     /// publishes only after verification).
     pub fn inspect_pinned_file_into(
         &self,

@@ -1,4 +1,4 @@
-//! `oak tree inspect` (fb-519) and `oak export --tree-only` (fb-522): one
+//! `oak doctor tree` (fb-519) and `oak export --tree-only` (fb-522): one
 //! pinned commit's whole tree, verified from the local SQLite snapshot.
 //! Neither command reads the working copy, changes refs, or uses the network.
 use oak_core::sqlite::file_inspect::InspectionStatus;
@@ -11,11 +11,8 @@ use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-fn open_snapshot(cwd: &Path, op: &'static str) -> Result<(PathBuf, SqliteRepository)> {
+fn open_snapshot(cwd: &Path) -> Result<(PathBuf, SqliteRepository)> {
     let ctx = crate::resolve::resolve(cwd)?;
-    if !matches!(ctx.backend, crate::resolve::Backend::Sqlite) {
-        return Err(OakError::Unsupported { backend: "git", op });
-    }
     let repo = SqliteRepository::open_read_only(&ctx.db_path()?)?;
     Ok((ctx.work_tree, repo))
 }
@@ -47,7 +44,7 @@ pub fn inspect(
     limits: TreeInspectionLimits,
     json: bool,
 ) -> Result<bool> {
-    let (work_tree, repo) = open_snapshot(cwd, "tree inspect")?;
+    let (work_tree, repo) = open_snapshot(cwd)?;
     let inspection = repo.inspect_pinned_tree(revision, limits)?;
     let complete = inspection.complete;
 
@@ -61,7 +58,7 @@ pub fn inspect(
         recommended_next_commands: Vec<String>,
     }
     let mut next = Vec::new();
-    if let Some(command) = larger_budget_command(&inspection, "oak tree inspect --json") {
+    if let Some(command) = larger_budget_command(&inspection, "oak doctor tree --json") {
         next.push(command);
     }
     if complete {
@@ -170,7 +167,7 @@ pub fn export(
     limits: TreeInspectionLimits,
     json: bool,
 ) -> Result<()> {
-    let (work_tree, repo) = open_snapshot(cwd, "export --tree-only")?;
+    let (work_tree, repo) = open_snapshot(cwd)?;
     let dest = super::file::lexical_absolute(cwd, dest);
     if dest.file_name().is_none() {
         return Err(OakError::InvalidArgument(
@@ -253,7 +250,7 @@ pub fn export(
         max_bytes: inspection.max_bytes,
         recommended_next_commands: Vec::new(),
     };
-    if let Some(command) = larger_budget_command(&inspection, "oak tree inspect --json") {
+    if let Some(command) = larger_budget_command(&inspection, "oak doctor tree --json") {
         receipt.recommended_next_commands.push(command);
     }
     receipt.truncation = inspection.truncation;

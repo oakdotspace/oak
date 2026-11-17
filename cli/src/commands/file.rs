@@ -14,12 +14,6 @@ pub fn inspect(
     json: bool,
 ) -> Result<bool> {
     let ctx = crate::resolve::resolve(cwd)?;
-    if !matches!(ctx.backend, crate::resolve::Backend::Sqlite) {
-        return Err(OakError::Unsupported {
-            backend: "git",
-            op: "file inspect",
-        });
-    }
     let output_path = output
         .map(|output| prepare_output_path(cwd, &ctx.work_tree, output))
         .transpose()?;
@@ -60,7 +54,7 @@ pub fn inspect(
             backend: "sqlite",
             evidence,
             output: output_receipt,
-            recommended_next_commands: vec!["oak file inspect --help"],
+            recommended_next_commands: vec!["oak doctor file --help"],
         })?;
     } else {
         crate::output::print_line(&format!(
@@ -251,7 +245,7 @@ struct RemoteFileInspection {
     recommended_next_commands: Vec<String>,
 }
 
-/// `oak file inspect --remote --at <branch|commit> PATH` (fb-430, fb-96):
+/// `oak doctor file --remote --at <branch|commit> PATH` (fb-430, fb-96):
 /// resolve the head once, acquire exactly that commit's metadata, then read
 /// one file through the permission-checked raw route. Bytes are admitted
 /// only when they hash to the pinned manifest entry. No refs, branch rows,
@@ -442,7 +436,7 @@ pub async fn inspect_remote(
     };
     if let Some(larger) = larger {
         inspection.recommended_next_commands.push(format!(
-            "oak file inspect --remote --at {} {} --max-bytes {larger} --json",
+            "oak doctor file --remote --at {} {} --max-bytes {larger} --json",
             crate::output::shell_quote(&commit.to_string()),
             crate::commands::review::shell_quote_path(path),
         ));

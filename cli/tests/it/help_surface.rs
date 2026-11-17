@@ -29,10 +29,9 @@ fn handwritten_top_level_help_fits_in_80_columns() {
     for command in [
         "clone",
         "doctor",
-        "blob info",
+        "retention",
         "change",
         "mark",
-        "file",
         "root",
         "desc",
         "finish",
@@ -63,11 +62,11 @@ fn integrity_workflow_flags_are_in_command_help() {
         ),
         (&["doctor", "--help"], &["--repo <ORG/REPO>", "--verify"]),
         (
-            &["blob", "info", "--help"],
+            &["doctor", "blob", "--help"],
             &["--repo <ORG/REPO>", "--depth"],
         ),
         (&["change", "export", "--help"], &["--output <FILE>"]),
-        (&["file", "inspect", "--help"], &["--at <", "--json"]),
+        (&["doctor", "file", "--help"], &["--at <", "--json"]),
         (&["root", "pull", "--help"], &["--dir", "--force"]),
     ] {
         let help = help_for(args);
@@ -145,7 +144,8 @@ fn merge_help_discloses_server_side_squash_merge() {
         "{help}"
     );
     assert!(help.contains("advancing the remote main"), "{help}");
-    assert!(help.contains("When the parent is main"), "{help}");
+    assert!(help.contains("not a local-only merge"), "{help}");
+    assert!(!help.contains("stack"), "{help}");
     assert!(help.contains("closing the"), "{help}");
     // Nothing gates a merge on the server; marks record what passed.
     assert!(help.contains("oak mark"), "{help}");
@@ -238,4 +238,91 @@ fn ci_and_workflow_say_they_were_removed() {
             .any(|l| l.trim_start().starts_with("workflow ")),
         "{help}"
     );
+}
+
+/// Commands that were removed or moved under `oak doctor` exit 2 with one
+/// line naming the replacement, and appear in no help or completion script.
+#[test]
+fn removed_and_moved_commands_name_their_replacement() {
+    let temp = tempfile::TempDir::new().unwrap();
+    for (args, replacement) in [
+        (&["checkout", "abcd1234"][..], "oak switch --detach"),
+        (&["rev-parse", "--short", "HEAD"], "oak hash"),
+        (&["info"], "oak status --json"),
+        (&["archive", "-o", "x.zip"], "oak export --tree-only"),
+        (&["refs", "inspect"], "oak doctor refs"),
+        (&["tree", "inspect", "--at", "HEAD"], "oak doctor tree"),
+        (&["file", "inspect", "--at", "HEAD", "a"], "oak doctor file"),
+        (&["blob", "info", "abc", "--repo", "a/b"], "oak doctor blob"),
+        (&["maintenance", "compact"], "oak doctor compact"),
+        (&["branch", "close", "feature"], "oak close"),
+        (&["--verbose", "info"], "oak status --json"),
+    ] {
+        let out = oak_in(temp.path(), args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(err.trim().lines().count(), 1, "{args:?}: {err}");
+        assert!(err.contains(replacement), "{args:?}: {err}");
+    }
+    let out = oak_in(temp.path(), &["refs", "inspect", "--json"]);
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one JSON document");
+    assert!(doc["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("oak doctor refs"));
+
+    let help = help_for(&[]);
+    let completions = help_for(&["completions", "bash"]);
+    for removed in [
+        "checkout",
+        "rev-parse",
+        "info",
+        "archive",
+        "refs",
+        "tree",
+        "file",
+        "blob",
+        "maintenance",
+    ] {
+        assert!(
+            !help
+                .lines()
+                .any(|l| l.trim_start().starts_with(&format!("{removed} "))),
+            "{removed} in help:\n{help}"
+        );
+        assert!(
+            !completions.contains(&format!("oak,{removed})")),
+            "{removed} in completions"
+        );
+    }
+    assert!(!completions.contains("oak__subcmd__branch,close)"));
+    for moved in ["refs", "tree", "file", "blob", "compact"] {
+        assert!(
+            completions.contains(&format!("oak__subcmd__doctor,{moved})")),
+            "doctor {moved} missing from completions"
+        );
+    }
+}
+
+/// `oak doctor` with flags is the remote integrity check it always was; the
+/// subcommands are local diagnostics.
+#[test]
+fn doctor_keeps_its_flags_and_gains_subcommands() {
+    let help = help_for(&["doctor", "--help"]);
+    for expected in [
+        "--repo <ORG/REPO>",
+        "--verify",
+        "refs",
+        "tree",
+        "file",
+        "blob",
+        "compact",
+    ] {
+        assert!(help.contains(expected), "{expected} missing:\n{help}");
+    }
+    let temp = tempfile::TempDir::new().unwrap();
+    let out = oak_in(temp.path(), &["doctor"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--repo"));
 }

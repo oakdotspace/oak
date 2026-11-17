@@ -138,27 +138,66 @@ fn exit_with_error(
         )),
         None => output::error(&output::bounded_error_message(e)),
     }
+    if matches!(e, oak_core::OakError::RepoNotFound) {
+        if let Some(root) = cwd.and_then(oak_cli::resolve::git_checkout_root) {
+            output::info(&git_checkout_hint(&root));
+        }
+    }
     std::process::exit(code);
+}
+
+/// What to do in a plain git checkout, which Oak does not open as a
+/// repository: `oak init --import-git` there imports its history.
+fn git_checkout_hint(root: &std::path::Path) -> String {
+    format!(
+        "{} is a git repository. Run `oak init --import-git` there to import its history into Oak.",
+        root.display()
+    )
+}
+
+/// The one-line refusal for a command that was removed or moved, when that
+/// is what `args` invoke (after the global `--verbose`), else `None`. None
+/// of these are in the command tree, so they appear in neither help nor
+/// completions; any invocation says where the command went and exits 2.
+fn removed_command_message(args: &[String]) -> Option<String> {
+    let mut words = args.iter().skip(1).filter(|arg| !arg.starts_with('-'));
+    let command = words.next()?.as_str();
+    let message = match command {
+        "ci" | "workflow" => format!(
+            "`oak {command}` was removed with Oak CI. Marks replaced it: see `oak mark --help` and https://oak.space/docs/marks"
+        ),
+        "checkout" => {
+            "`oak checkout` was removed. Use `oak switch --detach <commit>`".to_string()
+        }
+        "rev-parse" => "`oak rev-parse` was removed. Use `oak hash`".to_string(),
+        "info" => {
+            "`oak info` was removed. Use `oak status --json` or `oak agent state --json`"
+                .to_string()
+        }
+        "archive" => {
+            "`oak archive` was removed. Use `oak export --tree-only --at <commit> <dir>`"
+                .to_string()
+        }
+        "refs" | "tree" | "file" => {
+            format!("`oak {command} inspect` moved. Use `oak doctor {command}`")
+        }
+        "blob" => "`oak blob info` moved. Use `oak doctor blob`".to_string(),
+        "maintenance" => {
+            "`oak maintenance compact` moved. Use `oak doctor compact`".to_string()
+        }
+        "branch" if words.next().map(String::as_str) == Some("close") => {
+            "`oak branch close` was removed. Use `oak close`".to_string()
+        }
+        "mount" => "`oak mount` was removed. For a parallel task, use a separate shallow clone: `oak clone ORG/REPO --shallow DIR`".to_string(),
+        "watch" => "`oak watch` was removed. Commit with `oak commit` and publish with `oak push`".to_string(),
+        _ => return None,
+    };
+    Some(message)
 }
 
 /// A clap usage error, through the same epilogue as every other failure.
 /// JSON mode: one `invalid_argument` document on stdout, exit 2. Otherwise
 /// clap's own rendering on stderr, exit 2.
-/// `ci` or `workflow` when that is the command `args` invoke (after the
-/// global `--verbose`), else `None`.
-fn removed_ci_command(args: &[String]) -> Option<&'static str> {
-    match args
-        .iter()
-        .skip(1)
-        .find(|arg| !arg.starts_with('-'))?
-        .as_str()
-    {
-        "ci" => Some("ci"),
-        "workflow" => Some("workflow"),
-        _ => None,
-    }
-}
-
 fn exit_with_usage_error(err: clap::Error, json_mode: bool) -> ! {
     if !json_mode {
         let _ = err.print();
@@ -495,13 +534,12 @@ fn main() {
         output::exit_process(0);
     }
 
-    // `oak ci` and `oak workflow` went away with Oak CI. They're not in the
-    // command tree; any invocation of them says so in one line and fails.
-    if let Some(removed) = removed_ci_command(&args) {
+    // Removed and moved commands (`oak ci`, `oak checkout`, `oak refs
+    // inspect`, ...) are not in the command tree; any invocation of them
+    // says where they went in one line and exits 2.
+    if let Some(message) = removed_command_message(&args) {
         exit_with_error(
-            &oak_core::OakError::InvalidArgument(format!(
-                "`oak {removed}` was removed with Oak CI. Marks replaced it: see `oak mark --help` and https://oak.space/docs/marks"
-            )),
+            &oak_core::OakError::InvalidArgument(message),
             argv_requests_json(&args),
             None,
             None,
@@ -537,11 +575,10 @@ fn main() {
     output::install_command_validator(recommended_command_parses);
     // JSON mode is a property of the invocation, decided here, once.
     let json_mode = invocation_requests_json(&matches);
-    let mut cli = match Cli::from_arg_matches(&matches) {
+    let cli = match Cli::from_arg_matches(&matches) {
         Ok(cli) => cli,
         Err(err) => exit_with_usage_error(err.format(&mut Cli::command()), json_mode),
     };
-    cli.command = cli.command.resolve_aliases();
 
     // reqwest uses rustls with no built-in crypto provider (we keep aws-lc-sys
     // out of the build — see Cargo.toml). Install `ring` as the process-default
@@ -591,15 +628,16 @@ fn main() {
         Commands::Upgrade { .. }
             | Commands::Completions { .. }
             | Commands::Mcp { .. }
-            | Commands::File { .. }
-            | Commands::Refs { .. }
-            | Commands::Tree { .. }
-            | Commands::Environment { .. }
-            | Commands::Change { .. }
-            | Commands::Branch {
-                action: Some(BranchCommands::Train { .. }),
+            | Commands::Doctor {
+                action: Some(
+                    DoctorCommands::File { .. }
+                        | DoctorCommands::Refs { .. }
+                        | DoctorCommands::Tree { .. }
+                ),
                 ..
             }
+            | Commands::Environment { .. }
+            | Commands::Change { .. }
     );
     let structured_output = json_mode || command_emits_machine_rows(&cli.command);
     let skip_version_notice = skip_version_notice || structured_output;
@@ -618,31 +656,47 @@ fn main() {
     }
 
     let result = match cli.command {
-        Commands::Init { path, git, json } => {
+        Commands::Init {
+            path,
+            json,
+            import_git,
+            no_import_git,
+        } => {
             let target = path
                 .map(|p| if p.is_absolute() { p } else { cwd.join(p) })
                 .unwrap_or_else(|| cwd.clone());
-            if git {
-                commands::git_remote::init(&target)
-            } else if json {
+            let git = if import_git {
+                commands::init::GitHistory::Import
+            } else if no_import_git {
+                commands::init::GitHistory::Skip
+            } else {
+                commands::init::GitHistory::Ask
+            };
+            if json {
                 // Never interactive under --json: no prompts, narration on
                 // stderr, one receipt of what was created.
                 output::route_narration_to_stderr();
-                commands::init::run_reporting(&target, false).and_then(|outcome| {
-                    print_receipt(
-                        "init",
-                        serde_json::json!({
-                            "path": commands::absolute_path_string(&target),
-                            "branch": outcome.branch,
-                            "imported_commit_count": outcome.imported_commits,
-                            "recommended_next_commands": [
-                                oak_cli::contract::NextCommand::StatusJsonCompact.render()
-                            ],
-                        }),
-                    )
+                commands::init::run_reporting(&target, false, git).and_then(|outcome| {
+                    let mut receipt = serde_json::json!({
+                        "path": commands::absolute_path_string(&target),
+                        "branch": outcome.branch,
+                        "imported_commit_count": outcome.imported_commits,
+                        "recommended_next_commands": [
+                            oak_cli::contract::NextCommand::StatusJsonCompact.render()
+                        ],
+                    });
+                    if let Some(import) = &outcome.import {
+                        receipt["git_import"] = import.to_json();
+                    }
+                    print_receipt("init", receipt)
                 })
             } else {
-                commands::init::run(&target, std::io::IsTerminal::is_terminal(&std::io::stdin()))
+                commands::init::run_reporting(
+                    &target,
+                    std::io::IsTerminal::is_terminal(&std::io::stdin()),
+                    git,
+                )
+                .map(|_| ())
             }
         }
 
@@ -686,7 +740,6 @@ fn main() {
             dry_run,
             offline,
             branch,
-            into_parent,
             json,
             force,
             wait,
@@ -726,18 +779,13 @@ fn main() {
                     "`oak merge --force` cannot be combined with --continue or --abort".to_string(),
                 ))
             } else {
-                rt.block_on(commands::merge::run_with_stack_policy(
+                rt.block_on(commands::merge::run(
                     &cwd,
                     r#continue,
                     abort,
                     branch.as_deref(),
                     force,
                     json,
-                    if into_parent {
-                        commands::merge::StackedMerge::FoldIntoParent
-                    } else {
-                        commands::merge::StackedMerge::Refuse
-                    },
                 ))
             }
         }
@@ -745,8 +793,6 @@ fn main() {
         Commands::Switch {
             name,
             create,
-            stack,
-            parent,
             clean,
             discard,
             detach,
@@ -772,19 +818,11 @@ fn main() {
                 } else {
                     let policy =
                         commands::switch::WorktreePolicy::from_clean_flag(clean || discard);
-                    match commands::switch::StackParent::from_flags(stack, parent) {
-                        Some(stack_parent) => commands::switch::create_stacked(
-                            &cwd,
-                            name.as_deref(),
-                            stack_parent,
-                            policy,
-                        ),
-                        None => match name {
-                            Some(name) => commands::switch::create(&cwd, &name, policy),
-                            None => commands::switch::fresh(&cwd, policy),
-                        }
-                        .map(|_created| ()),
+                    match name {
+                        Some(name) => commands::switch::create(&cwd, &name, policy),
+                        None => commands::switch::fresh(&cwd, policy),
                     }
+                    .map(|_created| ())
                 }
             } else if discard {
                 Err(oak_core::OakError::Io(std::io::Error::other(
@@ -1145,24 +1183,6 @@ fn main() {
                             ))
                         }
                     }
-                    Some(BranchCommands::Train {
-                        names,
-                        against,
-                        remote,
-                        json: train_json,
-                    }) => rt
-                        .block_on(commands::review::train::run(
-                            &cwd,
-                            &names,
-                            &against,
-                            remote,
-                            json || train_json,
-                        ))
-                        .map(|complete| {
-                            if !complete {
-                                output::set_exit_status(6);
-                            }
-                        }),
                     Some(BranchCommands::Rename { old_name, new_name }) => {
                         if json {
                             Err(oak_core::OakError::InvalidArgument(
@@ -1171,9 +1191,6 @@ fn main() {
                         } else {
                             commands::branch::rename_branch(&cwd, &old_name, &new_name)
                         }
-                    }
-                    Some(BranchCommands::Close { .. }) => {
-                        unreachable!("`oak branch close` is rewritten by Commands::resolve_aliases")
                     }
                     Some(BranchCommands::Triage {
                         remote,
@@ -1289,8 +1306,6 @@ fn main() {
                 }
             }
         },
-        Commands::Checkout { reference } => commands::checkout::run(&cwd, &reference),
-
         Commands::Restore {
             paths,
             source,
@@ -1444,29 +1459,7 @@ fn main() {
             }
         }
 
-        Commands::Info { json } => {
-            if json {
-                commands::status::run_info_json(&cwd)
-            } else {
-                commands::status::run_info(&cwd)
-            }
-        }
-
         Commands::Hash => commands::hash::run(&cwd),
-
-        Commands::RevParse { short, rev } => {
-            if rev != "HEAD" {
-                Err(oak_core::OakError::InvalidArgument(
-                    "oak rev-parse compatibility currently supports only HEAD; use `oak hash` for the current commit".to_string(),
-                ))
-            } else {
-                commands::hash::run_rev_parse_head(&cwd, short)
-            }
-        }
-
-        Commands::Maintenance { action } => match action {
-            MaintenanceCommands::Compact => commands::maintenance::compact(&cwd),
-        },
 
         Commands::Log(LogArgs {
             limit,
@@ -1622,7 +1615,6 @@ fn main() {
             json,
             detached,
             from,
-            git,
             // `--full` is a deprecated no-op now that full history is the
             // default; accepted only so old invocations keep parsing.
             full: _,
@@ -1714,7 +1706,7 @@ fn main() {
                 Some(name) => {
                     // If `name` looks like a git remote URL, hand off to the git
                     // converter instead of treating it as an oak `owner/repo` spec.
-                    if git || commands::git_clone::looks_like_git_url(&name) {
+                    if commands::git_clone::looks_like_git_url(&name) {
                         if json {
                             Err(oak_core::OakError::InvalidArgument(
                                 "clone --json is only supported for Oak repositories".to_string(),
@@ -1723,8 +1715,6 @@ fn main() {
                             Err(oak_core::OakError::Io(std::io::Error::other(
                                 "clone --branch/--detached is only supported for Oak repositories",
                             )))
-                        } else if git {
-                            commands::git_remote::clone(&name, dest, &cwd)
                         } else {
                             commands::git_clone::run(&name, dest, &cwd)
                         }
@@ -1821,6 +1811,7 @@ fn main() {
         })(),
 
         Commands::Doctor {
+            action: None,
             repo,
             remote,
             verify,
@@ -1830,92 +1821,17 @@ fn main() {
             json,
         } => (|| {
             let remote = remote_arg_or_env_or_default(remote.as_deref())?;
+            // clap requires --repo when no subcommand is given.
+            let repo = repo.unwrap_or_default();
             rt.block_on(commands::integrity::doctor(
                 &remote, &repo, verify, depth, max_chunks, max_bytes, json,
             ))
         })(),
 
-        Commands::Blob { action } => match action {
-            BlobCommands::Info {
-                hash,
-                repo,
-                remote,
-                depth,
-                branch,
-                json,
-            } => (|| {
-                let remote = remote_arg_or_env_or_default(remote.as_deref())?;
-                rt.block_on(commands::integrity::blob_info_scoped(
-                    &remote,
-                    &repo,
-                    &hash,
-                    depth,
-                    branch.as_deref(),
-                    json,
-                ))
-            })(),
-        },
-
-        Commands::File {
-            action:
-                FileCommands::Inspect {
-                    at,
-                    path,
-                    max_bytes,
-                    json,
-                    remote,
-                    output: output_file,
-                },
-        } => match if remote {
-            rt.block_on(commands::file::inspect_remote(
-                &cwd, &at, &path, max_bytes, json,
-            ))
-        } else {
-            commands::file::inspect(&cwd, &at, &path, max_bytes, output_file.as_deref(), json)
-        } {
-            Ok(true) => Ok(()),
-            Ok(false) => {
-                output::set_exit_status(1);
-                Ok(())
-            }
-            Err(error) => Err(error),
-        },
-
-        Commands::Refs {
-            action: RefsCommands::Inspect { max_branches, json },
-        } => match commands::refs::inspect(&cwd, max_branches, json) {
-            Ok(true) => Ok(()),
-            Ok(false) => {
-                output::set_exit_status(1);
-                Ok(())
-            }
-            Err(error) => Err(error),
-        },
-
-        Commands::Tree {
-            action:
-                TreeCommands::Inspect {
-                    at,
-                    max_files,
-                    max_bytes,
-                    json,
-                },
-        } => match commands::tree::inspect(
-            &cwd,
-            &at,
-            oak_core::sqlite::tree_inspect::TreeInspectionLimits {
-                max_files,
-                max_bytes,
-            },
-            json,
-        ) {
-            Ok(true) => Ok(()),
-            Ok(false) => {
-                output::set_exit_status(1);
-                Ok(())
-            }
-            Err(error) => Err(error),
-        },
+        Commands::Doctor {
+            action: Some(action),
+            ..
+        } => run_doctor_subcommand(&cwd, &rt, action),
 
         Commands::Environment { json } => commands::environment::run(json),
 
@@ -2104,11 +2020,6 @@ fn main() {
                     requires,
                     approvers,
                     allow_group_rollback,
-                    legacy_environment_id,
-                    legacy_environment_name,
-                    legacy_workflow_path,
-                    legacy_workflow_hash,
-                    legacy_policy_version,
                     description,
                     followers,
                 } => rt.block_on(mark::create(
@@ -2121,24 +2032,6 @@ fn main() {
                         requires,
                         approvers,
                         allow_group_rollback,
-                        legacy: match (
-                            legacy_environment_id,
-                            legacy_environment_name,
-                            legacy_workflow_path,
-                            legacy_workflow_hash,
-                            legacy_policy_version,
-                        ) {
-                            (Some(id), Some(name), Some(path), Some(hash), Some(policy)) => {
-                                Some(mark::LegacyArgs {
-                                    environment_id: id,
-                                    environment_name: name,
-                                    workflow_path: path,
-                                    workflow_hash: hash,
-                                    policy_version: policy,
-                                })
-                            }
-                            _ => None,
-                        },
                         description,
                         followers,
                     },
@@ -2197,21 +2090,10 @@ fn main() {
                     url,
                     move_id,
                 } => {
-                    let body = match (body, body_file) {
-                        (Some(b), _) => b,
-                        (None, Some(p)) if p.as_os_str() == "-" => {
-                            let mut s = String::new();
-                            std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)?;
-                            s
-                        }
-                        (None, Some(p)) => {
-                            String::from_utf8_lossy(&std::fs::read(&p)?).into_owned()
-                        }
-                        (None, None) => String::new(),
-                    };
-                    rt.block_on(mark::report(
+                    let body = commands::report::read_body(body, body_file.as_deref())?;
+                    rt.block_on(commands::report::file(
                         target,
-                        mark::ReportArgs {
+                        commands::report::ReportArgs {
                             commit,
                             name,
                             body,
@@ -2248,6 +2130,37 @@ fn main() {
                     json,
                 )),
             }
+        })(),
+
+        Commands::Report {
+            commit,
+            name,
+            body,
+            body_file,
+            url,
+            move_id,
+            repo,
+            remote,
+            json,
+        } => (|| {
+            let target =
+                commands::access::RepoTarget::resolve(&cwd, repo.as_deref(), remote.as_deref())?;
+            use commands::report;
+            if body.is_none() && body_file.is_none() {
+                return rt.block_on(report::list(target, &commit, name.as_deref(), json));
+            }
+            let body = report::read_body(body, body_file.as_deref())?;
+            rt.block_on(report::file(
+                target,
+                report::ReportArgs {
+                    commit,
+                    name: name.unwrap_or_default(),
+                    body,
+                    url,
+                    move_id,
+                },
+                json,
+            ))
         })(),
 
         Commands::Retention {
@@ -2446,8 +2359,6 @@ fn main() {
             }
             Err(error) => Err(error),
         },
-
-        Commands::Archive { output } => commands::archive::run(&cwd, output.as_deref()),
 
         Commands::Approve {
             branch,
@@ -2837,7 +2748,9 @@ fn main() {
         }
 
         Commands::Skill { action } => match action {
-            SkillCommands::Install { global } => commands::skill::install(global, &cwd),
+            SkillCommands::Install { global, json } => commands::skill::install(global, json, &cwd),
+            SkillCommands::Status { json } => commands::skill::status(json, &cwd),
+            SkillCommands::Show { file } => commands::skill::show(file.as_deref()),
         },
 
         Commands::Start(StartArgs {
@@ -3010,6 +2923,73 @@ fn help_line(s: &str) {
     output::print_line(s);
 }
 
+/// `oak doctor refs|tree|file|blob|compact`. A refs/tree/file check that
+/// finds a problem prints its report and exits 1.
+fn run_doctor_subcommand(
+    cwd: &std::path::Path,
+    rt: &tokio::runtime::Runtime,
+    action: DoctorCommands,
+) -> oak_core::Result<()> {
+    let verdict = match action {
+        DoctorCommands::Blob {
+            hash,
+            repo,
+            remote,
+            depth,
+            branch,
+            json,
+        } => {
+            let remote = remote_arg_or_env_or_default(remote.as_deref())?;
+            return rt.block_on(commands::integrity::blob_info_scoped(
+                &remote,
+                &repo,
+                &hash,
+                depth,
+                branch.as_deref(),
+                json,
+            ));
+        }
+        DoctorCommands::Compact => return commands::maintenance::compact(cwd),
+        DoctorCommands::File {
+            at,
+            path,
+            max_bytes,
+            json,
+            remote,
+            output: output_file,
+        } => {
+            if remote {
+                rt.block_on(commands::file::inspect_remote(
+                    cwd, &at, &path, max_bytes, json,
+                ))
+            } else {
+                commands::file::inspect(cwd, &at, &path, max_bytes, output_file.as_deref(), json)
+            }
+        }
+        DoctorCommands::Refs { max_branches, json } => {
+            commands::refs::inspect(cwd, max_branches, json)
+        }
+        DoctorCommands::Tree {
+            at,
+            max_files,
+            max_bytes,
+            json,
+        } => commands::tree::inspect(
+            cwd,
+            &at,
+            oak_core::sqlite::tree_inspect::TreeInspectionLimits {
+                max_files,
+                max_bytes,
+            },
+            json,
+        ),
+    };
+    if !verdict? {
+        output::set_exit_status(1);
+    }
+    Ok(())
+}
+
 fn print_help() {
     use output::colors::*;
 
@@ -3098,10 +3078,7 @@ fn help_groups() -> Vec<HelpGroup> {
             "Repository & working tree",
             GREEN,
             vec![
-                (
-                    "init",
-                    "Create a repository here (--git for a git-backed one)",
-                ),
+                ("init", "Create a repository here"),
                 ("clone", "Clone a repository, or pick one interactively"),
                 ("status", "Show working tree status"),
                 ("diff", "Browse changes vs HEAD, a branch, or a commit"),
@@ -3117,7 +3094,7 @@ fn help_groups() -> Vec<HelpGroup> {
             YELLOW,
             vec![
                 ("start", "Start a task: a new branch, described and pushed"),
-                ("switch", "Switch to, create, or stack a branch"),
+                ("switch", "Switch to or create a branch"),
                 ("branch", "List, inspect, review, or rename branches"),
                 ("desc", "Set the branch description (the merge message)"),
                 (
@@ -3134,7 +3111,6 @@ fn help_groups() -> Vec<HelpGroup> {
                     "split",
                     "Split a branch's commits into independent branches",
                 ),
-                ("checkout", "Detach HEAD at a commit"),
                 (
                     "root",
                     "Separate timelines in this repo, like release lines",
@@ -3146,7 +3122,7 @@ fn help_groups() -> Vec<HelpGroup> {
             BLUE,
             vec![
                 ("push", "Publish the current branch"),
-                ("pull", "Update this branch, then merge in its parent"),
+                ("pull", "Update this branch, then merge in main"),
                 ("fetch", "Refresh the local copy of main"),
             ],
         ),
@@ -3156,11 +3132,7 @@ fn help_groups() -> Vec<HelpGroup> {
             vec![
                 ("log", "Show commit history"),
                 ("hash", "Print the current HEAD commit hash"),
-                ("info", "Show repository and branch metadata"),
                 ("agent state", "The repo's state and next actions, as JSON"),
-                ("file", "Verify one committed file's bytes"),
-                ("tree", "List a commit's paths, sizes, and hashes"),
-                ("refs", "Check local refs for disagreements"),
                 (
                     "ls|cat|grep",
                     "Peek at the remote without widening your checkout",
@@ -3192,6 +3164,10 @@ fn help_groups() -> Vec<HelpGroup> {
             BLUE,
             vec![
                 ("mark", "Move and follow marks: named pointers on main"),
+                (
+                    "report",
+                    "Say something about a commit, or read what was said",
+                ),
                 ("site", "Oak Pages sites served at https://NAME.oak.page/"),
             ],
         ),
@@ -3203,17 +3179,12 @@ fn help_groups() -> Vec<HelpGroup> {
             WHITE,
             vec![
                 (
+                    "doctor",
+                    "Check integrity: remote content, local refs, trees, files",
+                ),
+                (
                     "retention",
                     "Keep only the newest versions of files in a directory",
-                ),
-                ("doctor", "Check remote content integrity, commits to bytes"),
-                (
-                    "blob info",
-                    "Inspect one blob's metadata, chunks, and paths",
-                ),
-                (
-                    "maintenance",
-                    "Compact the local database and reclaim space",
                 ),
             ],
         ),
@@ -3222,7 +3193,6 @@ fn help_groups() -> Vec<HelpGroup> {
             WHITE,
             vec![
                 ("export", "Export history into a git repository"),
-                ("archive", "Create a zip archive"),
                 ("environment", "List the environment variables Oak reads"),
                 ("mcp", "Run an MCP server over stdio for agents"),
                 ("skill", "Install the agent skill that teaches agents Oak"),
@@ -3415,44 +3385,78 @@ mod tests {
     }
 
     #[test]
-    fn mark_create_takes_all_five_legacy_flags_or_none() {
-        let hash = "b".repeat(64);
-        let full = [
-            "oak",
-            "mark",
-            "create",
-            "server-prod",
+    fn mark_create_has_no_legacy_flags() {
+        for flag in [
             "--legacy-environment-id",
-            "75",
             "--legacy-environment-name",
-            "server",
             "--legacy-workflow-path",
-            ".oak/workflows/deploy.yml",
             "--legacy-workflow-hash",
-            hash.as_str(),
             "--legacy-policy-version",
-            "3",
-        ];
-        assert!(Cli::try_parse_from(full).is_ok());
-        assert!(Cli::try_parse_from(&full[..6]).is_err());
-        assert!(Cli::try_parse_from([
-            "oak",
-            "mark",
-            "create",
-            "m",
-            "--legacy-environment-name",
-            "server"
-        ])
-        .is_err());
-        assert!(Cli::try_parse_from([
-            "oak",
-            "mark",
-            "create",
-            "m",
             "--legacy-from-workflow",
-            "server"
+        ] {
+            assert!(
+                Cli::try_parse_from(["oak", "mark", "create", "m", flag, "1"]).is_err(),
+                "{flag}"
+            );
+        }
+        assert!(Cli::try_parse_from(["oak", "mark", "create", "m"]).is_ok());
+    }
+
+    #[test]
+    fn report_files_with_a_name_and_body_or_lists_without() {
+        assert!(Cli::try_parse_from(["oak", "report", "main"]).is_ok());
+        assert!(Cli::try_parse_from(["oak", "report", "main", "--name", "tests"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "oak",
+            "report",
+            "main",
+            "--name",
+            "tests",
+            "--body",
+            "ok",
+            "--url",
+            "https://x",
+            "--move-id",
+            "3",
+            "--json",
+            "--repo",
+            "acme/demo",
+            "-r",
+            "https://oak.example",
+        ])
+        .is_ok());
+        assert!(
+            Cli::try_parse_from(["oak", "report", "main", "--name", "t", "--body-file", "-"])
+                .is_ok()
+        );
+        // A body needs a name; --url and --move-id need a body.
+        assert!(Cli::try_parse_from(["oak", "report", "main", "--body", "ok"]).is_err());
+        assert!(
+            Cli::try_parse_from(["oak", "report", "main", "--name", "t", "--url", "u"]).is_err()
+        );
+        assert!(Cli::try_parse_from([
+            "oak",
+            "report",
+            "main",
+            "--name",
+            "t",
+            "--body",
+            "a",
+            "--body-file",
+            "f",
         ])
         .is_err());
+        // `oak mark report` still files one, and stays out of help.
+        assert!(Cli::try_parse_from([
+            "oak", "mark", "report", "main", "--name", "tests", "--body", "ok",
+        ])
+        .is_ok());
+        let help = <Cli as clap::CommandFactory>::command()
+            .find_subcommand_mut("mark")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        assert!(!help.contains("\n  report "), "{help}");
     }
 
     #[test]
@@ -3796,9 +3800,13 @@ mod tests {
         .command
         {
             Commands::Doctor {
-                repo, remote, json, ..
+                action: None,
+                repo,
+                remote,
+                json,
+                ..
             } => {
-                assert_eq!(repo, "oak/oakspace");
+                assert_eq!(repo.as_deref(), Some("oak/oakspace"));
                 assert_eq!(remote.as_deref(), Some("https://oak.space"));
                 assert!(json);
             }
@@ -3818,11 +3826,23 @@ mod tests {
     }
 
     #[test]
-    fn blob_info_rejects_depth_beyond_server_bound() {
+    fn plain_doctor_still_requires_repo() {
+        let error = match Cli::try_parse_from(["oak", "doctor", "--json"]) {
+            Ok(_) => panic!("plain `oak doctor` needs --repo"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("--repo"), "{error}");
+        // A subcommand doesn't, and doesn't take the remote check's flags.
+        assert!(Cli::try_parse_from(["oak", "doctor", "refs", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["oak", "doctor", "--repo", "a/b", "refs"]).is_err());
+    }
+
+    #[test]
+    fn doctor_blob_rejects_depth_beyond_server_bound() {
         let result = Cli::try_parse_from([
             "oak",
+            "doctor",
             "blob",
-            "info",
             "abc123",
             "--repo",
             "oak/oakspace",
@@ -3837,30 +3857,31 @@ mod tests {
     }
 
     #[test]
-    fn privileged_blob_info_syntax_is_stable() {
+    fn privileged_doctor_blob_syntax_is_stable() {
         match Cli::try_parse_from([
             "oak",
+            "doctor",
             "blob",
-            "info",
             "abc123",
             "--repo",
             "oak/oakspace",
             "--json",
         ])
-        .expect("blob info syntax should parse")
+        .expect("doctor blob syntax should parse")
         .command
         {
-            Commands::Blob {
+            Commands::Doctor {
                 action:
-                    BlobCommands::Info {
+                    Some(DoctorCommands::Blob {
                         hash, repo, json, ..
-                    },
+                    }),
+                ..
             } => {
                 assert_eq!(hash, "abc123");
                 assert_eq!(repo, "oak/oakspace");
                 assert!(json);
             }
-            _ => panic!("expected Blob::Info"),
+            _ => panic!("expected Doctor::Blob"),
         }
     }
 
@@ -3889,61 +3910,44 @@ mod tests {
         );
     }
 
-    fn parse_close(args: &[&str]) -> (Vec<String>, bool, Option<String>, bool) {
-        match Cli::try_parse_from(args)
-            .expect("args should parse")
-            .command
-            .resolve_aliases()
-        {
-            Commands::Close {
-                names,
-                remote,
-                reason,
-                json,
-            } => (names, remote, reason, json),
-            _ => panic!("expected the Close subcommand"),
+    #[test]
+    fn removed_commands_name_their_replacement() {
+        let message = |args: &[&str]| {
+            let args: Vec<String> = std::iter::once("oak")
+                .chain(args.iter().copied())
+                .map(String::from)
+                .collect();
+            removed_command_message(&args)
+        };
+        for (args, replacement) in [
+            (&["checkout", "abcd"][..], "oak switch --detach"),
+            (&["rev-parse", "HEAD"], "oak hash"),
+            (&["info", "--json"], "oak status --json"),
+            (&["archive"], "oak export --tree-only"),
+            (&["refs", "inspect"], "oak doctor refs"),
+            (&["tree", "inspect", "--at", "HEAD"], "oak doctor tree"),
+            (&["file", "inspect"], "oak doctor file"),
+            (&["blob", "info", "abc"], "oak doctor blob"),
+            (&["maintenance", "compact"], "oak doctor compact"),
+            (&["branch", "close", "x"], "oak close"),
+            (&["branch", "--json", "close"], "oak close"),
+            (&["--verbose", "ci"], "oak mark"),
+            (&["mount", "acme/web", "dir"], "oak clone"),
+            (&["watch"], "oak commit"),
+        ] {
+            let text = message(args).unwrap_or_else(|| panic!("{args:?} not refused"));
+            assert!(text.contains(replacement), "{args:?}: {text}");
+            assert!(!text.contains('\n'), "{args:?}: {text}");
         }
-    }
-
-    #[test]
-    fn branch_close_resolves_to_close() {
-        let args = ["--remote", "a", "b@x", "--reason", "superseded", "--json"];
-        let close = parse_close(&[&["oak", "close"], &args[..]].concat());
-        assert_eq!(
-            close,
-            (
-                vec!["a".to_string(), "b@x".to_string()],
-                true,
-                Some("superseded".to_string()),
-                true
-            )
-        );
-        assert_eq!(
-            parse_close(&[&["oak", "branch", "close"], &args[..]].concat()),
-            close
-        );
-        // `oak branch --json close` is `--json` too, and no name means the
-        // current branch.
-        assert_eq!(
-            parse_close(&["oak", "branch", "--json", "close"]),
-            (vec![], false, None, true)
-        );
-    }
-
-    #[test]
-    fn branch_show_current_close_is_not_resolved() {
-        let command = Cli::try_parse_from(["oak", "branch", "--show-current", "close"])
-            .expect("args should parse")
-            .command
-            .resolve_aliases();
-        assert!(matches!(
-            command,
-            Commands::Branch {
-                show_current: true,
-                action: Some(BranchCommands::Close { .. }),
-                ..
-            }
-        ));
+        for args in [
+            &["branch", "list"][..],
+            &["doctor", "refs"],
+            &["close"],
+            &["hash"],
+            &["switch", "--detach", "abcd"],
+        ] {
+            assert_eq!(message(args), None, "{args:?}");
+        }
     }
 
     #[test]

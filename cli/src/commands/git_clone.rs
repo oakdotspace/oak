@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -71,6 +71,7 @@ pub fn run(url: &str, dest: Option<PathBuf>, cwd: &Path) -> Result<()> {
     }
 
     // 1. git clone
+    let dest_existed = full_dest.exists();
     output::info(&format!("Cloning git repository '{url}'..."));
     let status = Command::new("git")
         .arg("clone")
@@ -90,92 +91,124 @@ pub fn run(url: &str, dest: Option<PathBuf>, cwd: &Path) -> Result<()> {
         )));
     }
 
-    // 2. Initialize an empty oak repo. Reproduce the relevant init steps
-    //    inline rather than calling `init::run` so we don't trigger the
-    //    interactive `.oakignore` prompt — the user just answered an
-    //    interactive `git clone` and another prompt mid-flow is jarring.
-    // The destination was empty before `git clone`, so any `.oak/` here came
-    // from the git tree itself, e.g. a tracked `.oak/workflows`. Apply the
-    // same rule as `oak init` instead of refusing every such repository.
-    let oak_dir = full_dest.join(".oak");
-    if crate::commands::init::oak_dir_holds_repository(&oak_dir) {
-        return Err(OakError::RepoAlreadyExists);
-    }
-    // Importing would also carry such entries into Oak history, where every
-    // later checkout refuses them, so refuse the repository outright.
-    let untrusted = untrusted_oak_entries(&full_dest)?;
-    if !untrusted.is_empty() {
-        return Err(OakError::InvalidPath(format!(
-            "refusing to import a git repository that tracks {}: only .oak/attributes, .oak/PERMISSIONS and .oak/workflows/ may come from a repository (.oak/hooks would run on `oak commit`). Clone it with `--git` to keep it git-backed without these files.",
-            untrusted.join(", ")
-        )));
-    }
-    fs::create_dir_all(&oak_dir)?;
-    let db_path = oak_dir.join("oak.db");
-    let oak_repo = SqliteRepository::open(&db_path)?;
-    let repo_name = full_dest
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "unnamed".to_string());
-    oak_repo.set_metadata(MetadataKey::RepoName, &repo_name)?;
+    // 2–3. Turn the checkout into an Oak repository. On failure, remove what
+    // this command created, so a retry starts from an empty destination.
+    let converted: Result<()> = (|| {
+        // 2. Initialize an empty oak repo. Reproduce the relevant init steps
+        //    inline rather than calling `init::run` so we don't trigger the
+        //    interactive `.oakignore` prompt — the user just answered an
+        //    interactive `git clone` and another prompt mid-flow is jarring.
+        // The destination was empty before `git clone`, so any `.oak/` here came
+        // from the git tree itself, e.g. a tracked `.oak/workflows`. Apply the
+        // same rule as `oak init` instead of refusing every such repository.
+        let oak_dir = full_dest.join(".oak");
+        if crate::commands::init::oak_dir_holds_repository(&oak_dir) {
+            return Err(OakError::RepoAlreadyExists);
+        }
+        // `git clone` already wrote such entries to disk, where Oak trusts
+        // them (`.oak/hooks/*` runs on `oak commit`), so refuse the repository
+        // outright rather than leave them in a working Oak checkout.
+        let untrusted = untrusted_oak_entries(&full_dest)?;
+        if !untrusted.is_empty() {
+            return Err(OakError::InvalidPath(format!(
+                "refusing to import a git repository that tracks {}: only .oak/attributes, .oak/PERMISSIONS and .oak/workflows/ may come from a repository (.oak/hooks would run on `oak commit`).",
+                untrusted.join(", ")
+            )));
+        }
+        fs::create_dir_all(&oak_dir)?;
+        let db_path = oak_dir.join("oak.db");
+        let oak_repo = SqliteRepository::open(&db_path)?;
+        let repo_name = full_dest
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "unnamed".to_string());
+        oak_repo.set_metadata(MetadataKey::RepoName, &repo_name)?;
 
-    // `main` is the import target — `convert_history` writes every imported
-    // commit with `branch_name = "main"`. It's a transient local artifact
-    // (main is conceptually server-only); push knows to bootstrap-push
-    // these commits when the user runs `oak push` from their personal
-    // branch.
-    let main_branch = Branch::new("main".to_string(), None, None);
-    oak_repo.store_branch(&main_branch)?;
+        // `main` is the import target — `convert_history` writes every imported
+        // commit with `branch_name = "main"`. It's a transient local artifact
+        // (main is conceptually server-only); push knows to bootstrap-push
+        // these commits when the user runs `oak push` from their personal
+        // branch.
+        let main_branch = Branch::new("main".to_string(), None, None);
+        oak_repo.store_branch(&main_branch)?;
 
-    // 3. Convert the git history. If the repo has no commits we end up with
-    //    an empty oak repo, which is a valid state.
-    let converted = convert_history(&full_dest, &oak_repo)?;
+        // 3. Convert the git history. If the repo has no commits we end up with
+        //    an empty oak repo, which is a valid state.
+        let report = convert_history(&full_dest, &oak_repo)?;
+        let converted = report.commits;
 
-    // 4. Create the user's personal branch parented onto main, fast-forward
-    //    it to main's tip, and switch to it. Matches `oak init`'s import
-    //    flow so both git-import entry points leave the user in the same
-    //    state.
-    let branch_name = crate::commands::init::default_local_branch_name();
-    let personal_branch = Branch::new(branch_name.clone(), None, Some("main".to_string()));
-    oak_repo.store_branch(&personal_branch)?;
-    if converted > 0 {
-        if let Some(tip) = oak_repo.get_branch_head("main")? {
-            oak_repo.set_branch_head(&branch_name, &tip)?;
-            oak_repo.set_head(&tip)?;
+        // 4. Create the user's personal branch parented onto main, fast-forward
+        //    it to main's tip, and switch to it. Matches `oak init`'s import
+        //    flow so both git-import entry points leave the user in the same
+        //    state.
+        let branch_name = crate::commands::init::default_local_branch_name();
+        let personal_branch = Branch::new(branch_name.clone(), None, Some("main".to_string()));
+        oak_repo.store_branch(&personal_branch)?;
+        if converted > 0 {
+            if let Some(tip) = oak_repo.get_branch_head("main")? {
+                oak_repo.set_branch_head(&branch_name, &tip)?;
+                oak_repo.set_head(&tip)?;
 
-            // Materialize the working tree from oak's manifest so it matches
-            // what we actually stored. `git clone` left the tree as git
-            // *checked it out* — with `.gitattributes` smudge filters applied
-            // (e.g. `*.bat eol=crlf` writes CRLF while the object/our blob is
-            // LF) and submodule directories populated — but `copy_tree_to_oak`
-            // builds the manifest from git's raw blobs and drops gitlinks.
-            // Without this pass those differences show up as a fully dirty
-            // working tree on the very first `oak status`. `update_working_dir`
-            // rewrites every tracked file from our blob and prunes untracked
-            // leftovers (submodule dirs, empty dirs), leaving status clean.
-            if let Some(commit) = oak_repo.get_commit(&tip)? {
-                if let Some(manifest) = oak_repo.get_manifest(&commit.manifest_hash)? {
-                    let lock = crate::workdir_lock::WorkdirLock::acquire(&oak_dir)?;
-                    crate::commands::switch::update_working_dir(
-                        &lock, &full_dest, &oak_repo, &manifest,
-                    )?;
+                // Materialize the working tree from oak's manifest so it matches
+                // what we actually stored. `git clone` left the tree as git
+                // *checked it out* — with `.gitattributes` smudge filters applied
+                // (e.g. `*.bat eol=crlf` writes CRLF while the object/our blob is
+                // LF) and submodule directories populated — but `convert_history`
+                // builds the manifest from git's raw blobs and drops gitlinks.
+                // Without this pass those differences show up as a fully dirty
+                // working tree on the very first `oak status`. `update_working_dir`
+                // rewrites every tracked file from our blob and prunes untracked
+                // leftovers (submodule dirs, empty dirs), leaving status clean.
+                if let Some(commit) = oak_repo.get_commit(&tip)? {
+                    if let Some(manifest) = oak_repo.get_manifest(&commit.manifest_hash)? {
+                        let lock = crate::workdir_lock::WorkdirLock::acquire(&oak_dir)?;
+                        crate::commands::switch::update_working_dir(
+                            &lock, &full_dest, &oak_repo, &manifest,
+                        )?;
+                    }
                 }
             }
         }
-    }
-    oak_repo.set_current_branch(&branch_name)?;
+        oak_repo.set_current_branch(&branch_name)?;
 
-    if converted == 0 {
-        output::info("Git repository has no commits; oak repo initialized empty.");
-    } else {
-        output::success(&format!("Imported {converted} commit(s) from git into oak"));
+        if converted == 0 {
+            output::info("Git repository has no commits; oak repo initialized empty.");
+        } else {
+            output::success(&format!("Imported {converted} commit(s) from git into oak"));
+        }
+        output::item(&format!(
+            "Working on branch {}{}{} (parented onto main)",
+            output::colors::CYAN,
+            branch_name,
+            output::colors::RESET,
+        ));
+        report.warn_about_skips();
+        Ok(())
+    })();
+    if let Err(e) = converted {
+        let cleanup = if dest_existed {
+            fs::read_dir(&full_dest).and_then(|entries| {
+                for entry in entries {
+                    let path = entry?.path();
+                    if path.is_dir() && !path.is_symlink() {
+                        fs::remove_dir_all(&path)?;
+                    } else {
+                        fs::remove_file(&path)?;
+                    }
+                }
+                Ok(())
+            })
+        } else {
+            fs::remove_dir_all(&full_dest)
+        };
+        if let Err(cleanup_err) = cleanup {
+            output::warning(&format!(
+                "Couldn't clean up {}: {cleanup_err}",
+                full_dest.display()
+            ));
+        }
+        return Err(e);
     }
-    output::item(&format!(
-        "Working on branch {}{}{} (parented onto main)",
-        output::colors::CYAN,
-        branch_name,
-        output::colors::RESET,
-    ));
 
     // 4. Offer to remove the .git directory now that the history lives in oak.
     //    Skip the prompt entirely when stdin isn't a terminal (CI, scripts);
@@ -215,14 +248,6 @@ pub fn run(url: &str, dest: Option<PathBuf>, cwd: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Walk every reachable commit from HEAD in parents-before-children order and
-/// replay it as an oak commit on the `main` branch. Returns the number of
-/// commits converted (0 for empty repos).
-///
-/// Called from both `oak clone <git-url>` and `oak init` (when an existing
-/// `.git` directory is detected at the init path). Caller is responsible for
-/// having already created the `main` branch row in the oak repo — this
-/// function only sets its head and the HEAD pointer.
 /// What a freshly cloned git tree put under `.oak/` besides the files Oak
 /// tracks there (`attributes`, `PERMISSIONS`, `workflows/`). The rest of that
 /// directory is local state Oak trusts — notably `.oak/hooks/<event>`, which
@@ -250,44 +275,135 @@ pub(crate) fn untrusted_oak_entries(work_tree: &Path) -> Result<Vec<String>> {
     Ok(untrusted)
 }
 
-/// [`untrusted_oak_entries`], deleted with a warning. For a git-backed clone,
-/// which imports nothing, so dropping them from the working tree is enough.
-pub(crate) fn remove_untrusted_oak_entries(work_tree: &Path) -> Result<Vec<String>> {
-    let removed = untrusted_oak_entries(work_tree)?;
-    for rel in &removed {
-        let path = work_tree.join(rel);
-        if fs::symlink_metadata(&path)?.is_dir() {
-            fs::remove_dir_all(&path)?;
-        } else {
-            fs::remove_file(&path)?;
+/// What an import brought across, and what it had to leave behind. Every
+/// field after `commits` is something the git history held that Oak has no
+/// place for; the import says so instead of failing on it.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ImportReport {
+    /// Commits replayed onto `main`.
+    pub commits: usize,
+    /// Paths Oak can't track (see [`untrackable_reason`]), each with why.
+    /// Keyed by the first place each one was seen.
+    pub skipped_paths: BTreeMap<String, &'static str>,
+    /// Submodule entries (gitlinks) left out.
+    pub skipped_submodules: BTreeSet<String>,
+    /// Commits that had three or more parents; Oak keeps the first two.
+    pub octopus_merges: usize,
+    /// The git repository was a shallow clone, so the oldest imported
+    /// commits have no parents.
+    pub shallow: bool,
+}
+
+impl ImportReport {
+    /// Print what was left out, if anything, as warnings.
+    pub fn warn_about_skips(&self) {
+        const SHOWN: usize = 10;
+        if !self.skipped_paths.is_empty() {
+            output::warning(&format!(
+                "Left out {} path(s) Oak can't track:",
+                self.skipped_paths.len()
+            ));
+            for (path, why) in self.skipped_paths.iter().take(SHOWN) {
+                output::item(&format!("{path:?}: {why}"));
+            }
+            if self.skipped_paths.len() > SHOWN {
+                output::item(&format!("… and {} more", self.skipped_paths.len() - SHOWN));
+            }
+        }
+        if !self.skipped_submodules.is_empty() {
+            output::warning(&format!(
+                "Left out {} submodule(s); Oak has no submodules: {}",
+                self.skipped_submodules.len(),
+                self.skipped_submodules
+                    .iter()
+                    .take(SHOWN)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if self.octopus_merges > 0 {
+            output::warning(&format!(
+                "{} merge commit(s) had more than two parents; Oak kept the first two.",
+                self.octopus_merges
+            ));
+        }
+        if self.shallow {
+            output::warning(
+                "The git repository is a shallow clone: history starts at its oldest fetched commits.",
+            );
         }
     }
-    if !removed.is_empty() {
-        output::warning(&format!(
-            "Removed {} from the cloned tree: only .oak/attributes, .oak/PERMISSIONS and .oak/workflows/ may come from a repository (.oak/hooks would run on `oak commit`).",
-            removed.join(", ")
-        ));
+
+    /// The report as JSON, for `--json` receipts.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "imported_commit_count": self.commits,
+            "skipped_paths": self
+                .skipped_paths
+                .iter()
+                .map(|(path, why)| serde_json::json!({"path": path, "reason": why}))
+                .collect::<Vec<_>>(),
+            "skipped_submodules": self.skipped_submodules.iter().collect::<Vec<_>>(),
+            "octopus_merge_count": self.octopus_merges,
+            "shallow_git_history": self.shallow,
+        })
     }
-    Ok(removed)
+}
+
+/// Open the git repository at `work_tree` and resolve its HEAD, so an import
+/// that can't start fails before anything is created.
+pub(crate) fn check_importable(work_tree: &Path) -> Result<()> {
+    let git = open_git(work_tree)?;
+    git.head()
+        .map_err(|e| OakError::Git(format!("can't read HEAD of {}: {e}", work_tree.display())))?;
+    Ok(())
+}
+
+fn open_git(work_tree: &Path) -> Result<gix::Repository> {
+    gix::open(work_tree).map_err(|e| {
+        OakError::Git(format!(
+            "can't open the git repository at {}: {e}",
+            work_tree.display()
+        ))
+    })
 }
 
 /// Replay the git history reachable from HEAD onto the local `main` branch.
-/// Returns how many commits were imported.
-pub(crate) fn convert_history(work_tree: &Path, oak_repo: &SqliteRepository) -> Result<usize> {
-    let git = gix::open(work_tree).map_err(|e| OakError::Git(e.to_string()))?;
+///
+/// Called from both `oak clone <git-url>` and `oak init --import-git`. The
+/// caller has already created the `main` branch row; this sets its head and
+/// the HEAD pointer. An empty repository (unborn HEAD) imports nothing.
+///
+/// Every commit keeps its author, message and committer time, and its first
+/// two parents. Paths Oak can't track and submodules are left out of every
+/// commit (the returned report lists them), so whatever the history holds,
+/// each imported tree is one Oak can check out and push.
+pub(crate) fn convert_history(
+    work_tree: &Path,
+    oak_repo: &SqliteRepository,
+) -> Result<ImportReport> {
+    let git = open_git(work_tree)?;
+    let mut report = ImportReport::default();
 
-    // Resolve HEAD. Bare repos / empty repos return None and we just bail with
-    // an empty oak history.
     let head = git.head().map_err(|e| OakError::Git(e.to_string()))?;
     let head_id = match head.try_into_peeled_id() {
         Ok(Some(id)) => id.detach(),
-        Ok(None) | Err(_) => return Ok(0),
+        // Unborn HEAD: a repository with no commits yet.
+        Ok(None) => return Ok(report),
+        Err(e) => return Err(OakError::Git(format!("can't resolve HEAD: {e}"))),
     };
 
-    let ordered = topological_walk(&git, head_id)?;
-    if ordered.is_empty() {
-        return Ok(0);
-    }
+    // Commits whose parents a shallow clone never fetched. Their parents
+    // are dropped instead of failing the walk on a missing object.
+    let shallow: HashSet<ObjectId> = git
+        .shallow_commits()
+        .map_err(|e| OakError::Git(e.to_string()))?
+        .map(|commits| commits.iter().copied().collect())
+        .unwrap_or_default();
+    report.shallow = !shallow.is_empty();
+
+    let ordered = topological_walk(&git, head_id, &shallow)?;
 
     let pb = indicatif::ProgressBar::new(ordered.len() as u64);
     pb.set_style(
@@ -299,16 +415,12 @@ pub(crate) fn convert_history(work_tree: &Path, oak_repo: &SqliteRepository) -> 
 
     // git_oid -> oak_hash, so subsequent commits can wire up parent links.
     let mut commit_map: HashMap<ObjectId, Hash> = HashMap::new();
-    // git_blob_oid -> oak BLAKE3 hash. Same git blob across commits is the
-    // same content, so this skips re-hashing when files don't change.
-    let mut blob_map: HashMap<ObjectId, Hash> = HashMap::new();
-    // git_tree_oid -> converted oak tree hash (None = the tree has no
-    // oak-visible entries, e.g. it held only submodules). Git trees are
-    // immutable and content-addressed, so an unchanged subtree across commits
-    // — the bulk of every commit, since most touch only a handful of files —
-    // is a single cache hit instead of a full re-walk + re-hash. This is what
-    // turns the import from O(commits × files) into O(unique git trees).
-    let mut tree_map: HashMap<ObjectId, Option<Hash>> = HashMap::new();
+    let mut ctx = TreeConversion {
+        git: &git,
+        blob_map: HashMap::new(),
+        tree_map: HashMap::new(),
+        report: &mut report,
+    };
     let mut tip: Option<Hash> = None;
 
     // Bulk-write through a dedicated importer: amortizes WAL fsyncs over a
@@ -317,10 +429,9 @@ pub(crate) fn convert_history(work_tree: &Path, oak_repo: &SqliteRepository) -> 
     let mut importer = oak_repo.bulk_importer(1000)?;
 
     for git_oid in &ordered {
-        let obj = git
+        let commit = git
             .find_object(*git_oid)
-            .map_err(|e| OakError::Git(e.to_string()))?;
-        let commit = obj
+            .map_err(|e| OakError::Git(e.to_string()))?
             .try_into_commit()
             .map_err(|e| OakError::Git(e.to_string()))?;
 
@@ -329,19 +440,25 @@ pub(crate) fn convert_history(work_tree: &Path, oak_repo: &SqliteRepository) -> 
             .map_err(|e| OakError::Git(e.to_string()))?
             .detach();
 
-        // Convert the commit's root tree into oak tree objects, reusing every
-        // subtree we've already seen this import via `tree_map`. A `None` root
-        // means the tree had no oak-visible entries (e.g. submodules only); we
-        // store the canonical empty tree so the commit still references it.
-        let manifest_hash =
-            match convert_git_tree(&git, tree_id, &mut importer, &mut blob_map, &mut tree_map)? {
-                Some(hash) => hash,
-                None => importer.put_tree(Vec::new())?,
-            };
+        // A `None` root means the tree had no entries Oak keeps (empty, or
+        // only submodules); the commit still needs a tree, so store the
+        // canonical empty one.
+        let manifest_hash = match ctx.convert_tree(tree_id, "", &mut importer)? {
+            Some(hash) => hash,
+            None => importer.put_tree(Vec::new())?,
+        };
 
-        // Map git parents to oak parents. Oak's commit model carries up to two
-        // parents (parent + merge_parent); octopus merges (3+) lose the extras.
-        let parent_oids: Vec<ObjectId> = commit.parent_ids().map(|p| p.detach()).collect();
+        // Oak's commit carries up to two parents (parent + merge_parent).
+        // Parents beyond a shallow boundary were never fetched, so they
+        // aren't in the map and drop out here.
+        let parent_oids: Vec<ObjectId> = if shallow.contains(git_oid) {
+            Vec::new()
+        } else {
+            commit.parent_ids().map(|p| p.detach()).collect()
+        };
+        if parent_oids.len() > 2 {
+            ctx.report.octopus_merges += 1;
+        }
         let parent_hash = parent_oids.first().and_then(|p| commit_map.get(p).cloned());
         let merge_parent_hash = parent_oids.get(1).and_then(|p| commit_map.get(p).cloned());
 
@@ -392,13 +509,19 @@ pub(crate) fn convert_history(work_tree: &Path, oak_repo: &SqliteRepository) -> 
         oak_repo.set_head(h)?;
     }
 
-    Ok(ordered.len())
+    report.commits = ordered.len();
+    Ok(report)
 }
 
 /// Iterative post-order DFS over the commit graph: yields each commit only
 /// after all its parents have been yielded. Iterative (not recursive) so very
-/// deep histories don't blow the stack.
-fn topological_walk(repo: &gix::Repository, head: ObjectId) -> Result<Vec<ObjectId>> {
+/// deep histories don't blow the stack. Parents of `shallow` commits are not
+/// followed: a shallow clone doesn't have them.
+fn topological_walk(
+    repo: &gix::Repository,
+    head: ObjectId,
+    shallow: &HashSet<ObjectId>,
+) -> Result<Vec<ObjectId>> {
     let mut visited: HashSet<ObjectId> = HashSet::new();
     let mut order: Vec<ObjectId> = Vec::new();
     // Each stack entry is (oid, processed). First pass schedules parents;
@@ -414,10 +537,12 @@ fn topological_walk(repo: &gix::Repository, head: ObjectId) -> Result<Vec<Object
             continue;
         }
         stack.push((oid, true));
-        let obj = repo
+        if shallow.contains(&oid) {
+            continue;
+        }
+        let commit = repo
             .find_object(oid)
-            .map_err(|e| OakError::Git(e.to_string()))?;
-        let commit = obj
+            .map_err(|e| OakError::Git(format!("commit {oid} is missing: {e}")))?
             .try_into_commit()
             .map_err(|e| OakError::Git(e.to_string()))?;
         for p in commit.parent_ids() {
@@ -431,93 +556,170 @@ fn topological_walk(repo: &gix::Repository, head: ObjectId) -> Result<Vec<Object
     Ok(order)
 }
 
-/// Convert a git tree (and everything under it) into oak tree objects, copying
-/// each new blob into oak storage, and return the oak hash of the resulting
-/// tree. Returns `None` when the tree has no oak-visible entries — every child
-/// was a submodule (or an empty such subtree) — so the parent omits it, exactly
-/// as `build_tree` omits a directory with no files.
-///
-/// Memoized on the git tree oid. Git trees are content-addressed and immutable,
-/// so the first time we see an oid we walk it; every later sighting (the common
-/// case — consecutive commits share all but a few subtrees) returns the cached
-/// oak hash without re-reading gix, rebuilding `TreeEntry`s, or re-hashing.
-/// Because each subtree is hashed and stored exactly the way `build_tree` would
-/// build it from the equivalent flat manifest, the resulting commit
-/// `manifest_hash` is byte-for-byte identical to the previous flat-walk path.
-fn convert_git_tree(
-    git: &gix::Repository,
-    tree_id: ObjectId,
-    importer: &mut BulkImporter,
-    blob_map: &mut HashMap<ObjectId, Hash>,
-    tree_map: &mut HashMap<ObjectId, Option<Hash>>,
-) -> Result<Option<Hash>> {
-    if let Some(cached) = tree_map.get(&tree_id) {
-        return Ok(cached.clone());
+/// Why Oak can't track the git entry `name` at `path` (its full path in the
+/// repository), or `None` when it can. Git allows names Oak refuses: names
+/// that aren't UTF-8, that hold control characters, a `.git` or `.oakroot`
+/// component (git refuses `.git` too, but crafted histories carry it), or
+/// anything under `.oak/` except the files Oak tracks there. The rule is
+/// [`oak_core::worktree_path_problem`]'s, minus its Windows-only checks.
+fn untrackable_reason(path: &str) -> Option<&'static str> {
+    let components: Vec<&str> = path.split('/').collect();
+    for (index, component) in components.iter().enumerate() {
+        if oak_core::validate_entry_name(component).is_err() {
+            return Some("not a valid Oak file name");
+        }
+        if oak_core::is_metadata_dir_component(component, ".git") {
+            return Some("'.git' is reserved");
+        }
+        if oak_core::is_metadata_dir_component(component, ".oakroot") {
+            return Some("'.oakroot' is reserved");
+        }
+        if oak_core::is_metadata_dir_component(component, ".oak") {
+            let tracked = *component == ".oak"
+                && index == 0
+                && (matches!(path, ".oak/attributes" | ".oak/PERMISSIONS")
+                    || (components.len() > 2 && components[1] == "workflows"));
+            if !tracked {
+                return Some("only .oak/attributes, .oak/PERMISSIONS and .oak/workflows/ may be tracked in .oak");
+            }
+        }
     }
+    None
+}
 
-    let obj = git
-        .find_object(tree_id)
-        .map_err(|e| OakError::Git(e.to_string()))?;
-    let tree = obj
-        .try_into_tree()
-        .map_err(|e| OakError::Git(e.to_string()))?;
+/// Where a git tree sits, as far as which of its entries Oak keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum TreePlace {
+    Root,
+    RootOakDir,
+    Elsewhere,
+}
 
-    let mut tree_entries: Vec<TreeEntry> = Vec::new();
-    for entry_res in tree.iter() {
-        let entry = entry_res.map_err(|e| OakError::Git(e.to_string()))?;
-        let name = entry.filename().to_string();
-        let mode = entry.mode();
+/// State shared across every tree of one import.
+struct TreeConversion<'a> {
+    git: &'a gix::Repository,
+    /// git blob oid -> oak blob hash. The same git blob is the same content
+    /// in every commit, so it's stored once.
+    blob_map: HashMap<ObjectId, Hash>,
+    /// (git tree oid, [`TreePlace`]) -> converted oak tree hash, or `None`
+    /// when nothing in it is kept. Git trees are content-addressed and
+    /// immutable, so an unchanged subtree (most of every commit) is one cache
+    /// hit instead of a re-walk: the import is O(unique trees), not
+    /// O(commits × files). Which entries are kept depends on where a tree
+    /// sits only at the root and the root `.oak`, hence the place in the key.
+    tree_map: HashMap<(ObjectId, TreePlace), Option<Hash>>,
+    report: &'a mut ImportReport,
+}
 
-        if mode.is_tree() {
-            // Recurse; a subtree that converts to nothing (submodules only) is
-            // omitted from this tree, matching build_tree's empty-dir handling.
-            if let Some(sub_hash) =
-                convert_git_tree(git, entry.id().detach(), importer, blob_map, tree_map)?
-            {
+impl TreeConversion<'_> {
+    /// Convert the git tree at `prefix` ("" for the root, else "a/b/") into
+    /// oak tree objects and return the oak hash, or `None` when nothing in it
+    /// is kept, so the parent omits it the way `build_tree` omits a directory
+    /// with no files. Each tree is built with `Tree::new` exactly as
+    /// `build_tree` builds it from the equivalent flat manifest, so commit
+    /// hashes match the flat path bit for bit.
+    fn convert_tree(
+        &mut self,
+        tree_id: ObjectId,
+        prefix: &str,
+        importer: &mut BulkImporter,
+    ) -> Result<Option<Hash>> {
+        let place = match prefix {
+            "" => TreePlace::Root,
+            ".oak/" => TreePlace::RootOakDir,
+            _ => TreePlace::Elsewhere,
+        };
+        let key = (tree_id, place);
+        if let Some(cached) = self.tree_map.get(&key) {
+            return Ok(cached.clone());
+        }
+
+        let tree = self
+            .git
+            .find_object(tree_id)
+            .map_err(|e| OakError::Git(e.to_string()))?
+            .try_into_tree()
+            .map_err(|e| OakError::Git(e.to_string()))?;
+
+        let mut tree_entries: Vec<TreeEntry> = Vec::new();
+        for entry_res in tree.iter() {
+            let entry = entry_res.map_err(|e| OakError::Git(e.to_string()))?;
+            let mode = entry.mode();
+            let raw_name: &[u8] = entry.filename();
+            let Ok(name) = std::str::from_utf8(raw_name) else {
+                self.report.skipped_paths.insert(
+                    format!("{prefix}{}", String::from_utf8_lossy(raw_name)),
+                    "name is not UTF-8",
+                );
+                continue;
+            };
+            let path = format!("{prefix}{name}");
+
+            if mode.is_commit() {
+                // A gitlink: Oak has no submodules, and following one would
+                // mean a network fetch nobody asked for.
+                self.report.skipped_submodules.insert(path);
+                continue;
+            }
+            // A directory is judged by a path inside it, so `.oak/workflows`
+            // (a directory Oak tracks files under) isn't refused as a file.
+            // The root `.oak` itself holds tracked files; its entries are
+            // judged one by one.
+            let probe = if mode.is_tree() {
+                format!("{path}/x")
+            } else {
+                path.clone()
+            };
+            let root_oak_dir = mode.is_tree() && path == ".oak";
+            if let Some(why) = untrackable_reason(&probe).filter(|_| !root_oak_dir) {
+                self.report.skipped_paths.insert(path, why);
+                continue;
+            }
+
+            if mode.is_tree() {
+                if let Some(sub_hash) =
+                    self.convert_tree(entry.id().detach(), &format!("{path}/"), importer)?
+                {
+                    tree_entries.push(TreeEntry {
+                        name: name.to_string(),
+                        kind: TreeEntryKind::Tree,
+                        hash: sub_hash,
+                        mode: FileMode::Regular,
+                    });
+                }
+            } else if let Some(oak_mode) = git_file_mode_to_oak(mode) {
+                let blob_oid = entry.id().detach();
+                let blob_hash = if let Some(cached) = self.blob_map.get(&blob_oid) {
+                    cached.clone()
+                } else {
+                    let blob = self
+                        .git
+                        .find_object(blob_oid)
+                        .map_err(|e| OakError::Git(e.to_string()))?;
+                    let h = importer.put_blob(blob.data.to_vec())?;
+                    self.blob_map.insert(blob_oid, h.clone());
+                    h
+                };
                 tree_entries.push(TreeEntry {
-                    name,
-                    kind: TreeEntryKind::Tree,
-                    hash: sub_hash,
-                    mode: FileMode::Regular,
+                    name: name.to_string(),
+                    kind: TreeEntryKind::Blob,
+                    hash: blob_hash,
+                    mode: oak_mode,
                 });
             }
-        } else if let Some(oak_mode) = git_file_mode_to_oak(mode) {
-            let blob_oid = entry.id().detach();
-            let blob_hash = if let Some(cached) = blob_map.get(&blob_oid) {
-                cached.clone()
-            } else {
-                let blob_obj = git
-                    .find_object(blob_oid)
-                    .map_err(|e| OakError::Git(e.to_string()))?;
-                let content = blob_obj.data.to_vec();
-                let h = importer.put_blob(content)?;
-                blob_map.insert(blob_oid, h.clone());
-                h
-            };
-            tree_entries.push(TreeEntry {
-                name,
-                kind: TreeEntryKind::Blob,
-                hash: blob_hash,
-                mode: oak_mode,
-            });
         }
-        // Submodules (gitlinks) are intentionally dropped — oak has no
-        // submodule concept, and following them would require a recursive
-        // network fetch we don't want to do silently.
-    }
 
-    let result = if tree_entries.is_empty() {
-        None
-    } else {
-        // `Tree::new` sorts + hashes exactly as `build_tree`'s per-directory
-        // recursion does, so the hash matches the old flat path bit for bit.
-        let oak_tree = Tree::new(tree_entries)?;
-        let hash = oak_tree.hash.clone();
-        importer.put_tree_node(&oak_tree)?;
-        Some(hash)
-    };
-    tree_map.insert(tree_id, result.clone());
-    Ok(result)
+        let result = if tree_entries.is_empty() {
+            None
+        } else {
+            let oak_tree = Tree::new(tree_entries)?;
+            let hash = oak_tree.hash.clone();
+            importer.put_tree_node(&oak_tree)?;
+            Some(hash)
+        };
+        self.tree_map.insert(key, result.clone());
+        Ok(result)
+    }
 }
 
 /// Strip control characters from a git identity before it becomes an oak commit

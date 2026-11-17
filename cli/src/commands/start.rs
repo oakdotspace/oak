@@ -55,8 +55,8 @@ pub struct StartJson {
     /// How `base_head` is known: `"verified_remote"` (the remote was asked
     /// during this start and this is its `main` head), `"unverified"` (the
     /// remote check failed, see `base_head_error`; local `main` was used
-    /// and may be behind), `"cached"` (no check was possible, e.g. a
-    /// git-backed repo; verified earlier), or `"local_only"` (a local head
+    /// and may be behind), `"cached"` (no check was possible; verified
+    /// earlier), or `"local_only"` (a local head
     /// no remote ever vouched for: not linked, or seeded from the current
     /// branch because `main` is empty).
     pub base_head_source: &'static str,
@@ -191,7 +191,7 @@ pub async fn run(
     let policy = super::switch::WorktreePolicy::from_clean_flag(options.clean);
     let created = {
         let (path, branch) = (path.to_path_buf(), branch.clone());
-        tokio::task::spawn_blocking(move || super::switch::create_at(&path, &branch, policy, None))
+        tokio::task::spawn_blocking(move || super::switch::create(&path, &branch, policy))
             .await
             .map_err(|e| OakError::Io(std::io::Error::other(e)))??
     };
@@ -216,13 +216,6 @@ pub async fn run(
             Some(head.to_string()),
             RemoteHeadSource::LocalOnly.as_str(),
             None,
-        ),
-        // The server named this commit on main as good just now.
-        BranchBase::Commit { head, main } => (
-            Some(main.branch.clone()),
-            Some(head.to_string()),
-            RemoteHeadSource::VerifiedRemote.as_str(),
-            main.observed_at_rfc3339(),
         ),
     };
     let base_description = main_observation.describe();
@@ -350,9 +343,6 @@ pub async fn run(
             branch.as_deref().unwrap_or("the current head"),
             &head[..head.len().min(8)]
         )),
-        (BranchBase::Commit { .. }, Some(head)) => {
-            output::item(&format!("Based on {}", &head[..head.len().min(8)]))
-        }
         (_, None) => {}
     }
     if receipt.pushed {

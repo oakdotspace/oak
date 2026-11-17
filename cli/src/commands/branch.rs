@@ -18,15 +18,11 @@ use crate::output;
 /// HEAD. This is the recovery path for "I need a new branch pinned to a
 /// specific commit" — e.g. when local state has drifted from the server
 /// and a closed branch is in the way.
-///
-/// With `parent_override`: stack the branch on another open branch (validated
-/// with [`oak_core::validate_stack_parent`]). `main` or empty means the trunk.
 pub fn new_branch(
     path: &Path,
     name: &str,
     description: Option<&str>,
     from: Option<&str>,
-    parent_override: Option<&str>,
 ) -> Result<()> {
     validate_branch_name(name)?;
     let ctx = crate::resolve::resolve(path)?;
@@ -40,10 +36,7 @@ pub fn new_branch(
     // Resolve the seed commit (if any) up front so we fail before mutating
     // state.
     let seed_hash = match from {
-        Some(reference) => Some(super::checkout::resolve_commit_ref(
-            repo.as_ref(),
-            reference,
-        )?),
+        Some(reference) => Some(super::switch::resolve_commit_ref(repo.as_ref(), reference)?),
         None => None,
     };
 
@@ -62,19 +55,8 @@ pub fn new_branch(
         None => None,
     };
 
-    // A branch parents onto the trunk unless an explicit, non-empty
-    // `parent_override` stacks it on another open branch. The current branch
-    // is never inherited implicitly: stacking is always asked for.
-    let parent = match parent_override {
-        Some(p) if !p.is_empty() && p != oak_core::DEFAULT_BRANCH => {
-            oak_core::validate_stack_parent(name, Some(p), |n| {
-                super::switch::local_stack_node(repo.as_ref(), n)
-            })
-            .map_err(|e| OakError::InvalidArgument(format!("can't stack '{name}': {e}")))?;
-            Some(p.to_string())
-        }
-        _ => Some(oak_core::DEFAULT_BRANCH.to_string()),
-    };
+    // Every branch parents onto the trunk.
+    let parent = Some(oak_core::DEFAULT_BRANCH.to_string());
 
     // Plan the move to the seed's snapshot and check its blobs before the
     // branch row is stored, so a missing blob leaves no half-created branch
@@ -733,33 +715,6 @@ pub(crate) async fn fetch_remote_branches(
     Ok(list.branches)
 }
 
-/// One remote branch's record (status, parent, head).
-pub(crate) async fn fetch_remote_branch(
-    remote: &RemoteIdentity,
-    name: &str,
-) -> Result<RemoteBranchData> {
-    let client = crate::http::api_client();
-    let url = format!(
-        "{}/api/{}/{}/branches/{}",
-        remote.remote_url,
-        remote.owner,
-        remote.repo_name,
-        super::branch_api_segment(name)
-    );
-    let mut req = client.get(&url);
-    if let Some(token) = remote.token.as_deref() {
-        req = req.header("authorization", format!("Bearer {token}"));
-    }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| OakError::Http(e.to_string()))?;
-    if !resp.status().is_success() {
-        return Err(crate::http::server_error(resp).await);
-    }
-    resp.json().await.map_err(|e| OakError::Http(e.to_string()))
-}
-
 /// How the local head of a branch relates to the remote head observed while
 /// mirroring remote metadata. Mirroring only ever fast-forwards a local head;
 /// it never moves one that is ahead of or diverged from the remote, because
@@ -1297,8 +1252,7 @@ async fn append_current_branch_with_outcome(
 
 /// The store, branch and remote identity `oak desc --append` works on: the
 /// checkout's repository and current branch. Native repositories only: the pending-edit
-/// flag the refusal relies on lives in the SQLite store (git-backed checkouts
-/// report Unsupported).
+/// flag the refusal relies on lives in the SQLite store.
 fn open_append_target(path: &Path) -> Result<(SqliteRepository, String, Result<RemoteIdentity>)> {
     let ctx = crate::resolve::resolve(path)?;
     let repo = SqliteRepository::open(&ctx.db_path()?)?;

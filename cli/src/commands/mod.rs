@@ -213,8 +213,8 @@ pub fn branch_api_segment(branch: &str) -> String {
     urlencoding::encode(branch).into_owned()
 }
 
-/// Repository identity fields shared by `oak status --json`, `oak info
-/// --json`, and `oak branch show --json` (fb-168, fb-296, fb-371).
+/// Repository identity fields shared by `oak status --json` and `oak branch
+/// show --json` (fb-168, fb-296, fb-371).
 ///
 /// `repository_root` is the absolute working-tree root and is informational
 /// only: a path is not a trust boundary, so no classification is derived
@@ -394,14 +394,12 @@ mod tests {
 }
 
 pub mod access;
-pub mod archive;
 pub mod auth_status;
 pub mod blob_fetch;
 pub mod branch;
 pub mod branch_close;
 pub mod branch_target;
 pub mod change;
-pub mod checkout;
 pub mod clone_seed;
 pub mod commit;
 pub mod conflict;
@@ -414,7 +412,6 @@ pub mod fetch;
 pub mod file;
 pub mod finish;
 pub mod git_clone;
-pub mod git_remote;
 pub mod hash;
 pub mod hooks;
 pub mod hydrate;
@@ -444,6 +441,7 @@ pub mod remote_read;
 pub mod repo;
 pub mod repo_move;
 pub mod repo_visibility;
+pub mod report;
 pub mod reset;
 pub mod restore;
 pub mod restricted;

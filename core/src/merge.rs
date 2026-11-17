@@ -1,6 +1,6 @@
 //! Pure 3-way merge of manifests.
 //!
-//! Used by both `oak merge` (CLI, sync, sqlite/git backends) and the server's
+//! Used by both `oak merge` (CLI, sync, sqlite backend) and the server's
 //! `POST /branches/:name/merge` (async, postgres). The path-by-path merge is
 //! identical between them; only the conflict resolution policy differs (CLI
 //! writes conflict markers and supports `--continue`; the server returns 409).

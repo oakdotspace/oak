@@ -78,7 +78,7 @@ fn refs_inspect_reports_one_consistent_snapshot() {
     repo.set_current_branch("topic").unwrap();
     drop(repo);
 
-    let out = oak(fx.dir.path(), &["refs", "inspect", "--json"]);
+    let out = oak(fx.dir.path(), &["doctor", "refs", "--json"]);
     let value = json(&out);
     assert!(out.status.success(), "{value}");
     let refs = &value["refs"];
@@ -135,7 +135,7 @@ fn refs_inspect_flags_a_divergent_legacy_head() {
     repo.set_head(&other).unwrap();
     drop(repo);
 
-    let out = oak(fx.dir.path(), &["refs", "inspect", "--json"]);
+    let out = oak(fx.dir.path(), &["doctor", "refs", "--json"]);
     let value = json(&out);
     assert_eq!(out.status.code(), Some(1), "{value}");
     assert_eq!(value["consistent"], false);
@@ -162,7 +162,7 @@ fn refs_inspect_flags_a_divergent_legacy_head() {
 fn refs_inspect_detached_cycles_and_missing_commits() {
     // Detached: the legacy pointer is authoritative.
     let fx = fixture(&[("a", b"a", FileMode::Regular)]);
-    let out = oak(fx.dir.path(), &["refs", "inspect", "--json"]);
+    let out = oak(fx.dir.path(), &["doctor", "refs", "--json"]);
     let value = json(&out);
     assert!(out.status.success(), "{value}");
     assert_eq!(value["refs"]["attached"], false);
@@ -182,7 +182,7 @@ fn refs_inspect_detached_cycles_and_missing_commits() {
     )
     .unwrap();
     drop(conn);
-    let out = oak(fx.dir.path(), &["refs", "inspect", "--json"]);
+    let out = oak(fx.dir.path(), &["doctor", "refs", "--json"]);
     let value = json(&out);
     assert_eq!(out.status.code(), Some(1), "{value}");
     assert_eq!(value["refs"]["effective_head"]["status"], "corrupt");
@@ -200,7 +200,7 @@ fn refs_inspect_detached_cycles_and_missing_commits() {
 
     let out = oak(
         fx.dir.path(),
-        &["refs", "inspect", "--json", "--max-branches", "1"],
+        &["doctor", "refs", "--json", "--max-branches", "1"],
     );
     let value = json(&out);
     assert_eq!(value["refs"]["branches_truncated"], true);
@@ -219,7 +219,7 @@ fn file_inspect_output_writes_verified_logical_bytes_once() {
     let out = oak(
         fx.dir.path(),
         &[
-            "file", "inspect", "--at", "HEAD", "dir/big", "--output", target_arg, "--json",
+            "doctor", "file", "--at", "HEAD", "dir/big", "--output", target_arg, "--json",
         ],
     );
     let value = json(&out);
@@ -241,7 +241,7 @@ fn file_inspect_output_writes_verified_logical_bytes_once() {
     let out = oak(
         fx.dir.path(),
         &[
-            "file", "inspect", "--at", "HEAD", "dir/big", "--output", target_arg, "--json",
+            "doctor", "file", "--at", "HEAD", "dir/big", "--output", target_arg, "--json",
         ],
     );
     assert!(!out.status.success());
@@ -255,8 +255,8 @@ fn file_inspect_output_writes_verified_logical_bytes_once() {
     let out = oak(
         &fx.dir.path().join("sub"),
         &[
+            "doctor",
             "file",
-            "inspect",
             "--at",
             "HEAD",
             "dir/big",
@@ -281,7 +281,7 @@ fn file_inspect_output_writes_verified_logical_bytes_once() {
         let out = oak(
             fx.dir.path(),
             &[
-                "file", "inspect", "--at", "HEAD", "dir/big", "--output", &bad, "--json",
+                "doctor", "file", "--at", "HEAD", "dir/big", "--output", &bad, "--json",
             ],
         );
         assert_eq!(out.status.code(), Some(2), "{bad}");
@@ -304,8 +304,8 @@ fn file_inspect_output_is_never_created_for_unverified_content() {
     let out = oak(
         fx.dir.path(),
         &[
+            "doctor",
             "file",
-            "inspect",
             "--at",
             "HEAD",
             "f",
@@ -330,7 +330,7 @@ fn file_inspect_empty_blob_reports_implicit_storage() {
     drop(conn);
     let out = oak(
         fx.dir.path(),
-        &["file", "inspect", "--at", "HEAD", "empty", "--json"],
+        &["doctor", "file", "--at", "HEAD", "empty", "--json"],
     );
     let value = json(&out);
     assert!(out.status.success(), "{value}");
@@ -355,7 +355,7 @@ fn tree_inspect_lists_every_path_with_verified_digests() {
     let fx = fixture(files);
     let out = oak(
         fx.dir.path(),
-        &["tree", "inspect", "--at", fx.head.as_str(), "--json"],
+        &["doctor", "tree", "--at", fx.head.as_str(), "--json"],
     );
     let value = json(&out);
     assert!(out.status.success(), "{value}");
@@ -385,7 +385,7 @@ fn tree_inspect_truncates_explicitly_and_flags_bad_objects() {
     let at = fx.head.to_string();
     let out = oak(
         fx.dir.path(),
-        &["tree", "inspect", "--at", &at, "--json", "--max-files", "2"],
+        &["doctor", "tree", "--at", &at, "--json", "--max-files", "2"],
     );
     let value = json(&out);
     assert_eq!(out.status.code(), Some(1), "{value}");
@@ -401,7 +401,7 @@ fn tree_inspect_truncates_explicitly_and_flags_bad_objects() {
 
     let out = oak(
         fx.dir.path(),
-        &["tree", "inspect", "--at", &at, "--json", "--max-bytes", "5"],
+        &["doctor", "tree", "--at", &at, "--json", "--max-bytes", "5"],
     );
     let value = json(&out);
     assert_eq!(value["evidence"]["truncation"]["limit"], "max_bytes");
@@ -415,7 +415,7 @@ fn tree_inspect_truncates_explicitly_and_flags_bad_objects() {
         .unwrap();
     assert_eq!(deleted, 1);
     drop(conn);
-    let out = oak(fx.dir.path(), &["tree", "inspect", "--at", &at, "--json"]);
+    let out = oak(fx.dir.path(), &["doctor", "tree", "--at", &at, "--json"]);
     let value = json(&out);
     assert_eq!(out.status.code(), Some(1), "{value}");
     assert_eq!(value["evidence"]["status"], "object_missing");
@@ -425,7 +425,7 @@ fn tree_inspect_truncates_explicitly_and_flags_bad_objects() {
     // Abbreviated hashes are refused (the pin must be exact).
     let out = oak(
         fx.dir.path(),
-        &["tree", "inspect", "--at", &at[..12], "--json"],
+        &["doctor", "tree", "--at", &at[..12], "--json"],
     );
     assert_eq!(out.status.code(), Some(2));
 }

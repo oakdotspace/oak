@@ -17,9 +17,9 @@ pub enum HashKind {
     Unknown,
 }
 
-/// A content hash. The underlying algorithm depends on the backend that produced it:
-/// SQLite/Postgres backends produce BLAKE3; the git backend produces git OIDs (SHA-1
-/// today, SHA-256 in repos using the sha256 object format).
+/// A content hash. SQLite/Postgres backends produce BLAKE3; git object ids
+/// (SHA-1, or SHA-256 in repos using the sha256 object format) are also
+/// recognized.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Hash(pub String);
 

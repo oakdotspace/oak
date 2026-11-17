@@ -317,64 +317,14 @@ fn piped_status_lists_every_changed_path() {
 }
 
 #[test]
-fn info_without_json_is_concise_orientation_output() {
-    let temp = fixture_repo();
-    let desc =
-        "Short useful summary\n\nLonger branch narrative that belongs in JSON or desc output.";
-    assert!(oak(temp.path(), &["desc", desc]).status.success());
-
-    let out = oak(temp.path(), &["info"]);
-    assert!(out.status.success(), "info failed: {}", stderr(&out));
-    let text = stdout(&out);
-    assert_no_ansi("info", &text);
-
-    assert!(text.contains("Repository: (unlinked)"), "info: {text}");
-    assert!(text.contains("Remote: (none)"), "info: {text}");
-    assert!(text.contains("Branch: tester-"), "info: {text}");
-    assert!(text.contains("Parent: main"), "info: {text}");
-    assert!(text.contains("Head: "), "info: {text}");
-    assert!(text.contains("Status: open"), "info: {text}");
-    assert!(
-        text.contains("Description: Short useful summary"),
-        "info: {text}"
-    );
-    assert!(
-        !text.contains("Longer branch narrative"),
-        "plain info should not dump multiline branch descriptions: {text}"
-    );
-    assert!(text.contains("Progress: none"), "info: {text}");
-}
-
-#[test]
-fn git_head_aliases_are_low_token_and_stable() {
+fn hash_and_current_branch_are_low_token_and_stable() {
     let temp = fixture_repo();
     let hash = stdout(&oak(temp.path(), &["hash"]));
     let hash = hash.trim_end();
-
-    let rev_parse = stdout(&oak(temp.path(), &["rev-parse", "HEAD"]));
-    assert_eq!(rev_parse.trim_end(), hash);
-
-    let short = stdout(&oak(temp.path(), &["rev-parse", "--short", "HEAD"]));
-    let short = short.trim_end();
-    assert_eq!(short.len(), 12);
-    assert!(hash.starts_with(short));
+    assert_eq!(hash.len(), 64, "hash: {hash}");
 
     let branch = stdout(&oak(temp.path(), &["branch", "--show-current"]));
     assert!(branch.trim_end().starts_with("tester-"), "branch: {branch}");
-}
-
-#[test]
-fn rev_parse_refuses_unsupported_revs_without_guessing() {
-    let temp = fixture_repo();
-    let out = oak(temp.path(), &["rev-parse", "main"]);
-
-    assert_eq!(out.status.code(), Some(2));
-    assert!(stdout(&out).is_empty(), "stdout: {}", stdout(&out));
-    assert!(
-        stderr(&out).contains("supports only HEAD"),
-        "stderr: {}",
-        stderr(&out)
-    );
 }
 
 #[test]

@@ -27,7 +27,7 @@ pub fn get_author() -> String {
 ///
 /// Each file's content is hashed and stored via `repo.put_blob`, so the resulting
 /// `ManifestEntry::blob_hash` is whatever the backend considers canonical (BLAKE3
-/// for sqlite, git OID for the git backend).
+/// for sqlite).
 ///
 /// Scan the working tree, trusting the working-tree stat cache for files whose
 /// `(mtime, ctime, size)` are unchanged. This is the fast path used by
@@ -985,8 +985,7 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
         ))
     })?;
 
-    // Verify the branch exists and is open. On the git backend `get_branch` always
-    // returns Open (no metadata sidecar yet) so this never trips there.
+    // Verify the branch exists and is open.
     let branch = repo
         .get_branch(&branch_name)?
         .ok_or_else(|| OakError::BranchNotFound(branch_name.clone()))?;
@@ -1484,9 +1483,6 @@ fn print_commit_human(outcome: &CommitOutcome, unselected: usize) {
 }
 
 fn preflight_push_after_commit(work_tree: &Path, repo: &dyn Repository) -> Result<()> {
-    if let Some(ctx) = super::git_remote::git_backend(work_tree) {
-        return super::git_remote::preflight_push(&ctx);
-    }
     let remote = push::resolve_push_remote(work_tree, None)?;
     if remote.source == push::PushRemoteSource::Default {
         return Err(OakError::RepoNotLinked(format!(
@@ -1523,9 +1519,6 @@ fn push_pending_commits(
     work_tree: &Path,
     suppress_output: bool,
 ) -> Result<Option<super::merge_check::MergeCheckJson>> {
-    if let Some(ctx) = super::git_remote::git_backend(work_tree) {
-        return super::git_remote::push_after_commit(&ctx, suppress_output).map(|()| None);
-    }
     let remote = push::resolve_push_remote(work_tree, None)?;
     output::vlog(&format!("commit: --push to {}", remote.url));
     let rt = tokio::runtime::Runtime::new().map_err(|e| OakError::Http(e.to_string()))?;
@@ -2121,7 +2114,7 @@ fn scan_matches_head_by_tree(
     scan: &[ManifestEntry],
 ) -> Result<bool> {
     // Trees are compared by Oak's canonical hashes, so the scan must hash
-    // blobs the way those trees do (the git backend uses git object ids).
+    // blobs the way those trees do.
     if repo.hash_blob_content(&[]) != oak_core::hash_bytes(&[]) {
         return Ok(false);
     }

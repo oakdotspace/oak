@@ -22,16 +22,6 @@ pub fn run(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn run_rev_parse_head(path: &Path, short: bool) -> Result<()> {
-    let head = current_head(path)?;
-    if short {
-        output::print_line(head.short());
-    } else {
-        output::print_line(head.as_str());
-    }
-    Ok(())
-}
-
 fn current_head(path: &Path) -> Result<oak_core::Hash> {
     let ctx = crate::resolve::resolve(path)?;
     let repo = ctx.open()?;

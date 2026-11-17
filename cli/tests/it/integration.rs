@@ -239,8 +239,7 @@ fn test_branch_workflow() {
     oak_cli::commands::commit::run(temp.path()).unwrap();
 
     // Create and switch to feature branch
-    oak_cli::commands::branch::new_branch(temp.path(), "feature", Some("a feature"), None, None)
-        .unwrap();
+    oak_cli::commands::branch::new_branch(temp.path(), "feature", Some("a feature"), None).unwrap();
 
     let repo = open_repo(temp.path());
     let current = repo.get_current_branch_name().unwrap().unwrap();
@@ -1231,7 +1230,7 @@ fn test_branch_close() {
     init_repo(temp.path());
 
     // Create a feature branch
-    oak_cli::commands::branch::new_branch(temp.path(), "feature", None, None, None).unwrap();
+    oak_cli::commands::branch::new_branch(temp.path(), "feature", None, None).unwrap();
 
     // Close it
     run_close_branch(temp.path(), "feature").unwrap();
@@ -1284,7 +1283,7 @@ fn test_switch_branch_updates_working_directory() {
     oak_cli::commands::commit::run(temp.path()).unwrap();
 
     // Create feature branch and commit a different file
-    oak_cli::commands::branch::new_branch(temp.path(), "feature", None, None, None).unwrap();
+    oak_cli::commands::branch::new_branch(temp.path(), "feature", None, None).unwrap();
     write_file(temp.path(), "feature_only.txt", "feature content");
     // Remove the main-only file from the feature branch working dir
     fs::remove_file(temp.path().join("main_only.txt")).unwrap();
@@ -1316,7 +1315,7 @@ fn test_switch_branch_with_no_commits() {
     oak_cli::commands::commit::run(temp.path()).unwrap();
 
     // Create branch and commit on it so we can switch away cleanly
-    oak_cli::commands::branch::new_branch(temp.path(), "empty-branch", None, None, None).unwrap();
+    oak_cli::commands::branch::new_branch(temp.path(), "empty-branch", None, None).unwrap();
     oak_cli::commands::commit::run(temp.path()).unwrap();
 
     // Switch back to the default branch should work fine
@@ -2963,7 +2962,7 @@ fn test_stat_cache_matches_disk_after_switch() {
     oak_cli::commands::commit::run(temp.path()).unwrap();
 
     // A different-content, different-length version B on a feature branch.
-    oak_cli::commands::branch::new_branch(temp.path(), "feature", None, None, None).unwrap();
+    oak_cli::commands::branch::new_branch(temp.path(), "feature", None, None).unwrap();
     write_file(
         temp.path(),
         "shared.rs",
@@ -3105,7 +3104,7 @@ fn test_new_branch_inherits_parent_head() {
     let parent_head = repo.get_branch_head(DEFAULT_BRANCH).unwrap();
 
     // Create a feature branch
-    oak_cli::commands::branch::new_branch(temp.path(), "feature", None, None, None).unwrap();
+    oak_cli::commands::branch::new_branch(temp.path(), "feature", None, None).unwrap();
 
     // Feature branch should share parent's working directory files
     assert!(temp.path().join("base.txt").exists());
@@ -3143,14 +3142,8 @@ fn test_new_branch_from_commit_seeds_head_and_working_tree() {
 
     // Branch off the first commit. Working tree should rewind, branch
     // head should be pinned at first_hash, and we should be on it.
-    oak_cli::commands::branch::new_branch(
-        temp.path(),
-        "rewind",
-        None,
-        Some(first_hash.as_str()),
-        Some("main"),
-    )
-    .unwrap();
+    oak_cli::commands::branch::new_branch(temp.path(), "rewind", None, Some(first_hash.as_str()))
+        .unwrap();
 
     let repo = open_repo(temp.path());
     assert_eq!(
@@ -3192,14 +3185,9 @@ fn test_new_branch_from_rejects_uncommitted_changes() {
     // Dirty the tree.
     write_file(temp.path(), "a.txt", "dirty");
 
-    let err = oak_cli::commands::branch::new_branch(
-        temp.path(),
-        "rewind",
-        None,
-        Some(hash.as_str()),
-        None,
-    )
-    .unwrap_err();
+    let err =
+        oak_cli::commands::branch::new_branch(temp.path(), "rewind", None, Some(hash.as_str()))
+            .unwrap_err();
     assert!(
         matches!(err, oak_core::OakError::UncommittedChanges),
         "expected UncommittedChanges, got {err:?}"
@@ -3257,7 +3245,7 @@ fn test_commit_on_closed_branch_fails() {
     let temp = TempDir::new().unwrap();
     init_repo(temp.path());
 
-    oak_cli::commands::branch::new_branch(temp.path(), "feature", None, None, None).unwrap();
+    oak_cli::commands::branch::new_branch(temp.path(), "feature", None, None).unwrap();
     write_file(temp.path(), "file.txt", "content");
     oak_cli::commands::commit::run(temp.path()).unwrap();
 
@@ -3279,7 +3267,7 @@ fn test_commits_tracked_per_branch() {
     oak_cli::commands::commit::run(temp.path()).unwrap();
 
     // Create feature branch and commit
-    oak_cli::commands::branch::new_branch(temp.path(), "feature", None, None, None).unwrap();
+    oak_cli::commands::branch::new_branch(temp.path(), "feature", None, None).unwrap();
     write_file(temp.path(), "feature.txt", "feature");
     oak_cli::commands::commit::run(temp.path()).unwrap();
 
@@ -3309,7 +3297,7 @@ fn test_switch_branch() {
     write_file(temp.path(), "main.txt", "main");
     oak_cli::commands::commit::run(temp.path()).unwrap();
 
-    oak_cli::commands::branch::new_branch(temp.path(), "feature", None, None, None).unwrap();
+    oak_cli::commands::branch::new_branch(temp.path(), "feature", None, None).unwrap();
     write_file(temp.path(), "feature.txt", "feature");
     oak_cli::commands::commit::run(temp.path()).unwrap();
 
@@ -3534,7 +3522,7 @@ fn test_switch_rejects_uncommitted_changes() {
     write_file(temp.path(), "file.txt", "content");
     oak_cli::commands::commit::run(temp.path()).unwrap();
 
-    oak_cli::commands::branch::new_branch(temp.path(), "feature", None, None, None).unwrap();
+    oak_cli::commands::branch::new_branch(temp.path(), "feature", None, None).unwrap();
 
     // Make uncommitted changes
     write_file(temp.path(), "dirty.txt", "uncommitted");
@@ -3572,82 +3560,6 @@ fn test_export_from_subdirectory_resolves_repo_root() {
     assert_eq!(
         fs::read_to_string(dest.join("README.md")).unwrap(),
         "hello export\n"
-    );
-}
-
-// ============================================================
-// Archive command tests
-// ============================================================
-
-#[test]
-fn test_archive_creates_zip() {
-    let temp = TempDir::new().unwrap();
-    init_repo(temp.path());
-
-    write_file(temp.path(), "hello.txt", "hello world");
-    write_file(temp.path(), "src/main.rs", "fn main() {}");
-
-    let output_path = temp.path().join("test_archive.zip");
-    oak_cli::commands::archive::run(temp.path(), Some(output_path.as_path())).unwrap();
-
-    assert!(output_path.exists(), "archive zip should be created");
-    assert!(
-        fs::metadata(&output_path).unwrap().len() > 0,
-        "archive should not be empty"
-    );
-}
-
-#[test]
-fn test_archive_default_output_does_not_include_itself() {
-    let temp = TempDir::new().unwrap();
-    init_repo(temp.path());
-
-    write_file(temp.path(), "hello.txt", "hello world");
-
-    oak_cli::commands::archive::run(temp.path(), None).unwrap();
-
-    let archive_name = format!("{}.zip", temp.path().file_name().unwrap().to_string_lossy());
-    let output_path = temp.path().join(&archive_name);
-    let file = fs::File::open(&output_path).unwrap();
-    let mut zip = zip::ZipArchive::new(file).unwrap();
-    let mut names = Vec::new();
-    for i in 0..zip.len() {
-        names.push(zip.by_index(i).unwrap().name().unwrap().to_string());
-    }
-
-    assert!(names.iter().any(|name| name == "hello.txt"));
-    assert!(
-        !names.iter().any(|name| name == &archive_name),
-        "archive should not contain itself: {names:?}"
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn test_archive_does_not_follow_directory_symlink_outside_repo() {
-    let temp = TempDir::new().unwrap();
-    let external = TempDir::new().unwrap();
-    let output = TempDir::new().unwrap();
-    init_repo(temp.path());
-
-    write_file(temp.path(), "hello.txt", "hello world");
-    fs::write(external.path().join("secret.txt"), "outside").unwrap();
-    std::os::unix::fs::symlink(external.path(), temp.path().join("external")).unwrap();
-
-    let output_path = output.path().join("archive.zip");
-    oak_cli::commands::archive::run(temp.path(), Some(output_path.as_path())).unwrap();
-
-    let file = fs::File::open(&output_path).unwrap();
-    let mut zip = zip::ZipArchive::new(file).unwrap();
-    let mut names = Vec::new();
-    for i in 0..zip.len() {
-        names.push(zip.by_index(i).unwrap().name().unwrap().to_string());
-    }
-
-    assert!(names.iter().any(|name| name == "hello.txt"));
-    assert!(
-        !names.iter().any(|name| name == "external/secret.txt"),
-        "archive followed a symlink outside the repo: {names:?}"
     );
 }
 

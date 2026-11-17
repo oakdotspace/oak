@@ -42,8 +42,6 @@ pub enum NextCommand {
     StatusJson,
     /// `oak status --json --compact`
     StatusJsonCompact,
-    /// `oak info --json`
-    InfoJson,
     /// `oak agent state --json`
     AgentStateJson,
     /// `oak merge --continue`
@@ -119,7 +117,6 @@ oak_core::closed_vocabulary! {
         ClonePlaceholder => "clone_placeholder",
         StatusJson => "status_json",
         StatusJsonCompact => "status_json_compact",
-        InfoJson => "info_json",
         AgentStateJson => "agent_state_json",
         MergeContinue => "merge_continue",
         MergeAbort => "merge_abort",
@@ -155,7 +152,6 @@ impl NextCommand {
             NextCommand::ClonePlaceholder => NextCommandKind::ClonePlaceholder,
             NextCommand::StatusJson => NextCommandKind::StatusJson,
             NextCommand::StatusJsonCompact => NextCommandKind::StatusJsonCompact,
-            NextCommand::InfoJson => NextCommandKind::InfoJson,
             NextCommand::AgentStateJson => NextCommandKind::AgentStateJson,
             NextCommand::MergeContinue => NextCommandKind::MergeContinue,
             NextCommand::MergeAbort => NextCommandKind::MergeAbort,
@@ -194,7 +190,6 @@ impl NextCommand {
             NextCommand::ClonePlaceholder,
             NextCommand::StatusJson,
             NextCommand::StatusJsonCompact,
-            NextCommand::InfoJson,
             NextCommand::AgentStateJson,
             NextCommand::MergeContinue,
             NextCommand::MergeAbort,
@@ -246,7 +241,6 @@ impl NextCommand {
             NextCommand::ClonePlaceholder => "oak clone <repo>".to_string(),
             NextCommand::StatusJson => "oak status --json".to_string(),
             NextCommand::StatusJsonCompact => "oak status --json --compact".to_string(),
-            NextCommand::InfoJson => "oak info --json".to_string(),
             NextCommand::AgentStateJson => "oak agent state --json".to_string(),
             NextCommand::MergeContinue => "oak merge --continue".to_string(),
             NextCommand::MergeAbort => "oak merge --abort".to_string(),
@@ -521,11 +515,11 @@ pub fn classify_in(err: &OakError, context: &AdviceContext) -> ErrorContract {
             contract(Code::Unsupported, Exit::Failure)
         }
         OakError::Config(_) => {
-            contract(Code::ConfigurationError, Exit::Failure).next([Next::InfoJson])
+            contract(Code::ConfigurationError, Exit::Failure).next([Next::StatusJson])
         }
         OakError::RepoNotLinked(_) | OakError::RemoteNotConfigured => {
             contract(Code::ConfigurationError, Exit::Failure)
-                .next([Next::PushRepoPlaceholder, Next::InfoJson])
+                .next([Next::PushRepoPlaceholder, Next::StatusJson])
         }
 
         // ---- local repository state --------------------------------------

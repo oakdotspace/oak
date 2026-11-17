@@ -186,17 +186,14 @@ fn usage_error_without_json_stays_on_stderr_for_every_command() {
 /// reviewed decision; the reason lives next to the command in
 /// `contract_surface.tsv`. Agent-facing commands do not belong on it.
 const EXEMPT: &[&str] = &[
-    "archive",
     "branch rename",
-    "checkout",
     "completions",
+    "doctor compact",
     "hash",
     "login",
     "logout",
-    "maintenance compact",
     "mcp",
-    "rev-parse",
-    "skill install",
+    "skill show",
     "upgrade",
 ];
 
@@ -237,7 +234,6 @@ fn commands_without_json_are_exactly_the_reasoned_exempt_list() {
         "diff",
         "desc",
         "close",
-        "info",
         "sparse",
         "sparse list",
         "sparse set",
@@ -562,7 +558,7 @@ fn first_push_of_an_unlinked_repo_recommends_the_linking_command() {
     assert_eq!(error["code"], "configuration_error");
     assert_eq!(
         error["recommended_next_commands"],
-        serde_json::json!(["oak push --repo <org>/<repo>", "oak info --json"])
+        serde_json::json!(["oak push --repo <org>/<repo>", "oak status --json"])
     );
 }
 

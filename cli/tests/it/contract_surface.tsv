@@ -6,22 +6,17 @@ access	json
 agent publication forget	json	
 agent state	json	
 approve	json	
-archive	exempt	the output is the archive itself (a file or a byte stream on stdout)
 auth status	json	
-blob info	json	
 branch	json	
-branch close	json	
 branch diff	json	
 branch list	json	
 branch rename	exempt	local-only rename with no receipt yet; `oak branch --json rename` is rejected and failures still get the envelope
 branch review	json	
 branch show	json	
-branch train	json	
 branch triage	json	
 cat	json	
 change capture	json	
 change export	json	
-checkout	exempt	human shorthand; `oak switch NAME --detach --json` is the receipt form
 clone	json	
 close	json	
 commit	json	
@@ -32,6 +27,11 @@ conflict take	json
 desc	json	
 diff	json	
 doctor	json	
+doctor blob	json	
+doctor compact	exempt	manual storage maintenance with human progress output
+doctor file	json	
+doctor refs	json	
+doctor tree	json	
 environment	json	
 export	json	
 feedback	json	
@@ -41,7 +41,6 @@ feedback show	json
 feedback transition	json	
 feedback unlink	json	
 fetch	json	
-file inspect	json	
 finish	json	
 grep	json	
 group add	json	
@@ -58,20 +57,18 @@ group show	json
 group switch	json	
 groups	json	
 hash	exempt	prints one bare commit hash, already machine-readable
-info	json	
 init	json	
 log	json	
 login	exempt	interactive browser/device flow
 logout	exempt	interactive credential removal; no state an agent needs back
 ls	json	
-maintenance compact	exempt	manual storage maintenance with human progress output
 mark create	json	
 mark delete	json	
 mark follow	json	
 mark list	json	
 mark log	json	
 mark move	json	
-mark report	json	
+mark report	json-hidden	
 mark rollback	json	
 mark show	json	
 mcp	exempt	speaks the MCP protocol on stdio
@@ -80,18 +77,17 @@ open	json
 owners	json	
 pull	json	
 push	json	
-refs inspect	json	
 repo adopt	json	
 repo list	json	
 repo move	json	
 repo visibility	json	
+report	json	
 reset	json	
 restore	json	
 retention	json	
 retention list	json	
 retention remove	json	
 retention set	json	
-rev-parse	exempt	git-compatibility shim that prints one bare hash
 root archive	json	
 root create	json	
 root list	json	
@@ -113,7 +109,9 @@ site rm	json
 site rollback	json	
 site set	json	
 site show	json	
-skill install	exempt	writes skill files for a human-run setup step
+skill install	json	
+skill show	exempt	the output is the skill file itself, printed as-is
+skill status	json	
 sparse	json	
 sparse add	json	
 sparse disable	json	
@@ -124,6 +122,5 @@ split	json
 start	json	
 status	json	
 switch	json	
-tree inspect	json	
 upgrade	exempt	self-update with human progress output
 whoami	json	

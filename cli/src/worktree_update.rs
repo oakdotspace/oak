@@ -2397,7 +2397,7 @@ mod tests {
             ("commands/sparse.rs", "apply_manifest(", 1, "writes the entering files classified by the Plan above"),
             ("commands/switch.rs", "worktree_update::begin(", 1, "record_whole_tree_move: --clean, or a tree a clean guard passed"),
             ("commands/switch.rs", "OnOverlap::Overwrite", 1, "record_whole_tree_move, as above"),
-            ("commands/switch.rs", "apply_manifest(", 1, "update_working_dir: the whole-tree rewrite behind --clean / init / clone"),
+            ("commands/switch.rs", "apply_manifest(", 1, "update_working_dir: the whole-tree rewrite behind --clean / clone"),
             ("commands/switch.rs", "update_working_dir(", 2, "definition; MovePlan::Full (--clean or proved clean)"),
             ("commands/switch/journal.rs", "apply_manifest(", 1, "switch recovery replays the journal's recorded paths"),
             ("commands/pull.rs", "update_working_dir(", 3, "pull's own diff-based update (definition + 2 callers): WorktreeDiff, classified"),
@@ -2413,7 +2413,6 @@ mod tests {
             ("commands/hydrate.rs", "write_unwritten_files(", 1, "definition"),
             ("commands/pull.rs", "write_unwritten_files(", 2, "newly granted files, only where nothing is on disk"),
             // A tree that is new or not a checkout of this repository.
-            ("commands/init.rs", "update_working_dir(", 1, "fresh repository"),
             ("commands/git_clone.rs", "update_working_dir(", 1, "fresh clone"),
             ("commands/root.rs", "materialize_path(", 1, "oak root pull: the separate personal-root timeline under me/ (not journaled; F4 owns it)"),
             ("commands/repo.rs", "materialize_path(", 1, "oak repo move: writes into the destination repository's import directory"),

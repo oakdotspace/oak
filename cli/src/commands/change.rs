@@ -14,8 +14,6 @@ use serde::Serialize;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
-use crate::resolve::Backend;
-
 #[derive(Debug, Serialize)]
 struct RepositoryAuthority {
     origin: Option<String>,
@@ -106,12 +104,6 @@ struct ExportReceipt<'a> {
 /// Export one durable local capture without contacting a remote or mutating the repository.
 pub fn export(path: &Path, capture_id: &str, output: &Path, json: bool) -> Result<()> {
     let ctx = crate::resolve::resolve(path)?;
-    if !matches!(ctx.backend, Backend::Sqlite) {
-        return Err(OakError::Unsupported {
-            backend: "git",
-            op: "change export",
-        });
-    }
     let db_path = ctx.db_path()?;
     let repo = SqliteRepository::open_read_only(&db_path)?;
     match capture_schema_state(&db_path)? {
@@ -382,12 +374,6 @@ struct CaptureReceipt<'a> {
 /// objects, without creating a commit or advancing any ref.
 pub fn capture(path: &Path, paths: &[PathBuf], json: bool) -> Result<()> {
     let ctx = crate::resolve::resolve(path)?;
-    if !matches!(ctx.backend, Backend::Sqlite) {
-        return Err(OakError::Unsupported {
-            backend: "git",
-            op: "change capture",
-        });
-    }
     let _lock =
         crate::workdir_lock::WorkdirLock::acquire_wait(&ctx.oak_dir, Duration::from_secs(2))?;
     let repo = SqliteRepository::open(&ctx.db_path()?)?;
@@ -521,12 +507,6 @@ pub(crate) struct WorkingTreeFingerprint {
 /// resolving `paths` relative to `cwd` exactly as `oak change capture` does.
 pub(crate) fn fingerprint(cwd: &Path, paths: &[PathBuf]) -> Result<WorkingTreeFingerprint> {
     let ctx = crate::resolve::resolve(cwd)?;
-    if !matches!(ctx.backend, Backend::Sqlite) {
-        return Err(OakError::Unsupported {
-            backend: "git",
-            op: "working-tree fingerprint",
-        });
-    }
     let repo = SqliteRepository::open(&ctx.db_path()?)?;
     let format = HashFormat::from_metadata(repo.get_metadata(MetadataKey::HashFormat)?.as_deref())?;
     if format != HashFormat::V1 {

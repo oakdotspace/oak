@@ -586,7 +586,7 @@ async fn remote_inspect_never_repeats_an_unhelpful_budget_suggestion() {
     assert_eq!(
         cold["recommended_next_commands"][0],
         format!(
-            "oak file inspect --remote --at {} c.md --max-bytes 268435456 --json",
+            "oak doctor file --remote --at {} c.md --max-bytes 268435456 --json",
             fx.feature.hash
         )
     );
@@ -596,7 +596,7 @@ async fn remote_inspect_never_repeats_an_unhelpful_budget_suggestion() {
     assert_eq!(
         sized["recommended_next_commands"][0],
         format!(
-            "oak file inspect --remote --at {} c.md --max-bytes {} --json",
+            "oak doctor file --remote --at {} c.md --max-bytes {} --json",
             fx.feature.hash,
             FILES[2].2.len()
         )

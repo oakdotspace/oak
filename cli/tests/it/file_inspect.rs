@@ -41,7 +41,7 @@ fn inspect(
 ) -> (std::process::Output, serde_json::Value) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_oak"));
     cmd.current_dir(dir)
-        .args(["file", "inspect", "--at", at, "--json", path]);
+        .args(["doctor", "file", "--at", at, "--json", path]);
     if let Some(budget) = budget {
         cmd.args(["--max-bytes", budget]);
     }
@@ -560,12 +560,12 @@ fn legacy_tree_rows_are_verified_against_the_same_canonical_hash() {
 }
 
 #[test]
-fn git_backend_is_explicitly_unsupported() {
+fn plain_git_checkout_is_not_a_repository() {
     let git = tempfile::TempDir::new().unwrap();
     std::fs::create_dir(git.path().join(".git")).unwrap();
     let (output, value) = inspect(git.path(), "HEAD", "file", None);
     assert!(!output.status.success());
-    assert!(value["error"]["message"].as_str().unwrap().contains("git"));
+    assert_eq!(value["error"]["code"], "repo_not_found", "{value}");
     assert!(!git.path().join(".git/oak").exists());
 }
 
@@ -578,7 +578,7 @@ fn human_inspection_has_no_background_update_side_effects() {
         .env("HOME", home.path())
         .env("USERPROFILE", home.path())
         .env_remove("OAK_NO_UPDATE_CHECK")
-        .args(["file", "inspect", "--at", "HEAD", "dir/file"])
+        .args(["doctor", "file", "--at", "HEAD", "dir/file"])
         .output()
         .unwrap();
     assert!(

@@ -1,7 +1,7 @@
-//! `oak maintenance` — local database upkeep.
+//! `oak doctor compact` — local database upkeep.
 //!
-//! Currently a single operation, `compact`, which converts the local SQLite
-//! database to the compact on-disk storage format and reclaims the freed space:
+//! Converts the local SQLite database to the compact on-disk storage format
+//! and reclaims the freed space:
 //!
 //!   - backfills `trees.content` for any tree still stored as `tree_entries`
 //!     rows (the pre-0008 format), then drops the `tree_entries` table;
@@ -18,19 +18,11 @@
 
 use std::path::Path;
 
-use oak_core::{OakError, Result, SqliteRepository};
+use oak_core::{Result, SqliteRepository};
 
-use crate::resolve::Backend;
-
-/// Run `oak maintenance compact` against the repo containing `path`.
+/// Run `oak doctor compact` against the repo containing `path`.
 pub fn compact(path: &Path) -> Result<()> {
     let ctx = crate::resolve::resolve(path)?;
-    if ctx.backend != Backend::Sqlite {
-        return Err(OakError::Database(
-            "compaction only applies to native Oak repositories (.oak/oak.db)".to_string(),
-        ));
-    }
-
     let db_path = ctx.db_path()?;
     let size_before = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
 

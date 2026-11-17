@@ -4,7 +4,7 @@
 //! Both are read-only and never touch refs, branch rows or working files.
 //! They go through the server's permission-checked routes, so a path the
 //! caller can't read is simply absent. `oak cat --remote` lives with
-//! `oak file inspect --remote`, whose bytes are verified against the pinned
+//! `oak doctor file --remote`, whose bytes are verified against the pinned
 //! manifest; these two are listings and search results, which the server
 //! redacts rather than proves, so their JSON says `verified: false`.
 

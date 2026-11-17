@@ -1,8 +1,6 @@
 //! Local commit hooks (Git-style).
 //!
-//! Hooks live at `<oak dir>/hooks/<event>` — `.oak/hooks/<event>` in a native
-//! Oak repo, `.git/oak/hooks/<event>` in a git-backed one — and are spawned as
-//! child processes at
+//! Hooks live at `.oak/hooks/<event>` and are spawned as child processes at
 //! well-defined points in the lifecycle of a command. A non-zero exit from a
 //! blocking hook (currently `pre-commit`) aborts the command before any
 //! repository state mutates; non-blocking hooks (`post-commit`) only print a
@@ -16,17 +14,14 @@ use std::process::Command;
 use oak_core::{OakError, Result};
 
 use crate::output;
-use crate::resolve::{Backend, RepoContext};
+use crate::resolve::RepoContext;
 
 /// Hook directory: `<oak dir>/hooks`. Mirrors git's `.git/hooks` — hooks are
 /// local, not versioned alongside the repo, so each developer chooses what
 /// runs on their machine.
 ///
-/// In a native Oak repo the oak dir is `<work tree>/.oak`, which no checkout
-/// ever materializes from repository content. In a git-backed repo it is the
-/// sidecar `<git dir>/oak`: the work tree's `.oak/` there is ordinary tracked
-/// git content (git keeps the exec bit), so reading hooks from it would run
-/// whatever a cloned or pulled repository committed.
+/// The oak dir is `<work tree>/.oak`, which no checkout ever materializes
+/// from repository content.
 fn hooks_dir(ctx: &RepoContext) -> PathBuf {
     ctx.oak_dir.join("hooks")
 }
@@ -41,17 +36,6 @@ pub fn hook_path(ctx: &RepoContext, event: &str) -> Option<PathBuf> {
     } else {
         None
     }
-}
-
-/// A hook a git-backed repo has at `<work tree>/.oak/hooks/<event>`, which is
-/// never run (it may be repository content). Returned so the caller can say
-/// where a local hook belongs instead.
-fn ignored_work_tree_hook(ctx: &RepoContext, event: &str) -> Option<PathBuf> {
-    if !matches!(ctx.backend, Backend::Git { .. }) {
-        return None;
-    }
-    let candidate = ctx.work_tree.join(".oak").join("hooks").join(event);
-    (candidate != hooks_dir(ctx).join(event) && candidate.is_file()).then_some(candidate)
 }
 
 /// Whether `path`, inside a work tree that also has a `.git`, is tracked by
@@ -110,19 +94,11 @@ fn is_executable(path: &Path) -> bool {
 /// error so the caller can abort, `false` just warns and proceeds. We use
 /// blocking for `pre-commit` and non-blocking for `post-commit`.
 pub fn run_hook(ctx: &RepoContext, event: &str, blocking: bool) -> Result<()> {
-    if let Some(ignored) = ignored_work_tree_hook(ctx, event) {
-        output::warning(&format!(
-            "Not running {} — in a git-backed repo .oak/ is repository content. Put local hooks in {}.",
-            ignored.display(),
-            hooks_dir(ctx).display()
-        ));
-    }
     let Some(path) = hook_path(ctx, event) else {
         return Ok(());
     };
     let work_tree = ctx.work_tree.as_path();
-    // A git-backed repo's hooks live under `.git/`, which git never tracks.
-    if matches!(ctx.backend, Backend::Sqlite) && tracked_by_git(work_tree, &path) {
+    if tracked_by_git(work_tree, &path) {
         output::warning(&format!(
             "Not running {} — git tracks it, so it is repository content, not a local hook.",
             path.display()
@@ -175,29 +151,6 @@ mod tests {
     }
 
     #[test]
-    fn git_backed_repo_never_runs_work_tree_hooks() {
-        let dir = tempfile::tempdir().unwrap();
-        let work_tree = dir.path().to_path_buf();
-        let git_dir = work_tree.join(".git");
-        let ctx = RepoContext {
-            oak_dir: git_dir.join("oak"),
-            work_tree: work_tree.clone(),
-            backend: Backend::Git { git_dir },
-        };
-        // Tracked repository content: must not be picked up.
-        write_hook(&work_tree.join(".oak/hooks/pre-commit"));
-        assert_eq!(hook_path(&ctx, "pre-commit"), None);
-        assert!(ignored_work_tree_hook(&ctx, "pre-commit").is_some());
-
-        // The local sidecar hook is the one that runs.
-        write_hook(&work_tree.join(".git/oak/hooks/pre-commit"));
-        assert_eq!(
-            hook_path(&ctx, "pre-commit"),
-            Some(work_tree.join(".git/oak/hooks/pre-commit"))
-        );
-    }
-
-    #[test]
     fn native_repo_beside_git_skips_git_tracked_hooks() {
         let dir = tempfile::tempdir().unwrap();
         let work_tree = dir.path().to_path_buf();
@@ -219,7 +172,7 @@ mod tests {
         git(&["add", "-f", "--", ".oak/hooks/pre-commit"]);
         assert!(tracked_by_git(&work_tree, &tracked));
         assert!(!tracked_by_git(&work_tree, &untracked));
-        // Outside the work tree (a git-backed sidecar) is never tracked.
+        // Outside the work tree is never tracked.
         assert!(!tracked_by_git(&work_tree, Path::new("/elsewhere/hook")));
     }
 
@@ -230,13 +183,11 @@ mod tests {
         let ctx = RepoContext {
             oak_dir: work_tree.join(".oak"),
             work_tree: work_tree.clone(),
-            backend: Backend::Sqlite,
         };
         write_hook(&work_tree.join(".oak/hooks/pre-commit"));
         assert_eq!(
             hook_path(&ctx, "pre-commit"),
             Some(work_tree.join(".oak/hooks/pre-commit"))
         );
-        assert!(ignored_work_tree_hook(&ctx, "pre-commit").is_none());
     }
 }

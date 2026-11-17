@@ -66,16 +66,19 @@ pub(super) enum Commands {
         /// Directory to initialize (defaults to current directory)
         path: Option<PathBuf>,
 
-        /// Use git as the storage backend: create a plain git repository
-        /// that oak reads and writes directly, so it can be hosted on GitHub
-        /// or any git server (`oak push` / `oak pull` go through `git`).
-        #[arg(long)]
-        git: bool,
-
         /// Emit one JSON receipt on stdout (never prompts): the repository
         /// path, the branch it starts on, and commits imported from git.
-        #[arg(long, conflicts_with = "git")]
+        #[arg(long)]
         json: bool,
+
+        /// Import the history of the git repository in this directory
+        /// without asking. Required to import when there is no terminal.
+        #[arg(long, conflicts_with = "no_import_git")]
+        import_git: bool,
+
+        /// Start an empty repository beside an existing `.git` without asking.
+        #[arg(long)]
+        no_import_git: bool,
     },
 
     /// Create a local checkpoint within the current branch.
@@ -111,22 +114,15 @@ pub(super) enum Commands {
 
     /// Squash-merge a branch into main on the server
     ///
-    /// Stacks land bottom-up: merge the bottom branch, and the server restacks
-    /// the rest onto main.
-    ///
-    /// When the parent is main (the normal case) this is a remote mutation,
-    /// not a local-only merge: `oak merge` first pushes BRANCH (default: the
-    /// current branch), then the Oak server squash-merges it into main,
-    /// advancing the remote main and closing the branch; the closed state is
-    /// mirrored locally. There is no later `oak push` step. The branch
-    /// description becomes the squash commit message. Nothing runs on the
-    /// server before or after it; record what passed with marks (`oak mark`).
-    /// Path rules that need approval can refuse the
-    /// merge until an owner approves. A branch stacked on another feature branch can't
-    /// land directly: merge the bottom of the stack first and the server
-    /// restacks the rest onto main (`--into-parent` folds it into its parent
-    /// locally instead). Use `--dry-run --json` for a read-only prediction,
-    /// certified against the remote main head, first.
+    /// This is a remote mutation, not a local-only merge: `oak merge` first
+    /// pushes BRANCH (default: the current branch), then the Oak server
+    /// squash-merges it into main, advancing the remote main and closing the
+    /// branch; the closed state is mirrored locally. There is no later `oak
+    /// push` step. The branch description becomes the squash commit message.
+    /// Nothing runs on the server before or after it; record what passed with
+    /// marks (`oak mark`). Path rules that need approval can refuse the merge
+    /// until an owner approves. Use `--dry-run --json` for a read-only
+    /// prediction, certified against the remote main head, first.
     Merge {
         /// Continue a merge after resolving conflicts
         #[arg(long)]
@@ -150,13 +146,6 @@ pub(super) enum Commands {
 
         /// Branch to merge (defaults to current branch)
         branch: Option<String>,
-
-        /// For a branch stacked on another feature branch: merge it into
-        /// that parent branch locally (folding it in) instead of refusing.
-        /// Without this, stacks land bottom-up through `oak merge` on the
-        /// bottom branch.
-        #[arg(long)]
-        into_parent: bool,
 
         /// Emit machine-readable JSON. With --dry-run this emits the merge
         /// prediction; otherwise it emits the actual server merge result.
@@ -194,17 +183,6 @@ pub(super) enum Commands {
         /// Create a new branch and switch to it. Omit NAME to generate one.
         #[arg(short = 'c', long = "create")]
         create: bool,
-
-        /// With -c: stack the new branch on the current branch instead of
-        /// main. It starts at the current branch's head, merges back into it,
-        /// and is restacked onto main once the current branch lands.
-        #[arg(long, requires = "create", conflicts_with = "parent")]
-        stack: bool,
-
-        /// With -c: stack the new branch on BRANCH (an open feature branch)
-        /// instead of main. `--parent main` is the default, unstacked branch.
-        #[arg(long, value_name = "BRANCH", requires = "create")]
-        parent: Option<String>,
 
         /// Start from latest available main cleanly, discarding current working-tree changes
         #[arg(long)]
@@ -339,12 +317,6 @@ pub(super) enum Commands {
         action: ConflictCommands,
     },
 
-    /// Detach HEAD at a commit (full hash or unique prefix)
-    Checkout {
-        /// Commit hash, or a unique short prefix (≥ 4 hex chars)
-        reference: String,
-    },
-
     /// Restore working directory files to their HEAD state
     Restore {
         /// Paths to restore (restores everything if omitted)
@@ -402,31 +374,8 @@ pub(super) enum Commands {
         fingerprint: bool,
     },
 
-    /// Show repository and branch metadata
-    Info {
-        /// Emit machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
-
     /// Print the current HEAD commit hash, bare, for scripts
     Hash,
-
-    /// Compatibility alias for `oak hash`.
-    RevParse {
-        /// Print a short hash, compatible with git rev-parse --short HEAD
-        #[arg(long)]
-        short: bool,
-
-        /// Revision to resolve. Oak currently supports HEAD here.
-        rev: String,
-    },
-
-    /// Local database maintenance (compaction, etc.)
-    Maintenance {
-        #[command(subcommand)]
-        action: MaintenanceCommands,
-    },
 
     /// Show commit history
     ///
@@ -470,11 +419,10 @@ pub(super) enum Commands {
         plan: bool,
     },
 
-    /// Update this branch, then merge in its parent
+    /// Update this branch, then merge in main
     ///
     /// Bring the local clone fully up to date: fetch new commits on the current
-    /// branch from the remote, then merge in any changes from the parent
-    /// branch.
+    /// branch from the remote, then merge in any changes from main.
     ///
     /// Also the recovery for a working-tree update that was killed part-way
     /// (`oak status --json` reports `progress_state.kind:
@@ -552,15 +500,24 @@ pub(super) enum Commands {
     // Args in their own struct, like `Diff` (debug stack frame).
     Clone(CloneArgs),
 
-    /// Check remote content integrity, commits to bytes
+    /// Check integrity: remote content, local refs, trees, files
     ///
+    /// With --repo, check remote content integrity, commits to bytes.
     /// Exits 0 when verified, 6 when the proof found a problem, and 8 when
     /// the proof ran out of budget (inconclusive — narrow it with --depth).
     /// `--json` adds `outcome`: `verified`, `failed`, or `inconclusive`.
+    ///
+    /// The subcommands are narrower diagnostics: `refs`, `tree` and `file`
+    /// check the local checkout, `blob` inspects one blob on the remote, and
+    /// `compact` rewrites an old local database in the current format.
+    #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
     Doctor {
+        #[command(subcommand)]
+        action: Option<DoctorCommands>,
+
         /// Repository in ORG/REPO form
-        #[arg(long, value_name = "ORG/REPO")]
-        repo: String,
+        #[arg(long, value_name = "ORG/REPO", required = true)]
+        repo: Option<String>,
 
         /// Remote server URL
         #[arg(short, long)]
@@ -589,24 +546,6 @@ pub(super) enum Commands {
         json: bool,
     },
 
-    /// Inspect committed files without hydrating them
-    File {
-        #[command(subcommand)]
-        action: FileCommands,
-    },
-
-    /// Inspect local refs from one pinned snapshot (read-only)
-    Refs {
-        #[command(subcommand)]
-        action: RefsCommands,
-    },
-
-    /// Inspect a commit's whole tree (read-only)
-    Tree {
-        #[command(subcommand)]
-        action: TreeCommands,
-    },
-
     /// List the environment variables Oak reads
     ///
     /// List the environment variables Oak itself reads plus known
@@ -622,12 +561,6 @@ pub(super) enum Commands {
     Change {
         #[command(subcommand)]
         action: ChangeCommands,
-    },
-
-    /// Inspect privileged blob integrity evidence
-    Blob {
-        #[command(subcommand)]
-        action: BlobCommands,
     },
 
     /// Manage Oak Pages sites (https://NAME.oak.page/)
@@ -688,6 +621,46 @@ pub(super) enum Commands {
 
         /// Emit machine-readable JSON.
         #[arg(long, global = true)]
+        json: bool,
+    },
+
+    /// Say something about a commit, or read what was said
+    ///
+    /// With --name and --body (or --body-file), file a report on COMMIT
+    /// under that name (`tests`, `server-prod`, `review`). A report is free
+    /// text, usually markdown: its first line is the headline shown on
+    /// History, and the rest (a summary, numbers, the end of a log) is on the
+    /// commit's page. The next report under the same name replaces it.
+    /// Without a body, list the commit's reports (with --name, show that one
+    /// in full). Whether a commit passed something is a mark's move, not a
+    /// report.
+    #[command(group(clap::ArgGroup::new("content").args(["body", "body_file"])))]
+    Report {
+        /// `main`, a full hash or a unique prefix.
+        commit: String,
+        /// What it is about (needed to file one).
+        #[arg(long)]
+        name: Option<String>,
+        /// The report. Over 64 KiB, its start and end are kept.
+        #[arg(long, requires = "name")]
+        body: Option<String>,
+        /// Read the report from a file (`-` for stdin).
+        #[arg(long, value_name = "FILE", requires = "name")]
+        body_file: Option<PathBuf>,
+        /// A link to more.
+        #[arg(long, requires = "content")]
+        url: Option<String>,
+        /// The mark move it is about.
+        #[arg(long, requires = "content")]
+        move_id: Option<i64>,
+        /// The repository as OWNER/NAME, instead of this checkout's.
+        #[arg(long, value_name = "OWNER/NAME")]
+        repo: Option<String>,
+        /// Remote server URL (with --repo).
+        #[arg(short, long)]
+        remote: Option<String>,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
         json: bool,
     },
 
@@ -836,7 +809,7 @@ pub(super) enum Commands {
     /// Print one file from the remote
     ///
     /// Print one file from the remote, hash-verified against the pinned commit
-    /// (same as `oak file inspect --remote`). Read-only.
+    /// (same as `oak doctor file --remote`). Read-only.
     Cat {
         /// Repo-relative file path.
         path: String,
@@ -880,13 +853,6 @@ pub(super) enum Commands {
         json: bool,
     },
 
-    /// Create a zip archive of the current directory
-    Archive {
-        /// Output file path (defaults to <directory_name>.zip)
-        #[arg(short, long)]
-        output: Option<PathBuf>,
-    },
-
     /// Approve a branch's changes in paths your groups own
     ///
     /// Where a boundary's approval setting is `required`, `oak merge` is
@@ -897,7 +863,7 @@ pub(super) enum Commands {
     /// An approval comes from a person: use the branch page, or an API key
     /// created with the `Review` scope under Settings → API keys
     /// (`OAK_API_KEY=<key> oak approve`). `oak login` tokens, ordinary keys and
-    /// service accounts are refused. With no --path, approves every touched
+    /// org agents' keys are refused. With no --path, approves every touched
     /// boundary you may. Run from a checkout, or name the target with --repo.
     Approve {
         /// The branch (defaults to the current one).
@@ -932,12 +898,13 @@ pub(super) enum Commands {
 
     /// Export history into a git repository
     ///
-    /// Export this oak repository's history into a fresh git repository (or,
-    /// with --tree-only --at HASH, materialize one verified tree).
+    /// Write a branch's history into a new git repository and check it out
+    /// (or, with --tree-only --at HASH, materialize one verified tree).
     ///
-    /// Replays the current branch's linear ancestry as git commits, preserving
-    /// original author + timestamp. Useful as the documented escape hatch:
-    /// move your code off oak whenever you want.
+    /// Every commit keeps its author, message and timestamp, and merges within
+    /// the branch keep both parents, so a history imported from git exports
+    /// back to the same commits. Every tracked file is written, whatever
+    /// .gitignore or your git hooks say.
     Export {
         /// Destination directory for the new git repo (created if missing).
         dest: PathBuf,
@@ -952,7 +919,8 @@ pub(super) enum Commands {
         #[arg(long = "git-branch")]
         git_branch: Option<String>,
 
-        /// Write into the destination even if it already contains files.
+        /// Write into a destination that isn't empty. In an existing git
+        /// repository this overwrites the branch and leaves its files alone.
         #[arg(short, long, conflicts_with = "tree_only")]
         force: bool,
 
@@ -1200,13 +1168,13 @@ pub(super) enum Commands {
 }
 
 #[derive(Subcommand)]
-pub(super) enum FileCommands {
+pub(super) enum DoctorCommands {
     /// Verify one committed file's bytes
     ///
     /// Verify one committed file's logical bytes in a pinned local SQLite
     /// snapshot (or, with --remote, read it from one exact remote commit,
     /// hash-verified)
-    Inspect {
+    File {
         /// HEAD or a full 64-character commit hash (resolved once); with
         /// --remote, a remote branch name (head pinned once) or a full hash
         #[arg(long)]
@@ -1231,16 +1199,13 @@ pub(super) enum FileCommands {
         #[arg(long, value_name = "FILE", conflicts_with = "remote")]
         output: Option<PathBuf>,
     },
-}
 
-#[derive(Subcommand)]
-pub(super) enum RefsCommands {
     /// Check local refs for disagreements (read-only)
     ///
     /// Read current branch, branch heads, parent inheritance, legacy HEAD and
     /// the effective HEAD from ONE pinned local SQLite snapshot, and flag any
     /// disagreement between them. Read-only; no network.
-    Inspect {
+    Refs {
         /// List at most this many branches (sorted by name)
         #[arg(long, default_value_t = oak_core::sqlite::refs_inspect::DEFAULT_REFS_MAX_BRANCHES,
               value_parser = clap::value_parser!(u64).range(1..=100_000))]
@@ -1248,16 +1213,13 @@ pub(super) enum RefsCommands {
         #[arg(long)]
         json: bool,
     },
-}
 
-#[derive(Subcommand)]
-pub(super) enum TreeCommands {
     /// List a commit's paths, sizes, and hashes
     ///
     /// Verify and list one pinned commit's complete path set: modes, logical
     /// sizes, BLAKE3 blob ids and SHA-256 of verified bytes. Bounded; a budget
     /// stop is reported as explicit truncation. Local only.
-    Inspect {
+    Tree {
         /// HEAD or a full 64-character commit hash (resolved once)
         #[arg(long)]
         at: String,
@@ -1272,6 +1234,40 @@ pub(super) enum TreeCommands {
         #[arg(long)]
         json: bool,
     },
+
+    /// Inspect one blob's metadata, chunks, and paths
+    ///
+    /// Prove one blob's metadata, mapping, chunks, objects, and affected paths
+    Blob {
+        /// Blob content hash
+        hash: String,
+
+        /// Repository in ORG/REPO form
+        #[arg(long, value_name = "ORG/REPO")]
+        repo: String,
+
+        /// Remote server URL
+        #[arg(short, long)]
+        remote: Option<String>,
+
+        /// Inspect at most this many newest commits on the selected branch
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=10_000))]
+        depth: Option<u32>,
+
+        /// Select a branch for a bounded --depth inspection
+        #[arg(long, requires = "depth")]
+        branch: Option<String>,
+
+        /// Emit the structured content-integrity report
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Compact the local database and reclaim space
+    ///
+    /// Compact the local database: convert to the compact tree/blob storage
+    /// format, drop the legacy tree_entries table, and VACUUM to reclaim space.
+    Compact,
 }
 
 #[derive(Subcommand)]
@@ -1301,56 +1297,7 @@ pub(super) enum ChangeCommands {
 }
 
 #[derive(Subcommand)]
-pub(super) enum BlobCommands {
-    /// Inspect one blob's metadata, chunks, and paths
-    ///
-    /// Prove one blob's metadata, mapping, chunks, objects, and affected paths
-    Info {
-        /// Blob content hash
-        hash: String,
-
-        /// Repository in ORG/REPO form
-        #[arg(long, value_name = "ORG/REPO")]
-        repo: String,
-
-        /// Remote server URL
-        #[arg(short, long)]
-        remote: Option<String>,
-
-        /// Inspect at most this many newest commits on the selected branch
-        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=10_000))]
-        depth: Option<u32>,
-
-        /// Select a branch for a bounded --depth inspection
-        #[arg(long, requires = "depth")]
-        branch: Option<String>,
-
-        /// Emit the structured content-integrity report
-        #[arg(long)]
-        json: bool,
-    },
-}
-
-#[derive(Subcommand)]
 pub(super) enum BranchCommands {
-    /// Preview landing several sibling branches in order
-    ///
-    /// Preview an ordered train of independent sibling branches without
-    /// publishing.
-    Train {
-        /// Explicit source branches, in application order (at most 32).
-        #[arg(required = true)]
-        names: Vec<String>,
-        /// Pin this initial target branch.
-        #[arg(long, default_value = "main")]
-        against: String,
-        /// Pin remote heads and recheck them after bounded preparation.
-        #[arg(long)]
-        remote: bool,
-        /// Emit one machine-readable prediction or stopped-preview document.
-        #[arg(long)]
-        json: bool,
-    },
     /// List branches
     List {
         /// Emit machine-readable JSON
@@ -1520,56 +1467,6 @@ pub(super) enum BranchCommands {
         /// New branch name
         new_name: String,
     },
-
-    /// Close a branch (same as `oak close`)
-    ///
-    /// Defaults to the current branch. Takes exactly the arguments of `oak
-    /// close`, and runs it: see `oak close --help` for closing several remote
-    /// branches pinned to exact heads.
-    Close {
-        /// Branch name, or BRANCH@FULL_HEAD (repeatable with --remote --json)
-        #[arg(value_name = "NAME")]
-        names: Vec<String>,
-
-        /// Close the branch on the configured remote without switching to it
-        #[arg(long)]
-        remote: bool,
-
-        /// Explicit audit reason for closing the branch
-        #[arg(long, value_name = "REASON")]
-        reason: Option<String>,
-
-        /// Emit machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
-}
-
-impl Commands {
-    /// Rewrite `oak branch close ...` into the `oak close ...` it aliases, so
-    /// dispatch, JSON error envelopes and exit codes are the same for both.
-    /// `--show-current` is left alone for the branch handler to refuse.
-    pub(super) fn resolve_aliases(self) -> Self {
-        match self {
-            Commands::Branch {
-                json: branch_json,
-                show_current: false,
-                action:
-                    Some(BranchCommands::Close {
-                        names,
-                        remote,
-                        reason,
-                        json,
-                    }),
-            } => Commands::Close {
-                names,
-                remote,
-                reason,
-                json: json || branch_json,
-            },
-            command => command,
-        }
-    }
 }
 
 #[derive(Subcommand)]
@@ -2131,13 +2028,6 @@ pub(super) struct CloneArgs {
     /// The receipt's `seed` block reports reuse counts.
     #[arg(long = "from", value_name = "LOCAL_CHECKOUT")]
     pub(super) from: Option<PathBuf>,
-
-    /// For a git URL: keep the clone git-backed instead of importing its
-    /// history into Oak storage. Oak commands then work on the clone's
-    /// `.git` directly and `oak push` / `oak pull` talk to the same host
-    /// (GitHub, GitLab, ...).
-    #[arg(long)]
-    pub(super) git: bool,
 }
 
 #[derive(clap::Args)]
@@ -2254,6 +2144,30 @@ pub(super) enum SkillCommands {
         /// Install user-wide (~/.claude/skills) instead of into the current repo.
         #[arg(long)]
         global: bool,
+        /// Print one receipt: path, files written, and the next command.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show whether installed copies match this CLI
+    ///
+    /// Reports the copy in this repo's `.claude/skills/` (when run inside a
+    /// repo) and the user-wide one in `~/.claude/skills/`, each as `current`,
+    /// `stale` or `missing`. A copy goes stale when the CLI is upgraded; the
+    /// output names the install command that refreshes it.
+    Status {
+        /// Print one JSON document with every copy and its state.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print a bundled skill file to stdout
+    ///
+    /// Prints SKILL.md by default, or a reference file such as
+    /// `references/commands.md` (or just `commands.md`). Useful for agents
+    /// that don't load skills from disk: they read the copy that matches this
+    /// binary without installing anything.
+    Show {
+        /// The file to print (default: SKILL.md).
+        file: Option<String>,
     },
 }
 
@@ -2809,7 +2723,7 @@ pub(super) enum MarkCommands {
         /// Where it starts: `main`, a full hash or a unique prefix.
         #[arg(long)]
         commit: Option<String>,
-        /// The group whose members move it (service accounts on it count).
+        /// The group whose members move it (org agents on it count).
         #[arg(long, value_name = "GROUP")]
         owner_group: Option<String>,
         /// Point into this root instead of main.
@@ -2825,40 +2739,12 @@ pub(super) enum MarkCommands {
         /// Let its owners roll it back, not only repo admins.
         #[arg(long)]
         allow_group_rollback: bool,
-        /// Sign its grants with this legacy identity's environment id, so a
-        /// deploy box that verifies the old protected workflow's grants
-        /// accepts the mark's. Needs all five `--legacy-*` flags (the values
-        /// are in `oak mark show MARK --json` of a mark that has them).
-        #[arg(
-            long,
-            value_name = "ID",
-            requires_all = [
-                "legacy_environment_name",
-                "legacy_workflow_path",
-                "legacy_workflow_hash",
-                "legacy_policy_version",
-            ]
-        )]
-        legacy_environment_id: Option<i64>,
-        /// The legacy identity's environment name (with --legacy-environment-id).
-        #[arg(long, value_name = "NAME", requires = "legacy_environment_id")]
-        legacy_environment_name: Option<String>,
-        /// The legacy identity's workflow path (with --legacy-environment-id).
-        #[arg(long, value_name = "PATH", requires = "legacy_environment_id")]
-        legacy_workflow_path: Option<String>,
-        /// The legacy identity's workflow hash, 64 hex (with
-        /// --legacy-environment-id).
-        #[arg(long, value_name = "HASH", requires = "legacy_environment_id")]
-        legacy_workflow_hash: Option<String>,
-        /// The legacy identity's policy version (with --legacy-environment-id).
-        #[arg(long, value_name = "N", requires = "legacy_environment_id")]
-        legacy_policy_version: Option<i64>,
         /// A line saying what the mark means.
         #[arg(long)]
         description: Option<String>,
-        /// A service account that follows it: gets its moves' grants and
+        /// An org agent that follows it: gets its moves' grants and
         /// reports on them, but can't move it (repeatable).
-        #[arg(long = "follower", value_name = "SERVICE_ACCOUNT")]
+        #[arg(long = "follower", value_name = "AGENT")]
         followers: Vec<String>,
     },
     /// Move a mark forward to a commit on main
@@ -2903,13 +2789,8 @@ pub(super) enum MarkCommands {
         #[arg(long)]
         yes: bool,
     },
-    /// Say something about a commit: tests, a deploy, a review
-    ///
-    /// File a report on a commit under a name (`tests`, `server-prod`). A
-    /// report is free text, usually markdown: its first line is the headline
-    /// shown on History, and the rest (a summary, numbers, the end of a log)
-    /// is on the commit's page. The next report under the same name replaces
-    /// it. Whether a commit passed something is a mark's move, not a report.
+    /// File a report on a commit (an alias of `oak report`)
+    #[command(hide = true)]
     Report {
         /// `main`, a full hash or a unique prefix.
         commit: String,
@@ -2937,9 +2818,10 @@ pub(super) enum MarkCommands {
     ///
     /// Wait for MARK to move, check the commit out into a work dir (a clone
     /// of the repo, made the first time), and run the script there with
-    /// OAK_COMMIT, OAK_MARK, OAK_MOVE_ID and the OAK_CI_* variables the
-    /// deploy scripts read, grant included. Reports "deploying", then
-    /// "live" or "failed" with the end of the output. One move at a time; when
+    /// OAK_COMMIT, OAK_MARK, OAK_MOVE_ID, OAK_REPO_ID and the move's signed
+    /// grant (OAK_GRANT, OAK_GRANT_SIGNATURE). Files a report on the commit
+    /// under the mark's name (see `oak report`): "deploying", then "live" or
+    /// "failed" with the end of the output. One move at a time; when
     /// several land meanwhile, only the newest runs. The last move handled is
     /// kept in a state file, so a restart picks up where it stopped.
     Follow {
@@ -2964,9 +2846,9 @@ pub(super) enum MarkCommands {
         /// Run the script in the work dir without checking anything out.
         #[arg(long)]
         no_checkout: bool,
-        /// Run the script even when the server sends no grant or OAK_CI_*
-        /// variables (when this credential isn't one of the mark's
-        /// followers). Without it that is an error.
+        /// Run the script even when the server sends no grant (when this
+        /// credential isn't one of the mark's followers). Without it that is
+        /// an error.
         #[arg(long)]
         no_grant: bool,
         /// The name reports go under (default: the mark's).
@@ -3152,9 +3034,9 @@ pub(super) enum GroupCommands {
         /// The repo, as REPO or ORG/REPO.
         repo: String,
     },
-    /// Put the org's agents (service accounts) on groups
+    /// Put the org's agents on groups
     ///
-    /// The org's agents (service accounts) on groups. An agent reaches what the
+    /// The org's own agents (non-human accounts) on groups. An agent reaches what the
     /// groups it's on reach, never its creator's access.
     Agent {
         #[command(subcommand)]
@@ -3198,13 +3080,4 @@ pub(super) enum GroupAgentCommands {
         /// Agent name.
         agent: String,
     },
-}
-
-#[derive(Subcommand)]
-pub(super) enum MaintenanceCommands {
-    /// Compact the local database and reclaim space
-    ///
-    /// Compact the local database: convert to the compact tree/blob storage
-    /// format, drop the legacy tree_entries table, and VACUUM to reclaim space.
-    Compact,
 }

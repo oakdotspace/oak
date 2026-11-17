@@ -684,7 +684,7 @@ mod tests {
     #[test]
     fn acquire_creates_missing_lock_directory() {
         let temp = tempfile::tempdir().unwrap();
-        let oak_dir = temp.path().join(".git/oak");
+        let oak_dir = temp.path().join("nested/.oak");
         assert!(!oak_dir.exists());
 
         let lock = WorkdirLock::acquire(&oak_dir).unwrap();

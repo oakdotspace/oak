@@ -210,6 +210,6 @@ visible.
 oak export /path/to/new-git-repo [--git-branch main]
 ```
 
-Replays the current branch's linear ancestry as git commits (author +
-timestamp preserved). Use when someone needs the history in git tooling —
+Writes the current branch's history as git commits (author, message and
+timestamp preserved) and checks it out. Use when someone needs the history in git tooling —
 not for day-to-day work.

@@ -111,7 +111,7 @@ const IDENTITY_FIELDS: [&str; 6] = [
 ];
 
 // ---------------------------------------------------------------------------
-// status / info / branch show identity (fb-168a, fb-371, fb-296)
+// status / branch show identity (fb-168a, fb-371, fb-296)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -120,7 +120,6 @@ fn unlinked_checkout_reports_root_and_null_remote_identity() {
     let branch = fixture.branch();
     for args in [
         vec!["status", "--json"],
-        vec!["info", "--json"],
         vec!["branch", "show", branch.as_str(), "--json"],
     ] {
         let output = fixture.run(&args);
@@ -154,20 +153,19 @@ fn linked_checkout_reports_identity_and_web_urls() {
     fixture.link("https://oak.example/", "acme", "web");
     let branch = fixture.branch();
     let review = format!("https://oak.example/acme/web/branches/{branch}");
-    for args in [vec!["status", "--json"], vec!["info", "--json"]] {
-        let output = fixture.run(&args);
-        assert!(output.status.success(), "{args:?}: {output:?}");
-        let value = json(&output);
-        assert_eq!(value["repo_owner"], "acme");
-        assert_eq!(value["repo_name"], "web");
-        assert_eq!(value["remote_url"], "https://oak.example/");
-        assert_eq!(value["repository_root"], fixture.root());
-        assert_eq!(value["web_url"], "https://oak.example/acme/web");
-        assert_eq!(value["review_url"], review.as_str());
-        // Existing fields are untouched (append-only schema).
-        assert_eq!(value["schema_version"], 1);
-        assert_eq!(value["branch"], branch.as_str());
-    }
+    let args = ["status", "--json"];
+    let output = fixture.run(&args);
+    assert!(output.status.success(), "{args:?}: {output:?}");
+    let value = json(&output);
+    assert_eq!(value["repo_owner"], "acme");
+    assert_eq!(value["repo_name"], "web");
+    assert_eq!(value["remote_url"], "https://oak.example/");
+    assert_eq!(value["repository_root"], fixture.root());
+    assert_eq!(value["web_url"], "https://oak.example/acme/web");
+    assert_eq!(value["review_url"], review.as_str());
+    // Existing fields are untouched (append-only schema).
+    assert_eq!(value["schema_version"], 1);
+    assert_eq!(value["branch"], branch.as_str());
 
     // A subdirectory still reports the working-tree root.
     let sub = fixture.repo_dir.path().join("nested/dir");
@@ -763,7 +761,6 @@ fn stored_remote_userinfo_is_never_printed() {
     let branch = fixture.branch();
     for args in [
         vec!["status", "--json"],
-        vec!["info", "--json"],
         vec!["branch", "show", branch.as_str(), "--json"],
         vec!["open", "--json"],
         vec!["open", "--print"],

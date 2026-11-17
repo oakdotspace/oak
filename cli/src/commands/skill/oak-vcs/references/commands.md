@@ -6,9 +6,9 @@ First compiled from `oak <command> --help` at v0.101 and updated incrementally s
 
 - [Create or get a repo](#create-or-get-a-repo): init, clone
 - [Working tree](#working-tree): status, diff, commit, restore, reset, conflict, change capture/export
-- [Branches & tasks](#branches--tasks): branch, start, switch, checkout, stacked branches, desc, finish, close, split
+- [Branches & tasks](#branches--tasks): branch, start, switch, desc, finish, close, split
 - [Review & merge](#review--merge): merge (approvals: [Groups](#approvals))
-- [History & inspection](#history--inspection): log, hash, info, agent state, file/tree/refs inspect
+- [History & inspection](#history--inspection): log, hash, agent state, doctor file/tree/refs
 - [Sparse checkouts](#sparse-checkouts): sparse, restricted content
 - [Sync with the server](#sync-with-the-server): push, pull, fetch
 - [Account & repos](#account--repos): login/logout/whoami, auth status, repo list, repo visibility
@@ -17,20 +17,23 @@ First compiled from `oak <command> --help` at v0.101 and updated incrementally s
 - [Marks](#marks): mark list, show, create, move, rollback, log, report, follow (what has passed what; deploys)
 - [Sites](#sites): Oak Pages
 - [Retention](#retention): retention list, set, remove; expired history versions
-- [Repo health](#repo-health): doctor, blob info
-- [More](#more): export, environment, archive, open, feedback, completions, upgrade, maintenance, skill
+- [Repo health](#repo-health): doctor, doctor blob, doctor compact
+- [More](#more): export, environment, open, feedback, completions, upgrade, skill
 - Elsewhere: merging, marks and branch review in [merging.md](merging.md)
 - [MCP server](#mcp-server): oak mcp
 
 ## Create or get a repo
 
-### oak init [PATH] [--json] [--git]
-Initialize a repository in the current (or given) directory. `--json` never
-prompts and prints one receipt (`kind: init`, `path`, `branch`,
-`imported_commit_count`). `--git` creates a plain git repository that Oak
-reads and writes directly, so it can be hosted on any git server (`oak push` /
-`oak pull` go through `git`; see `docs/git-backend.md`). It can't be combined
-with `--json`.
+### oak init [PATH] [--json] [--import-git | --no-import-git]
+Initialize a repository in the current (or given) directory. Inside a git
+checkout, `--import-git` imports the git history (files on disk are left as
+they are; what differs from the last git commit shows in `oak status`) and
+`--no-import-git` starts empty beside it. On a terminal it asks; without one
+it refuses (exit 2) until you pick. `--json` never prompts and prints one
+receipt (`kind: init`, `path`, `branch`, `imported_commit_count`, and
+`git_import` with `skipped_paths`, `skipped_submodules`, `octopus_merge_count`,
+`shallow_git_history`). Oak does not open a plain git checkout (`.git` with no
+`.oak/`) as a repository; run `oak init --import-git` there to import it.
 
 ### oak clone [ORG/REPO] [DEST]
 Clone from the server. Bare `repo` defaults to your personal org. Omitting
@@ -85,9 +88,7 @@ the repo opens an interactive picker — always pass it when unattended.
   `selected_branch_snapshot_bound: true`. `--detached` still cannot be
   combined with `--branch`, and `--branch main` stays refused.
 - `-r, --remote URL` — server URL
-- A git URL instead of `ORG/REPO` imports that repository's history into Oak;
-  add `--git` to keep the clone git-backed (Oak works on its `.git`, and
-  `oak push` / `oak pull` talk to the same git host)
+- A git URL instead of `ORG/REPO` imports that repository's history into Oak
 
 ## Working tree
 
@@ -251,7 +252,7 @@ not migrate or backfill them.
 
 ## Branches & tasks
 
-### oak branch [list|show|diff|review|triage|train|rename|close] [--json]
+### oak branch [list|show|diff|review|triage|rename|close] [--json]
 - bare / `list` — list branches; `--show-current` prints the current name
 - `show NAME` — one branch
 - `diff NAME` — checkout-free diff summary; `--remote` pins the remote heads,
@@ -263,9 +264,6 @@ not migrate or backfill them.
   conflict prediction; `--remote` reviews the remote branch without switching
 - `triage` — batch analysis over many branches (`--against`, `--status`,
   `--only BUCKET`, `--limit`, `--analysis-depth`)
-- `train A B ... --against main --json` — cumulative read-only preview of
-  sibling branches landing in that order (see
-  [merging.md](merging.md#reviewing-branches-without-switching))
 - `rename OLD NEW`
 - `close [NAME]` — alias for `oak close` with the same arguments, output and
   exit codes
@@ -314,7 +312,8 @@ publication request; they cannot silently ignore the expected-head fence.
 
 ### oak switch [NAME]
 - `NAME` — switch to a branch (fetched from remote when not local), or with
-  `-d/--detach`, detach HEAD at a commit hash
+  `-d/--detach`, detach HEAD at a commit (full hash or unique prefix of at
+  least 4 hex characters)
 - `-c, --create [NAME]` — create off latest main, verified against the remote
   each time (generated name if omitted); keeps dirty files that main didn't
   change and refuses (exit 4, `local_changes_would_be_overwritten`) when main
@@ -323,15 +322,7 @@ publication request; they cannot silently ignore the expected-head fence.
 - `--clean` — discard working-tree changes and start from fresh main
 - `--json` — one receipt (`kind: switch`, `branch`, `head`,
   `previous_branch`, `previous_head`); needs NAME or `-c`
-- `-c NAME --stack` — stack the new branch on the current branch instead of
-  main (starts at its head; dirty files carry over)
-- `-c NAME --parent BRANCH` — stack on another open local branch (needs a
-  clean tree, or `--clean`); `--parent main` is an ordinary branch
 - Bare `oak switch` is an interactive picker — avoid unattended
-
-### oak checkout HASH
-Detach HEAD at a commit (full hash or unique prefix of at least 4 hex
-characters). `oak switch -d HASH` also detaches; `oak switch BRANCH` comes back.
 
 ### Recovering an interrupted switch
 
@@ -348,23 +339,6 @@ preserve it, then retry. Newly created files outside the recorded switch paths
 are preserved. A prior `--clean` request still authorizes deleting the original
 untracked files recorded by that switch; it does not authorize deleting new
 unrelated files created after the interruption.
-### Stacked branches
-A stacked branch's parent is another open branch (`main <- a <- b`), so its
-work builds on unmerged work.
-- `oak diff --branch`, `oak status`, and review show only the branch's own
-  work against its parent.
-- `oak pull` fetches the parent from the remote and merges it in, the same
-  way a `main`-parented branch merges `main`.
-- `oak push` refuses until the parent is on the remote. Push the bottom of
-  the stack first.
-- Land bottom-up. `oak merge` on a stacked branch refuses and names the
-  bottom branch. When a branch lands (or closes), the server restacks its
-  open children onto its own parent; the merge JSON lists them in
-  `restacked_branches`. `oak pull` in a child then adopts the new parent and
-  merges it in; the pull receipt reports `restacked_from`.
-- `oak merge --into-parent` folds a stacked branch into its parent locally
-  instead.
-
 ### oak desc [TEXT] | --file FILE [--append] [--json]
 Set the current branch description (`-` for stdin). This becomes the
 squash-merge message. `--append` adds the text after a blank line instead
@@ -382,7 +356,7 @@ operation blocks further push/finish advice until it is reconciled and
 explicitly retired.
 
 ### oak close [NAME]
-Close a branch (also available as `oak branch close`).
+Close a branch.
 - `--remote --reason R --json` — close a remote branch without switching to it.
   A remote close (single or many) only updates branch metadata locally; it
   never moves a local head that is ahead of or diverged from the remote. The
@@ -432,9 +406,7 @@ Nothing else does: Oak runs none of your code on the server; see
 
 ### oak merge [BRANCH]
 Squash-merge into `main`, server-side. Test locally first: nothing runs on
-the server before or after the merge. A stacked branch is refused:
-land the bottom of its stack first (see [Stacked branches](#stacked-branches)),
-or fold it into its parent locally with `--into-parent`. See
+the server before or after the merge. See
 [merging.md](merging.md) for `--force` (approvals),
 `--dry-run --json`, and `--continue`/`--abort`.
 
@@ -455,9 +427,6 @@ or fold it into its parent locally with `--into-parent`. See
 ### oak hash
 Print the current HEAD commit hash.
 
-### oak info [--json]
-Repo/branch metadata (org/repo link, remote, current branch).
-
 ### oak agent state [--json] [--compact] [--refresh] [--publication-after ID]
 One compact JSON document with current state and the next useful agent
 actions. `--refresh` also refreshes remote freshness fields and read-only
@@ -469,7 +438,7 @@ access; it refuses a record owned by a live process.
 
 ### Pinned local file evidence
 
-#### oak file inspect --at HEAD|FULL_HASH --json PATH [--max-bytes N]
+#### oak doctor file --at HEAD|FULL_HASH --json PATH [--max-bytes N]
 
 Inspect one committed file in a native local SQLite checkout without changing
 refs, database contents, or the working tree. `PATH` is repository-relative
@@ -478,7 +447,7 @@ empty or control components. Tracked `.oak/workflows` files (older history) are 
 paths are looked up only in committed trees, never read from the filesystem.
 `--at` is required: `HEAD` resolves once
 inside a pinned read snapshot; an explicit revision must be 64 lowercase hex
-characters. Branch names, prefixes and Git backends are unsupported
+characters. Branch names and prefixes are unsupported
 locally; remote repositories use `--remote` (below). No hydration or working-copy fallback occurs.
 
 The metadata-only JSON binds the local repository root, resolved commit, root
@@ -510,7 +479,7 @@ lexically against the current directory, and an existing path or a path inside
 `.oak` is refused, and nothing is created when the
 file does not verify. The JSON `output` object reports `written` and `bytes`.
 
-#### oak tree inspect --at HEAD|FULL_HASH --json [--max-files N] [--max-bytes B]
+#### oak doctor tree --at HEAD|FULL_HASH --json [--max-files N] [--max-bytes B]
 
 List one pinned commit's complete path set from the local SQLite snapshot:
 per file `path`, `mode`, `blob`, logical `size`, `sha256` and `status`. Every
@@ -521,7 +490,7 @@ stop the listing at an explicit point: `truncated: true` plus
 `recommended_next_commands`. `complete: true` (exit 0) only when every path was
 listed and verified; missing objects stay listed with their own status.
 
-#### oak refs inspect [--json] [--max-branches N]
+#### oak doctor refs [--json] [--max-branches N]
 
 Every local ref from ONE pinned SQLite read transaction: `current_branch`,
 `attached`, legacy `metadata.head`, every branch's own head, parent
@@ -532,7 +501,7 @@ its `source` (`current_branch_head`, `parent_inheritance`,
 `dangling_parent`, `current_branch_unknown`. Exit 0 only when `consistent`.
 Read-only; no network.
 
-#### oak file inspect --remote --at BRANCH|FULL_HASH PATH [--json] [--max-bytes N]
+#### oak doctor file --remote --at BRANCH|FULL_HASH PATH [--json] [--max-bytes N]
 
 Read one committed file from the configured remote without a clone or checkout.
 A branch name is pinned once from the remote branch list; a full 64-hex hash is
@@ -627,9 +596,7 @@ establishes a baseline; subsequent remote edits refresh automatically.
 Responses that started before a newer local metadata update cannot overwrite
 or acknowledge that update. Retry `oak pull` for a fresh description snapshot.
 
-Fetch the current branch, then merge in the parent branch. A stacked parent
-is fetched from the remote first. If it has landed or closed, the branch is
-restacked onto that parent's parent, and that is what gets merged in.
+Fetch the current branch, then merge in `main`.
 - `-f` — discard local commits not on remote; sync to remote HEAD
 - `--continue` / `--abort` — resume/abandon a conflicted parent-sync
 - `--json` — one receipt: heads before/after, parent heads, description,
@@ -685,15 +652,15 @@ oak group invite web alice                # adds them to the org first (org owne
 oak group remove web alice
 oak group grant web mono --role write     # org owners/admins; `grant public REPO` makes it public
 oak group revoke web mono                 # `revoke public REPO` makes it private
-oak group agent list --json               # the org's agents (service accounts) and their groups
+oak group agent list --json               # the org's agents and their groups
 oak group agent add web deploy-bot        # the agent reaches what web reaches (maintainers of web may)
 oak group agent remove web deploy-bot
 oak group switch web                      # this checkout works as @group/web (see below)
 oak group switch --clear                  # back to your own access
 ```
 
-An org's **agents** (service accounts, created under the org's Settings →
-Agents) reach what the groups they're on reach, never their creator's
+An org's **agents** (its own non-human accounts, created under the org's
+Settings → Agents) reach what the groups they're on reach, never their creator's
 access. A new agent is on no group, so it reaches only public repos until
 `oak group agent add` puts it on one. Built-in groups don't take agents.
 
@@ -760,7 +727,7 @@ oak approve --repo acme/mono --branch feature --json   # no checkout
 
 An approval comes from a person: the branch page, or an API key created with
 the `Review` scope under Settings → API keys (`OAK_API_KEY=<key> oak approve`).
-`oak login` tokens, ordinary keys and service accounts are refused with
+`oak login` tokens, ordinary keys and org agents' keys are refused with
 `review_key_required`. **Agents: never approve.** Report who needs to.
 
 ### Partial checkouts (views)
@@ -888,8 +855,6 @@ oak mark create server-prod --owner-group deploy --requires server-good   # org 
 oak mark move server-good main --note "tests pass" --json
 oak mark rollback server-prod 1d9e0c77 --json   # admins, or owners with --allow-group-rollback
 oak mark log server-prod -n 20 --json      # moves, newest first, with their reports
-oak mark report main --name tests --body "412 passed"
-oak mark report main --name tests --body-file report.md   # `-` for stdin
 oak mark follow server-prod --run scripts/deploy.sh [--dir DIR] [--once] [-- ARGS]
 ```
 
@@ -898,27 +863,43 @@ oak mark follow server-prod --run scripts/deploy.sh [--dir DIR] [--once] [-- ARG
   `--requires` marks are behind the commit is refused with
   `requirements_unmet`, naming them. Commits: `main`, a full hash, or a
   unique prefix (7+).
-- Moving takes the owner group (service accounts on it count), or any writer
+- Moving takes the owner group (org agents on it count), or any writer
   for a mark with no owner group; `--approver USER` marks move only for those
-  people acting as themselves. A mark with a legacy identity or approvers is
-  protected: an API key needs the `release` scope, an agent key never moves
+  people acting as themselves. A mark with approvers (or a fixed grant identity,
+  set through the API) is protected: an API key needs the `release` scope, an agent key never moves
   it.
-- `--follower SERVICE_ACCOUNT` lists who follows it: only followers get a
-  move's grant and `OAK_CI_*` environment, and report on its moves with a
+- `--follower AGENT` lists who follows it: only followers get a
+  move's grant (`OAK_GRANT`), and report on its moves with a
   read-only key; they can't move it. A create move is never deployed.
   `follow` as a non-follower stops with an error unless `--no-grant`.
 - `follow` waits for a move, checks the commit out into the work dir (a clone
   made the first time), runs the script with `OAK_COMMIT`, `OAK_MARK`,
-  `OAK_MOVE_ID` and the `OAK_CI_*` deploy variables (grant included), and
-  reports "deploying (move #N …)", then "live (move #N)" or "failed (move #N)"
+  `OAK_MOVE_ID`, `OAK_MOVE_KIND`, `OAK_LINE`, `OAK_REPO_ID`, and the move's
+  signed grant (`OAK_GRANT`, `OAK_GRANT_SIGNATURE`, base64; the deprecated
+  `OAK_CI_*` names are still set), and reports "deploying (move #N …)", then "live (move #N)" or "failed (move #N)"
   followed by the output's tail. Newest move
   wins; the state file makes restarts safe. `--once` exits after one move (0
   when none came). Under `--json` the script's stdout goes to stderr.
-- A report is free text (usually markdown): its first line is the headline
-  shown on History, the rest is on the commit's page; over 64 KiB its start
-  and end are kept. JSON has `headline` and `body` (lists of moves carry only
-  `headline`). The next report under a name on a commit replaces it. Whether a
-  commit passed is a mark's move, not a report: read reports, move marks.
+
+### oak report COMMIT [--name NAME] [--body TEXT | --body-file FILE] [--repo ORG/REPO] [-r URL] [--json]
+Free text about a commit, filed under a name (`tests`, `server-prod`, `review`).
+
+```bash
+oak report main --name tests --body "412 passed"
+oak report main --name tests --body-file report.md   # `-` for stdin
+oak report main --name tests --body "..." --url URL --move-id 12
+oak report main --json                              # the commit's reports
+oak report main --name tests                        # one report, in full
+```
+
+- Filing needs `--name` and a body; `--url` and `--move-id` need a body.
+  Without a body it lists (`commit`, `reports[]` with `name`, `headline`,
+  `body`, `url`, `move_id`, `reporter`, `updated_at`).
+- A report's first line is the headline shown on History, the rest is on the
+  commit's page; over 64 KiB its start and end are kept. Lists of moves carry
+  only `headline`. The next report under a name on a commit replaces it.
+  Whether a commit passed is a mark's move, not a report: read reports, move
+  marks. `oak mark report` still files one (hidden alias).
 
 ## Sites
 
@@ -1003,7 +984,7 @@ cheap structural mode. Physical `existence`/`bytes` modes require login;
 JSON adds `outcome`: `verified` (exit 0), `failed` (exit 6), or `inconclusive`
 (exit 8 — the proof ran out of budget; narrow it with `--depth N`).
 
-### oak blob info HASH --repo ORG/REPO [-r URL] [--depth N [--branch NAME]] [--json]
+### oak doctor blob HASH --repo ORG/REPO [-r URL] [--depth N [--branch NAME]] [--json]
 Platform-admin, target-only byte evidence. It is deliberately bounded at
 100,000 chunks / 256 MiB and reports truncation instead of adding an unbounded
 bypass; unrelated reachable blobs do not consume the target byte budget.
@@ -1013,11 +994,20 @@ window is the only truncation, the command succeeds and prints the proven
 scope; pass `--depth N` (and optionally `--branch NAME`) to choose an explicit
 bounded primary-chain scope.
 
+### oak doctor compact
+Compact the local database: convert a database made by an older CLI to the
+compact storage format and reclaim space.
+
 ## More
 
 ### oak export DEST [-b BRANCH] [--git-branch NAME] [-f]
-Replay the branch's linear history into a fresh **git** repo, preserving
-author + timestamp. The documented escape hatch off Oak.
+Write the branch's history into a new **git** repo (via `git fast-import`)
+and check it out, preserving author, message and timestamp; same-branch
+merges keep both parents, so an imported git history exports back to the same
+commit ids. Every tracked file is written regardless of `.gitignore`, hooks or
+signing config. `-f` writes into a non-empty DEST; in an existing git repo it
+overwrites that branch and leaves the working tree alone. The documented
+escape hatch off Oak.
 
 ### oak export --tree-only --at HEAD|FULL_HASH DEST [--json] [--max-files N] [--max-bytes B]
 Materialize exactly one pinned tree — no history replay, no git, no `.oak`.
@@ -1040,9 +1030,6 @@ lowercase forms, `HOME`, `TMPDIR`), whether each is set, and its effective
 value (secrets such as `OAK_API_KEY` as presence only; URLs and URL lists with
 userinfo/query stripped), plus background network behaviour: the once-per-24h update check
 (endpoint, 2 s timeout, when it is skipped, last check). Local only.
-
-### oak archive [-o OUTPUT]
-Zip archive of the tree.
 
 ### oak open [--site NAME] [--print|--json]
 Open the repo on the server in a browser, or with `--site NAME` the Oak
@@ -1194,16 +1181,18 @@ once without changing the channel. Every channel downloads from oak.space
 (`background_network.update_check.channel`) and a nightly binary's
 `oak_build_channel` / `oak_build_id`.
 
-### oak maintenance compact
-Compact the local database (convert to the compact storage format and
-reclaim space).
-
 ### oak skill install [--global]
 Install this agent skill into the repo's `.claude/skills/` (or
 `~/.claude/skills/` with `--global`). Re-run after `oak upgrade` to refresh it.
 
 `oak ci` and `oak workflow` were removed with Oak CI: they print one line
 saying so and exit non-zero. Marks replaced them ([Marks](#marks)).
+
+Removed duplicates print the replacement and exit 2: `oak checkout` (use
+`oak switch -d`), `oak rev-parse` (`oak hash`), `oak info` (`oak status
+--json`), `oak archive` (`oak export --tree-only`), `oak branch close`
+(`oak close`). `oak file|tree|refs inspect`, `oak blob info` and
+`oak maintenance compact` moved under `oak doctor`.
 
 ## MCP server
 

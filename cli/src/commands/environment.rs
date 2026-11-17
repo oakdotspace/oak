@@ -115,6 +115,13 @@ pub(crate) const REGISTRY: &[EnvVar] = &[
     },
     EnvVar {
         read_by: "oak",
+        name: "OAK_HTTP_READ_TIMEOUT_SECS",
+        category: "network",
+        policy: ValuePolicy::Shown,
+        description: "How long (1..=3600 s) a request may receive nothing at all before it fails (default 300). It resets on every read, so a transfer that keeps moving is never cut off.",
+    },
+    EnvVar {
+        read_by: "oak",
         name: "OAK_UPLOAD_CONCURRENCY",
         category: "network",
         policy: ValuePolicy::Shown,
@@ -324,53 +331,72 @@ pub(crate) const EXPORTED: &[(&str, &str)] = &[
         "Set by `oak mark follow` for its script: create, forward or rollback.",
     ),
     (
+        "OAK_LINE",
+        "Set by `oak mark follow` for its script: `main`, or `~ROOT` for a mark on a root.",
+    ),
+    (
+        "OAK_REPO_ID",
+        "Set by `oak mark follow` for its script: the repo's numeric id.",
+    ),
+    (
+        "OAK_GRANT",
+        "Set by `oak mark follow` for its script: the move's signed grant (base64).",
+    ),
+    (
+        "OAK_GRANT_SIGNATURE",
+        "Set by `oak mark follow` for its script: the grant's minisign signature (base64).",
+    ),
+    (
         "OAK_CI_REPO_ID",
-        "Set by `oak mark follow` from the move's grant identity.",
+        "Deprecated alias set by `oak mark follow`; use OAK_REPO_ID.",
     ),
     (
         "OAK_CI_COMMIT",
-        "Set by `oak mark follow` from the move's grant identity.",
+        "Deprecated alias set by `oak mark follow`; use OAK_COMMIT.",
     ),
     (
         "OAK_CI_BRANCH",
-        "Set by `oak mark follow` from the move's grant identity.",
+        "Deprecated alias set by `oak mark follow`; use OAK_LINE.",
     ),
     (
         "OAK_CI_WORKFLOW_PATH",
-        "Set by `oak mark follow` from the move's grant identity.",
+        "Deprecated, set by `oak mark follow`: read it from OAK_GRANT instead.",
     ),
     (
         "OAK_CI_WORKFLOW_HASH",
-        "Set by `oak mark follow` from the move's grant identity.",
+        "Deprecated, set by `oak mark follow`: read it from OAK_GRANT instead.",
     ),
     (
         "OAK_CI_EVENT",
-        "Set by `oak mark follow` from the move's grant identity.",
+        "Deprecated, set by `oak mark follow`: read it from OAK_GRANT instead.",
     ),
-    ("OAK_CI_RUN_ID", "Set by `oak mark follow`: the move's id."),
+    (
+        "OAK_CI_RUN_ID",
+        "Deprecated alias set by `oak mark follow`; use OAK_MOVE_ID.",
+    ),
     (
         "OAK_CI_AUTHORIZATION_ID",
-        "Set by `oak mark follow`: the move's single-use authorization.",
+        "Deprecated, set by `oak mark follow`: read it from OAK_GRANT instead.",
     ),
     (
         "OAK_CI_ENVIRONMENT_ID",
-        "Set by `oak mark follow` from the move's grant identity.",
+        "Deprecated, set by `oak mark follow`: read it from OAK_GRANT instead.",
     ),
     (
         "OAK_CI_ENVIRONMENT_NAME",
-        "Set by `oak mark follow` from the move's grant identity.",
+        "Deprecated, set by `oak mark follow`: read it from OAK_GRANT instead.",
     ),
     (
         "OAK_CI_POLICY_VERSION",
-        "Set by `oak mark follow` from the move's grant identity.",
+        "Deprecated, set by `oak mark follow`: read it from OAK_GRANT instead.",
     ),
     (
         "OAK_CI_RELEASE_GRANT",
-        "Set by `oak mark follow`: the move's signed grant (base64).",
+        "Deprecated alias set by `oak mark follow`; use OAK_GRANT.",
     ),
     (
         "OAK_CI_RELEASE_GRANT_SIGNATURE",
-        "Set by `oak mark follow`: the grant's minisign signature (base64).",
+        "Deprecated alias set by `oak mark follow`; use OAK_GRANT_SIGNATURE.",
     ),
 ];
 
@@ -587,7 +613,6 @@ fn update_check() -> UpdateCheck {
             "upgrade",
             "completions",
             "file, refs, tree, environment, change",
-            "branch train",
         ],
         state_file: state_file.map(|path| path.display().to_string()),
         last_check_unix: last,

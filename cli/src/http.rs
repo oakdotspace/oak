@@ -256,9 +256,10 @@ pub(crate) fn chunk_download_cap(declared: u64) -> u64 {
 }
 
 /// Default total time bound for read-only diagnostic requests (`oak auth
-/// status`, `oak repo list`). The shared [`api_client`] has no request
-/// timeout so long transfers are never cut off; these small reads opt in per
-/// request instead, so a stalled server yields a typed "timed out" answer.
+/// status`, `oak repo list`). The shared [`api_client`] has no total request
+/// timeout so long transfers are never cut off (only connect and per-read
+/// stall bounds, see [`stall_bounds`]); these small reads opt in per request
+/// instead, so a stalled server yields a quick typed "timed out" answer.
 pub const READ_ONLY_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// The per-request bound for read-only diagnostics. `OAK_PROBE_TIMEOUT_SECS`
@@ -304,6 +305,35 @@ pub fn stall_bounded_api_client() -> reqwest::Client {
     builder
         .build()
         .expect("building a reqwest client with timeouts cannot fail")
+}
+
+/// How long connecting to the server may take before the request fails.
+pub const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Default bound on a single stalled read (no bytes at all for this long).
+/// It resets on every read, so a transfer that keeps delivering bytes is never
+/// cut off; it only ends requests whose server or connection went silent
+/// (a half-open connection after sleep or a network change, a stalled server).
+pub const STALL_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// [`STALL_READ_TIMEOUT`], or a valid `OAK_HTTP_READ_TIMEOUT_SECS` (1..=3600).
+pub fn stall_read_timeout() -> std::time::Duration {
+    std::env::var("OAK_HTTP_READ_TIMEOUT_SECS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|secs| (1..=3600).contains(secs))
+        .map(std::time::Duration::from_secs)
+        .unwrap_or(STALL_READ_TIMEOUT)
+}
+
+/// Connection-level bounds every long-lived client carries: a connect
+/// timeout, a per-read stall timeout and TCP keepalive. Requests that need a
+/// tighter total deadline still set `.timeout(..)` per request.
+pub(crate) fn stall_bounds(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    builder
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(stall_read_timeout())
+        .tcp_keepalive(std::time::Duration::from_secs(30))
 }
 
 /// Coarse, secret-free description of a transport failure. reqwest's own
@@ -457,9 +487,11 @@ fn build_api_client(view: Option<&ActiveView>) -> reqwest::Client {
 
 fn api_client_builder(view: Option<&ActiveView>) -> reqwest::ClientBuilder {
     ensure_crypto_provider();
-    let mut builder = reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .redirect(reqwest::redirect::Policy::none());
+    let mut builder = stall_bounds(
+        reqwest::Client::builder()
+            .user_agent(USER_AGENT)
+            .redirect(reqwest::redirect::Policy::none()),
+    );
     if let Some(view) = view {
         builder = builder.default_headers(view_headers(view));
     }
