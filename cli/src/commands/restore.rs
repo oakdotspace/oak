@@ -5,6 +5,7 @@ use std::path::Path;
 
 use oak_core::{
     Hash, IgnorePatterns, Manifest, MetadataKey, OakError, Repository, Result, SparseCone,
+    SqliteRepository,
 };
 
 use crate::materialize::{apply_manifest, ApplyOpts};
@@ -70,6 +71,13 @@ pub fn run_reporting(
     // Resolve the source commit
     let (commit_hash, commit) = if let Some(src) = source {
         let hash = Hash::from_hex(src).map_err(|_| OakError::CommitNotFound(src.to_string()))?;
+        let have_tree = match repo.get_commit(&hash)? {
+            Some(c) => repo.has_tree(&c.manifest_hash)?,
+            None => false,
+        };
+        if !have_tree {
+            fetch_source_commit(&ctx, &hash)?;
+        }
         let c = repo
             .get_commit(&hash)?
             .ok_or_else(|| OakError::CommitNotFound(src.to_string()))?;
@@ -282,6 +290,26 @@ pub fn run_reporting(
         }
     }
 
+    // An explicit source can be any commit the server has (a mark's commit
+    // behind main, say), whose blobs a clone or `oak fetch` never brought
+    // down: fetch the ones this restore writes.
+    if source.is_some() {
+        let wanted = Manifest {
+            hash: manifest.hash.clone(),
+            entries: manifest
+                .entries
+                .iter()
+                .filter(|e| matches_target(&e.path))
+                .cloned()
+                .collect(),
+        };
+        super::switch::ensure_manifest_blobs_available(
+            &ctx,
+            &wanted,
+            &format!("commit {}", commit_hash.short()),
+        )?;
+    }
+
     // Materialize through the shared materializer: writes every matching
     // entry, deletes untracked files (matching the path filter), prunes
     // empty dirs on a whole-tree restore, refreshes the stat cache. Withheld
@@ -336,6 +364,42 @@ pub fn run_reporting(
         &files_to_restore,
         &files_to_delete,
     ))
+}
+
+/// Bring `hash` and its tree down from the remote when `--source` names a
+/// commit that isn't fully local. `oak fetch` stores main's history but only
+/// the head's tree, so a commit behind main (what `oak mark follow` restores
+/// when main has moved past the mark) has no manifest until this runs. With
+/// no remote configured there is nothing to ask, and the caller reports the
+/// commit or manifest as missing.
+fn fetch_source_commit(ctx: &crate::resolve::RepoContext, hash: &Hash) -> Result<()> {
+    let repo = SqliteRepository::open(&ctx.db_path()?)?;
+    let Some(remote) = repo
+        .get_metadata(MetadataKey::RemoteUrl)?
+        .map(|r| r.trim_end_matches('/').to_string())
+        .filter(|r| !r.is_empty())
+    else {
+        return Ok(());
+    };
+    let (owner, repo_name) = super::read_repo_identity(&repo)?;
+    let api_key = super::credentials::effective_token_for_repository(&remote, &repo);
+    output::info(&format!("Fetching commit {} from {remote}…", hash.short()));
+    let rt = tokio::runtime::Runtime::new().map_err(|e| OakError::Http(e.to_string()))?;
+    rt.block_on(super::blob_fetch::ensure_commits_local(
+        &repo,
+        &remote,
+        &owner,
+        &repo_name,
+        api_key.as_deref(),
+        std::slice::from_ref(hash),
+    ))
+    .map_err(|e| match e {
+        OakError::CommitNotFound(_) | OakError::ManifestNotFound(_) => e,
+        e => OakError::Server(format!(
+            "commit {} isn't local and could not be fetched from {remote}: {e}",
+            hash.short()
+        )),
+    })
 }
 
 fn find_new_files(

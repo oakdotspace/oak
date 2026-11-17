@@ -813,7 +813,9 @@ fn oak(dir: &Path, args: &[&str]) -> Result<()> {
 }
 
 /// Put `commit` of `main` in `dir`: clone the repo there the first time,
-/// then fetch `main` and restore the whole tree to the commit.
+/// then fetch `main` and restore the whole tree to the commit. The commit
+/// may be behind main's head, whose tree is all `oak fetch` brings down;
+/// `oak restore --source` fetches the commit's own tree and blobs.
 fn checkout(slug: &str, remote: &str, dir: &Path, commit: &str) -> Result<()> {
     if !dir.join(".oak").exists() {
         let parent = dir

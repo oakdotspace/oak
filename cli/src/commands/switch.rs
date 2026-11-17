@@ -240,16 +240,19 @@ fn switch_working_dir(
     let move_plan = WorkingDirMove::plan(repo, holds, to)?;
     // Only the files the move writes need their blobs: a file it leaves
     // alone is already on disk, unchanged.
-    ensure_manifest_blobs_available(ctx, move_plan.files(), target)?;
+    ensure_manifest_blobs_available(ctx, move_plan.files(), &format!("branch '{target}'"))?;
     let journal = journal::Journal::begin(ctx, repo, &move_plan, target_name, target_head, None)?;
     move_plan.apply(lock, root, repo)?.finish();
     Ok(journal)
 }
 
-fn ensure_manifest_blobs_available(
+/// Fetch from the remote the blobs of `manifest` that aren't local, leaving
+/// out withheld, known-lost and out-of-cone files. `what` names the snapshot
+/// in messages ("branch 'x'", "commit abc123").
+pub(crate) fn ensure_manifest_blobs_available(
     ctx: &crate::resolve::RepoContext,
     manifest: &Manifest,
-    target: &str,
+    what: &str,
 ) -> Result<()> {
     let repo = SqliteRepository::open(&ctx.db_path()?)?;
     // Blobs the server withheld under path-based permissions can't be
@@ -288,7 +291,7 @@ fn ensure_manifest_blobs_available(
         .filter(|r| !r.is_empty())
     else {
         return Err(OakError::Server(format!(
-            "branch '{target}' references {count} blob(s) missing locally and no remote is configured to hydrate them. First missing: {first}"
+            "{what} references {count} blob(s) missing locally and no remote is configured to hydrate them. First missing: {first}"
         )));
     };
 
@@ -296,7 +299,7 @@ fn ensure_manifest_blobs_available(
     let api_key = super::credentials::effective_token_for_repository(&remote, &repo);
 
     output::info(&format!(
-        "Fetching {count} missing blob(s) for '{target}' from {remote}…"
+        "Fetching {count} missing blob(s) for {what} from {remote}…"
     ));
     let rt = tokio::runtime::Runtime::new().map_err(|e| OakError::Http(e.to_string()))?;
     rt.block_on(super::blob_fetch::ensure_blobs_local(
@@ -309,7 +312,7 @@ fn ensure_manifest_blobs_available(
     ))
     .map_err(|e| {
         OakError::Server(format!(
-            "branch '{target}' references {count} blob(s) missing locally, and Oak could not hydrate them from the remote. First missing: {first}. Cause: {e}"
+            "{what} references {count} blob(s) missing locally, and Oak could not hydrate them from the remote. First missing: {first}. Cause: {e}"
         ))
     })?;
 
