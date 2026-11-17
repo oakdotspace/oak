@@ -2903,7 +2903,7 @@ pub(super) enum MarkCommands {
         #[arg(long)]
         yes: bool,
     },
-    /// Say something about a commit: how the tests went, a deploy, a review
+    /// Say something about a commit: tests, a deploy, a review
     ///
     /// File a report on a commit under a name (`tests`, `server-prod`). A
     /// report is free text, usually markdown: its first line is the headline
