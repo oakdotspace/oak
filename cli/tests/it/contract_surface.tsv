@@ -43,7 +43,6 @@ feedback transition	json
 feedback unlink	json	
 fetch	json	
 finish	json	
-grep	json	
 group add	json	
 group agent add	json	
 group agent list	json	

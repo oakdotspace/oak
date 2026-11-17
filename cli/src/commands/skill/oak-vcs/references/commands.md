@@ -792,12 +792,11 @@ absent) and never change refs, the cone or the working tree:
 ```bash
 oak ls --remote libs/auth --json            # a directory at main (--rev BRANCH|HASH)
 oak cat --remote libs/auth/README.md        # one file, hash-verified against the pinned commit
-oak grep --remote "fn verify" --json -- libs/auth  # server-side search of main; -E regex, --case-sensitive
 ```
 
-`oak grep --remote` exits 1 when nothing matches. Listings and search
-results are redacted by the server, not hash-verified (`verified: false`);
-`oak cat --remote` bytes are verified.
+Listings are redacted by the server, not hash-verified (`verified: false`);
+`oak cat --remote` bytes are verified. There is no server-side search: to
+search code, grep a clone.
 
 ## Roots
 

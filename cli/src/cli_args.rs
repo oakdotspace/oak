@@ -827,33 +827,6 @@ pub(super) enum Commands {
         json: bool,
     },
 
-    /// Search the remote's main tree
-    ///
-    /// Search the remote's `main` tree server-side, limited to paths you can
-    /// read and optionally to path prefixes after `--`. Exit 1 when nothing
-    /// matches.
-    Grep {
-        /// Text to search for (a regex with -E).
-        pattern: String,
-        /// Limit results to these repo-relative path prefixes.
-        #[arg(last = true)]
-        paths: Vec<String>,
-        /// Required: search the remote.
-        #[arg(long)]
-        remote: bool,
-        /// Treat the pattern as a regular expression.
-        #[arg(short = 'E', long)]
-        regex: bool,
-        /// Match case exactly (default: case-insensitive).
-        #[arg(long)]
-        case_sensitive: bool,
-        /// Stop after this many matching files.
-        #[arg(long, default_value_t = 100)]
-        max_files: usize,
-        #[arg(long)]
-        json: bool,
-    },
-
     /// Approve a branch's changes in paths your groups own
     ///
     /// Where a boundary's approval setting is `required`, `oak merge` is

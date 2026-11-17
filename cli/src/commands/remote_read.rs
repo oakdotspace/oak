@@ -1,12 +1,12 @@
-//! `oak ls --remote` and `oak grep --remote`: look at paths outside this
-//! checkout (a directory outside a partial checkout, say) without widening it.
+//! `oak ls --remote`: look at paths outside this checkout (a directory
+//! outside a partial checkout, say) without widening it.
 //!
-//! Both are read-only and never touch refs, branch rows or working files.
-//! They go through the server's permission-checked routes, so a path the
+//! It is read-only and never touches refs, branch rows or working files.
+//! It goes through the server's permission-checked routes, so a path the
 //! caller can't read is simply absent. `oak cat --remote` lives with
 //! `oak doctor file --remote`, whose bytes are verified against the pinned
-//! manifest; these two are listings and search results, which the server
-//! redacts rather than proves, so their JSON says `verified: false`.
+//! manifest; a listing is something the server redacts rather than proves, so
+//! its JSON says `verified: false`.
 
 use std::path::Path;
 
@@ -17,7 +17,7 @@ use crate::commands::branch::{RemoteIdentity, RemoteWorkspace};
 use crate::output;
 
 pub const SCHEMA_VERSION: u32 = 1;
-/// Bound on one listing or search response.
+/// Bound on one listing response.
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 /// The commit `revision` names on the remote: a full hash as is, otherwise a
@@ -218,170 +218,6 @@ pub async fn ls_remote(
         truncated,
         recommended_next_commands,
     })
-}
-
-// ---------------------------------------------------------------------------
-// oak grep --remote
-// ---------------------------------------------------------------------------
-
-#[derive(Deserialize, Serialize, Clone)]
-pub struct GrepLine {
-    pub line: u32,
-    /// Alternating plain / match pieces (`parts[0]` plain, `parts[1]` a
-    /// match, …), so no byte offsets need translating.
-    pub parts: Vec<String>,
-}
-
-#[derive(Serialize, Clone)]
-pub struct GrepFile {
-    pub path: String,
-    /// Matches in the file (including lines past those listed).
-    pub total: usize,
-    pub lines: Vec<GrepLine>,
-}
-
-#[derive(Serialize)]
-struct GrepJson {
-    schema_version: u32,
-    kind: &'static str,
-    remote: String,
-    /// Search runs over `main`'s tree.
-    revision: &'static str,
-    pattern: String,
-    regex: bool,
-    case_sensitive: bool,
-    /// Path prefixes the results were limited to (empty: everywhere).
-    paths: Vec<String>,
-    /// Results are filtered by the server, not hash-verified.
-    verified: bool,
-    files: Vec<GrepFile>,
-    matches: usize,
-    /// The server or this client stopped early (result cap or time budget).
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    limited: bool,
-    recommended_next_commands: Vec<String>,
-}
-
-#[derive(Deserialize)]
-struct SearchEvent {
-    #[serde(rename = "type")]
-    kind: String,
-    #[serde(default)]
-    path: String,
-    #[serde(default)]
-    total: usize,
-    #[serde(default)]
-    lines: Vec<GrepLine>,
-    #[serde(default)]
-    limited: bool,
-    #[serde(default)]
-    message: String,
-}
-
-fn covers(prefix: &str, path: &str) -> bool {
-    prefix.is_empty()
-        || path == prefix
-        || (path.len() > prefix.len()
-            && path.as_bytes()[prefix.len()] == b'/'
-            && path.starts_with(prefix))
-}
-
-pub struct GrepOptions {
-    pub pattern: String,
-    pub paths: Vec<String>,
-    pub regex: bool,
-    pub case_sensitive: bool,
-    pub max_files: usize,
-}
-
-pub async fn grep_remote(cwd: &Path, opts: GrepOptions, json: bool) -> Result<bool> {
-    let workspace = RemoteWorkspace::open(cwd)?;
-    let remote = &workspace.remote;
-    let prefixes: Vec<String> = opts
-        .paths
-        .iter()
-        .map(|p| normalize_dir(p))
-        .collect::<Result<_>>()?;
-    let mut url = api_url(remote, &["search"])?;
-    {
-        let mut q = url.query_pairs_mut();
-        q.append_pair("q", &opts.pattern);
-        if opts.regex {
-            q.append_pair("regex", "1");
-        }
-        if opts.case_sensitive {
-            q.append_pair("case", "1");
-        }
-    }
-    let body = get_bounded(remote, url, "remote search")
-        .await?
-        .ok_or_else(|| {
-            OakError::InvalidArgument(format!(
-                "{}/{} has no searchable main (or this server has no search API)",
-                remote.owner, remote.repo_name
-            ))
-        })?;
-    let mut files = Vec::new();
-    let mut limited = false;
-    for line in body.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
-        let Ok(event) = serde_json::from_slice::<SearchEvent>(line) else {
-            continue;
-        };
-        match event.kind.as_str() {
-            "file" if prefixes.is_empty() || prefixes.iter().any(|p| covers(p, &event.path)) => {
-                if files.len() >= opts.max_files {
-                    limited = true;
-                    continue;
-                }
-                files.push(GrepFile {
-                    path: event.path,
-                    total: event.total,
-                    lines: event.lines,
-                });
-            }
-            "done" => limited |= event.limited,
-            "error" => return Err(OakError::InvalidArgument(event.message)),
-            _ => {}
-        }
-    }
-    let matches = files.iter().map(|f| f.total).sum();
-    let found = !files.is_empty();
-    if !json {
-        for f in &files {
-            for l in &f.lines {
-                output::print_line(&format!("{}:{}:{}", f.path, l.line, l.parts.concat()));
-            }
-        }
-        if limited {
-            output::info("(results were limited; narrow the pattern or the paths)");
-        }
-        return Ok(found);
-    }
-    let recommended_next_commands = files
-        .first()
-        .map(|f| {
-            vec![format!(
-                "oak cat --remote {} --json",
-                crate::commands::review::shell_quote_path(&f.path)
-            )]
-        })
-        .unwrap_or_default();
-    output::print_json(&GrepJson {
-        schema_version: SCHEMA_VERSION,
-        kind: "remote_search",
-        remote: format!("{}/{}", remote.owner, remote.repo_name),
-        revision: "main",
-        pattern: opts.pattern,
-        regex: opts.regex,
-        case_sensitive: opts.case_sensitive,
-        paths: prefixes,
-        verified: false,
-        files,
-        matches,
-        limited,
-        recommended_next_commands,
-    })?;
-    Ok(found)
 }
 
 #[cfg(test)]

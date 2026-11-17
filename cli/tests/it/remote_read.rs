@@ -1,14 +1,13 @@
-//! `oak ls --remote` / `oak grep --remote`: peek at the remote without
-//! widening the checkout. The branch head is pinned once, listings are
-//! sorted and bounded, search results can be narrowed to path prefixes, and
-//! nothing local changes.
+//! `oak ls --remote`: peek at the remote without widening the checkout. The
+//! branch head is pinned once, listings are sorted and bounded, and nothing
+//! local changes.
 
 use std::path::Path;
 use std::process::{Command, Output};
 
 use oak_core::{MetadataKey, Repository, SqliteRepository};
 use serde_json::{json, Value};
-use wiremock::matchers::{method, path, query_param};
+use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn oak(dir: &Path, args: &[&str]) -> Output {
@@ -153,61 +152,6 @@ async fn ls_remote_lists_a_directory_at_the_pinned_head() {
     let out = run(checkout.path(), &["ls", "libs"]).await;
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("pass --remote"));
-}
-
-#[tokio::test]
-async fn grep_remote_narrows_to_paths_and_exits_1_on_no_match() {
-    let server = MockServer::builder().start().await;
-    let checkout = linked_checkout(&server).await;
-    let ndjson = [
-        json!({ "type": "meta", "files": 3 }),
-        json!({ "type": "file", "path": "libs/auth/verify.rs", "total": 2,
-                "lines": [{ "line": 4, "parts": ["pub ", "fn verify", "(t: &str)"] }] }),
-        json!({ "type": "file", "path": "apps/web/login.ts", "total": 1,
-                "lines": [{ "line": 9, "parts": ["", "fn verify", ""] }] }),
-        json!({ "type": "done", "files": 2, "matches": 3, "limited": false }),
-    ]
-    .iter()
-    .map(|v| format!("{v}\n"))
-    .collect::<String>();
-    Mock::given(method("GET"))
-        .and(path("/api/acme/company/search"))
-        .and(query_param("q", "fn verify"))
-        .respond_with(ResponseTemplate::new(200).set_body_raw(ndjson, "application/x-ndjson"))
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/api/acme/company/search"))
-        .and(query_param("q", "nothing"))
-        .respond_with(ResponseTemplate::new(200).set_body_raw(
-            format!("{}\n", json!({ "type": "done", "files": 0, "matches": 0 })),
-            "application/x-ndjson",
-        ))
-        .mount(&server)
-        .await;
-
-    let out = run(
-        checkout.path(),
-        &["grep", "--remote", "fn verify", "--json", "--", "libs/auth"],
-    )
-    .await;
-    let body = json_stdout(&out);
-    assert_eq!(body["paths"], json!(["libs/auth"]));
-    assert_eq!(body["files"].as_array().unwrap().len(), 1);
-    assert_eq!(body["files"][0]["path"], "libs/auth/verify.rs");
-    assert_eq!(body["matches"], 2);
-
-    let out = run(checkout.path(), &["grep", "--remote", "fn verify"]).await;
-    assert!(out.status.success());
-    let text = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        text.contains("libs/auth/verify.rs:4:pub fn verify(t: &str)"),
-        "{text}"
-    );
-    assert!(text.contains("apps/web/login.ts:9:fn verify"), "{text}");
-
-    let out = run(checkout.path(), &["grep", "--remote", "nothing"]).await;
-    assert_eq!(out.status.code(), Some(1), "no match exits 1, like grep");
 }
 
 /// A view checkout sends its view on every request, scoped to its

@@ -130,7 +130,7 @@ directories: an owner group, whether changes there need its approval, and who
 may read or write. Directories you can't read are simply absent.
 
 - `oak access --json` lists the rules; `oak owners PATH --json` names the one
-  covering a path. `oak ls|cat|grep --remote` peeks without cloning.
+  covering a path. `oak ls|cat --remote` peeks without cloning.
 - On `path_outside_view`, run its `recommended_next_commands`
   (`oak sparse add DIR`). Don't recreate the files by hand.
 - Before finishing, `oak owners --branch --json` names the groups whose

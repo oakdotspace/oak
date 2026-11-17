@@ -189,6 +189,7 @@ fn removed_command_message(args: &[String]) -> Option<String> {
             "`oak branch close` was removed. Use `oak close`".to_string()
         }
         "mount" => "`oak mount` was removed. For a parallel task, use a separate shallow clone: `oak clone ORG/REPO --shallow DIR`".to_string(),
+        "grep" => "`oak grep --remote` was removed. Search a clone instead: `oak clone ORG/REPO --shallow DIR`, then grep there".to_string(),
         "watch" => "`oak watch` was removed. Commit with `oak commit` and publish with `oak push`".to_string(),
         _ => return None,
     };
@@ -2356,35 +2357,6 @@ fn main() {
             Err(error) => Err(error),
         },
 
-        Commands::Grep {
-            pattern,
-            paths,
-            remote,
-            regex,
-            case_sensitive,
-            max_files,
-            json,
-        } => match require_remote_flag("grep", remote).and_then(|()| {
-            rt.block_on(commands::remote_read::grep_remote(
-                &cwd,
-                commands::remote_read::GrepOptions {
-                    pattern,
-                    paths,
-                    regex,
-                    case_sensitive,
-                    max_files: max_files.max(1),
-                },
-                json,
-            ))
-        }) {
-            Ok(true) => Ok(()),
-            Ok(false) => {
-                output::set_exit_status(1);
-                Ok(())
-            }
-            Err(error) => Err(error),
-        },
-
         Commands::Approve {
             branch,
             branch_flag,
@@ -3970,6 +3942,7 @@ mod tests {
             (&["--verbose", "ci"], "oak mark"),
             (&["mount", "acme/web", "dir"], "oak clone"),
             (&["watch"], "oak commit"),
+            (&["grep", "--remote", "fn x"], "oak clone"),
         ] {
             let text = message(args).unwrap_or_else(|| panic!("{args:?} not refused"));
             assert!(text.contains(replacement), "{args:?}: {text}");
