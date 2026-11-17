@@ -888,7 +888,8 @@ oak mark create server-prod --owner-group deploy --requires server-good   # org 
 oak mark move server-good main --note "tests pass" --json
 oak mark rollback server-prod 1d9e0c77 --json   # admins, or owners with --allow-group-rollback
 oak mark log server-prod -n 20 --json      # moves, newest first, with their reports
-oak mark report main --name tests --state success --summary "412 passed"
+oak mark report main --name tests --body "412 passed"
+oak mark report main --name tests --body-file report.md   # `-` for stdin
 oak mark follow server-prod --run scripts/deploy.sh [--dir DIR] [--once] [-- ARGS]
 ```
 
@@ -909,11 +910,15 @@ oak mark follow server-prod --run scripts/deploy.sh [--dir DIR] [--once] [-- ARG
 - `follow` waits for a move, checks the commit out into the work dir (a clone
   made the first time), runs the script with `OAK_COMMIT`, `OAK_MARK`,
   `OAK_MOVE_ID` and the `OAK_CI_*` deploy variables (grant included), and
-  reports `deploying` then `live`/`failed` with the output's tail. Newest move
+  reports "deploying (move #N …)", then "live (move #N)" or "failed (move #N)"
+  followed by the output's tail. Newest move
   wins; the state file makes restarts safe. `--once` exits after one move (0
   when none came). Under `--json` the script's stdout goes to stderr.
-- Report states: `pending`, `success`, `failure`, `deploying`, `live`,
-  `failed`; the next report under a name on a commit replaces it.
+- A report is free text (usually markdown): its first line is the headline
+  shown on History, the rest is on the commit's page; over 64 KiB its start
+  and end are kept. JSON has `headline` and `body` (lists of moves carry only
+  `headline`). The next report under a name on a commit replaces it. Whether a
+  commit passed is a mark's move, not a report: read reports, move marks.
 
 ## Sites
 

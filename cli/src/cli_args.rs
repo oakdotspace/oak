@@ -2903,26 +2903,29 @@ pub(super) enum MarkCommands {
         #[arg(long)]
         yes: bool,
     },
-    /// Report on a commit: tests passed, a deploy is live, ...
+    /// Say something about a commit: how the tests went, a deploy, a review
     ///
-    /// File a report on a commit under a name (`tests`, `server-prod`).
-    /// The next report under the same name replaces it. Shown on History and
-    /// the commit's page.
+    /// File a report on a commit under a name (`tests`, `server-prod`). A
+    /// report is free text, usually markdown: its first line is the headline
+    /// shown on History, and the rest (a summary, numbers, the end of a log)
+    /// is on the commit's page. The next report under the same name replaces
+    /// it. Whether a commit passed something is a mark's move, not a report.
     Report {
         /// `main`, a full hash or a unique prefix.
         commit: String,
         /// What it is about.
         #[arg(long)]
         name: String,
-        /// pending, success, failure, deploying, live or failed.
-        #[arg(long)]
-        state: String,
-        /// One line.
-        #[arg(long)]
-        summary: Option<String>,
-        /// A file whose last 64 KiB go with the report (`-` for stdin).
+        /// The report. Over 64 KiB, its start and end are kept.
+        #[arg(
+            long,
+            conflicts_with = "body_file",
+            required_unless_present = "body_file"
+        )]
+        body: Option<String>,
+        /// Read the report from a file (`-` for stdin).
         #[arg(long, value_name = "FILE")]
-        log_file: Option<PathBuf>,
+        body_file: Option<PathBuf>,
         /// A link to more.
         #[arg(long)]
         url: Option<String>,
@@ -2935,8 +2938,8 @@ pub(super) enum MarkCommands {
     /// Wait for MARK to move, check the commit out into a work dir (a clone
     /// of the repo, made the first time), and run the script there with
     /// OAK_COMMIT, OAK_MARK, OAK_MOVE_ID and the OAK_CI_* variables the
-    /// deploy scripts read, grant included. Reports `deploying`, then `live`
-    /// or `failed` with the end of the output. One move at a time; when
+    /// deploy scripts read, grant included. Reports "deploying", then
+    /// "live" or "failed" with the end of the output. One move at a time; when
     /// several land meanwhile, only the newest runs. The last move handled is
     /// kept in a state file, so a restart picks up where it stopped.
     Follow {

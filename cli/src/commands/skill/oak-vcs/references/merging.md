@@ -56,7 +56,7 @@ oak mark list --json                          # each mark, its commit, how far b
 oak mark show server-prod --json
 oak mark move server-good main --note "tests pass" --json
 oak mark log server-prod -n 20 --json         # moves with their reports
-oak mark report main --name tests --state success --summary "412 passed"
+oak mark report main --name tests --body "412 passed"
 ```
 
 **Agent norm: never move a mark that deploys (`server-prod`, `cli-released`)

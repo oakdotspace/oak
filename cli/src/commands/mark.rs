@@ -476,11 +476,18 @@ pub async fn log(target: RepoTarget, mark: &str, limit: u32, json: bool) -> Resu
             .reports
             .iter()
             .filter_map(|r| {
-                Some(format!(
-                    "{} {}",
-                    r.get("name")?.as_str()?,
-                    r.get("state")?.as_str()?
-                ))
+                let name = r.get("name")?.as_str()?;
+                // Older servers sent a state instead of a headline.
+                let said = r
+                    .get("headline")
+                    .or_else(|| r.get("state"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                Some(if said.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{name}: {said}")
+                })
             })
             .collect();
         output::print_line(&format!(
@@ -510,21 +517,14 @@ pub async fn log(target: RepoTarget, mark: &str, limit: u32, json: bool) -> Resu
 pub struct ReportArgs {
     pub commit: String,
     pub name: String,
-    pub state: String,
-    pub summary: Option<String>,
-    pub log: Option<String>,
+    /// Free text; its first line is the headline.
+    pub body: String,
     pub url: Option<String>,
     pub move_id: Option<i64>,
 }
 
 async fn post_report(target: &RepoTarget, args: &ReportArgs) -> Result<Value> {
-    let mut body = json!({ "name": args.name, "state": args.state });
-    if let Some(s) = &args.summary {
-        body["summary"] = json!(s);
-    }
-    if let Some(l) = &args.log {
-        body["log"] = json!(l);
-    }
+    let mut body = json!({ "name": args.name, "body": args.body });
     if let Some(u) = &args.url {
         body["url"] = json!(u);
     }
@@ -547,24 +547,23 @@ async fn post_report(target: &RepoTarget, args: &ReportArgs) -> Result<Value> {
     .await
 }
 
-/// `oak mark report COMMIT --name N --state S`.
+/// `oak mark report COMMIT --name N --body TEXT`.
 pub async fn report(target: RepoTarget, args: ReportArgs, json: bool) -> Result<()> {
     let value = post_report(&target, &args).await?;
     if json {
-        let mut doc = json!({
+        let doc = json!({
             "schema_version": SCHEMA_VERSION,
             "repo": target.slug(),
             "report": value,
             "recommended_next_commands": Vec::<String>::new(),
         });
-        doc["report"]["log"] = Value::Null;
         return output::print_json(&doc);
     }
     output::success(&format!(
-        "Reported {} {} on {}",
+        "Reported {} on {}: {}",
         args.name,
-        args.state,
-        short(value["commit"].as_str().unwrap_or(&args.commit))
+        short(value["commit"].as_str().unwrap_or(&args.commit)),
+        value["headline"].as_str().unwrap_or("")
     ));
     Ok(())
 }
@@ -755,6 +754,17 @@ fn pump<R: Read + Send + 'static>(
     })
 }
 
+/// What a follower says when a move's script ends: `live` or `failed` with
+/// the move, then the end of the script's output.
+fn follow_report_body(state: &str, move_id: i64, output: &str) -> String {
+    let output = output.trim_end();
+    if output.is_empty() {
+        format!("{state} (move #{move_id})")
+    } else {
+        format!("{state} (move #{move_id})\n\n{output}")
+    }
+}
+
 /// Run `run` in `dir` with `env`, streaming its output; `(success, tail)`.
 /// With `quiet_stdout` (under `--json`) the script's stdout goes to stderr,
 /// so stdout carries only the receipt.
@@ -877,10 +887,9 @@ pub async fn follow(target: RepoTarget, args: FollowArgs, json: bool) -> Result<
                 &ReportArgs {
                     commit,
                     name: report_name.clone(),
-                    state: "failed".into(),
-                    summary: Some(format!(
-                        "move #{interrupted}: the follower stopped while running it; move the mark again to retry"
-                    )),
+                    body: format!(
+                        "failed (move #{interrupted})\n\nThe follower stopped while running it; move the mark again to retry."
+                    ),
                     move_id: Some(interrupted),
                     ..ReportArgs::default()
                 },
@@ -1017,22 +1026,16 @@ async fn handle_move(
     state.running_move_id = Some(mv.id);
     state.running_commit = Some(mv.to.clone());
     state.save(state_path)?;
-    let report = |st: &str, summary: String, log: Option<String>| ReportArgs {
+    let report = |body: String| ReportArgs {
         commit: mv.to.clone(),
         name: report_name.to_string(),
-        state: st.to_string(),
-        summary: Some(summary),
-        log,
+        body,
         url: None,
         move_id: Some(mv.id),
     };
     if let Err(e) = post_report(
         target,
-        &report(
-            "deploying",
-            format!("move #{} by {}", mv.id, mv.mover),
-            None,
-        ),
+        &report(format!("deploying (move #{} by {})", mv.id, mv.mover)),
     )
     .await
     {
@@ -1077,12 +1080,8 @@ async fn handle_move(
         }
         Err(e) => (false, format!("[oak mark follow] checkout failed: {e}\n")),
     };
-    let (st, summary) = if ok {
-        ("live", format!("move #{} is live", mv.id))
-    } else {
-        ("failed", format!("move #{} failed", mv.id))
-    };
-    if let Err(e) = post_report(target, &report(st, summary, Some(tail))).await {
+    let st = if ok { "live" } else { "failed" };
+    if let Err(e) = post_report(target, &report(follow_report_body(st, mv.id, &tail))).await {
         output::warning(&format!("couldn't report {st}: {e}"));
     }
     state.running_move_id = None;

@@ -2192,29 +2192,29 @@ fn main() {
                 MarkCommands::Report {
                     commit,
                     name,
-                    state,
-                    summary,
-                    log_file,
+                    body,
+                    body_file,
                     url,
                     move_id,
                 } => {
-                    let log = match log_file {
-                        None => None,
-                        Some(p) if p.as_os_str() == "-" => {
+                    let body = match (body, body_file) {
+                        (Some(b), _) => b,
+                        (None, Some(p)) if p.as_os_str() == "-" => {
                             let mut s = String::new();
                             std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)?;
-                            Some(s)
+                            s
                         }
-                        Some(p) => Some(String::from_utf8_lossy(&std::fs::read(&p)?).into_owned()),
+                        (None, Some(p)) => {
+                            String::from_utf8_lossy(&std::fs::read(&p)?).into_owned()
+                        }
+                        (None, None) => String::new(),
                     };
                     rt.block_on(mark::report(
                         target,
                         mark::ReportArgs {
                             commit,
                             name,
-                            state,
-                            summary,
-                            log,
+                            body,
                             url,
                             move_id,
                         },
