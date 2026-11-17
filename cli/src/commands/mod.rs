@@ -428,7 +428,6 @@ pub mod login;
 pub mod logout;
 pub mod maintenance;
 pub mod mark;
-pub mod mcp;
 pub mod merge;
 pub mod merge_check;
 pub mod merge_safety;

@@ -45,7 +45,6 @@ mod integrity_evidence;
 mod local_inspection;
 mod main_head_stub;
 mod materialize;
-mod mcp;
 mod merge_json_framing;
 mod metadata_sync_outcomes;
 mod pages_site;

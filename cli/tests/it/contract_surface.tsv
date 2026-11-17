@@ -71,7 +71,6 @@ mark move	json
 mark report	json-hidden	
 mark rollback	json	
 mark show	json	
-mcp	exempt	speaks the MCP protocol on stdio
 merge	json	
 open	json	
 owners	json	

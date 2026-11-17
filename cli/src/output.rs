@@ -304,7 +304,7 @@ fn spinner_frames() -> &'static [&'static str] {
 }
 
 // ---------------------------------------------------------------------------
-// Thread-local output capture (used by oak-mcp to call CLI functions directly)
+// Thread-local output capture (lets a caller run a command and keep its output)
 // ---------------------------------------------------------------------------
 
 thread_local! {

@@ -989,17 +989,6 @@ pub(super) enum Commands {
         remote: Option<String>,
     },
 
-    /// Run an MCP server over stdio for agents
-    ///
-    /// Add it to a client as the command `oak mcp`, started in the repo. Tools
-    /// are read-only by default. Merging and closing are never exposed.
-    Mcp {
-        /// Also offer the tools that commit, set the description, push, and
-        /// save or try a workflow
-        #[arg(long)]
-        allow_write: bool,
-    },
-
     /// Print the logged-in username for an Oak server
     Whoami {
         /// Remote server URL

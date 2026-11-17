@@ -20,7 +20,6 @@ First compiled from `oak <command> --help` at v0.101 and updated incrementally s
 - [Repo health](#repo-health): doctor, doctor blob, doctor compact
 - [More](#more): export, environment, open, feedback, completions, upgrade, skill
 - Elsewhere: merging, marks and branch review in [merging.md](merging.md)
-- [MCP server](#mcp-server): oak mcp
 
 ## Create or get a repo
 
@@ -1193,13 +1192,3 @@ Removed duplicates print the replacement and exit 2: `oak checkout` (use
 --json`), `oak archive` (`oak export --tree-only`), `oak branch close`
 (`oak close`). `oak file|tree|refs inspect`, `oak blob info` and
 `oak maintenance compact` moved under `oak doctor`.
-
-## MCP server
-
-`oak mcp` serves Oak's read tools over stdio to an MCP client, run from the
-repo, `oak_mark_list`, `oak_mark_show` and `oak_mark_log` among them.
-`oak mcp --allow-write` adds `oak_commit`, `oak_desc` and `oak_push`.
-Merging and closing are not exposed. Use the CLI when you have a shell: the
-tools wrap the same `--json` commands.
-
-

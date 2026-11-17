@@ -192,7 +192,6 @@ const EXEMPT: &[&str] = &[
     "hash",
     "login",
     "logout",
-    "mcp",
     "skill show",
     "upgrade",
 ];

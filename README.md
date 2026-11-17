@@ -136,18 +136,10 @@ oak finish --desc-file desc.md       # describe, checkpoint, publish
 
 ## Using Oak from an MCP client
 
-`oak mcp` is an [MCP](https://modelcontextprotocol.io) server over stdio, for
-agents that reach tools through MCP rather than a shell. Start it in the repo.
-With Claude Code:
-
-```bash
-claude mcp add oak -- oak mcp
-```
-
-The tools are read-only: status, diffs, history, branch triage and review,
-and marks. `oak mcp --allow-write` adds commit, set description and push.
-Merging and closing a branch are never
-offered, so they stay a deliberate step.
+Agents with a shell do best with the CLI and its skill (`oak skill install`).
+For clients that connect to a URL, like Claude's connectors, Oak runs an
+[MCP](https://modelcontextprotocol.io) server at `https://oak.space/mcp`. See
+[MCP server](https://oak.space/docs/mcp).
 
 ## Marks
 

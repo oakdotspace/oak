@@ -627,7 +627,6 @@ fn main() {
         cli.command,
         Commands::Upgrade { .. }
             | Commands::Completions { .. }
-            | Commands::Mcp { .. }
             | Commands::Doctor {
                 action: Some(
                     DoctorCommands::File { .. }
@@ -2428,8 +2427,6 @@ fn main() {
             let remote = remote_arg_or_env_or_default(remote.as_deref())?;
             commands::logout::run(&remote)
         })(),
-
-        Commands::Mcp { allow_write } => commands::mcp::run(allow_write),
 
         Commands::Whoami { remote, json } => (|| {
             let remote = remote_arg_or_env_or_default(remote.as_deref())?;
