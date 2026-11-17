@@ -195,6 +195,18 @@ fn removed_command_message(args: &[String]) -> Option<String> {
     Some(message)
 }
 
+/// The completion script for `shell`. Rendered to a buffer and emitted
+/// through the broken-pipe-safe funnel: clap_complete writes stdout directly
+/// and panics if the reader has gone away (e.g. `oak completions zsh | head`).
+fn completion_script(shell: clap_complete::Shell) -> String {
+    use clap::CommandFactory;
+    let mut cmd = Cli::command();
+    let bin_name = cmd.get_name().to_string();
+    let mut script = Vec::new();
+    clap_complete::generate(shell, &mut cmd, bin_name, &mut script);
+    String::from_utf8_lossy(&script).into_owned()
+}
+
 /// A clap usage error, through the same epilogue as every other failure.
 /// JSON mode: one `invalid_argument` document on stdout, exit 2. Otherwise
 /// clap's own rendering on stderr, exit 2.
@@ -2698,18 +2710,14 @@ fn main() {
             },
         )),
 
-        Commands::Completions { shell } => {
-            use clap::CommandFactory;
-            let mut cmd = Cli::command();
-            let bin_name = cmd.get_name().to_string();
-            // Render to a buffer and emit through the broken-pipe-safe funnel:
-            // clap_complete writes stdout directly and panics if the reader
-            // has gone away (e.g. `oak completions zsh | head`).
-            let mut script = Vec::new();
-            clap_complete::generate(shell, &mut cmd, bin_name, &mut script);
-            output::print_raw(&String::from_utf8_lossy(&script));
-            Ok(())
-        }
+        Commands::Completions { shell, install } => match (install, shell) {
+            (true, shell) => commands::completions::install(shell, completion_script),
+            (false, Some(shell)) => {
+                output::print_raw(&completion_script(shell));
+                Ok(())
+            }
+            (false, None) => unreachable!("clap requires SHELL without --install"),
+        },
 
         Commands::Split {
             from,
@@ -3194,7 +3202,7 @@ fn help_groups() -> Vec<HelpGroup> {
                 ("mcp", "Run an MCP server over stdio for agents"),
                 ("skill", "Install the agent skill that teaches agents Oak"),
                 ("feedback", "Send feedback to the Oak team"),
-                ("completions", "Print a shell-completion script"),
+                ("completions", "Print or install shell completions"),
                 ("upgrade", "Upgrade the Oak CLI"),
             ],
         ),

@@ -402,6 +402,7 @@ pub mod branch_target;
 pub mod change;
 pub mod clone_seed;
 pub mod commit;
+pub mod completions;
 pub mod conflict;
 pub mod credentials;
 pub mod diff;

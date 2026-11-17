@@ -99,15 +99,15 @@ toolchain is required):
 cargo install oakvcs-cli   # builds and installs the `oak` binary
 ```
 
-Shell completion is generated on demand — `bash`, `zsh`, `fish`, `elvish`, and
-`powershell` are supported. For the current session:
+To set up shell completion for bash, zsh or fish:
 
 ```bash
-source <(oak completions bash)
+oak completions --install
 ```
 
-Or write the script wherever your shell loads completions from, e.g.
-`oak completions bash > ~/.local/share/bash-completion/completions/oak`.
+It writes the script where your shell loads completions from and prints any
+line your startup file still needs. `oak completions <shell>` prints the
+script instead (`elvish` and `powershell` too).
 
 ## Teaching your agent to drive Oak
 

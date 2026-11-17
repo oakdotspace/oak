@@ -1079,24 +1079,30 @@ pub(super) enum Commands {
         json: bool,
     },
 
-    /// Print a shell-completion script for `oak` to stdout.
+    /// Print or install a shell-completion script for `oak`.
     ///
-    /// Source it from your shell's startup file to get tab-completion of
-    /// subcommands and flags. For example, with bash:
-    ///
-    ///   oak completions bash > ~/.local/share/bash-completion/completions/oak
-    ///
-    /// or, to load it for the current session only:
+    /// With a shell name, print the script to stdout:
     ///
     ///   source <(oak completions bash)
     ///
-    /// zsh, fish, elvish, and powershell are supported too — pass the matching
-    /// shell name.
+    /// With --install, write it where your shell loads completions from
+    /// (zsh: ~/.zfunc/_oak, bash: ~/.local/share/bash-completion/completions/oak,
+    /// fish: ~/.config/fish/completions/oak.fish), creating directories as
+    /// needed. The shell comes from $SHELL unless you name it. If your startup
+    /// file is missing a line the shell needs to load the script, Oak prints
+    /// that line; it never edits startup files itself.
+    ///
+    /// elvish and powershell can be printed but not installed.
     #[command(verbatim_doc_comment)]
     Completions {
         /// Shell to generate completions for.
-        #[arg(value_name = "SHELL")]
-        shell: clap_complete::Shell,
+        #[arg(value_name = "SHELL", required_unless_present = "install")]
+        shell: Option<clap_complete::Shell>,
+
+        /// Write the script to your shell's completions directory instead of
+        /// printing it.
+        #[arg(long)]
+        install: bool,
     },
 
     /// Split a branch's commits into independent branches
