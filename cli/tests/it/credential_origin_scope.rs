@@ -401,7 +401,7 @@ async fn remote_flag_families_inside_checkout_never_send_repository_key() {
             "feedback --remote",
             &["feedback", "-m", "hello", "--remote"],
         ),
-        ("site show --remote", &["site", "show", "docs", "--remote"]),
+        ("page show --remote", &["page", "show", "docs", "--remote"]),
         ("clone -r", &["clone", "oak/other", "cloned", "-r"]),
     ];
     for (label, args) in cases {

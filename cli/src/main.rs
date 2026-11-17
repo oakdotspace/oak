@@ -1845,7 +1845,7 @@ fn main() {
             } => commands::change::export(&cwd, &capture_id, &output, json),
         },
 
-        Commands::Site { action } => (|| {
+        Commands::Page { action } => (|| {
             let (target, action, confirmed) = action.into_action()?;
             if let commands::site::SiteAction::DomainRm { name, domain } = &action {
                 if !confirmed {
@@ -2550,14 +2550,14 @@ fn main() {
             }
         })(),
 
-        Commands::Open { print, json, site } => {
-            let site = site.as_deref();
+        Commands::Open { print, json, page } => {
+            let page = page.as_deref();
             if json {
-                commands::open::run_json(&cwd, site)
+                commands::open::run_json(&cwd, page)
             } else if print {
-                commands::open::run_print(&cwd, site)
+                commands::open::run_print(&cwd, page)
             } else {
-                commands::open::run(&cwd, site)
+                commands::open::run(&cwd, page)
             }
         }
 
@@ -3157,7 +3157,7 @@ fn help_groups() -> Vec<HelpGroup> {
             ],
         ),
         (
-            "Marks & sites",
+            "Marks & pages",
             BLUE,
             vec![
                 ("mark", "Move and follow marks: named pointers on main"),
@@ -3165,7 +3165,7 @@ fn help_groups() -> Vec<HelpGroup> {
                     "report",
                     "Say something about a commit, or read what was said",
                 ),
-                ("site", "Oak Pages sites served at https://NAME.oak.page/"),
+                ("page", "Oak Pages sites served at https://NAME.oak.page/"),
             ],
         ),
     ];
@@ -3303,8 +3303,8 @@ mod tests {
             .expect("args should parse")
             .command
         {
-            Commands::Site { action } => action,
-            _ => panic!("expected the Site subcommand"),
+            Commands::Page { action } => action,
+            _ => panic!("expected the Page subcommand"),
         }
     }
 
@@ -3312,7 +3312,7 @@ mod tests {
     fn site_subcommands_share_repo_remote_and_json_flags() {
         let cmd = parse_site(&[
             "oak",
-            "site",
+            "page",
             "create",
             "docs",
             "--dir",
@@ -3336,14 +3336,14 @@ mod tests {
                 if name == "docs" && dir.as_deref() == Some("public")
         ));
 
-        let (_, action, _) = parse_site(&["oak", "site", "list", "--org", "acme"])
+        let (_, action, _) = parse_site(&["oak", "page", "list", "--org", "acme"])
             .into_action()
             .unwrap();
         assert!(
             matches!(action, commands::site::SiteAction::List { org: Some(ref o) } if o == "acme")
         );
 
-        let (_, action, _) = parse_site(&["oak", "site", "rollback", "docs", "--to", "42"])
+        let (_, action, _) = parse_site(&["oak", "page", "rollback", "docs", "--to", "42"])
             .into_action()
             .unwrap();
         assert!(matches!(
@@ -3351,7 +3351,7 @@ mod tests {
             commands::site::SiteAction::Rollback { to: Some(42), .. }
         ));
 
-        let (_, action, _) = parse_site(&["oak", "site", "rename", "docs", "handbook"])
+        let (_, action, _) = parse_site(&["oak", "page", "rename", "docs", "handbook"])
             .into_action()
             .unwrap();
         assert!(matches!(
@@ -3458,11 +3458,11 @@ mod tests {
 
     #[test]
     fn site_rm_needs_yes_to_be_confirmed() {
-        let (_, _, confirmed) = parse_site(&["oak", "site", "rm", "docs"])
+        let (_, _, confirmed) = parse_site(&["oak", "page", "rm", "docs"])
             .into_action()
             .unwrap();
         assert!(!confirmed);
-        let (_, _, confirmed) = parse_site(&["oak", "site", "rm", "docs", "--yes"])
+        let (_, _, confirmed) = parse_site(&["oak", "page", "rm", "docs", "--yes"])
             .into_action()
             .unwrap();
         assert!(confirmed);
@@ -3478,7 +3478,7 @@ mod tests {
 
         let (_, action, _) = parse_site(&[
             "oak",
-            "site",
+            "page",
             "set",
             "docs",
             "--no-spa",
@@ -3506,7 +3506,7 @@ mod tests {
             _ => panic!("expected Set"),
         }
 
-        let (_, action, _) = parse_site(&["oak", "site", "set", "docs", "--no-password"])
+        let (_, action, _) = parse_site(&["oak", "page", "set", "docs", "--no-password"])
             .into_action()
             .unwrap();
         assert!(matches!(
@@ -3519,12 +3519,12 @@ mod tests {
         ));
 
         for bad in [
-            &["oak", "site", "set", "docs", "--spa", "--no-spa"][..],
-            &["oak", "site", "set", "docs", "--password-user", "ann"],
-            &["oak", "site", "set", "docs", "--password-file", "f"],
+            &["oak", "page", "set", "docs", "--spa", "--no-spa"][..],
+            &["oak", "page", "set", "docs", "--password-user", "ann"],
+            &["oak", "page", "set", "docs", "--password-file", "f"],
             &[
                 "oak",
-                "site",
+                "page",
                 "set",
                 "docs",
                 "--no-password",
@@ -3533,7 +3533,7 @@ mod tests {
                 "--password-file",
                 "f",
             ],
-            &["oak", "site", "enable"],
+            &["oak", "page", "enable"],
         ] {
             assert!(
                 Cli::try_parse_from(bad).is_err(),
@@ -3544,16 +3544,33 @@ mod tests {
 
     #[test]
     fn open_accepts_a_pages_site() {
-        match Cli::try_parse_from(["oak", "open", "--site", "docs", "--print"])
-            .unwrap()
-            .command
-        {
-            Commands::Open { site, print, .. } => {
-                assert_eq!(site.as_deref(), Some("docs"));
-                assert!(print);
+        // `--site` is the hidden alias kept from before the rename.
+        for flag in ["--page", "--site"] {
+            match Cli::try_parse_from(["oak", "open", flag, "docs", "--print"])
+                .unwrap()
+                .command
+            {
+                Commands::Open { page, print, .. } => {
+                    assert_eq!(page.as_deref(), Some("docs"));
+                    assert!(print);
+                }
+                _ => panic!("expected Open"),
             }
-            _ => panic!("expected Open"),
         }
+    }
+
+    #[test]
+    fn site_is_a_hidden_alias_of_page() {
+        let (_, action, _) = parse_site(&["oak", "site", "list", "--org", "acme"])
+            .into_action()
+            .unwrap();
+        assert!(
+            matches!(action, commands::site::SiteAction::List { org: Some(ref o) } if o == "acme")
+        );
+        let cli = <Cli as clap::CommandFactory>::command();
+        let page = cli.find_subcommand("page").expect("page subcommand");
+        assert!(page.get_all_aliases().any(|a| a == "site"));
+        assert_eq!(page.get_visible_aliases().count(), 0, "`site` stays hidden");
     }
 
     /// Extract the `Clone` variant's `shallow` flag from a parsed arg vector.

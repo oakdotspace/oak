@@ -567,7 +567,8 @@ pub(super) enum Commands {
     ///
     /// Oak Pages: static sites served at https://NAME.oak.page/ from a folder
     /// of a repo's main branch
-    Site {
+    #[command(alias = "site")]
+    Page {
         #[command(subcommand)]
         action: SiteCommands,
     },
@@ -1023,8 +1024,8 @@ pub(super) enum Commands {
         json: bool,
 
         /// Open the Oak Pages site NAME (https://NAME.oak.page/) instead
-        #[arg(long, value_name = "NAME")]
-        site: Option<String>,
+        #[arg(long, value_name = "NAME", alias = "site")]
+        page: Option<String>,
     },
 
     /// Send feedback or a feature request to the Oak team
@@ -2323,7 +2324,7 @@ impl RootCommands {
     }
 }
 
-/// Flags shared by every `oak site` subcommand.
+/// Flags shared by every `oak page` subcommand.
 #[derive(clap::Args, Clone, Default)]
 pub(super) struct SiteTargetArgs {
     /// Repository as OWNER/NAME (default: this checkout's repo)

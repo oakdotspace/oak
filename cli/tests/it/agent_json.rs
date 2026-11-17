@@ -2255,7 +2255,7 @@ async fn explicit_blank_remote_is_rejected_before_defaulting_or_env_fallback() {
 
     for args in [
         vec!["whoami", "-r", "   "],
-        vec!["site", "list", "--remote", "   "],
+        vec!["page", "list", "--remote", "   "],
         vec!["clone", "-r", "   ", "oak/oak", "blank-remote-clone"],
     ] {
         let out = oak_with_env(dir, &args, &[("OAK_REMOTE", env_url.as_str())]);

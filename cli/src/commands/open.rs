@@ -13,7 +13,7 @@ pub struct OpenTargetJson {
     pub url: String,
     /// `branch` (the current branch's page), `repo` (repository home: the
     /// branch is closed, unpublished, or detached), `site` (the oak.space
-    /// home page: no checkout), or `pages_site` (`--site NAME`: an Oak Pages
+    /// home page: no checkout), or `pages_site` (`--page NAME`: an Oak Pages
     /// site at https://NAME.oak.page/).
     pub target: &'static str,
     pub branch: Option<String>,
@@ -86,7 +86,7 @@ pub fn resolve_target(path: &Path) -> Result<OpenTargetJson> {
     }
 }
 
-/// What `oak open [--site NAME]` would open. With a site name, the target is
+/// What `oak open [--page NAME]` would open. With a site name, the target is
 /// that Oak Pages site and no checkout is consulted.
 pub fn resolve(path: &Path, site: Option<&str>) -> Result<OpenTargetJson> {
     let Some(name) = site else {

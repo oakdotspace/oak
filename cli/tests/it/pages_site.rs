@@ -1,4 +1,4 @@
-//! `oak site` against a stub Pages API: request shapes, `--json`
+//! `oak page` against a stub Pages API: request shapes, `--json`
 //! passthrough, server error messages, and exit codes.
 
 use std::path::Path;
@@ -66,7 +66,7 @@ async fn create_posts_the_contract_body_and_prints_the_url() {
     let out = oak(
         home.path(),
         &web,
-        &["site", "create", "docs", "--dir", "public", "--spa"],
+        &["page", "create", "docs", "--dir", "public", "--spa"],
     )
     .await;
     assert!(
@@ -80,7 +80,7 @@ async fn create_posts_the_contract_body_and_prints_the_url() {
         home.path(),
         &web,
         &[
-            "site", "create", "docs", "--dir", "public", "--spa", "--json",
+            "page", "create", "docs", "--dir", "public", "--spa", "--json",
         ],
     )
     .await;
@@ -105,7 +105,7 @@ async fn failed_redeploy_prints_the_reason_and_exits_nonzero() {
     let home = tempfile::tempdir().unwrap();
     let web = checkout(home.path(), &server.uri());
 
-    let out = oak(home.path(), &web, &["site", "redeploy", "docs", "--json"]).await;
+    let out = oak(home.path(), &web, &["page", "redeploy", "docs", "--json"]).await;
     assert_eq!(out.status.code(), Some(1));
     let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(doc["status"], "failed");
@@ -126,7 +126,7 @@ async fn server_errors_surface_the_message_with_the_network_exit_code() {
     let home = tempfile::tempdir().unwrap();
     let web = checkout(home.path(), &server.uri());
 
-    let out = oak(home.path(), &web, &["site", "show", "docs"]).await;
+    let out = oak(home.path(), &web, &["page", "show", "docs"]).await;
     assert_eq!(out.status.code(), Some(6));
     assert!(String::from_utf8_lossy(&out.stderr).contains("site not found"));
 }
@@ -142,7 +142,7 @@ async fn rm_without_yes_refuses_off_a_terminal_and_never_calls_the_server() {
     let home = tempfile::tempdir().unwrap();
     let web = checkout(home.path(), &server.uri());
 
-    let out = oak(home.path(), &web, &["site", "rm", "docs"]).await;
+    let out = oak(home.path(), &web, &["page", "rm", "docs"]).await;
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("--yes"));
 }
@@ -162,7 +162,7 @@ async fn check_reports_availability_through_the_exit_code() {
     let out = oak(
         home.path(),
         home.path(),
-        &["site", "check", "www", "-r", &server.uri()],
+        &["page", "check", "www", "-r", &server.uri()],
     )
     .await;
     assert_eq!(out.status.code(), Some(1));

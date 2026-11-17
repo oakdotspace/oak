@@ -1,10 +1,10 @@
-//! `oak site` — manage Oak Pages sites (`https://<name>.oak.page/`).
+//! `oak page` — manage Oak Pages sites (`https://<name>.oak.page/`).
 //!
 //! A site is a globally unique name pointing at a folder of a repo's `main`
 //! branch; one repo can have many sites. Every subcommand is repo-scoped
 //! (`/api/{owner}/{repo}/pages/sites...`): the repo defaults to the cwd's
-//! linked checkout and `--repo OWNER/NAME` overrides it. `oak site list
-//! --org ORG` lists across an organization, and `oak site check NAME` asks
+//! linked checkout and `--repo OWNER/NAME` overrides it. `oak page list
+//! --org ORG` lists across an organization, and `oak page check NAME` asks
 //! whether a name is free (`/api/pages/names/{name}`).
 //!
 //! `--json` prints the server's JSON document unchanged. Name syntax is
@@ -22,7 +22,7 @@ use crate::output;
 use super::credentials::effective_token_for_worktree;
 
 /// Domain sites are served under. Only used where no server `url` is at hand
-/// (`oak open --site NAME`); everything else prints the server's `url`.
+/// (`oak open --page NAME`); everything else prints the server's `url`.
 pub const PAGES_DOMAIN: &str = "oak.page";
 
 /// The URL a site is served at, built without asking the server.
@@ -77,14 +77,14 @@ fn validate_org_slug(slug: &str) -> Result<()> {
     Ok(())
 }
 
-/// Basic-auth change for `oak site set`.
+/// Basic-auth change for `oak page set`.
 #[derive(Debug, PartialEq, Eq)]
 pub enum PasswordChange {
     Set { username: String, password: String },
     Remove,
 }
 
-/// What `oak site` was asked to do, already parsed from the command line.
+/// What `oak page` was asked to do, already parsed from the command line.
 #[derive(Debug)]
 pub enum SiteAction {
     List {
@@ -189,7 +189,7 @@ impl SiteAction {
     }
 }
 
-/// Body of `PATCH .../sites/{name}` for `oak site set`. `None` leaves the
+/// Body of `PATCH .../sites/{name}` for `oak page set`. `None` leaves the
 /// field out; a password removal sends `"basic_auth": null`.
 pub fn set_body(
     dir: Option<&str>,
@@ -482,7 +482,7 @@ impl Api {
     }
 }
 
-/// Run one `oak site` action. Returns the process exit code: 0 on success,
+/// Run one `oak page` action. Returns the process exit code: 0 on success,
 /// 1 when a deploy came back `failed` or `check` found the name taken.
 pub async fn run(
     work_path: &Path,
@@ -659,7 +659,7 @@ pub async fn run(
                 let list: DomainListWire = decode(&value)?;
                 if list.domains.is_empty() {
                     output::info(&format!(
-                        "{name} has no custom domains. Add one with `oak site domain add {name} DOMAIN`."
+                        "{name} has no custom domains. Add one with `oak page domain add {name} DOMAIN`."
                     ));
                 }
                 for d in &list.domains {
@@ -685,7 +685,7 @@ pub async fn run(
                 } else {
                     output::success(&format!("Added {} to {name}", d.domain));
                     output::print_line("Create these DNS records, then run:");
-                    output::print_line(&format!("  oak site domain verify {name} {}", d.domain));
+                    output::print_line(&format!("  oak page domain verify {name} {}", d.domain));
                 }
                 print_domain(&d);
             }
@@ -893,7 +893,7 @@ fn site_flags(site: &SiteWire) -> String {
 
 fn print_site_list(list: &SiteListWire) {
     if list.sites.is_empty() {
-        output::info("No sites. Create one with `oak site create NAME`.");
+        output::info("No sites. Create one with `oak page create NAME`.");
         return;
     }
     for s in &list.sites {

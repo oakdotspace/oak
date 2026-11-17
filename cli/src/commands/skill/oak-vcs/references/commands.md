@@ -902,7 +902,7 @@ oak report main --name tests                        # one report, in full
 
 ## Sites
 
-### oak site SUBCOMMAND [--repo ORG/REPO] [-r URL] [--json]
+### oak page SUBCOMMAND [--repo ORG/REPO] [-r URL] [--json]
 Oak Pages: static sites served at `https://NAME.oak.page/` from a folder of a
 repo's `main` branch. Names are globally unique DNS labels (lowercase letters,
 digits, inner `-`, max 63, no `--` at characters 3-4); one repo can have many
@@ -910,18 +910,18 @@ sites. The repo defaults to the current checkout's. `--json` prints the
 server's JSON unchanged.
 
 ```bash
-oak site check docs                       # is the name free? (exit 1 when taken)
-oak site create docs --dir public --spa   # prints https://docs.oak.page/
-oak site list [--org ORG]                 # this repo's sites, or an organization's
-oak site show docs
-oak site set docs --dir site --no-spa
-oak site set docs --password-user ann --password-file pw.txt   # or --no-password
-oak site rename docs handbook
-oak site deploys docs
-oak site redeploy docs                    # exit 1 if the deploy fails
-oak site rollback docs [--to ID]
-oak site rm docs --yes
-oak open --site docs                      # open https://docs.oak.page/
+oak page check docs                       # is the name free? (exit 1 when taken)
+oak page create docs --dir public --spa   # prints https://docs.oak.page/
+oak page list [--org ORG]                 # this repo's sites, or an organization's
+oak page show docs
+oak page set docs --dir site --no-spa
+oak page set docs --password-user ann --password-file pw.txt   # or --no-password
+oak page rename docs handbook
+oak page deploys docs
+oak page redeploy docs                    # exit 1 if the deploy fails
+oak page rollback docs [--to ID]
+oak page rm docs --yes
+oak open --page docs                      # open https://docs.oak.page/
 ```
 
 Custom domains: a site can also answer on domains the org owns. `add` prints
@@ -933,11 +933,11 @@ primary redirects the site's other addresses to it. Org owner/admin only; up
 to 5 per site.
 
 ```bash
-oak site domain add docs docs.example.com      # prints the TXT + CNAME records
-oak site domain verify docs docs.example.com   # exit 1 while the TXT record is missing
-oak site domain list docs [--json]             # state, records, live DNS
-oak site domain primary docs docs.example.com  # --off to stop redirecting
-oak site domain rm docs docs.example.com --yes
+oak page domain add docs docs.example.com      # prints the TXT + CNAME records
+oak page domain verify docs docs.example.com   # exit 1 while the TXT record is missing
+oak page domain list docs [--json]             # state, records, live DNS
+oak page domain primary docs docs.example.com  # --off to stop redirecting
+oak page domain rm docs docs.example.com --yes
 ```
 
 Server errors exit `6` with the server's message; bad names exit `2`.
@@ -1030,8 +1030,8 @@ value (secrets such as `OAK_API_KEY` as presence only; URLs and URL lists with
 userinfo/query stripped), plus background network behaviour: the once-per-24h update check
 (endpoint, 2 s timeout, when it is skipped, last check). Local only.
 
-### oak open [--site NAME] [--print|--json]
-Open the repo on the server in a browser, or with `--site NAME` the Oak
+### oak open [--page NAME] [--print|--json]
+Open the repo on the server in a browser, or with `--page NAME` the Oak
 Pages site at `https://NAME.oak.page/` (JSON `target: "pages_site"`).
 
 ### oak feedback [-m TEXT|--file FILE]
