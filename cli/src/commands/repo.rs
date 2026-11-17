@@ -2113,6 +2113,35 @@ async fn store_pull_response(repo: &SqliteRepository, pull_resp: &PullResponse) 
 
 /// Materialize the commit at `head`'s manifest into the working tree at
 /// `repo_dir`. Used by `clone_repo` after the personal branch is chosen.
+/// Files a clone leaves unwritten because the checkout it will replace
+/// already holds them, by path: `oak sparse add` in a view checkout clones
+/// the new view next to the old one and moves over only what differs.
+static KEEP_EXISTING: std::sync::Mutex<
+    Option<std::collections::HashMap<String, (Hash, oak_core::FileMode)>>,
+> = std::sync::Mutex::new(None);
+
+/// While alive, clones in this process skip writing the files in `keep` (a
+/// path with the same blob and mode is taken as already in place).
+pub(crate) struct KeepExistingFiles(());
+
+impl KeepExistingFiles {
+    pub(crate) fn install(
+        keep: std::collections::HashMap<String, (Hash, oak_core::FileMode)>,
+    ) -> Self {
+        *KEEP_EXISTING.lock().unwrap_or_else(|p| p.into_inner()) = Some(keep);
+        KeepExistingFiles(())
+    }
+}
+
+impl Drop for KeepExistingFiles {
+    fn drop(&mut self) {
+        KEEP_EXISTING
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+    }
+}
+
 fn write_working_directory(
     repo: &SqliteRepository,
     head: &Hash,
@@ -2137,10 +2166,19 @@ fn write_working_directory(
     let cone = oak_core::SparseCone::from_metadata(
         repo.get_metadata(MetadataKey::SparsePaths)?.as_deref(),
     );
+    let keep = KEEP_EXISTING
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
     let entries_to_write: Vec<&ManifestEntry> = manifest
         .entries
         .iter()
         .filter(|e| cone.as_ref().is_none_or(|c| c.covers(&e.path)))
+        .filter(|e| {
+            keep.as_ref()
+                .and_then(|k| k.get(&e.path))
+                .is_none_or(|(hash, mode)| *hash != e.blob_hash || *mode != e.mode)
+        })
         .collect();
     let mut stats = CloneMaterializationCounts {
         observed_eligible_paths: entries_to_write.len() as u64,

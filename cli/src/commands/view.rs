@@ -150,6 +150,134 @@ pub fn run(cwd: &Path, rt: &tokio::runtime::Runtime, action: ViewAction, json: b
     }
 }
 
+/// Repos with at least this many files are cloned as a path checkout (a view
+/// of their top-level files) unless `--path` says what to check out.
+pub const DEFAULT_PATH_CHECKOUT_MIN_FILES: u64 = 100_000;
+
+/// The most top-level files a default path checkout lists in its view. The
+/// view rides on every request as a header, so a repo with more keeps only
+/// the first ones (and the spine files).
+const MAX_DEFAULT_TOP_LEVEL_FILES: usize = 200;
+
+/// The size at which `oak clone` makes a path checkout by default:
+/// `OAK_PATH_CHECKOUT_MIN_FILES`, else [`DEFAULT_PATH_CHECKOUT_MIN_FILES`].
+pub fn path_checkout_min_files() -> u64 {
+    std::env::var("OAK_PATH_CHECKOUT_MIN_FILES")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(DEFAULT_PATH_CHECKOUT_MIN_FILES)
+}
+
+/// A path checkout `oak clone` chose because the repo is large.
+#[derive(Debug, Clone)]
+pub struct DefaultPathCheckout {
+    pub view: ActiveView,
+    pub file_count: u64,
+    /// Top-level directories left out, which `oak sparse add` brings in.
+    pub directories: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct DefaultPathCheckoutJson<'a> {
+    reason: &'static str,
+    file_count: u64,
+    min_files: u64,
+    view: &'a str,
+    directories: &'a [String],
+    recommended_next_commands: Vec<String>,
+}
+
+/// The checkout to make of a repo with `layout` when `oak clone` got no
+/// `--path`: `None` for a repo under the threshold (or of unknown size),
+/// else a view of its top-level files. A large repo with no top-level files
+/// is refused, naming the directories to pick from.
+pub fn default_path_checkout(
+    slug: &str,
+    layout: &super::access::RepoLayout,
+) -> Result<Option<DefaultPathCheckout>> {
+    let min_files = path_checkout_min_files();
+    let Some(file_count) = layout.file_count.filter(|n| *n >= min_files) else {
+        return Ok(None);
+    };
+    let directories = layout.directories.clone();
+    if layout.files.is_empty() {
+        let first = directories.first().map(String::as_str).unwrap_or("DIR");
+        return Err(OakError::InvalidArgument(format!(
+            "{slug} has {file_count} files, so `oak clone` checks out part of it, and its top level holds only directories ({}). Name what to check out: `oak clone {slug} --path {}`, or `--path /` for all of it",
+            directories.join(", "),
+            output::shell_quote(first),
+        )));
+    }
+    let files = layout
+        .files
+        .iter()
+        .take(MAX_DEFAULT_TOP_LEVEL_FILES)
+        .map(String::as_str);
+    let spec = ViewSpec::new(files, [] as [&str; 0], oak_core::view::DEFAULT_SPINE_FILES)
+        .map_err(|e| OakError::InvalidArgument(e.to_string()))?;
+    Ok(Some(DefaultPathCheckout {
+        view: ActiveView {
+            repo: slug.to_string(),
+            spec: spec.to_canonical(),
+        },
+        file_count,
+        directories,
+    }))
+}
+
+impl DefaultPathCheckout {
+    fn add_commands(&self) -> Vec<String> {
+        let mut commands: Vec<String> = self
+            .directories
+            .iter()
+            .take(3)
+            .map(|d| format!("oak sparse add {}", output::shell_quote(d)))
+            .collect();
+        commands.push("oak sparse show --json".to_string());
+        commands
+    }
+
+    /// For `oak clone --json`: a `partial_checkout` field on the receipt.
+    pub fn json_appendix(&self) -> Result<output::JsonAppendix> {
+        output::JsonAppendix::install(
+            "partial_checkout",
+            &DefaultPathCheckoutJson {
+                reason: "large_repo",
+                file_count: self.file_count,
+                min_files: path_checkout_min_files(),
+                view: &self.view.spec,
+                directories: &self.directories,
+                recommended_next_commands: self.add_commands(),
+            },
+        )
+    }
+
+    /// What a person reads after the clone.
+    pub fn print_note(&self) {
+        output::info(&format!(
+            "{} has {} files, so this checkout holds only its top-level files.",
+            self.view.repo, self.file_count
+        ));
+        if !self.directories.is_empty() {
+            const SHOWN: usize = 12;
+            let mut list = self
+                .directories
+                .iter()
+                .take(SHOWN)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            if self.directories.len() > SHOWN {
+                list.push_str(&format!(" and {} more", self.directories.len() - SHOWN));
+            }
+            output::info(&format!("Directories: {list}"));
+        }
+        output::info(
+            "Add what you work on with `oak sparse add DIR`. To check out everything, clone with `--path /`.",
+        );
+    }
+}
+
 /// The paths among `paths` a view checkout's view doesn't hold (`None` for a
 /// full checkout).
 pub fn outside_view<'a>(
@@ -338,6 +466,26 @@ fn change(
     }
     let remote = workspace.remote.remote_url.clone();
     drop(workspace);
+    // Keep what the checkout already holds: the new view's clone leaves those
+    // files unwritten (they stay where they are), and their stat cache rows
+    // come over so the next status doesn't hash them again. A shallow
+    // checkout stays shallow, so the clone fetches only its newest commit.
+    let shallow = is_shallow(
+        &repo,
+        super::commit::resolve_effective_head(&repo, &branch)?.as_ref(),
+    );
+    let old_stat_cache = repo.load_stat_cache()?;
+    let keep: std::collections::HashMap<String, (oak_core::Hash, oak_core::FileMode)> =
+        old_manifest
+            .iter()
+            .flat_map(|m| m.entries.iter())
+            .filter(|e| {
+                old_stat_cache
+                    .get(&e.path)
+                    .is_some_and(|row| row.blob_hash == e.blob_hash)
+            })
+            .map(|e| (e.path.clone(), (e.blob_hash.clone(), e.mode)))
+            .collect();
     drop(repo);
 
     // Re-acquire under the new view next to the checkout.
@@ -362,11 +510,12 @@ fn change(
     if json {
         output::begin_capture();
     }
+    let keep_guard = super::repo::KeepExistingFiles::install(keep.clone());
     let acquired = rt.block_on(super::repo::clone_repo_with_seed(
         &remote,
         &active.repo,
         &staging,
-        false,
+        shallow,
         None,
         on_server.map(|_| branch.as_str()),
         None,
@@ -378,6 +527,7 @@ fn change(
         false,
         Some(work_tree),
     ));
+    drop(keep_guard);
     if json {
         let _ = output::end_capture();
     }
@@ -387,8 +537,9 @@ fn change(
     }
     let result = swap_in(work_tree, &staging, old_manifest.as_ref());
     let _ = std::fs::remove_dir_all(&staging);
-    let (added, removed) = result?;
+    let (added, removed, moved) = result?;
     let new_repo = SqliteRepository::open(&crate::resolve::resolve(work_tree)?.db_path()?)?;
+    carry_stat_cache(&new_repo, work_tree, &keep, &old_stat_cache, &moved)?;
     let new_branch = new_repo.get_current_branch_name()?.unwrap_or(branch);
     show(
         work_tree,
@@ -407,12 +558,16 @@ fn change(
 /// Replace `work_tree`'s `.oak` with `staging`'s and move the working files
 /// over: tracked files the new view drops are deleted, the new view's files
 /// move in (identical ones are left alone). The repo's hooks are carried over.
-/// Returns (added, removed).
+/// What [`swap_in`] did: files added, files removed, and each file moved
+/// in from the staging clone (path and blob).
+type Swapped = (usize, usize, Vec<(String, oak_core::Hash)>);
+
+/// Returns what it did ([`Swapped`]).
 fn swap_in(
     work_tree: &Path,
     staging: &Path,
     old_manifest: Option<&oak_core::Manifest>,
-) -> Result<(usize, usize)> {
+) -> Result<Swapped> {
     let new_repo = SqliteRepository::open(&staging.join(".oak").join("oak.db"))?;
     let (_, new_manifest) = head_manifest(&new_repo)?;
     drop(new_repo);
@@ -451,6 +606,7 @@ fn swap_in(
         }
     }
     let mut added = 0usize;
+    let mut moved = Vec::new();
     for entry in new_manifest.iter().flat_map(|m| m.entries.iter()) {
         let same = old_entries
             .get(entry.path.as_str())
@@ -466,7 +622,12 @@ fn swap_in(
         if std::fs::symlink_metadata(&to).is_ok() {
             std::fs::remove_file(&to)?;
         }
+        if std::fs::symlink_metadata(&from).is_err() {
+            // Content the server withheld, so the clone wrote nothing here.
+            continue;
+        }
         std::fs::rename(&from, &to)?;
+        moved.push((entry.path.clone(), entry.blob_hash.clone()));
         if !old_entries.contains_key(entry.path.as_str()) {
             added += 1;
         }
@@ -475,7 +636,54 @@ fn swap_in(
         let ignore = oak_core::IgnorePatterns::new(work_tree)?;
         crate::materialize::prune_emptied_dirs(work_tree, &ignore, &removed)?;
     }
-    Ok((added, removed.len()))
+    Ok((added, removed.len(), moved))
+}
+
+/// Whether the checkout's history stops at its head (a `--shallow` clone):
+/// the head commit has no first parent stored.
+fn is_shallow(repo: &SqliteRepository, head: Option<&oak_core::Hash>) -> bool {
+    let Some(commit) = head.and_then(|h| repo.get_commit(h).ok().flatten()) else {
+        return false;
+    };
+    // A view commit at a shallow clone's cut has no parent at all (the
+    // server derives view parents only from commits it served). A repo whose
+    // whole history is one commit reads as shallow too, which fetches the
+    // same thing.
+    commit
+        .parent_hash
+        .as_ref()
+        .is_none_or(|p| !matches!(repo.get_commit(p), Ok(Some(_))))
+}
+
+/// The new `.oak`'s stat cache after a view change: the old rows for files
+/// that stayed in place (same path, same blob), fresh rows for the files
+/// moved in, nothing else. The clone's own rows describe the staging copies,
+/// which are gone.
+fn carry_stat_cache(
+    repo: &SqliteRepository,
+    work_tree: &Path,
+    kept: &std::collections::HashMap<String, (oak_core::Hash, oak_core::FileMode)>,
+    old_rows: &std::collections::HashMap<String, oak_core::StatCacheEntry>,
+    moved: &[(String, oak_core::Hash)],
+) -> Result<()> {
+    let (_, manifest) = head_manifest(repo)?;
+    let mut upserts: Vec<(String, oak_core::StatCacheEntry)> = Vec::new();
+    for entry in manifest.iter().flat_map(|m| m.entries.iter()) {
+        let stayed = kept
+            .get(&entry.path)
+            .is_some_and(|(hash, mode)| *hash == entry.blob_hash && *mode == entry.mode);
+        if stayed {
+            if let Some(row) = old_rows.get(&entry.path) {
+                upserts.push((entry.path.clone(), row.clone()));
+            }
+        }
+    }
+    for (path, hash) in moved {
+        if let Some(row) = super::commit::stat_cache_upsert(path, &work_tree.join(path), hash) {
+            upserts.push(row);
+        }
+    }
+    super::commit::refresh_stat_cache_after_materialize(repo, upserts)
 }
 
 #[cfg(test)]

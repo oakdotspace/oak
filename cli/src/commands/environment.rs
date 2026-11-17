@@ -94,6 +94,13 @@ pub(crate) const REGISTRY: &[EnvVar] = &[
     },
     EnvVar {
         read_by: "oak",
+        name: "OAK_PATH_CHECKOUT_MIN_FILES",
+        category: "paths",
+        policy: ValuePolicy::Shown,
+        description: "File count from which `oak clone` without --path checks out only a repo's top-level files (default 100000).",
+    },
+    EnvVar {
+        read_by: "oak",
         name: "OAK_NO_AUTO_UPDATE",
         category: "network",
         policy: ValuePolicy::Shown,

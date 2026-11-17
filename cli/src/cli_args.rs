@@ -1988,12 +1988,13 @@ pub(super) struct CloneArgs {
     #[arg(long)]
     pub(super) allow_legacy_scope: bool,
 
-    /// Sparse (partial) clone: check out only the files under these path
-    /// prefixes, Perforce-style. Repeatable (`--path src --path docs/api`)
-    /// or comma-separated. The repo's full tree is still listed, but the
-    /// content of out-of-cone files is not downloaded or written to disk —
-    /// commits carry those paths forward untouched. Manage the cone later
-    /// with `oak sparse`.
+    /// Path checkout: check out only the files under these directories (or
+    /// files). Repeatable (`--path src --path docs/api`) or comma-separated.
+    /// Status and commit then cost only what is checked out, and commits
+    /// carry the rest forward untouched. Change it later with `oak sparse`.
+    /// Without --path, a repo of 100,000 files or more
+    /// (OAK_PATH_CHECKOUT_MIN_FILES) is checked out as its top-level files
+    /// only; `--path /` checks out everything.
     #[arg(long = "path", value_name = "PREFIX")]
     pub(super) paths: Vec<String>,
 
