@@ -190,6 +190,15 @@ pub trait Repository: Send + Sync {
         })
     }
     fn update_branch_description(&self, name: &str, description: &str) -> Result<()>;
+    /// Re-parent an existing branch (restacking it). Unlike `store_branch`,
+    /// which never touches an existing row, this overwrites `parent_branch`.
+    fn set_branch_parent(&self, name: &str, parent: Option<&str>) -> Result<()> {
+        let _ = (name, parent);
+        Err(crate::OakError::Unsupported {
+            backend: "default",
+            op: "set_branch_parent",
+        })
+    }
     /// Record user-authored text separately from server/import metadata updates.
     fn edit_branch_description(&self, name: &str, description: &str) -> Result<()> {
         self.update_branch_description(name, description)

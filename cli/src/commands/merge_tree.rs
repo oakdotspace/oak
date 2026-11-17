@@ -256,6 +256,9 @@ pub(crate) enum Removed {
     /// Delete them (when unmodified files, never directories) and prune the
     /// directories that empties — a merge landing.
     Delete,
+    /// Leave them: `oak merge`'s conflict write-out, whose deletions land at
+    /// `--continue`.
+    Keep,
 }
 
 /// Moving a working tree that holds one snapshot to another by writing only
@@ -355,6 +358,7 @@ impl WorktreeDiff {
             target: &self.target,
             dropped: match self.removed {
                 Removed::Delete => &self.dropped.entries,
+                Removed::Keep => &[],
             },
             replaced: &self.replaced,
             sparse_paths_before: None,
@@ -435,6 +439,13 @@ impl WorktreeDiff {
                 missing_blobs,
                 remove_missing_paths,
                 clean_empty_dirs: true,
+                ..ApplyOpts::default()
+            },
+            Removed::Keep => ApplyOpts {
+                delete: DeleteScope::Nothing,
+                missing_blobs,
+                remove_missing_paths,
+                clean_empty_dirs: false,
                 ..ApplyOpts::default()
             },
         };

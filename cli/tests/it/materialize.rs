@@ -332,14 +332,13 @@ async fn sync_from_parent_carries_executable_bit_flip() {
     init_repo(temp.path());
     let repo = open_repo(temp.path());
 
-    // The tests sync from the local `dev` branch (`sync_from_local_branch`),
-    // which keeps every flow offline.
+    // Local (non-main) parent so the sync stays offline.
     repo.store_branch(&oak_core::Branch::new("dev".to_string(), None, None))
         .unwrap();
     repo.store_branch(&oak_core::Branch::new(
         "feature".to_string(),
         None,
-        Some("main".to_string()),
+        Some("dev".to_string()),
     ))
     .unwrap();
     repo.set_current_branch("feature").unwrap();
@@ -399,7 +398,7 @@ async fn sync_from_parent_carries_executable_bit_flip() {
     repo.set_branch_head("dev", &dev_head).unwrap();
     drop(repo);
 
-    oak_cli::commands::sync::sync_from_local_branch(temp.path(), "dev")
+    oak_cli::commands::sync::sync_from_parent(temp.path())
         .await
         .unwrap();
 
@@ -432,7 +431,7 @@ async fn sparse_sync_carries_one_sided_out_of_cone_identity_without_its_bytes() 
     repo.store_branch(&oak_core::Branch::new(
         "feature".to_string(),
         None,
-        Some("main".to_string()),
+        Some("dev".to_string()),
     ))
     .unwrap();
     repo.set_current_branch("feature").unwrap();
@@ -512,7 +511,7 @@ async fn sparse_sync_carries_one_sided_out_of_cone_identity_without_its_bytes() 
     drop(connection);
     drop(repo);
 
-    oak_cli::commands::sync::sync_from_local_branch(temp.path(), "dev")
+    oak_cli::commands::sync::sync_from_parent(temp.path())
         .await
         .unwrap();
 
@@ -542,7 +541,7 @@ async fn sparse_sync_fails_explicitly_when_out_of_cone_conflict_needs_missing_by
     repo.store_branch(&oak_core::Branch::new(
         "feature".to_string(),
         None,
-        Some("main".to_string()),
+        Some("dev".to_string()),
     ))
     .unwrap();
     repo.set_current_branch("feature").unwrap();
@@ -621,7 +620,7 @@ async fn sparse_sync_fails_explicitly_when_out_of_cone_conflict_needs_missing_by
     drop(connection);
     drop(repo);
 
-    let err = oak_cli::commands::sync::sync_from_local_branch(temp.path(), "dev")
+    let err = oak_cli::commands::sync::sync_from_parent(temp.path())
         .await
         .expect_err("content-dependent conflict with missing bytes must fail");
     // The bytes are missing because the path is outside the cone, so the
@@ -644,7 +643,7 @@ async fn sparse_sync_fails_explicitly_when_out_of_cone_conflict_needs_missing_by
     assert_eq!(restored_base, base_docs);
     drop(repo);
 
-    let err = oak_cli::commands::sync::sync_from_local_branch(temp.path(), "dev")
+    let err = oak_cli::commands::sync::sync_from_parent(temp.path())
         .await
         .expect_err("an actual conflict outside the cone must not create hidden state");
     assert!(
@@ -999,14 +998,13 @@ async fn setup_conflicted_sync() -> TempDir {
     init_repo(temp.path());
     let repo = open_repo(temp.path());
 
-    // The tests sync from the local `dev` branch (`sync_from_local_branch`),
-    // which keeps every flow offline.
+    // Local (non-main) parent so the sync stays offline.
     repo.store_branch(&oak_core::Branch::new("dev".to_string(), None, None))
         .unwrap();
     repo.store_branch(&oak_core::Branch::new(
         "feature".to_string(),
         None,
-        Some("main".to_string()),
+        Some("dev".to_string()),
     ))
     .unwrap();
     repo.set_current_branch("feature").unwrap();
@@ -1105,7 +1103,7 @@ async fn setup_conflicted_sync() -> TempDir {
     repo.set_branch_head("dev", &dev_head).unwrap();
     drop(repo);
 
-    let err = oak_cli::commands::sync::sync_from_local_branch(temp.path(), "dev")
+    let err = oak_cli::commands::sync::sync_from_parent(temp.path())
         .await
         .unwrap_err();
     assert!(
@@ -1238,4 +1236,201 @@ async fn sync_continue_rejects_stray_conflict_marker_delimiter() {
         temp.path().join(".oak/SYNC_HEAD").exists(),
         "failed continue must leave sync state intact"
     );
+}
+
+/// `oak merge --continue` commits the recorded merge result plus conflict
+/// resolutions, not unrelated dirty files made while resolving.
+#[tokio::test(flavor = "current_thread")]
+async fn merge_continue_scopes_commit_to_merge_and_resolutions() {
+    let temp = setup_conflicted_merge().await;
+
+    write_file(temp.path(), "mine.txt", "dirty edit\n");
+    write_file(temp.path(), "scratch.txt", "scratch\n");
+    write_file(temp.path(), "conflict.txt", "resolved\n");
+
+    oak_cli::commands::merge::run(temp.path(), true, false, None, false, false)
+        .await
+        .unwrap();
+
+    let repo = open_repo(temp.path());
+    let manifest = head_manifest(&repo, "dev");
+    let by_path = |p: &str| manifest.entries.iter().find(|e| e.path == p);
+
+    let conflict = by_path("conflict.txt").expect("resolution committed");
+    assert_eq!(
+        repo.get_blob(&conflict.blob_hash).unwrap().unwrap().content,
+        b"resolved\n",
+        "the merge commit carries the user's resolution"
+    );
+    let clean = by_path("clean.txt").expect("parent's clean edit committed");
+    assert_eq!(
+        repo.get_blob(&clean.blob_hash).unwrap().unwrap().content,
+        b"new\n",
+    );
+    let mine = by_path("mine.txt").expect("mine.txt stays tracked");
+    assert_eq!(
+        repo.get_blob(&mine.blob_hash).unwrap().unwrap().content,
+        b"tracked\n",
+        "the unrelated dirty edit must NOT be committed by the merge"
+    );
+    assert!(
+        by_path("scratch.txt").is_none(),
+        "untracked scratch files must NOT be swept into the merge commit"
+    );
+    assert!(
+        by_path("gone.txt").is_none(),
+        "the parent's deletion lands in the merge commit"
+    );
+
+    assert_eq!(
+        fs::read_to_string(temp.path().join("mine.txt")).unwrap(),
+        "dirty edit\n",
+        "the dirty edit stays on disk as an uncommitted change"
+    );
+    assert_eq!(
+        fs::read_to_string(temp.path().join("scratch.txt")).unwrap(),
+        "scratch\n",
+        "the scratch file stays on disk"
+    );
+    assert!(!temp.path().join("gone.txt").exists());
+    assert!(!temp.path().join(".oak/MERGE_STATE").exists());
+
+    let (changes, _, _) = oak_cli::commands::commit::compute_changes(&repo, temp.path()).unwrap();
+    let changed: Vec<&str> = changes.iter().map(|c| c.path.as_str()).collect();
+    assert!(changed.contains(&"mine.txt"), "mine.txt shows as dirty");
+    assert!(changed.contains(&"scratch.txt"), "scratch.txt shows as new");
+    assert_eq!(changed.len(), 2, "nothing else is dirty: {changed:?}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn merge_continue_rejects_stray_conflict_marker_delimiter() {
+    let temp = setup_conflicted_merge().await;
+    write_file(temp.path(), "conflict.txt", "resolved\n>>>>>>> main\n");
+
+    let err = oak_cli::commands::merge::run(temp.path(), true, false, None, false, false)
+        .await
+        .expect_err("stray theirs delimiter must block merge continue");
+
+    assert!(
+        matches!(err, oak_core::OakError::MergeConflict(1)),
+        "unexpected error: {err}"
+    );
+    assert!(
+        temp.path().join(".oak/MERGE_HEAD").exists(),
+        "failed continue must leave merge state intact"
+    );
+}
+
+async fn setup_conflicted_merge() -> TempDir {
+    let temp = TempDir::new().unwrap();
+    init_repo(temp.path());
+    let repo = open_repo(temp.path());
+
+    repo.store_branch(&oak_core::Branch::new("dev".to_string(), None, None))
+        .unwrap();
+    repo.store_branch(&oak_core::Branch::new(
+        "feature".to_string(),
+        None,
+        Some("dev".to_string()),
+    ))
+    .unwrap();
+    repo.set_current_branch("feature").unwrap();
+
+    let entry = |path: &str, blob: &Hash| ManifestEntry {
+        path: path.to_string(),
+        blob_hash: blob.clone(),
+        mode: FileMode::Regular,
+    };
+
+    let base_conflict = repo.put_blob(b"base\n".to_vec()).unwrap();
+    let old_clean = repo.put_blob(b"old\n".to_vec()).unwrap();
+    let bye = repo.put_blob(b"bye\n".to_vec()).unwrap();
+    let tracked = repo.put_blob(b"tracked\n".to_vec()).unwrap();
+
+    let base_manifest_hash = repo
+        .put_manifest(vec![
+            entry("conflict.txt", &base_conflict),
+            entry("clean.txt", &old_clean),
+            entry("gone.txt", &bye),
+            entry("mine.txt", &tracked),
+        ])
+        .unwrap();
+    let base = repo
+        .put_commit(
+            "dev".to_string(),
+            None,
+            None,
+            base_manifest_hash,
+            "tester".to_string(),
+            None,
+            chrono::Utc::now(),
+            vec![],
+        )
+        .unwrap();
+    repo.set_branch_head("dev", &base).unwrap();
+    repo.set_branch_head("feature", &base).unwrap();
+    repo.set_head(&base).unwrap();
+
+    let feature_conflict = repo.put_blob(b"feature\n".to_vec()).unwrap();
+    let feature_manifest_hash = repo
+        .put_manifest(vec![
+            entry("conflict.txt", &feature_conflict),
+            entry("clean.txt", &old_clean),
+            entry("gone.txt", &bye),
+            entry("mine.txt", &tracked),
+        ])
+        .unwrap();
+    let feature_head = repo
+        .put_commit(
+            "feature".to_string(),
+            Some(base.clone()),
+            None,
+            feature_manifest_hash,
+            "tester".to_string(),
+            None,
+            chrono::Utc::now(),
+            vec![],
+        )
+        .unwrap();
+    repo.set_branch_head("feature", &feature_head).unwrap();
+    repo.set_head(&feature_head).unwrap();
+
+    {
+        let lock = oak_cli::workdir_lock::WorkdirLock::acquire(&temp.path().join(".oak")).unwrap();
+        let manifest = head_manifest(&repo, "feature");
+        oak_cli::commands::switch::update_working_dir(&lock, temp.path(), &repo, &manifest)
+            .unwrap();
+    }
+
+    let parent_conflict = repo.put_blob(b"parent\n".to_vec()).unwrap();
+    let new_clean = repo.put_blob(b"new\n".to_vec()).unwrap();
+    let dev_manifest_hash = repo
+        .put_manifest(vec![
+            entry("conflict.txt", &parent_conflict),
+            entry("clean.txt", &new_clean),
+            entry("mine.txt", &tracked),
+        ])
+        .unwrap();
+    let dev_head = repo
+        .put_commit(
+            "dev".to_string(),
+            Some(base),
+            None,
+            dev_manifest_hash,
+            "tester".to_string(),
+            None,
+            chrono::Utc::now(),
+            vec![],
+        )
+        .unwrap();
+    repo.set_branch_head("dev", &dev_head).unwrap();
+    drop(repo);
+
+    let err = oak_cli::commands::merge::run(temp.path(), false, false, None, false, false)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, oak_core::OakError::MergeConflict(1)));
+    assert!(temp.path().join(".oak/MERGE_STATE").exists());
+
+    temp
 }

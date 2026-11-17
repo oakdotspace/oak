@@ -16,6 +16,7 @@ branch list	json
 branch rename	exempt	local-only rename with no receipt yet; `oak branch --json rename` is rejected and failures still get the envelope
 branch review	json	
 branch show	json	
+branch train	json	
 branch triage	json	
 cat	json	
 change capture	json	

@@ -48,43 +48,10 @@ pub async fn sync_from_parent(path: &Path) -> Result<()> {
         .map(|_| ())
 }
 
-/// Where a sync takes the parent's head from.
-#[derive(Clone, Copy)]
-enum SyncParent<'a> {
-    /// The branch's parent (`main`), fetched from the remote.
-    Remote { remote_override: Option<&'a str> },
-    /// A local branch's head, used as-is (the tree-merge test seam).
-    LocalBranch(&'a str),
-}
-
 pub(crate) async fn sync_from_parent_for_pull(
     path: &Path,
     branch_open_at_pull_start: Option<&str>,
     remote_override: Option<&str>,
-) -> Result<Option<super::merge::RemoteMergeReconcile>> {
-    sync_from(
-        path,
-        branch_open_at_pull_start,
-        SyncParent::Remote { remote_override },
-    )
-    .await
-}
-
-/// Sync the current branch from the local head of branch `parent`, with no
-/// network request. Not a user-facing operation (every branch syncs from
-/// `main` on the remote): it lets tests drive the sync's tree merge,
-/// conflict write-out and `oak pull --continue` against local fixtures.
-#[doc(hidden)]
-pub async fn sync_from_local_branch(path: &Path, parent: &str) -> Result<()> {
-    sync_from(path, None, SyncParent::LocalBranch(parent))
-        .await
-        .map(|_| ())
-}
-
-async fn sync_from(
-    path: &Path,
-    branch_open_at_pull_start: Option<&str>,
-    source: SyncParent<'_>,
 ) -> Result<Option<super::merge::RemoteMergeReconcile>> {
     let ctx = crate::resolve::resolve(path)?;
     let root = &ctx.work_tree;
@@ -120,13 +87,9 @@ async fn sync_from(
         .get_branch(&branch_name)?
         .ok_or_else(|| OakError::BranchNotFound(branch_name.clone()))?;
 
-    // Branches are flat, so the parent is `main`.
-    let parent_name = match source {
-        SyncParent::Remote { .. } => branch.parent_branch.ok_or_else(|| {
-            OakError::BranchNotFound(format!("branch '{branch_name}' has no parent to sync from"))
-        })?,
-        SyncParent::LocalBranch(parent) => parent.to_string(),
-    };
+    let mut parent_name = branch.parent_branch.ok_or_else(|| {
+        OakError::BranchNotFound(format!("branch '{branch_name}' has no parent to sync from"))
+    })?;
 
     // Get the current branch's head commit. A zero-commit branch may be
     // genuinely headless; if its parent exists and the worktree is clean, the
@@ -141,8 +104,8 @@ async fn sync_from(
     // server when it lives there — local state for `main` is unreliable
     // and using a stale head silently produces a sync commit pointing at
     // the wrong LCA, which later merges then 409 on.
-    let parent_head = match source {
-        SyncParent::Remote { remote_override } => match fetch_parent_from_server_with_remote(
+    let parent_head = if parent_name == "main" {
+        match fetch_parent_from_server_with_remote(
             &repo,
             &parent_name,
             remote_override,
@@ -155,8 +118,22 @@ async fn sync_from(
                 record_parent_integrity_failure_if_any(&repo, &parent_name, &err);
                 return Err(err);
             }
-        },
-        SyncParent::LocalBranch(parent) => repo.get_branch_head(parent)?,
+        }
+    } else {
+        // A stacked parent: refresh it from the server (when it lives there)
+        // and follow the stack down past any parent that has since landed or
+        // closed, so this branch syncs from whatever it now sits on.
+        let (resolved_parent, head) = resolve_stacked_parent(
+            &lock,
+            &repo,
+            root,
+            &branch_name,
+            &parent_name,
+            remote_override,
+        )
+        .await?;
+        parent_name = resolved_parent;
+        head
     };
 
     // If the parent branch has no commits yet (e.g. `main` hasn't been
@@ -1510,11 +1487,14 @@ pub(crate) async fn fetch_parent_with_bounds(
     need: AncestryNeed,
     bounds: FetchBounds,
 ) -> Result<Option<Hash>> {
-    // This path resolves `main`'s head through the repo info endpoint;
-    // refuse rather than silently fetching main's head under another name.
+    // This path resolves `main`'s head through the repo info endpoint. A
+    // stacked parent is a pushed branch and is refreshed through the branch
+    // pull instead (`resolve_stacked_parent` in the sync); refuse rather than
+    // silently fetching main's head under another branch's name.
     if parent_name != "main" {
         return Err(OakError::BranchNotFound(format!(
-            "Parent branch '{parent_name}' is not 'main'; branches parent onto 'main'."
+            "Parent branch '{parent_name}' is a stacked branch, not 'main'; run `oak pull` \
+             on the branch stacked on it, or `oak switch {parent_name}` to fetch it."
         )));
     }
 
@@ -1826,6 +1806,137 @@ pub(crate) async fn fetch_parent_with_bounds(
     record_hydrated_head(repo, &head_hash);
 
     Ok(Some(head_hash))
+}
+
+/// Resolve the parent a stacked branch should sync from, and its head.
+///
+/// Refreshes `parent` from the server without touching the working tree. If
+/// the parent has been merged or closed (the server normally restacks its
+/// children first, so this is the race / older-server case), the branch is
+/// restacked locally onto the parent's own parent, and the walk continues
+/// down the stack. Returns `(parent_name, parent_head)`; a parent that ends up
+/// as `main` is fetched like any `main` parent.
+async fn resolve_stacked_parent(
+    lock: &WorkdirLock,
+    repo: &SqliteRepository,
+    root: &Path,
+    branch_name: &str,
+    parent: &str,
+    remote_override: Option<&str>,
+) -> Result<(String, Option<Hash>)> {
+    let mut parent = parent.to_string();
+    for _ in 0..=oak_core::MAX_STACK_DEPTH {
+        if parent == oak_core::DEFAULT_BRANCH {
+            let head = match fetch_parent_from_server_with_remote(
+                repo,
+                &parent,
+                remote_override,
+                AncestryNeed::Complete,
+            )
+            .await
+            {
+                Ok(head) => head,
+                Err(err) => {
+                    record_parent_integrity_failure_if_any(repo, &parent, &err);
+                    return Err(err);
+                }
+            };
+            return Ok((parent, head));
+        }
+        refresh_stacked_branch(lock, repo, root, &parent, remote_override).await?;
+        let row = repo.get_branch(&parent)?.ok_or_else(|| {
+            OakError::BranchNotFound(format!(
+                "'{branch_name}' is stacked on '{parent}', which isn't available locally or on \
+                 the remote"
+            ))
+        })?;
+        if row.status == oak_core::BranchStatus::Open {
+            return Ok((parent.clone(), repo.get_branch_head(&parent)?));
+        }
+        let next = row
+            .parent_branch
+            .unwrap_or_else(|| oak_core::DEFAULT_BRANCH.to_string());
+        output::info(&format!(
+            "'{parent}' has landed or closed; restacking '{branch_name}' onto '{next}'"
+        ));
+        repo.set_branch_parent(branch_name, Some(&next))?;
+        parent = next;
+    }
+    Err(OakError::InvalidArgument(format!(
+        "'{branch_name}''s stack is deeper than {} branches or loops",
+        oak_core::MAX_STACK_DEPTH
+    )))
+}
+
+/// Fetch a (non-main) branch's commits, metadata and head from the server
+/// into local state without moving HEAD or the working tree. A no-op when
+/// there's no remote. Network trouble degrades to the local copy with a
+/// warning, like `oak switch` does.
+async fn refresh_stacked_branch(
+    lock: &WorkdirLock,
+    repo: &SqliteRepository,
+    root: &Path,
+    name: &str,
+    remote_override: Option<&str>,
+) -> Result<()> {
+    let remote = match remote_override {
+        Some(r) => Some(r.trim_end_matches('/').to_string()),
+        None => repo
+            .get_metadata(MetadataKey::RemoteUrl)?
+            .map(|r| r.trim_end_matches('/').to_string())
+            .filter(|r| !r.is_empty()),
+    };
+    let Some(remote) = remote else {
+        return Ok(());
+    };
+    let (owner, repo_name) = super::read_repo_identity(repo)?;
+    let api_key = super::credentials::effective_token_for_repository(&remote, repo);
+    let local_head = repo.get_branch_head(name)?;
+    output::vlog(&format!("Updating stacked parent '{name}' from {remote}…"));
+    match super::pull::pull_async_with_stats(
+        lock,
+        repo,
+        &remote,
+        &format!("{owner}/{repo_name}/pull"),
+        Some(name),
+        local_head.as_ref(),
+        false,
+        root,
+        api_key.as_deref(),
+        false,
+        super::pull::PullWorktreeMode::DeferToSwitch,
+    )
+    .await
+    {
+        Ok(_) => {}
+        // The parent was never pushed: sync from the local copy.
+        Err(OakError::RemoteRepoNotFound(_)) | Err(OakError::BranchNotFound(_)) => {}
+        Err(err) if is_parent_fetch_integrity_failure(&err) => return Err(err),
+        Err(err) => {
+            output::warning(&format!(
+                "Could not refresh stacked parent '{name}' from the remote ({err}); using the local copy"
+            ));
+            return Ok(());
+        }
+    }
+    // Pull keeps local lifecycle state, so learn whether the parent has
+    // landed or closed from the branch itself. It's never the checked-out
+    // branch, so adopting a remote close here can't drop local work.
+    let identity = super::branch::RemoteIdentity {
+        remote_url: remote.clone(),
+        owner: owner.clone(),
+        repo_name: repo_name.clone(),
+        token: api_key.clone(),
+    };
+    if let Ok(info) = super::branch::fetch_remote_branch(&identity, name).await {
+        if info.status == "closed" {
+            repo.update_branch_status(name, oak_core::BranchStatus::Closed)?;
+        }
+        if let Some(parent) = info.parent_branch.as_deref() {
+            repo.set_branch_parent(name, Some(parent))?;
+        }
+    }
+    Ok(())
 }
 
 /// Backfill missing ancestor rows for a server-only parent branch.
@@ -3161,13 +3272,7 @@ mod canonical_main_tests {
         std::fs::write(temp.path().join("tracked.txt"), "work\n").unwrap();
 
         output::begin_capture();
-        let err = match sync_from(
-            temp.path(),
-            Some("topic"),
-            SyncParent::LocalBranch("parent"),
-        )
-        .await
-        {
+        let err = match sync_from_parent_for_pull(temp.path(), Some("topic"), None).await {
             Ok(_) => panic!("missing parent manifest must fail closed"),
             Err(err) => err,
         };

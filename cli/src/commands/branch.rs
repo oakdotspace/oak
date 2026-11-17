@@ -18,11 +18,15 @@ use crate::output;
 /// HEAD. This is the recovery path for "I need a new branch pinned to a
 /// specific commit" — e.g. when local state has drifted from the server
 /// and a closed branch is in the way.
+///
+/// With `parent_override`: stack the branch on another open branch (validated
+/// with [`oak_core::validate_stack_parent`]). `main` or empty means the trunk.
 pub fn new_branch(
     path: &Path,
     name: &str,
     description: Option<&str>,
     from: Option<&str>,
+    parent_override: Option<&str>,
 ) -> Result<()> {
     validate_branch_name(name)?;
     let ctx = crate::resolve::resolve(path)?;
@@ -58,8 +62,19 @@ pub fn new_branch(
         None => None,
     };
 
-    // Every branch parents onto the trunk.
-    let parent = Some(oak_core::DEFAULT_BRANCH.to_string());
+    // A branch parents onto the trunk unless an explicit, non-empty
+    // `parent_override` stacks it on another open branch. The current branch
+    // is never inherited implicitly: stacking is always asked for.
+    let parent = match parent_override {
+        Some(p) if !p.is_empty() && p != oak_core::DEFAULT_BRANCH => {
+            oak_core::validate_stack_parent(name, Some(p), |n| {
+                super::switch::local_stack_node(repo.as_ref(), n)
+            })
+            .map_err(|e| OakError::InvalidArgument(format!("can't stack '{name}': {e}")))?;
+            Some(p.to_string())
+        }
+        _ => Some(oak_core::DEFAULT_BRANCH.to_string()),
+    };
 
     // Plan the move to the seed's snapshot and check its blobs before the
     // branch row is stored, so a missing blob leaves no half-created branch
@@ -716,6 +731,33 @@ pub(crate) async fn fetch_remote_branches(
         .await
         .map_err(|e| OakError::Http(e.to_string()))?;
     Ok(list.branches)
+}
+
+/// One remote branch's record (status, parent, head).
+pub(crate) async fn fetch_remote_branch(
+    remote: &RemoteIdentity,
+    name: &str,
+) -> Result<RemoteBranchData> {
+    let client = crate::http::api_client();
+    let url = format!(
+        "{}/api/{}/{}/branches/{}",
+        remote.remote_url,
+        remote.owner,
+        remote.repo_name,
+        super::branch_api_segment(name)
+    );
+    let mut req = client.get(&url);
+    if let Some(token) = remote.token.as_deref() {
+        req = req.header("authorization", format!("Bearer {token}"));
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| OakError::Http(e.to_string()))?;
+    if !resp.status().is_success() {
+        return Err(crate::http::server_error(resp).await);
+    }
+    resp.json().await.map_err(|e| OakError::Http(e.to_string()))
 }
 
 /// How the local head of a branch relates to the remote head observed while

@@ -239,7 +239,8 @@ fn test_branch_workflow() {
     oak_cli::commands::commit::run(temp.path()).unwrap();
 
     // Create and switch to feature branch
-    oak_cli::commands::branch::new_branch(temp.path(), "feature", Some("a feature"), None).unwrap();
+    oak_cli::commands::branch::new_branch(temp.path(), "feature", Some("a feature"), None, None)
+        .unwrap();
 
     let repo = open_repo(temp.path());
     let current = repo.get_current_branch_name().unwrap().unwrap();
@@ -1230,7 +1231,7 @@ fn test_branch_close() {
     init_repo(temp.path());
 
     // Create a feature branch
-    oak_cli::commands::branch::new_branch(temp.path(), "feature", None, None).unwrap();
+    oak_cli::commands::branch::new_branch(temp.path(), "feature", None, None, None).unwrap();
 
     // Close it
     run_close_branch(temp.path(), "feature").unwrap();
@@ -1283,7 +1284,7 @@ fn test_switch_branch_updates_working_directory() {
     oak_cli::commands::commit::run(temp.path()).unwrap();
 
     // Create feature branch and commit a different file
-    oak_cli::commands::branch::new_branch(temp.path(), "feature", None, None).unwrap();
+    oak_cli::commands::branch::new_branch(temp.path(), "feature", None, None, None).unwrap();
     write_file(temp.path(), "feature_only.txt", "feature content");
     // Remove the main-only file from the feature branch working dir
     fs::remove_file(temp.path().join("main_only.txt")).unwrap();
@@ -1315,7 +1316,7 @@ fn test_switch_branch_with_no_commits() {
     oak_cli::commands::commit::run(temp.path()).unwrap();
 
     // Create branch and commit on it so we can switch away cleanly
-    oak_cli::commands::branch::new_branch(temp.path(), "empty-branch", None, None).unwrap();
+    oak_cli::commands::branch::new_branch(temp.path(), "empty-branch", None, None, None).unwrap();
     oak_cli::commands::commit::run(temp.path()).unwrap();
 
     // Switch back to the default branch should work fine
@@ -2962,7 +2963,7 @@ fn test_stat_cache_matches_disk_after_switch() {
     oak_cli::commands::commit::run(temp.path()).unwrap();
 
     // A different-content, different-length version B on a feature branch.
-    oak_cli::commands::branch::new_branch(temp.path(), "feature", None, None).unwrap();
+    oak_cli::commands::branch::new_branch(temp.path(), "feature", None, None, None).unwrap();
     write_file(
         temp.path(),
         "shared.rs",
@@ -3104,7 +3105,7 @@ fn test_new_branch_inherits_parent_head() {
     let parent_head = repo.get_branch_head(DEFAULT_BRANCH).unwrap();
 
     // Create a feature branch
-    oak_cli::commands::branch::new_branch(temp.path(), "feature", None, None).unwrap();
+    oak_cli::commands::branch::new_branch(temp.path(), "feature", None, None, None).unwrap();
 
     // Feature branch should share parent's working directory files
     assert!(temp.path().join("base.txt").exists());
@@ -3142,8 +3143,14 @@ fn test_new_branch_from_commit_seeds_head_and_working_tree() {
 
     // Branch off the first commit. Working tree should rewind, branch
     // head should be pinned at first_hash, and we should be on it.
-    oak_cli::commands::branch::new_branch(temp.path(), "rewind", None, Some(first_hash.as_str()))
-        .unwrap();
+    oak_cli::commands::branch::new_branch(
+        temp.path(),
+        "rewind",
+        None,
+        Some(first_hash.as_str()),
+        Some("main"),
+    )
+    .unwrap();
 
     let repo = open_repo(temp.path());
     assert_eq!(
@@ -3185,9 +3192,14 @@ fn test_new_branch_from_rejects_uncommitted_changes() {
     // Dirty the tree.
     write_file(temp.path(), "a.txt", "dirty");
 
-    let err =
-        oak_cli::commands::branch::new_branch(temp.path(), "rewind", None, Some(hash.as_str()))
-            .unwrap_err();
+    let err = oak_cli::commands::branch::new_branch(
+        temp.path(),
+        "rewind",
+        None,
+        Some(hash.as_str()),
+        None,
+    )
+    .unwrap_err();
     assert!(
         matches!(err, oak_core::OakError::UncommittedChanges),
         "expected UncommittedChanges, got {err:?}"
@@ -3245,7 +3257,7 @@ fn test_commit_on_closed_branch_fails() {
     let temp = TempDir::new().unwrap();
     init_repo(temp.path());
 
-    oak_cli::commands::branch::new_branch(temp.path(), "feature", None, None).unwrap();
+    oak_cli::commands::branch::new_branch(temp.path(), "feature", None, None, None).unwrap();
     write_file(temp.path(), "file.txt", "content");
     oak_cli::commands::commit::run(temp.path()).unwrap();
 
@@ -3267,7 +3279,7 @@ fn test_commits_tracked_per_branch() {
     oak_cli::commands::commit::run(temp.path()).unwrap();
 
     // Create feature branch and commit
-    oak_cli::commands::branch::new_branch(temp.path(), "feature", None, None).unwrap();
+    oak_cli::commands::branch::new_branch(temp.path(), "feature", None, None, None).unwrap();
     write_file(temp.path(), "feature.txt", "feature");
     oak_cli::commands::commit::run(temp.path()).unwrap();
 
@@ -3297,7 +3309,7 @@ fn test_switch_branch() {
     write_file(temp.path(), "main.txt", "main");
     oak_cli::commands::commit::run(temp.path()).unwrap();
 
-    oak_cli::commands::branch::new_branch(temp.path(), "feature", None, None).unwrap();
+    oak_cli::commands::branch::new_branch(temp.path(), "feature", None, None, None).unwrap();
     write_file(temp.path(), "feature.txt", "feature");
     oak_cli::commands::commit::run(temp.path()).unwrap();
 
@@ -3522,7 +3534,7 @@ fn test_switch_rejects_uncommitted_changes() {
     write_file(temp.path(), "file.txt", "content");
     oak_cli::commands::commit::run(temp.path()).unwrap();
 
-    oak_cli::commands::branch::new_branch(temp.path(), "feature", None, None).unwrap();
+    oak_cli::commands::branch::new_branch(temp.path(), "feature", None, None, None).unwrap();
 
     // Make uncommitted changes
     write_file(temp.path(), "dirty.txt", "uncommitted");

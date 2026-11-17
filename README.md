@@ -113,8 +113,8 @@ Or write the script wherever your shell loads completions from, e.g.
 
 Oak bundles an agent skill in the open [Agent
 Skills](https://code.claude.com/docs/en/skills) format — a `SKILL.md` plus
-reference files that tell a coding agent how Oak differs from git (flat
-branches off main, messageless commits, branch descriptions, marks) so it
+reference files that tell a coding agent how Oak differs from git (branches
+off main that stack on request, messageless commits, branch descriptions, marks) so it
 stops reaching for `git status`:
 
 ```bash

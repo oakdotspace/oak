@@ -237,7 +237,8 @@ fn branch_operations_from_subdirectory() {
 
     let sub = make_nested(temp.path(), &["pkg"]);
 
-    oak_cli::commands::branch::new_branch(&sub, "feature", Some("from subdir"), None).unwrap();
+    oak_cli::commands::branch::new_branch(&sub, "feature", Some("from subdir"), None, None)
+        .unwrap();
 
     let repo = open_repo(temp.path());
     let current = repo.get_current_branch_name().unwrap().unwrap();

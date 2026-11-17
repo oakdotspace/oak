@@ -28,6 +28,7 @@ pub(crate) mod hunks;
 pub(crate) mod remote_content;
 mod remote_endpoint;
 pub mod server_review;
+pub mod train;
 
 pub use remote_endpoint::remote_endpoint_diff;
 
@@ -1208,7 +1209,7 @@ async fn prepare_remote_branch_review(
 }
 
 /// Bounded frontier hydration for one pinned review pair.
-/// Batch triage retains its existing failure-isolation behavior.
+/// Batch triage/train retain their existing failure-isolation behavior.
 async fn prepare_remote_review_ancestry(
     repo: &oak_core::SqliteRepository,
     remote: &crate::commands::branch::RemoteIdentity,
@@ -2519,7 +2520,7 @@ pub fn merge_preview_branch_json(
             .ok_or_else(|| OakError::BranchNotFound("no current branch set".to_string()))?,
     };
     // The head request is made only when its answer is used: a branch
-    // without a parent has no `main` target to verify.
+    // stacked on another local branch is assessed against that branch.
     let targets_main = repo
         .get_branch(&branch_name)?
         .and_then(|branch| branch.parent_branch)
@@ -2659,7 +2660,8 @@ pub fn merge_preview_branch_json(
 /// Merge preview for `branch` from local data, with the caller's observation
 /// of `main` deciding how much authority the classification can claim: only
 /// an observation verified by this invocation certifies a `main` target; a
-/// cached or failed one is classified and reported uncertified.
+/// cached or failed one is classified and reported uncertified. The
+/// observation says nothing about a branch stacked on another local branch.
 pub(crate) fn merge_preview_for_branch(
     repo: &dyn Repository,
     branch: &str,

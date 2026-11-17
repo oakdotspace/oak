@@ -239,10 +239,14 @@ fn print_status_json(
         if let Some(deferred) = &parent_sync_deferred {
             recommended_next_commands.push(deferred.sync_command.clone());
         }
+        let stack = branch_name
+            .as_deref()
+            .and_then(|b| super::switch::stack_for_display(repo, b));
         output::print_json(&output::StatusCompactJson {
             schema_version: crate::work_state::SCHEMA_VERSION,
             branch: branch_name,
             parent: branch.as_ref().and_then(|b| b.parent_branch.clone()),
+            stack,
             head: head.map(|h| h.to_string()),
             branch_status: branch.as_ref().map(|b| b.status.as_str().to_string()),
             dirty: change_count > 0,
@@ -275,11 +279,15 @@ fn print_status_json(
         Some(&ctx.work_tree),
         branch_name.as_deref(),
     )?;
+    let stack = branch_name
+        .as_deref()
+        .and_then(|b| super::switch::stack_for_display(repo, b));
     output::print_json(&output::StatusJson {
         schema_version: crate::work_state::SCHEMA_VERSION,
         branch: branch_name,
         branch_description: branch.as_ref().and_then(|b| b.description.clone()),
         parent: branch.as_ref().and_then(|b| b.parent_branch.clone()),
+        stack,
         head: head.map(|h| h.to_string()),
         branch_status: branch.as_ref().map(|b| b.status.as_str().to_string()),
         unmerged_commit_count,
@@ -454,11 +462,15 @@ fn print_info_json(
         branch_name.as_deref(),
     )?;
 
+    let stack = branch_name
+        .as_deref()
+        .and_then(|b| super::switch::stack_for_display(repo, b));
     output::print_json(&output::InfoJson {
         schema_version: crate::work_state::SCHEMA_VERSION,
         branch: branch_name,
         branch_description: branch.as_ref().and_then(|b| b.description.clone()),
         parent: branch.as_ref().and_then(|b| b.parent_branch.clone()),
+        stack,
         head: head.map(|h| h.to_string()),
         branch_status: branch.as_ref().map(|b| b.status.as_str().to_string()),
         repo_owner: identity.repo_owner,
@@ -551,6 +563,9 @@ fn print_status(
             }
             if let Some(parent) = branch.parent_branch.as_deref() {
                 output::print_line(&format!("Parent: {parent}"));
+            }
+            if let Some(stack) = super::switch::stack_for_display(repo, name) {
+                output::print_line(&format!("Stack: {}", stack.join(" <- ")));
             }
             if let Some(deferred) = output::ParentSyncDeferredJson::for_branch(repo, Some(name)) {
                 output::print_line(&format!(

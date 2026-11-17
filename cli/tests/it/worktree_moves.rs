@@ -398,7 +398,7 @@ fn branch_from_moves_by_diff_without_reading_untouched_directories() {
     let _socket = fx.add_unseen_extras();
     let base = fx.base.to_string();
 
-    oak_cli::commands::branch::new_branch(fx.dir(), "pinned", None, Some(&base)).unwrap();
+    oak_cli::commands::branch::new_branch(fx.dir(), "pinned", None, Some(&base), None).unwrap();
 
     assert_eq!(fx.current_branch().as_deref(), Some("pinned"));
     assert_eq!(fx.repo().get_head().unwrap(), Some(fx.base.clone()));
@@ -461,7 +461,8 @@ fn branch_from_skips_withheld_files() {
     let fx = Fixture::new();
     let head = withheld(&fx);
 
-    oak_cli::commands::branch::new_branch(fx.dir(), "pinned", None, Some(head.as_str())).unwrap();
+    oak_cli::commands::branch::new_branch(fx.dir(), "pinned", None, Some(head.as_str()), None)
+        .unwrap();
 
     assert_eq!(fx.repo().get_head().unwrap(), Some(head));
     assert_eq!(fx.read("d2/f1.txt"), "ordinary\n");

@@ -42,7 +42,7 @@ fn decode_branch_row(
     Ok(Branch {
         name,
         description,
-        parent_branch: crate::flat_parent(parent_branch),
+        parent_branch,
         status,
         close_reason,
         created_at,
@@ -717,7 +717,7 @@ fn effective_head_in_connection(conn: &Connection, branch: &str) -> Result<Optio
             )
             .optional()
             .map_err(|error| OakError::Database(error.to_string()))?;
-        match crate::flat_parent(parent.flatten()) {
+        match parent.flatten() {
             Some(parent) => current = parent,
             None => return Ok(None),
         }
@@ -1442,8 +1442,8 @@ impl SqliteRepository {
 
     /// Pull preserves existing local lifecycle decisions (e.g. an unsynced
     /// close) while refreshing descriptions that have no pending local edit.
-    /// The parent branch is the exception: the server owns it, so a non-null
-    /// remote parent always wins.
+    /// The parent branch is the exception: the server owns it (it restacks a
+    /// branch when its parent lands), so a non-null remote parent always wins.
     /// Returns false if the response predates this branch's local generation.
     pub fn reconcile_pulled_branch_metadata(
         &self,
@@ -2670,6 +2670,16 @@ impl Repository for SqliteRepository {
         conn.execute(
             "UPDATE branches SET status = ?1 WHERE name = ?2",
             params![status.as_str(), name],
+        )
+        .map_err(|e| OakError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    fn set_branch_parent(&self, name: &str, parent: Option<&str>) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE branches SET parent_branch = ?1 WHERE name = ?2",
+            params![parent, name],
         )
         .map_err(|e| OakError::Database(e.to_string()))?;
         Ok(())

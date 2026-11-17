@@ -587,6 +587,7 @@ fn update_check() -> UpdateCheck {
             "upgrade",
             "completions",
             "file, refs, tree, environment, change",
+            "branch train",
         ],
         state_file: state_file.map(|path| path.display().to_string()),
         last_check_unix: last,

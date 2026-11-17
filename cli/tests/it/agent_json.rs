@@ -5219,7 +5219,42 @@ fn branch_review_triage_superseded_exact_when_target_matches_branch() {
     );
 }
 
-/// A clean contribution parented on `main`: a local review makes no
+#[test]
+fn branch_review_triage_clean_contributor_recommends_validate_then_merge() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    seed_local_main_from_current_head(dir);
+    // Stacked on a local branch: its merge target is that branch's local
+    // head, which a local review certifies without any remote. (A branch
+    // parented on main never certifies locally — see the test below.)
+    assert!(oak(dir, &["switch", "-c", "stack-base"]).status.success());
+    assert!(oak(dir, &["switch", "-c", "feature-clean", "--stack"])
+        .status
+        .success());
+    std::fs::write(dir.join("tracked.txt"), "branch contribution\n").unwrap();
+    assert!(oak(dir, &["commit"]).status.success());
+
+    let review = json_stdout(&oak(dir, &["branch", "review", "feature-clean", "--json"]));
+
+    assert_eq!(review["recommended_action"], "validate_then_merge");
+    assert_eq!(review["recommended_action_detail"]["kind"], "merge");
+    assert_eq!(
+        review["recommended_action_detail"]["command"],
+        "oak merge feature-clean"
+    );
+    assert_eq!(review["recommended_action_detail"]["mutates"], true);
+    assert_eq!(review["recommended_action_detail"]["needs_network"], true);
+    assert_eq!(review["recommended_action_detail"]["confidence"], "medium");
+    assert_eq!(review["reason"], "clean_contribution");
+    assert_eq!(review["close_allowed"], false);
+    assert_eq!(review["contribution"], "contributes");
+    assert_eq!(review["mergeability"], "clean");
+    assert_eq!(review["vcs_merge_safe"], true);
+    assert_eq!(review["merge_allowed"], true); // the VCS gates hold; no CI gate any more
+    assert_eq!(review["target_risk"], "none");
+}
+
+/// The same clean contribution parented on `main`: a local review makes no
 /// request, so it is uncertified and names the verifying dry run — which,
 /// run verbatim, certifies and recommends merging that branch by name.
 #[test]
@@ -5618,6 +5653,17 @@ fn seed_local_scale_triage_branches(dir: &Path, count: usize) -> String {
         .unwrap()
         .unwrap();
 
+    // The scale branches are stacked on a local branch at main's head: a
+    // local triage certifies against that local head (it never certifies a
+    // main target), so the rows exercise the full merge classification.
+    repo.store_branch(&Branch::new(
+        "scale-base".to_string(),
+        Some("scale base".to_string()),
+        Some("main".to_string()),
+    ))
+    .unwrap();
+    repo.set_branch_head("scale-base", &main_head).unwrap();
+
     for index in 0..count {
         let branch = format!("scale-feature-{index:04}");
         let path = format!("scale/{index:04}.txt");
@@ -5652,14 +5698,14 @@ fn seed_local_scale_triage_branches(dir: &Path, count: usize) -> String {
         repo.store_branch(&Branch::new(
             branch.clone(),
             Some(format!("scale branch {index}")),
-            Some("main".to_string()),
+            Some("scale-base".to_string()),
         ))
         .unwrap();
         repo.store_commit(&commit).unwrap();
         repo.set_branch_head(&branch, &commit.hash).unwrap();
     }
-    // A local triage never certifies a `main` target (fb-629), but every
-    // row still runs the full contribution and mergeability classification.
+    // Fresh local main so merge-safety certifies and the scale rows keep
+    // their validate-then-merge recommendations (fb-105 fail-closed).
     mark_main_checked_now(dir);
 
     original_branch
@@ -5737,7 +5783,7 @@ fn branch_triage_json_n10_scale_gate() {
     assert_eq!(rows.len(), 10);
     assert!(rows
         .iter()
-        .all(|row| row["contribution"] == "contributes" && row["mergeability"] == "clean"));
+        .all(|row| row["recommended_action_detail"]["kind"] == "merge"));
     assert_eq!(current_branch(dir), original_branch);
 }
 
@@ -5774,7 +5820,7 @@ fn branch_triage_json_n100_scale_gate() {
     assert_eq!(rows.len(), 100);
     assert!(rows
         .iter()
-        .all(|row| row["contribution"] == "contributes" && row["mergeability"] == "clean"));
+        .all(|row| row["recommended_action_detail"]["kind"] == "merge"));
     assert_eq!(current_branch(dir), original_branch);
 }
 

@@ -6,7 +6,7 @@ First compiled from `oak <command> --help` at v0.101 and updated incrementally s
 
 - [Create or get a repo](#create-or-get-a-repo): init, clone
 - [Working tree](#working-tree): status, diff, commit, restore, reset, conflict, change capture/export
-- [Branches & tasks](#branches--tasks): branch, start, switch, checkout, desc, finish, close, split
+- [Branches & tasks](#branches--tasks): branch, start, switch, checkout, stacked branches, desc, finish, close, split
 - [Review & merge](#review--merge): merge (approvals: [Groups](#approvals))
 - [History & inspection](#history--inspection): log, hash, info, agent state, file/tree/refs inspect
 - [Sparse checkouts](#sparse-checkouts): sparse, restricted content
@@ -251,7 +251,7 @@ not migrate or backfill them.
 
 ## Branches & tasks
 
-### oak branch [list|show|diff|review|triage|rename|close] [--json]
+### oak branch [list|show|diff|review|triage|train|rename|close] [--json]
 - bare / `list` — list branches; `--show-current` prints the current name
 - `show NAME` — one branch
 - `diff NAME` — checkout-free diff summary; `--remote` pins the remote heads,
@@ -263,6 +263,9 @@ not migrate or backfill them.
   conflict prediction; `--remote` reviews the remote branch without switching
 - `triage` — batch analysis over many branches (`--against`, `--status`,
   `--only BUCKET`, `--limit`, `--analysis-depth`)
+- `train A B ... --against main --json` — cumulative read-only preview of
+  sibling branches landing in that order (see
+  [merging.md](merging.md#reviewing-branches-without-switching))
 - `rename OLD NEW`
 - `close [NAME]` — alias for `oak close` with the same arguments, output and
   exit codes
@@ -320,6 +323,10 @@ publication request; they cannot silently ignore the expected-head fence.
 - `--clean` — discard working-tree changes and start from fresh main
 - `--json` — one receipt (`kind: switch`, `branch`, `head`,
   `previous_branch`, `previous_head`); needs NAME or `-c`
+- `-c NAME --stack` — stack the new branch on the current branch instead of
+  main (starts at its head; dirty files carry over)
+- `-c NAME --parent BRANCH` — stack on another open local branch (needs a
+  clean tree, or `--clean`); `--parent main` is an ordinary branch
 - Bare `oak switch` is an interactive picker — avoid unattended
 
 ### oak checkout HASH
@@ -341,6 +348,23 @@ preserve it, then retry. Newly created files outside the recorded switch paths
 are preserved. A prior `--clean` request still authorizes deleting the original
 untracked files recorded by that switch; it does not authorize deleting new
 unrelated files created after the interruption.
+### Stacked branches
+A stacked branch's parent is another open branch (`main <- a <- b`), so its
+work builds on unmerged work.
+- `oak diff --branch`, `oak status`, and review show only the branch's own
+  work against its parent.
+- `oak pull` fetches the parent from the remote and merges it in, the same
+  way a `main`-parented branch merges `main`.
+- `oak push` refuses until the parent is on the remote. Push the bottom of
+  the stack first.
+- Land bottom-up. `oak merge` on a stacked branch refuses and names the
+  bottom branch. When a branch lands (or closes), the server restacks its
+  open children onto its own parent; the merge JSON lists them in
+  `restacked_branches`. `oak pull` in a child then adopts the new parent and
+  merges it in; the pull receipt reports `restacked_from`.
+- `oak merge --into-parent` folds a stacked branch into its parent locally
+  instead.
+
 ### oak desc [TEXT] | --file FILE [--append] [--json]
 Set the current branch description (`-` for stdin). This becomes the
 squash-merge message. `--append` adds the text after a blank line instead
@@ -408,7 +432,9 @@ Nothing else does: Oak runs none of your code on the server; see
 
 ### oak merge [BRANCH]
 Squash-merge into `main`, server-side. Test locally first: nothing runs on
-the server before or after the merge. See
+the server before or after the merge. A stacked branch is refused:
+land the bottom of its stack first (see [Stacked branches](#stacked-branches)),
+or fold it into its parent locally with `--into-parent`. See
 [merging.md](merging.md) for `--force` (approvals),
 `--dry-run --json`, and `--continue`/`--abort`.
 
@@ -601,7 +627,9 @@ establishes a baseline; subsequent remote edits refresh automatically.
 Responses that started before a newer local metadata update cannot overwrite
 or acknowledge that update. Retry `oak pull` for a fresh description snapshot.
 
-Fetch the current branch, then merge in `main`.
+Fetch the current branch, then merge in the parent branch. A stacked parent
+is fetched from the remote first. If it has landed or closed, the branch is
+restacked onto that parent's parent, and that is what gets merged in.
 - `-f` — discard local commits not on remote; sync to remote HEAD
 - `--continue` / `--abort` — resume/abandon a conflicted parent-sync
 - `--json` — one receipt: heads before/after, parent heads, description,

@@ -174,7 +174,7 @@ fn sparse_switch_does_not_hydrate_or_materialize_out_of_cone_bytes() {
     let excluded_hash = head_blob_hash(root, "docs/guide.md");
     let (base_branch, base_head) = current_branch_and_head(root);
 
-    oak_cli::commands::branch::new_branch(root, "feature", None, Some(&base_head)).unwrap();
+    oak_cli::commands::branch::new_branch(root, "feature", None, Some(&base_head), None).unwrap();
     write_file(root, "src/app.rs", "feature\n");
     oak_cli::commands::commit::run(root).unwrap();
     oak_cli::commands::switch::run(root, Some(&base_branch), false).unwrap();

@@ -99,7 +99,7 @@ still appear there.)
   `error.code`. Three kinds of document are deliberately different:
   - commands that answer through the exit code (`oak diff --exit-code`,
     `--check`, `--verify-fingerprint`,
-    `oak file|refs|tree inspect`, `oak close --remote`
+    `oak file|refs|tree inspect`, `oak branch train`, `oak close --remote`
     with several branches): the document has no `error`; the code is the
     answer;
   - `oak doctor --json` exit 6/8: the report's `outcome` is the answer;
