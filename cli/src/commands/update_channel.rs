@@ -13,7 +13,7 @@
 //!   trusted comment naming its version and build (see [`NightlyManifest`]),
 //!   so a check costs one small signature download instead of a whole binary.
 //!
-//! The choice lives in `~/.oak/update.json`, written by
+//! The choice lives in `~/.config/oak/update.json`, written by
 //! `oak upgrade --channel stable|nightly`. A missing or unreadable file means
 //! stable. The one-off `oak upgrade --canary` (install the current nightly
 //! once) is not a channel and never touches the file.
@@ -62,7 +62,7 @@ impl Channel {
     }
 }
 
-/// `~/.oak/update.json`. Parsed leniently: unknown fields are ignored and a
+/// `~/.config/oak/update.json`. Parsed leniently: unknown fields are ignored and a
 /// channel this binary doesn't know reads as the default.
 #[derive(Default, Serialize, Deserialize)]
 struct Settings {
@@ -71,7 +71,7 @@ struct Settings {
 }
 
 pub(crate) fn settings_path() -> Option<PathBuf> {
-    Some(dirs::home_dir()?.join(".oak").join("update.json"))
+    crate::config_dir::file("update.json")
 }
 
 fn load_from(path: &Path) -> Channel {
@@ -84,7 +84,7 @@ fn load_from(path: &Path) -> Channel {
 
 fn save_to(path: &Path, channel: Channel) -> Result<()> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        crate::config_dir::ensure_dir(parent)?;
     }
     let json = serde_json::to_string_pretty(&Settings { channel })
         .map_err(|e| OakError::Server(e.to_string()))?;

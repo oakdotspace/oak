@@ -1,6 +1,6 @@
 //! `oak logout` — drop a stored server credential.
 //!
-//! Credentials live in `~/.oak/credentials` as an array keyed by server
+//! Credentials live in `~/.config/oak/credentials` as an array keyed by server
 //! URL, so logging out removes only the entry for `--remote` and leaves
 //! any other servers' logins intact. Logging out of a server you aren't
 //! logged in to is a no-op, not an error.

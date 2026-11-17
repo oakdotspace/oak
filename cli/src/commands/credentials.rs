@@ -219,11 +219,10 @@ pub struct Credential {
     pub username: String,
 }
 
-/// Get the path to the global credentials file (~/.oak/credentials)
+/// Get the path to the global credentials file (~/.config/oak/credentials)
 pub fn credentials_path() -> Result<PathBuf> {
-    let home = dirs::home_dir()
-        .ok_or_else(|| OakError::Io(std::io::Error::other("Could not determine home directory")))?;
-    Ok(home.join(".oak").join("credentials"))
+    crate::config_dir::file("credentials")
+        .ok_or_else(|| OakError::Io(std::io::Error::other("Could not determine home directory")))
 }
 
 /// Load all stored credentials
@@ -310,7 +309,7 @@ impl CredentialFileLock {
     fn acquire_for(credentials_path: &Path) -> Result<Self> {
         let lock_path = credential_lock_path(credentials_path)?;
         if let Some(parent) = lock_path.parent() {
-            fs::create_dir_all(parent)?;
+            crate::config_dir::ensure_dir(parent)?;
         }
 
         let deadline = Instant::now() + credential_lock_timeout();

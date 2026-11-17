@@ -14,7 +14,7 @@
 //! On the nightly channel a new build isn't just announced: it is installed
 //! in the background by a detached `oak upgrade --auto` (see
 //! [`auto_update_blocked_by`] for when it isn't), which logs to
-//! `~/.oak/auto-update.log`. The stable channel only prints the notice.
+//! `~/.config/oak/auto-update.log`. The stable channel only prints the notice.
 //!
 //! Set `OAK_NO_UPDATE_CHECK` to disable entirely, or `OAK_NO_AUTO_UPDATE` to
 //! keep the nightly notice but install by hand. `oak environment --json`
@@ -39,7 +39,7 @@ pub(crate) const CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
 /// Network timeout for the check (it runs synchronously after the command).
 pub(crate) const TIMEOUT_SECS: u64 = 2;
 
-/// Persisted state at `~/.oak/version_check`. `last_check` is a Unix timestamp
+/// Persisted state at `~/.config/oak/version_check`. `last_check` is a Unix timestamp
 /// (seconds) of the last *attempt* — written even when the attempt failed, so a
 /// flaky or offline server doesn't trigger a network hit on every command.
 #[derive(Serialize, Deserialize, Default)]
@@ -55,7 +55,7 @@ struct State {
 }
 
 fn state_path() -> Option<PathBuf> {
-    Some(dirs::home_dir()?.join(".oak").join("version_check"))
+    crate::config_dir::file("version_check")
 }
 
 fn now_secs() -> u64 {
@@ -72,7 +72,7 @@ fn load_state(path: &PathBuf) -> Option<State> {
 
 fn save_state(path: &PathBuf, state: &State) {
     if let Some(parent) = path.parent() {
-        if std::fs::create_dir_all(parent).is_err() {
+        if crate::config_dir::ensure_dir(parent).is_err() {
             return;
         }
     }
@@ -142,7 +142,7 @@ fn is_cargo_output(exe: &Path) -> bool {
 
 /// Where the background `oak upgrade --auto` writes its output.
 pub(crate) fn auto_update_log_path() -> Option<PathBuf> {
-    Some(dirs::home_dir()?.join(".oak").join("auto-update.log"))
+    crate::config_dir::file("auto-update.log")
 }
 
 /// Held by a running `oak upgrade --auto` so two commands finishing at once
@@ -152,7 +152,10 @@ pub(crate) struct AutoUpdateLock(PathBuf);
 impl AutoUpdateLock {
     /// `None` when another automatic update holds a fresh lock.
     pub(crate) fn acquire() -> Option<Self> {
-        let path = dirs::home_dir()?.join(".oak").join("auto-update.lock");
+        let path = crate::config_dir::path("auto-update.lock")?;
+        if let Some(parent) = path.parent() {
+            let _ = crate::config_dir::ensure_dir(parent);
+        }
         let create = || {
             std::fs::OpenOptions::new()
                 .write(true)
@@ -187,6 +190,9 @@ fn spawn_auto_update() -> bool {
     let (Ok(exe), Some(log_path)) = (std::env::current_exe(), auto_update_log_path()) else {
         return false;
     };
+    if let Some(parent) = log_path.parent() {
+        let _ = crate::config_dir::ensure_dir(parent);
+    }
     let Ok(log) = std::fs::File::create(&log_path) else {
         return false;
     };

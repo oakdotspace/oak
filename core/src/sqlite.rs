@@ -561,7 +561,7 @@ fn run_migrations(conn: &Connection) -> Result<()> {
 /// The repo `oak.db` can hold the user's API token (persisted on `oak clone`
 /// / `oak create`), so it must not land at the umask default (typically
 /// `0644`, world-readable) inside the working tree — mirroring the `0600`
-/// handling of `~/.oak/credentials`. No-op on non-Unix; best-effort (a chmod
+/// handling of `~/.config/oak/credentials`. No-op on non-Unix; best-effort (a chmod
 /// failure must not break opening the repo).
 fn harden_db_file_permissions(db_path: &Path) {
     #[cfg(unix)]

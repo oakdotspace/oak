@@ -7,7 +7,7 @@
 //! exit 2 immediately so automation never blocks on an editor.
 //!
 //! Contact email is optional and never required: `--email` → `OAK_EMAIL` →
-//! the cached `~/.oak/feedback.json` → a one-time interactive prompt (TTY
+//! the cached `~/.config/oak/feedback.json` → a one-time interactive prompt (TTY
 //! only, answer cached) → omitted.
 //!
 //! Exit codes (per the feature-request design, intentionally narrower than
@@ -94,7 +94,7 @@ struct ApiError {
     error: String,
 }
 
-/// Cached contact info at `~/.oak/feedback.json`.
+/// Cached contact info at `~/.config/oak/feedback.json`.
 #[derive(Serialize, Deserialize, Default)]
 struct FeedbackCache {
     #[serde(default)]
@@ -345,7 +345,7 @@ fn resolve_name(flag: Option<&str>) -> Option<String> {
 }
 
 /// Contact email (always optional): `--email` → `OAK_EMAIL` → cached
-/// `~/.oak/feedback.json` → one-time interactive prompt (TTY only; the
+/// `~/.config/oak/feedback.json` → one-time interactive prompt (TTY only; the
 /// answer is cached so we never ask twice) → omitted.
 fn resolve_email(flag: Option<&str>) -> Option<String> {
     let resolved = choose_email(
@@ -386,7 +386,7 @@ fn prompt_for_email() -> Option<String> {
 }
 
 fn cache_path() -> Option<PathBuf> {
-    dirs::home_dir().map(|home| home.join(".oak").join("feedback.json"))
+    crate::config_dir::file("feedback.json")
 }
 
 fn load_cached_email() -> Option<String> {
@@ -399,6 +399,9 @@ fn load_cached_email() -> Option<String> {
 fn cache_email(email: &str) {
     let Some(path) = cache_path() else { return };
     let contents = serde_json::json!({ "email": email }).to_string();
+    if let Some(parent) = path.parent() {
+        let _ = crate::config_dir::ensure_dir(parent);
+    }
     if let Err(e) = crate::atomic_file::write_atomic_private(&path, contents) {
         output::warning(&format!(
             "could not cache contact email at {}: {e}",

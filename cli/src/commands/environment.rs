@@ -300,7 +300,14 @@ pub(crate) const REGISTRY: &[EnvVar] = &[
         name: "HOME",
         category: "paths",
         policy: ValuePolicy::Shown,
-        description: "Locates ~/.oak (credentials, update channel and check state).",
+        description: "Locates ~/.config/oak (credentials, update channel and check state).",
+    },
+    EnvVar {
+        read_by: "oak",
+        name: "XDG_CONFIG_HOME",
+        category: "paths",
+        policy: ValuePolicy::Shown,
+        description: "When an absolute path, Oak's per-user files live in $XDG_CONFIG_HOME/oak instead of ~/.config/oak.",
     },
     EnvVar {
         read_by: "dependency",
@@ -409,6 +416,7 @@ pub(crate) const BUILD_TIME: &[&str] = &["OAK_BUILD_CHANNEL", "OAK_BUILD_ID"];
 /// Read only by Oak's own test suite; never consulted by user commands.
 #[cfg(test)]
 pub(crate) const TEST_ONLY: &[&str] = &[
+    "OAK_TEST_ISOLATE_REAL_HOME",
     "OAK_MERGE_BASE_PROPERTY_SEEDS",
     "OAK_WDLOCK_CONTENTION_CHILD",
     "OAK_WDLOCK_CONTENTION_DIR",
@@ -581,7 +589,7 @@ pub(crate) fn redact_url(value: &str) -> Option<String> {
 
 fn update_check() -> UpdateCheck {
     let disabled = std::env::var_os("OAK_NO_UPDATE_CHECK").is_some();
-    let state_file = dirs::home_dir().map(|home| home.join(".oak").join("version_check"));
+    let state_file = crate::config_dir::file("version_check");
     let last = state_file
         .as_ref()
         .and_then(|path| std::fs::read_to_string(path).ok())
@@ -675,7 +683,7 @@ pub fn run(json: bool) -> Result<()> {
     if check.auto_update {
         crate::output::print_line(&format!(
             "Auto-update: a new nightly build is installed in the background by `oak upgrade --auto` (log: {}).",
-            check.auto_update_log.as_deref().unwrap_or("~/.oak/auto-update.log")
+            check.auto_update_log.as_deref().unwrap_or("~/.config/oak/auto-update.log")
         ));
     } else if let Some(reason) = check.auto_update_blocked_by {
         crate::output::print_line(&format!(

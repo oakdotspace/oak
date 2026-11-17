@@ -586,6 +586,7 @@ fn human_inspection_has_no_background_update_side_effects() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    assert!(!home.path().join(".config/oak/version_check").exists());
     assert!(!home.path().join(".oak/version_check").exists());
 }
 

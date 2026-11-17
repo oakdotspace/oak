@@ -210,7 +210,7 @@ fn warn_skipped_global_state(dir: &Path, oak_dir: &Path, marker: &str) {
         return;
     }
     let mut msg = format!(
-        "{} is not treated as an Oak repository: its .oak/ contains `{marker}`, which only Oak's per-user global state directory (~/.oak) holds.",
+        "{} is not treated as an Oak repository: its .oak/ contains `{marker}`, which only the per-user ~/.oak directory of Oak before 0.118 holds.",
         dir.display()
     );
     if oak_dir.join("oak.db").is_file() {
@@ -223,9 +223,10 @@ fn warn_skipped_global_state(dir: &Path, oak_dir: &Path, marker: &str) {
 }
 
 /// Files and directories that only Oak's per-user global state directory
-/// (`<home>/.oak`) ever contains. Every one is written exclusively under
-/// `dirs::home_dir()/.oak` (version check, the mount registry and global config
-/// older versions wrote, update channel, feedback queue, auto-update log); a
+/// before 0.118 (`<home>/.oak`, now [`crate::config_dir`]) ever contains.
+/// Older versions wrote every one exclusively under `dirs::home_dir()/.oak`
+/// (version check, the mount registry and global config, update channel,
+/// feedback queue, auto-update log), and an old binary may still do so; a
 /// repository's `.oak/` never holds them. (`credentials` is deliberately absent: repositories may
 /// carry repo-scoped credentials.)
 const GLOBAL_STATE_ONLY_ENTRIES: &[&str] = &[
@@ -275,6 +276,18 @@ fn global_state_homes() -> Vec<PathBuf> {
         }
     }
     homes
+}
+
+/// Whether `path` is the real or effective user's home directory from the OS
+/// account database (not merely `$HOME`). Always false off unix.
+pub(crate) fn is_account_home(path: &Path) -> bool {
+    let Ok(path) = fs::canonicalize(path) else {
+        return false;
+    };
+    account_homes()
+        .into_iter()
+        .filter_map(|home| fs::canonicalize(home).ok())
+        .any(|home| home == path)
 }
 
 #[cfg(unix)]

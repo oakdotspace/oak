@@ -1,6 +1,6 @@
 //! `oak whoami` — print the logged-in username for a server.
 //!
-//! Reads the stored credential for `--remote` from `~/.oak/credentials`
+//! Reads the stored credential for `--remote` from `~/.config/oak/credentials`
 //! and prints just the username on stdout (so it's scriptable). Exits
 //! non-zero when there's no credential for that server.
 

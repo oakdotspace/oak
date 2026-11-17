@@ -719,9 +719,9 @@ fn environment_reports_the_saved_update_channel() {
         .unwrap()
         .ends_with("update.json"));
 
-    std::fs::create_dir_all(home.path().join(".oak")).unwrap();
+    std::fs::create_dir_all(home.path().join(".config/oak")).unwrap();
     std::fs::write(
-        home.path().join(".oak/update.json"),
+        home.path().join(".config/oak/update.json"),
         r#"{"channel":"nightly"}"#,
     )
     .unwrap();
@@ -734,6 +734,109 @@ fn environment_reports_the_saved_update_channel() {
         endpoint.starts_with("https://releases.oak.test/api/releases/nightly/")
             && endpoint.ends_with("/minisig"),
         "{endpoint}"
+    );
+}
+
+/// `oak environment --json` with `HOME` (and optionally `XDG_CONFIG_HOME`)
+/// pointed at a temp dir.
+#[cfg(unix)]
+fn environment_in(home: &Path, xdg: Option<&Path>) -> serde_json::Value {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_oak"));
+    cmd.current_dir(home)
+        .env("HOME", home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env("OAK_NO_UPDATE_CHECK", "1")
+        .args(["environment", "--json"]);
+    if let Some(xdg) = xdg {
+        cmd.env("XDG_CONFIG_HOME", xdg);
+    }
+    json(&cmd.output().unwrap())
+}
+
+// Files older versions kept in ~/.oak move to ~/.config/oak the first time
+// they're read, and ~/.oak goes once it's empty.
+#[cfg(unix)]
+#[test]
+fn legacy_home_files_move_to_the_config_dir() {
+    let home = tempfile::TempDir::new().unwrap();
+    let legacy = home.path().join(".oak");
+    std::fs::create_dir_all(&legacy).unwrap();
+    std::fs::write(legacy.join("update.json"), r#"{"channel":"nightly"}"#).unwrap();
+
+    let value = environment_in(home.path(), None);
+    let check = &value["background_network"]["update_check"];
+    assert_eq!(check["channel"], "nightly");
+    let moved = home.path().join(".config/oak/update.json");
+    assert_eq!(check["channel_file"], moved.display().to_string());
+    assert_eq!(
+        std::fs::read_to_string(&moved).unwrap(),
+        r#"{"channel":"nightly"}"#
+    );
+    assert!(!legacy.exists(), "empty ~/.oak should be removed");
+}
+
+// Anything else in ~/.oak stays where it is, and a file already in the new
+// place wins over a stale copy in the old one.
+#[cfg(unix)]
+#[test]
+fn legacy_migration_keeps_unknown_files_and_prefers_the_new_copy() {
+    let home = tempfile::TempDir::new().unwrap();
+    let legacy = home.path().join(".oak");
+    std::fs::create_dir_all(&legacy).unwrap();
+    std::fs::write(legacy.join("update.json"), r#"{"channel":"stable"}"#).unwrap();
+    std::fs::write(legacy.join("notes.txt"), "mine").unwrap();
+    let config = home.path().join(".config/oak");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("update.json"), r#"{"channel":"nightly"}"#).unwrap();
+
+    let value = environment_in(home.path(), None);
+    assert_eq!(
+        value["background_network"]["update_check"]["channel"],
+        "nightly"
+    );
+    assert!(legacy.join("update.json").exists());
+    assert!(legacy.join("notes.txt").exists());
+}
+
+// When HOME is a repository, its .oak/ is repository metadata, not old global
+// state: nothing is moved out of it.
+#[cfg(unix)]
+#[test]
+fn legacy_migration_never_touches_a_repository_at_home() {
+    let home = tempfile::TempDir::new().unwrap();
+    let legacy = home.path().join(".oak");
+    std::fs::create_dir_all(&legacy).unwrap();
+    std::fs::write(legacy.join("oak.db"), b"x").unwrap();
+    std::fs::write(legacy.join("update.json"), r#"{"channel":"nightly"}"#).unwrap();
+
+    let value = environment_in(home.path(), None);
+    assert_eq!(
+        value["background_network"]["update_check"]["channel"],
+        "stable"
+    );
+    assert!(legacy.join("update.json").exists());
+    assert!(!home.path().join(".config/oak/update.json").exists());
+}
+
+// An absolute XDG_CONFIG_HOME replaces ~/.config.
+#[cfg(unix)]
+#[test]
+fn xdg_config_home_moves_the_config_dir() {
+    let home = tempfile::TempDir::new().unwrap();
+    let xdg = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir_all(xdg.path().join("oak")).unwrap();
+    std::fs::write(
+        xdg.path().join("oak/update.json"),
+        r#"{"channel":"nightly"}"#,
+    )
+    .unwrap();
+
+    let value = environment_in(home.path(), Some(xdg.path()));
+    let check = &value["background_network"]["update_check"];
+    assert_eq!(check["channel"], "nightly");
+    assert_eq!(
+        check["channel_file"],
+        xdg.path().join("oak/update.json").display().to_string()
     );
 }
 

@@ -1034,7 +1034,7 @@ pub(super) enum Commands {
     /// pass -m or --file ('-' for stdin); otherwise the command exits 2
     /// immediately instead of blocking on an editor. A contact email is
     /// optional — pass --email, set OAK_EMAIL, or answer the one-time
-    /// interactive prompt (cached in ~/.oak/feedback.json).
+    /// interactive prompt (cached in ~/.config/oak/feedback.json).
     #[command(alias = "feature-request")]
     Feedback {
         /// Admin-only inventory, conditional transition, or link/unlink; omit to submit feedback.
@@ -1055,7 +1055,7 @@ pub(super) enum Commands {
         file: Option<String>,
 
         /// Contact email so the team can follow up (optional; defaults to
-        /// OAK_EMAIL, then the cached address in ~/.oak/feedback.json)
+        /// OAK_EMAIL, then the cached address in ~/.config/oak/feedback.json)
         #[arg(long, value_name = "EMAIL")]
         email: Option<String>,
 

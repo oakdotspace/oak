@@ -3,3 +3,11 @@
 # 2 MiB default stack of Rust test threads on Linux (the `oak` binary itself
 # parses on the 8 MiB main thread). Give test threads the same 8 MiB.
 RUST_MIN_STACK = "8388608"
+# Tests point HOME at a temp dir to keep the CLI away from the real login.
+# The CLI also honours XDG_CONFIG_HOME, which would bypass that, so blank it
+# (an empty value is ignored) for everything cargo runs, server tests included.
+XDG_CONFIG_HOME = { value = "", force = true }
+# And a test that runs the CLI against the developer's real home (no HOME
+# override, or an in-process call) gets a throwaway config dir instead of the
+# real login, and never migrates ~/.oak. See cli/src/config_dir.rs.
+OAK_TEST_ISOLATE_REAL_HOME = { value = "1", force = true }

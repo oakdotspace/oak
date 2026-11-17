@@ -62,8 +62,8 @@ async fn checkout(
         }
         None => repo.set_metadata(MetadataKey::ApiKey, REPO_TOKEN).unwrap(),
     }
-    std::fs::create_dir_all(home.join(".oak")).unwrap();
-    std::fs::write(home.join(".oak/credentials"), "[]").unwrap();
+    std::fs::create_dir_all(home.join(".config/oak")).unwrap();
+    std::fs::write(home.join(".config/oak/credentials"), "[]").unwrap();
     checkout
 }
 

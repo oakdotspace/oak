@@ -33,7 +33,7 @@ pub struct AuthStatusJson {
 #[derive(Debug, Serialize)]
 pub struct CredentialJson {
     /// `env` (OAK_API_KEY), `repository` (this checkout's stored key),
-    /// `credentials_file` (~/.oak/credentials), or `none`. Precedence is
+    /// `credentials_file` (~/.config/oak/credentials), or `none`. Precedence is
     /// env, then repository key, then credentials file, but the repository
     /// key is only considered when this checkout's remote is the queried
     /// remote (some repository-aware commands do not apply that scoping).
@@ -277,7 +277,7 @@ pub fn print_human(status: &AuthStatusJson) {
         match status.credential.source {
             "env" => "OAK_API_KEY environment variable",
             "repository" => "this repository's stored key",
-            "credentials_file" => "~/.oak/credentials",
+            "credentials_file" => "~/.config/oak/credentials",
             _ => "none",
         }
     ));

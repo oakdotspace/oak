@@ -1047,10 +1047,10 @@ fn fixture_repo(dir: &Path, remote: &str) {
         .unwrap();
 }
 
-/// Write `~/.oak/credentials` for `server` — what `oak login --remote
+/// Write `~/.config/oak/credentials` for `server` — what `oak login --remote
 /// <server>` would have left behind.
 fn login(home: &Path, server: &str, token: &str) {
-    let dir = home.join(".oak");
+    let dir = home.join(".config/oak");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("credentials"),
@@ -1942,7 +1942,7 @@ async fn a_missing_credential_fails_before_any_request_is_sent() {
     let work = tempfile::TempDir::new().unwrap();
     let home = tempfile::TempDir::new().unwrap();
     fixture_repo(work.path(), &server.uri());
-    // No ~/.oak/credentials, no OAK_API_KEY — only the checkout's ApiKey,
+    // No ~/.config/oak/credentials, no OAK_API_KEY — only the checkout's ApiKey,
     // which this path is not allowed to use.
 
     for verb in ["link", "unlink"] {
@@ -2272,7 +2272,7 @@ async fn undo_and_relink_keep_the_overridden_remote() {
     let (work, home) = scene(&target);
     fixture_repo(work.path(), &origin.uri());
     std::fs::write(
-        home.path().join(".oak/credentials"),
+        home.path().join(".config/oak/credentials"),
         serde_json::json!([
             {"server":origin.uri(),"token":"origin-key","username":"tester"},
             {"server":target.uri(),"token":"target-key","username":"tester"}

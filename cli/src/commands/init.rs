@@ -83,7 +83,7 @@ pub fn run_reporting(path: &Path, interactive: bool, git: GitHistory) -> Result<
         }
         Some(Some(marker)) => {
             return Err(OakError::InvalidArgument(format!(
-                "refusing to initialize a repository in {}: its .oak/ contains `{marker}`, which only Oak's per-user global state directory (~/.oak) holds. If this is not a global state directory, remove {} and re-run `oak init`; otherwise run `oak init` in a project directory instead.",
+                "refusing to initialize a repository in {}: its .oak/ contains `{marker}`, which only the per-user ~/.oak directory of Oak before 0.118 holds. If this is not that directory, remove {} and re-run `oak init`; otherwise run `oak init` in a project directory instead.",
                 path.display(),
                 path.join(".oak").join(marker).display()
             )));

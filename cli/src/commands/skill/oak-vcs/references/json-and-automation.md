@@ -275,7 +275,7 @@ These are interactive without flags and will hang or fail unattended:
   nightly's signature on the nightly channel; 2 s timeout) and may print an
   upgrade hint on stderr. `--json` commands never run it. On the nightly
   channel a new build is also installed in the background by a detached
-  `oak upgrade --auto` (log: `~/.oak/auto-update.log`); development builds
+  `oak upgrade --auto` (log: `~/.config/oak/auto-update.log`); development builds
   never replace themselves. This is Oak's only background network activity.
 - `OAK_NO_AUTO_UPDATE` — any value keeps the nightly channel to the upgrade
   hint instead of installing new builds in the background.
