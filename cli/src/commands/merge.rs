@@ -17,12 +17,11 @@ use crate::workdir_lock::WorkdirLock;
 #[cfg(test)]
 pub(crate) mod merge_base_fixtures;
 
-/// Merge the current branch into its parent branch.
+/// Merge the current branch into `main`.
 ///
-/// When the parent is `main` the merge can't happen locally — `main` only
-/// exists on the server, and the canonical merge is a squash-merge whose
-/// commit message is the branch's description (see CLAUDE.md). In that
-/// case we call the server's
+/// The merge can't happen locally — `main` only exists on the server, and
+/// the canonical merge is a squash-merge whose commit message is the
+/// branch's description (see CLAUDE.md). We call the server's
 /// `POST /api/:owner/:name/branches/:brname/merge` endpoint and
 /// mirror the resulting closed state into the local repo.
 ///
@@ -40,93 +39,21 @@ pub async fn run(
     force: bool,
     json: bool,
 ) -> Result<()> {
-    run_with_stack_policy(
-        path,
-        continue_merge,
-        abort_merge,
-        branch,
-        force,
-        json,
-        StackedMerge::FoldIntoParent,
-    )
-    .await
-}
-
-/// What `oak merge` does with a branch stacked on another feature branch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StackedMerge {
-    /// Refuse and explain the bottom-up landing flow (the CLI default).
-    Refuse,
-    /// Merge it into its parent branch locally (`oak merge --into-parent`).
-    FoldIntoParent,
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn run_with_stack_policy(
-    path: &Path,
-    continue_merge: bool,
-    abort_merge: bool,
-    branch: Option<&str>,
-    force: bool,
-    json: bool,
-    stacked: StackedMerge,
-) -> Result<()> {
     if !continue_merge && !abort_merge {
         if let Some(ctx) = super::git_remote::git_backend(path) {
             return super::git_remote::merge(&ctx);
         }
     }
-    match run_once(
-        path,
-        continue_merge,
-        abort_merge,
-        branch,
-        force,
-        json,
-        stacked,
-    )
-    .await
-    {
+    match run_once(path, continue_merge, abort_merge, branch, force, json).await {
         Err(OakError::RemoteMoved { origin }) if crate::http::is_trusted_origin(&origin) => {
             let old = super::stored_remote_url(path)?.unwrap_or_default();
             super::follow_remote_move(path, &old, &origin)?;
-            run_once(
-                path,
-                continue_merge,
-                abort_merge,
-                branch,
-                force,
-                json,
-                stacked,
-            )
-            .await
+            run_once(path, continue_merge, abort_merge, branch, force, json).await
         }
         result => result,
     }
 }
 
-/// The refusal for `oak merge` on a stacked branch: names the stack and the
-/// branch to land first.
-fn stacked_merge_refusal(repo: &dyn Repository, branch_name: &str, parent: &str) -> OakError {
-    let mut chain = super::switch::stack_chain(repo, branch_name);
-    chain.reverse();
-    // chain = [main, bottom, ..., parent, branch]; the bottom is what lands first.
-    let bottom = chain
-        .iter()
-        .find(|b| b.as_str() != oak_core::DEFAULT_BRANCH)
-        .cloned()
-        .unwrap_or_else(|| parent.to_string());
-    OakError::InvalidArgument(format!(
-        "'{branch_name}' is stacked on '{parent}' ({stack}). Stacks land bottom-up: \
-         merge '{bottom}' first (`oak switch {bottom} && oak merge`); the server then \
-         restacks the branches above it, and `oak pull` here brings '{branch_name}' up to \
-         date with its new parent. To fold '{branch_name}' into '{parent}' instead, run \
-         `oak merge --into-parent`.",
-        stack = chain.join(" <- "),
-    ))
-}
-
-#[allow(clippy::too_many_arguments)]
 async fn run_once(
     path: &Path,
     continue_merge: bool,
@@ -134,7 +61,6 @@ async fn run_once(
     branch: Option<&str>,
     force: bool,
     json: bool,
-    stacked: StackedMerge,
 ) -> Result<()> {
     if branch.is_some() && (continue_merge || abort_merge) {
         return Err(OakError::InvalidArgument(
@@ -177,7 +103,6 @@ async fn run_once(
         .get_current_branch_name()?
         .ok_or_else(|| OakError::BranchNotFound("no current branch set".to_string()))?;
     let branch_name = branch.unwrap_or(&current_branch_name).to_string();
-    let explicit_branch = branch.is_some();
 
     // Get the branch and verify it has a parent
     let branch = repo
@@ -190,179 +115,26 @@ async fn run_once(
         ))
     })?;
 
-    // `main` only exists on the server. Landing a branch onto main goes
-    // through the server's squash-merge endpoint, where the branch's
-    // description becomes the (single) commit message.
-    if parent_name == "main" {
-        // Push the branch first: the server merges *its* copy of the branch,
-        // so `oak commit && oak merge` without a push used to squash-merge a
-        // stale server-side tip and then reset the worktree over the
-        // unpushed commits. A successful push leaves the server's branch
-        // head equal to the local one (the server CAS-checks the expected
-        // head); any push failure aborts the merge. The git backend can't
-        // push (sqlite-only), so it keeps the old behavior.
-        if matches!(ctx.backend, crate::resolve::Backend::Sqlite) {
-            push_branch_for_merge(&ctx, &branch_name, json).await?;
-        }
-        return merge_to_main_via_server(&lock, repo.as_ref(), root, &branch_name, force, json)
-            .await;
-    }
-
-    if stacked == StackedMerge::Refuse {
-        return Err(stacked_merge_refusal(
-            repo.as_ref(),
-            &branch_name,
-            &parent_name,
-        ));
-    }
-
-    if force || json {
-        return Err(OakError::InvalidArgument(
-            "`oak merge --force` and actual `oak merge --json` apply only to server-side merges onto main"
-                .to_string(),
-        ));
-    }
-
-    if explicit_branch {
-        return Err(OakError::InvalidArgument(format!(
-            "`oak merge {quoted}` is currently supported only for branches parented to main; run `oak switch {quoted} --clean` then `oak merge` for local-parent merges",
-            quoted = crate::output::shell_quote(&branch_name)
+    // Branches are flat: every branch lands on `main`, which only exists on
+    // the server. Landing goes through the server's squash-merge endpoint,
+    // where the branch's description becomes the (single) commit message.
+    if parent_name != oak_core::DEFAULT_BRANCH {
+        return Err(OakError::BranchNotFound(format!(
+            "branch '{branch_name}' has no parent to merge into"
         )));
     }
 
-    // Get the current branch's head commit
-    let branch_head = repo
-        .get_branch_head(&branch_name)?
-        .ok_or(OakError::NoCommits)?;
-
-    let branch_commit =
-        repo.get_commit(&branch_head)?
-            .ok_or_else(|| OakError::IncompleteCommitData {
-                context: format!("branch head for '{branch_name}'"),
-                missing: branch_head.short().to_string(),
-            })?;
-
-    // Get the parent branch's head commit (if any)
-    let parent_head = repo.get_branch_head(&parent_name)?;
-
-    let parent_commit = if let Some(ref ph) = parent_head {
-        Some(
-            repo.get_commit(ph)?
-                .ok_or_else(|| OakError::IncompleteCommitData {
-                    context: format!("parent head for '{parent_name}'"),
-                    missing: ph.short().to_string(),
-                })?,
-        )
-    } else {
-        None
-    };
-
-    // Merge the root trees. Only the directories the three sides disagree
-    // on, and the blobs of conflicting paths, are read; the resolver turns
-    // conflicts into markers (text), the branch side (binary), or the
-    // surviving side (modify/delete).
-    let branch_root = branch_commit.manifest_hash.clone();
-    let parent_root = parent_commit
-        .as_ref()
-        .map(|c| c.manifest_hash.clone())
-        .unwrap_or_else(oak_core::Tree::empty_hash);
-    merge_tree::require_root(repo.as_ref(), &branch_root, &branch_name, &parent_name)?;
-    merge_tree::require_root(repo.as_ref(), &parent_root, &branch_name, &parent_name)?;
-    let base_root = find_lca_root_with_parent(
-        repo.as_ref(),
-        &branch_name,
-        &parent_name,
-        parent_head.as_ref(),
-    )?;
-    let merge = merge_tree::merge_roots(
-        repo.as_ref(),
-        &base_root,
-        &branch_root,
-        &parent_root,
-        &branch_name,
-        &parent_name,
-        (Some(&branch_head), parent_head.as_ref()),
-    )?;
-    let total_conflicts = merge.conflict_count();
-    refuse_conflicts_outside_cone(
-        repo.as_ref(),
-        merge
-            .conflict_paths
-            .iter()
-            .chain(merge.binary_conflict_paths.iter()),
-    )?;
-
-    if total_conflicts > 0 {
-        // Record the merge result, then write the files it changed. The
-        // merge's deletions land at `--continue`.
-        merge.merged.store(repo.as_ref())?;
-        let worktree_update = merge_tree::apply_tree_diff(
-            &lock,
-            root,
-            repo.as_ref(),
-            &[],
-            &branch_root,
-            &merge.merged.root,
-            merge_tree::Removed::Keep,
-            &branch_name,
-            &parent_name,
-        )?;
-
-        // Save merge state in the backend's sidecar dir.
-        let merge_head_path = ctx.oak_dir.join("MERGE_HEAD");
-        let merge_msg_path = ctx.oak_dir.join("MERGE_MSG");
-        let merge_state_path = ctx.oak_dir.join("MERGE_STATE");
-        let state = MergeState {
-            merged_manifest_hash: merge.merged.root.0.clone(),
-            conflict_paths: merge
-                .conflict_paths
-                .iter()
-                .chain(merge.binary_conflict_paths.iter())
-                .cloned()
-                .collect(),
-        };
-        let state_json = serde_json::to_string_pretty(&state)
-            .map_err(|e| OakError::Io(std::io::Error::other(e)))?;
-        crate::atomic_file::write_atomic(&merge_state_path, state_json)?;
-        fs::write(&merge_head_path, format!("{parent_name}\n{branch_name}"))?;
-        fs::write(
-            &merge_msg_path,
-            format!("Merge branch '{branch_name}' into '{parent_name}'"),
-        )?;
-        // MERGE_HEAD now explains the conflicted tree.
-        worktree_update.finish();
-
-        output::warning(&format!(
-            "Merge conflict: {total_conflicts} file(s) need manual resolution"
-        ));
-        for p in &merge.conflict_paths {
-            output::info(&format!("  CONFLICT (content): {p}"));
-        }
-        for p in &merge.binary_conflict_paths {
-            output::info(&format!("  CONFLICT (binary): {p} - kept branch version"));
-        }
-        output::info("");
-        output::info("Fix the conflicts and then run 'oak merge --continue'");
-        output::info("To abort the merge, run 'oak merge --abort'");
-
-        return Err(OakError::MergeConflict(total_conflicts));
+    // Push the branch first: the server merges *its* copy of the branch, so
+    // `oak commit && oak merge` without a push used to squash-merge a stale
+    // server-side tip and then reset the worktree over the unpushed commits.
+    // A successful push leaves the server's branch head equal to the local
+    // one (the server CAS-checks the expected head); any push failure aborts
+    // the merge. The git backend can't push (sqlite-only), so it keeps the
+    // old behavior.
+    if matches!(ctx.backend, crate::resolve::Backend::Sqlite) {
+        push_branch_for_merge(&ctx, &branch_name, json).await?;
     }
-
-    // No conflicts - complete the merge. The working tree holds the branch
-    // head (it was checked clean above), so it moves by the tree diff.
-    complete_merge(
-        &lock,
-        repo.as_ref(),
-        root,
-        &branch_name,
-        &parent_name,
-        parent_head,
-        Some(branch_head.clone()),
-        &merge.merged,
-        Some(&branch_root),
-    )?;
-
-    Ok(())
+    merge_to_main_via_server(&lock, repo.as_ref(), root, &branch_name, force, json).await
 }
 
 /// Resolution of the per-path conflicts a manifest-level 3-way merge emitted,
@@ -3453,10 +3225,9 @@ pub(crate) fn prune_merged_branches(repo: &dyn Repository) -> Result<Vec<String>
             continue;
         }
         let merged = match repo.get_branch_head(&br.name)? {
-            // An open branch with no commits of its own sits at its parent's
-            // head. When that parent is a stacked branch that just landed, the
-            // head is a merge tip, but the child is unmerged work-to-be (it was
-            // restacked onto main, not merged). Keep it.
+            // An open branch with no commits of its own sits at main's head,
+            // which is often a merge tip, but it is unmerged work-to-be, not a
+            // merged branch. Keep it.
             Some(_)
                 if br.status == BranchStatus::Open
                     && repo.count_commits_for_branch(&br.name)? == 0 =>
@@ -4129,10 +3900,10 @@ mod tests {
         repo.store_branch(&oak_core::Branch::new(
             "left".to_string(),
             None,
-            Some("right".to_string()),
+            Some("main".to_string()),
         ))
         .unwrap();
-        repo.store_branch(&oak_core::Branch::new("right".to_string(), None, None))
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
             .unwrap();
 
         let missing_parent = Hash("ab".repeat(32));
@@ -4171,7 +3942,7 @@ mod tests {
         let right_manifest_hash = repo.put_manifest(vec![right_entry]).unwrap();
         let right_head = repo
             .put_commit(
-                "right".to_string(),
+                "main".to_string(),
                 None,
                 None,
                 right_manifest_hash,
@@ -4181,9 +3952,9 @@ mod tests {
                 vec![],
             )
             .unwrap();
-        repo.set_branch_head("right", &right_head).unwrap();
+        repo.set_branch_head("main", &right_head).unwrap();
 
-        let root = find_lca_root_with_parent(&repo, "left", "right", Some(&right_head)).unwrap();
+        let root = find_lca_root_with_parent(&repo, "left", "main", Some(&right_head)).unwrap();
         assert_eq!(
             root,
             oak_core::Tree::empty_hash(),
@@ -4366,10 +4137,10 @@ mod tests {
         repo.store_branch(&oak_core::Branch::new(
             "left".to_string(),
             None,
-            Some("right".to_string()),
+            Some("main".to_string()),
         ))
         .unwrap();
-        repo.store_branch(&oak_core::Branch::new("right".to_string(), None, None))
+        repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
             .unwrap();
 
         let (left_entry, _) = manifest_entry(&repo, "left.txt", "left\n");
@@ -4393,7 +4164,7 @@ mod tests {
         let right_manifest_hash = repo.put_manifest(vec![right_entry]).unwrap();
         let right_head = repo
             .put_commit(
-                "right".to_string(),
+                "main".to_string(),
                 Some(missing_right_parent),
                 None,
                 right_manifest_hash,
@@ -4403,9 +4174,9 @@ mod tests {
                 vec![],
             )
             .unwrap();
-        repo.set_branch_head("right", &right_head).unwrap();
+        repo.set_branch_head("main", &right_head).unwrap();
 
-        let root = find_lca_root_with_parent(&repo, "left", "right", Some(&right_head)).unwrap();
+        let root = find_lca_root_with_parent(&repo, "left", "main", Some(&right_head)).unwrap();
         assert_eq!(
             root,
             oak_core::Tree::empty_hash(),

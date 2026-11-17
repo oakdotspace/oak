@@ -7,8 +7,8 @@
 //!   * **reorder** them, and
 //!   * **drop** ones you don't want.
 //!
-//! A split produces **independent branches off `main`**, not a stack
-//! (stacking is opt-in via `oak switch -c --stack`). Each resulting branch is the chosen
+//! A split produces **independent branches off `main`** (every branch
+//! parents onto `main`). Each resulting branch is the chosen
 //! commits replayed onto the branch's original base. Because the segments are
 //! independent, a later segment that actually depends on an earlier one (it
 //! edits a file the earlier segment introduced) will **conflict** on replay;

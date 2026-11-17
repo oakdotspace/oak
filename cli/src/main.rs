@@ -596,10 +596,6 @@ fn main() {
             | Commands::Tree { .. }
             | Commands::Environment { .. }
             | Commands::Change { .. }
-            | Commands::Branch {
-                action: Some(BranchCommands::Train { .. }),
-                ..
-            }
     );
     let structured_output = json_mode || command_emits_machine_rows(&cli.command);
     let skip_version_notice = skip_version_notice || structured_output;
@@ -686,7 +682,6 @@ fn main() {
             dry_run,
             offline,
             branch,
-            into_parent,
             json,
             force,
             wait,
@@ -726,18 +721,13 @@ fn main() {
                     "`oak merge --force` cannot be combined with --continue or --abort".to_string(),
                 ))
             } else {
-                rt.block_on(commands::merge::run_with_stack_policy(
+                rt.block_on(commands::merge::run(
                     &cwd,
                     r#continue,
                     abort,
                     branch.as_deref(),
                     force,
                     json,
-                    if into_parent {
-                        commands::merge::StackedMerge::FoldIntoParent
-                    } else {
-                        commands::merge::StackedMerge::Refuse
-                    },
                 ))
             }
         }
@@ -745,8 +735,6 @@ fn main() {
         Commands::Switch {
             name,
             create,
-            stack,
-            parent,
             clean,
             discard,
             detach,
@@ -772,19 +760,11 @@ fn main() {
                 } else {
                     let policy =
                         commands::switch::WorktreePolicy::from_clean_flag(clean || discard);
-                    match commands::switch::StackParent::from_flags(stack, parent) {
-                        Some(stack_parent) => commands::switch::create_stacked(
-                            &cwd,
-                            name.as_deref(),
-                            stack_parent,
-                            policy,
-                        ),
-                        None => match name {
-                            Some(name) => commands::switch::create(&cwd, &name, policy),
-                            None => commands::switch::fresh(&cwd, policy),
-                        }
-                        .map(|_created| ()),
+                    match name {
+                        Some(name) => commands::switch::create(&cwd, &name, policy),
+                        None => commands::switch::fresh(&cwd, policy),
                     }
+                    .map(|_created| ())
                 }
             } else if discard {
                 Err(oak_core::OakError::Io(std::io::Error::other(
@@ -1145,24 +1125,6 @@ fn main() {
                             ))
                         }
                     }
-                    Some(BranchCommands::Train {
-                        names,
-                        against,
-                        remote,
-                        json: train_json,
-                    }) => rt
-                        .block_on(commands::review::train::run(
-                            &cwd,
-                            &names,
-                            &against,
-                            remote,
-                            json || train_json,
-                        ))
-                        .map(|complete| {
-                            if !complete {
-                                output::set_exit_status(6);
-                            }
-                        }),
                     Some(BranchCommands::Rename { old_name, new_name }) => {
                         if json {
                             Err(oak_core::OakError::InvalidArgument(
@@ -3117,7 +3079,7 @@ fn help_groups() -> Vec<HelpGroup> {
             YELLOW,
             vec![
                 ("start", "Start a task: a new branch, described and pushed"),
-                ("switch", "Switch to, create, or stack a branch"),
+                ("switch", "Switch to or create a branch"),
                 ("branch", "List, inspect, review, or rename branches"),
                 ("desc", "Set the branch description (the merge message)"),
                 (
@@ -3146,7 +3108,7 @@ fn help_groups() -> Vec<HelpGroup> {
             BLUE,
             vec![
                 ("push", "Publish the current branch"),
-                ("pull", "Update this branch, then merge in its parent"),
+                ("pull", "Update this branch, then merge in main"),
                 ("fetch", "Refresh the local copy of main"),
             ],
         ),

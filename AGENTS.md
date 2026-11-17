@@ -22,7 +22,6 @@ oak diff <rev> <rev>          # diff two branches/commits (unique hash prefixes 
 oak diff <branch> --json      # per-file summary JSON; add --hunks for patches, --max-bytes <n> to bound them
 oak diff <branch> --json --hunks --line-numbers # + structured hunks with old_line/new_line per line (--print --line-numbers numbers text)
 oak diff --remote OLD NEW --json [--hunks]      # two exact remote commits (full hashes), checkout-free; no ref changes
-oak branch train A B --against main --json # cumulative read-only sibling preview; validate each candidate
 oak diff --exit-code          # exit 1 when differences exist, 0 when none (like git)
 oak diff --check [--json]     # whitespace errors / conflict markers on added lines; exit 1 when found
 oak diff --json --fingerprint # append read-only change_id (= `oak change capture` id) + base; also on status --json
@@ -46,7 +45,6 @@ oak fetch --json                   # refresh local main only; receipt: head_befo
 oak switch -c                      # create a generated branch from latest available main (keeps dirty files that main didn't change; refuses (exit 4) when main changed one)
 oak switch -c my-feature           # create a named branch from latest available main (keeps dirty files that main didn't change; refuses (exit 4) when main changed one)
 oak switch -c --clean              # create a clean generated branch, discarding dirty files
-oak switch -c part-2 --stack       # stack a new branch on the current branch (lands after it)
 oak desc "what this branch does"   # set the current branch's description
 oak desc --file F --json           # description receipt: local_saved, remote_synced (true/false/"unknown"/"not_linked")
 oak desc --append "more" --json    # append after a blank line; refuses (description_stale + state; exit 5, or 6 if remote unreadable) when local is pending/stale
@@ -92,9 +90,8 @@ edit is intended. A 412 means refresh and reconcile; an UNCONFIRMED outcome may
 have committed. Never automatically retry or overwrite using a refreshed token.
 The CLI never falls back to legacy PATCH.
 
-Branches parent onto `main` unless stacked: `oak switch -c NAME --stack` (or
-`--parent BRANCH`) builds on unmerged work. Stacks land bottom-up: merge the
-bottom branch, and the server restacks the rest onto `main`. Commits carry no message — the **branch description**
+Branches are flat: every branch parents onto `main` (`oak split` breaks a large
+branch into independent ones). Commits carry no message — the **branch description**
 (`oak desc`) is the narrative and becomes the squash-merge message. Your work
 is isolated until you `oak push`, `oak commit --push`, or `oak merge`. `oak
 start` and `oak switch -c` ask the remote for `main`'s head every time (one

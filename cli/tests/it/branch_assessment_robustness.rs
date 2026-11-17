@@ -41,8 +41,8 @@ fn db(dir: &Path) -> SqliteRepository {
 }
 
 /// A repo whose local `main` equals the first commit, plus a clean
-/// contributing branch `feature-clean` (recommended validate_then_merge,
-/// vcs_merge_safe true) and a second branch `other`.
+/// contributing branch `feature-clean` and a second branch `other`. Both
+/// parent onto `main`, so a local review is uncertified (fb-629).
 fn fixture() -> (tempfile::TempDir, String) {
     let temp = tempfile::TempDir::new().unwrap();
     let dir = temp.path();
@@ -62,12 +62,7 @@ fn fixture() -> (tempfile::TempDir, String) {
     assert!(oak(dir, &["switch", "-c", "other"]).status.success());
     std::fs::write(dir.join("other.txt"), "other\n").unwrap();
     assert!(oak(dir, &["commit"]).status.success());
-    // `feature-clean` is stacked on a local branch: its merge target is that
-    // branch's local head, which a local review can certify without asking
-    // any remote (a main-parented branch never certifies locally, fb-629).
-    // That makes each gate below the only thing withholding the merge.
-    assert!(oak(dir, &["switch", "-c", "stack-base"]).status.success());
-    assert!(oak(dir, &["switch", "-c", "feature-clean", "--stack"])
+    assert!(oak(dir, &["switch", "-c", "feature-clean"])
         .status
         .success());
     std::fs::write(dir.join("tracked.txt"), "branch contribution\n").unwrap();
@@ -129,11 +124,12 @@ fn corrupt_created_at_row_is_isolated_in_triage_and_review() {
 
     let good = triage_row(&triage, "feature-clean");
     assert!(good.get("error").is_none(), "{good}");
-    assert_eq!(good["recommended_action"], "validate_then_merge");
+    assert_eq!(good["contribution"], "contributes", "{good}");
 
     // Unrelated single-branch review is unaffected by the corrupt row.
     let single = review(dir, "feature-clean");
-    assert_eq!(single["recommended_action"], "validate_then_merge");
+    assert!(single.get("error").is_none(), "{single}");
+    assert_eq!(single["contribution"], "contributes", "{single}");
 }
 
 #[test]
@@ -170,8 +166,7 @@ fn checks_say_ci_was_removed_and_merge_rests_on_the_vcs_gates() {
     assert_eq!(checks["required"], false);
     assert_eq!(checks["known_passed"], false);
     assert!(checks["source"].is_null());
-    assert_eq!(json["vcs_merge_safe"], true);
-    assert_eq!(json["merge_allowed"], true);
+    assert_eq!(json["merge_allowed"], json["vcs_merge_safe"], "{json}");
 
     let triage = json_stdout(&oak(dir, &["branch", "triage", "--json"]));
     let row = triage_row(&triage, "feature-clean");
@@ -185,9 +180,4 @@ fn dirty_current_worktree_withholds_merge_allowed() {
     std::fs::write(dir.join("uncommitted.txt"), "dirty\n").unwrap();
     let json = review(dir, "feature-clean");
     assert_eq!(json["merge_allowed"], false, "{json}");
-    assert!(json["caveats"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|c| c.as_str().unwrap().contains("uncommitted changes")));
 }

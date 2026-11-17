@@ -1,7 +1,7 @@
 # Merging and marks
 
-Merging in Oak is a server-side squash of the current branch into its parent
-(normally `main`). The branch description becomes the merge message.
+Merging in Oak is a server-side squash of the current branch into `main`. The
+branch description becomes the merge message.
 
 **Oak runs none of your code on the server, before or after a merge.** The
 flow:
@@ -22,7 +22,7 @@ saying so and exit non-zero.
 ## oak merge
 
 ```bash
-oak merge [BRANCH]        # merge (defaults to current branch) into its parent
+oak merge [BRANCH]        # merge (defaults to current branch) into main
 oak merge --dry-run --json  # merge prediction certified against remote main; no push or file changes
                             # (one head request; fetches main only if it moved; --offline: no request, exit 7)
 oak merge --json          # machine-readable server merge result
@@ -90,9 +90,8 @@ oak branch show BRANCH --remote --json
 oak log --remote --branch main --json -n 20
 ```
 
-Use the actual parent instead of `main` for a stacked branch. The remote
-branch's `closed` status confirms closure, not why it closed. Look for the
-parent log's `merge_parent` matching the exact published branch head and its
+The remote branch's `closed` status confirms closure, not why it closed. Look
+for the parent log's `merge_parent` matching the exact published branch head and its
 `merge_source_branch` matching the branch. This is squash provenance even
 though the new commit hash differs. If the record is outside the page, follow
 `next_command` until found or `complete` is true. A truncated page without a
@@ -112,13 +111,6 @@ or `oak log --remote --json --from FULL_HASH` for history from a specific
 commit (`--from` works only with `--remote`).
 
 ## Reviewing branches without switching
-
-`oak branch train A B --against main --json` previews independent sibling
-contributions cumulatively in the supplied order; `--remote` pins remote heads
-and checks for movement afterward. Each candidate has its own tree identity
-and still needs validation. It does not publish or supply landing authority.
-Stacked/shared-unlanded ancestry is unsupported; missing data stops prediction.
-See `docs/branch-train-preview.md` for the contract and limits.
 
 ```bash
 oak branch review NAME [--merge-preview] [--remote [--repo OWNER/NAME]] [--json]

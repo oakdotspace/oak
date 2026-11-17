@@ -31,17 +31,14 @@ repo creates a second, conflicting source of truth; `git status` just fails.)
    description** is the narrative of the work: set it with
    `oak desc "..."` or `oak desc --file <f>` (or `-` for stdin). It becomes
    the squash-merge message when the branch lands on main.
-3. **Branches parent onto `main` unless you stack them.** `oak switch -c`
-   always branches off `main`. To build on unmerged work, stack explicitly:
-   `oak switch -c NAME --stack` (on the current branch) or `--parent BRANCH`.
-   Stacks land bottom-up: `oak merge` the bottom branch; the server restacks
-   the branches above it onto `main`, and `oak pull` in each brings it up to
-   date. `oak merge` on a stacked branch refuses and names the branch to land
-   first. Details: [references/commands.md](references/commands.md#stacked-branches).
+3. **Branches are flat: every branch parents onto `main`.** `oak switch -c`
+   and `oak start` always branch off `main`, and a branch lands on `main`.
+   To break a large branch into pieces that land separately, use `oak split`
+   ([references/conflicts-and-recovery.md](references/conflicts-and-recovery.md#untangling-a-branch-oak-split)).
 4. **Commits are local until you publish.** `oak commit` never pushes.
    Publishing is explicit: `oak push`, `oak commit --push`, or `oak finish`.
 5. **Merging is server-side, and nothing runs on the server.** `oak merge`
-   squash-merges the current branch into its parent on the server. Oak runs
+   squash-merges the current branch into `main` on the server. Oak runs
    none of your code: test locally, then merge as soon as you're up to date
    with main. Teams record what passed with **marks** (`oak mark move
    server-good <commit>`), named pointers on main; a deploy is a mark a
@@ -114,9 +111,8 @@ oak start "fix the auth redirect" # branch from main's head, named after the tas
 oak switch -c fix-auth-redirect   # new branch off latest available main (keeps dirty files that main didn't change; refuses (exit 4) when main changed one)
 oak switch -c                     # same, with a generated name
 oak switch -c --clean             # new branch, discard dirty files, fresh main
-oak switch -c part-2 --stack      # new branch stacked on the current branch (not main)
 oak switch my-feature             # switch to an existing branch (fetches if remote-only)
-oak pull                          # update current branch: fetch it, then merge in parent
+oak pull                          # update current branch: fetch it, then merge in main
 oak pull --json                   # same, one receipt: heads before/after, description, convergence
 oak pull --branch-only            # refresh only this branch + desc; parent NOT synced (status says so)
 oak fetch                         # refresh local main only; touches nothing else

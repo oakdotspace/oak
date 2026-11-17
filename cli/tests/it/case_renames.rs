@@ -37,13 +37,14 @@ fn init_repo(dir: &Path) -> SqliteRepository {
     let repo = SqliteRepository::open(&oak_dir.join("oak.db")).unwrap();
     repo.set_metadata(MetadataKey::RepoName, "case-renames-test")
         .unwrap();
-    // A local (non-main) parent keeps every flow offline.
+    // The tests sync from the local `dev` branch (`sync_from_local_branch`),
+    // which keeps every flow offline.
     repo.store_branch(&oak_core::Branch::new("dev".to_string(), None, None))
         .unwrap();
     repo.store_branch(&oak_core::Branch::new(
         "feature".to_string(),
         None,
-        Some("dev".to_string()),
+        Some("main".to_string()),
     ))
     .unwrap();
     repo.set_current_branch("feature").unwrap();
@@ -208,37 +209,10 @@ async fn sync_landing_a_case_only_rename_keeps_the_files() {
     check_out_feature(temp.path(), &repo);
     drop(repo);
 
-    oak_cli::commands::sync::sync_from_parent(temp.path())
+    oak_cli::commands::sync::sync_from_local_branch(temp.path(), "dev")
         .await
         .unwrap();
 
-    let merged = [NEW.as_slice(), &[("feature.txt", "f\n")]].concat();
-    assert_eq!(on_disk(temp.path()), expected(&merged));
-    assert_clean(temp.path());
-}
-
-/// `oak merge` into a local parent that renamed the files by case: the
-/// working tree moves from the branch's tree to the merge by the diff.
-#[tokio::test(flavor = "current_thread")]
-async fn merge_landing_on_a_case_only_rename_keeps_the_files() {
-    let temp = TempDir::new().unwrap();
-    let repo = init_repo(temp.path());
-    let base = commit(&repo, "dev", None, &OLD);
-    let feature_files = [OLD.as_slice(), &[("feature.txt", "f\n")]].concat();
-    commit(&repo, "feature", Some(&base), &feature_files);
-    commit(&repo, "dev", Some(&base), &NEW);
-    check_out_feature(temp.path(), &repo);
-    drop(repo);
-
-    oak_cli::commands::merge::run(temp.path(), false, false, None, false, false)
-        .await
-        .unwrap();
-
-    let repo = open_repo(temp.path());
-    assert_eq!(
-        repo.get_current_branch_name().unwrap().as_deref(),
-        Some("dev")
-    );
     let merged = [NEW.as_slice(), &[("feature.txt", "f\n")]].concat();
     assert_eq!(on_disk(temp.path()), expected(&merged));
     assert_clean(temp.path());
@@ -284,37 +258,6 @@ fn conflicted_case_rename(dir: &Path) {
     check_out_feature(dir, &repo);
 }
 
-/// A conflicted `oak merge` into a parent that renamed the files by case. The
-/// conflict write-out deletes nothing, so the merged files land in the old
-/// spellings' entries and keep those names; `--continue` then removes the
-/// paths the merge dropped, which are the merged files under another
-/// spelling. They are renamed instead, `case.txt` (new content) included.
-#[tokio::test(flavor = "current_thread")]
-async fn merge_continue_keeps_case_only_renames() {
-    let temp = TempDir::new().unwrap();
-    conflicted_case_rename(temp.path());
-
-    let err = oak_cli::commands::merge::run(temp.path(), false, false, None, false, false)
-        .await
-        .unwrap_err();
-    assert!(matches!(err, OakError::MergeConflict(1)), "got {err}");
-    fs::write(temp.path().join("conflict.txt"), "resolved\n").unwrap();
-    let printed = oak(temp.path(), &["merge", "--continue"]);
-    // Nothing is reported as a local change: each renamed file is compared
-    // with the merge under its final spelling.
-    assert!(!printed.contains("local changes unrelated"), "{printed}");
-
-    let repo = open_repo(temp.path());
-    assert_eq!(
-        repo.get_current_branch_name().unwrap().as_deref(),
-        Some("dev")
-    );
-    let merged = with_conflict(&NEW, "resolved\n");
-    assert_eq!(on_disk(temp.path()), expected(&merged));
-    assert_stat_cache(temp.path(), &merged);
-    assert_clean(temp.path());
-}
-
 /// `oak pull --continue` after the parent sync stopped on a conflict, with
 /// the parent's case-only rename in the merge.
 #[tokio::test(flavor = "current_thread")]
@@ -322,7 +265,7 @@ async fn sync_continue_keeps_case_only_renames() {
     let temp = TempDir::new().unwrap();
     conflicted_case_rename(temp.path());
 
-    let err = oak_cli::commands::sync::sync_from_parent(temp.path())
+    let err = oak_cli::commands::sync::sync_from_local_branch(temp.path(), "dev")
         .await
         .unwrap_err();
     assert!(matches!(err, OakError::MergeConflict(1)), "got {err}");
@@ -430,24 +373,18 @@ fn switch_across_a_normalization_rename_keeps_the_files() {
     }
 }
 
-/// `oak merge --continue` and `oak pull --continue` remove the dropped
-/// paths themselves: a conflicted merge with the parent's normalization
-/// rename leaves exactly the merge, under the parent's spelling.
+/// `oak pull --continue` removes the dropped paths itself: a conflicted
+/// sync with the parent's normalization rename leaves exactly the merge,
+/// under the parent's spelling.
 #[tokio::test(flavor = "current_thread")]
 async fn continue_keeps_normalization_renames() {
     for (old, new) in [(NFC_OLD, NFD_NEW), (NFD_NEW, NFC_OLD)] {
-        for sync in [false, true] {
+        for sync in [true] {
             let temp = TempDir::new().unwrap();
             conflicted_rename(temp.path(), &old, &new);
-            let err = if sync {
-                oak_cli::commands::sync::sync_from_parent(temp.path())
-                    .await
-                    .unwrap_err()
-            } else {
-                oak_cli::commands::merge::run(temp.path(), false, false, None, false, false)
-                    .await
-                    .unwrap_err()
-            };
+            let err = oak_cli::commands::sync::sync_from_local_branch(temp.path(), "dev")
+                .await
+                .unwrap_err();
             assert!(matches!(err, OakError::MergeConflict(1)), "got {err}");
             fs::write(temp.path().join("conflict.txt"), "resolved\n").unwrap();
             let args: &[&str] = if sync {
@@ -629,7 +566,7 @@ async fn pull_continue_receipt_lists_kept_spellings() {
     let dir = temp.path();
     let keeps = keeps_old_spelling(dir);
     conflicted_rename(dir, &NFC_OLD, &NFD_NEW);
-    let err = oak_cli::commands::sync::sync_from_parent(dir)
+    let err = oak_cli::commands::sync::sync_from_local_branch(dir, "dev")
         .await
         .unwrap_err();
     assert!(matches!(err, OakError::MergeConflict(1)), "got {err}");

@@ -452,7 +452,7 @@ fn branch_from_guard_proves_clean_without_reading_head() {
     fx.forget_legacy();
     let base = fx.base.to_string();
 
-    oak_cli::commands::branch::new_branch(fx.dir(), "pinned", None, Some(&base), None).unwrap();
+    oak_cli::commands::branch::new_branch(fx.dir(), "pinned", None, Some(&base)).unwrap();
 
     let repo = fx.repo();
     assert_eq!(current_branch(&fx).as_deref(), Some("pinned"));
@@ -468,9 +468,8 @@ fn branch_from_guard_proves_clean_without_reading_head() {
 fn branch_from_guard_refuses_untracked_and_edited_files() {
     Fixture::each_dirty(|fx, path, content| {
         let base = fx.base.to_string();
-        let err =
-            oak_cli::commands::branch::new_branch(fx.dir(), "pinned", None, Some(&base), None)
-                .expect_err("a dirty tree refuses the seeded branch");
+        let err = oak_cli::commands::branch::new_branch(fx.dir(), "pinned", None, Some(&base))
+            .expect_err("a dirty tree refuses the seeded branch");
         assert!(matches!(err, OakError::UncommittedChanges), "got {err:?}");
         assert!(fx.repo().get_branch("pinned").unwrap().is_none());
         assert_eq!(current_branch(fx).as_deref(), Some("feature"));
@@ -487,7 +486,7 @@ fn branch_from_checks_the_seeds_blobs_before_storing_the_branch() {
     fx.forget_reverted_blob();
     let base = fx.base.to_string();
 
-    let err = oak_cli::commands::branch::new_branch(fx.dir(), "pinned", None, Some(&base), None)
+    let err = oak_cli::commands::branch::new_branch(fx.dir(), "pinned", None, Some(&base))
         .expect_err("a missing blob stops the seeded branch");
     assert!(
         matches!(err, OakError::IncompleteBlobData { .. }),

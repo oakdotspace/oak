@@ -5722,18 +5722,6 @@ async fn push_async_with_endpoint_outcome(
         },
     } = fetch_push_boundaries(&client, remote, endpoint_path, branch_name, api_key).await?;
     let mut repo_needs_creation = repo_needs_creation;
-    if let Some(name) = branch_name {
-        require_stacked_parent_published(
-            &client,
-            repo,
-            remote,
-            endpoint_path,
-            name,
-            repo_needs_creation,
-            api_key,
-        )
-        .await?;
-    }
     if let Some(batch) = &preplanned_batch {
         if remote_head != batch.expected_head {
             return Err(OakError::RemoteCommitsNotInLocalHistory);
@@ -7284,38 +7272,6 @@ async fn self_heal_diverged_push(
 /// duplicating the per-branch GET that `push_async_with_endpoint`
 /// already does internally, and by `oak switch` to resolve the head of a
 /// remote branch that has no commits of its own.
-/// A stacked branch carries its parent's commits, which the server can only
-/// admit once the parent itself is published. Refuse up front with the next
-/// step instead of a history-proof error from the server.
-async fn require_stacked_parent_published(
-    client: &reqwest::Client,
-    repo: &SqliteRepository,
-    remote: &str,
-    endpoint_path: &str,
-    branch_name: &str,
-    repo_needs_creation: bool,
-    api_key: Option<&str>,
-) -> Result<()> {
-    let Some(parent) = repo
-        .get_branch(branch_name)?
-        .and_then(|branch| branch.parent_branch)
-        .filter(|parent| parent != oak_core::DEFAULT_BRANCH && parent != branch_name)
-    else {
-        return Ok(());
-    };
-    let published = !repo_needs_creation
-        && fetch_remote_branch_head(client, remote, endpoint_path, &parent, api_key)
-            .await?
-            .is_some();
-    if published {
-        return Ok(());
-    }
-    Err(OakError::InvalidArgument(format!(
-        "'{branch_name}' is stacked on '{parent}', which isn't on the remote yet. \
-         Push '{parent}' first (`oak switch {parent} && oak push`), then push '{branch_name}'."
-    )))
-}
-
 pub(crate) async fn fetch_remote_branch_head(
     client: &reqwest::Client,
     remote: &str,

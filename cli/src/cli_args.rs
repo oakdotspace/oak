@@ -111,22 +111,15 @@ pub(super) enum Commands {
 
     /// Squash-merge a branch into main on the server
     ///
-    /// Stacks land bottom-up: merge the bottom branch, and the server restacks
-    /// the rest onto main.
-    ///
-    /// When the parent is main (the normal case) this is a remote mutation,
-    /// not a local-only merge: `oak merge` first pushes BRANCH (default: the
-    /// current branch), then the Oak server squash-merges it into main,
-    /// advancing the remote main and closing the branch; the closed state is
-    /// mirrored locally. There is no later `oak push` step. The branch
-    /// description becomes the squash commit message. Nothing runs on the
-    /// server before or after it; record what passed with marks (`oak mark`).
-    /// Path rules that need approval can refuse the
-    /// merge until an owner approves. A branch stacked on another feature branch can't
-    /// land directly: merge the bottom of the stack first and the server
-    /// restacks the rest onto main (`--into-parent` folds it into its parent
-    /// locally instead). Use `--dry-run --json` for a read-only prediction,
-    /// certified against the remote main head, first.
+    /// This is a remote mutation, not a local-only merge: `oak merge` first
+    /// pushes BRANCH (default: the current branch), then the Oak server
+    /// squash-merges it into main, advancing the remote main and closing the
+    /// branch; the closed state is mirrored locally. There is no later `oak
+    /// push` step. The branch description becomes the squash commit message.
+    /// Nothing runs on the server before or after it; record what passed with
+    /// marks (`oak mark`). Path rules that need approval can refuse the merge
+    /// until an owner approves. Use `--dry-run --json` for a read-only
+    /// prediction, certified against the remote main head, first.
     Merge {
         /// Continue a merge after resolving conflicts
         #[arg(long)]
@@ -150,13 +143,6 @@ pub(super) enum Commands {
 
         /// Branch to merge (defaults to current branch)
         branch: Option<String>,
-
-        /// For a branch stacked on another feature branch: merge it into
-        /// that parent branch locally (folding it in) instead of refusing.
-        /// Without this, stacks land bottom-up through `oak merge` on the
-        /// bottom branch.
-        #[arg(long)]
-        into_parent: bool,
 
         /// Emit machine-readable JSON. With --dry-run this emits the merge
         /// prediction; otherwise it emits the actual server merge result.
@@ -194,17 +180,6 @@ pub(super) enum Commands {
         /// Create a new branch and switch to it. Omit NAME to generate one.
         #[arg(short = 'c', long = "create")]
         create: bool,
-
-        /// With -c: stack the new branch on the current branch instead of
-        /// main. It starts at the current branch's head, merges back into it,
-        /// and is restacked onto main once the current branch lands.
-        #[arg(long, requires = "create", conflicts_with = "parent")]
-        stack: bool,
-
-        /// With -c: stack the new branch on BRANCH (an open feature branch)
-        /// instead of main. `--parent main` is the default, unstacked branch.
-        #[arg(long, value_name = "BRANCH", requires = "create")]
-        parent: Option<String>,
 
         /// Start from latest available main cleanly, discarding current working-tree changes
         #[arg(long)]
@@ -470,11 +445,10 @@ pub(super) enum Commands {
         plan: bool,
     },
 
-    /// Update this branch, then merge in its parent
+    /// Update this branch, then merge in main
     ///
     /// Bring the local clone fully up to date: fetch new commits on the current
-    /// branch from the remote, then merge in any changes from the parent
-    /// branch.
+    /// branch from the remote, then merge in any changes from main.
     ///
     /// Also the recovery for a working-tree update that was killed part-way
     /// (`oak status --json` reports `progress_state.kind:
@@ -1333,24 +1307,6 @@ pub(super) enum BlobCommands {
 
 #[derive(Subcommand)]
 pub(super) enum BranchCommands {
-    /// Preview landing several sibling branches in order
-    ///
-    /// Preview an ordered train of independent sibling branches without
-    /// publishing.
-    Train {
-        /// Explicit source branches, in application order (at most 32).
-        #[arg(required = true)]
-        names: Vec<String>,
-        /// Pin this initial target branch.
-        #[arg(long, default_value = "main")]
-        against: String,
-        /// Pin remote heads and recheck them after bounded preparation.
-        #[arg(long)]
-        remote: bool,
-        /// Emit one machine-readable prediction or stopped-preview document.
-        #[arg(long)]
-        json: bool,
-    },
     /// List branches
     List {
         /// Emit machine-readable JSON
