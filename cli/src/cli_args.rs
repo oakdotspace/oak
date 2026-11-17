@@ -1424,6 +1424,31 @@ pub(super) enum BranchCommands {
         repo: Option<String>,
     },
 
+    /// Wait until a pushed branch is merged or needs updating
+    ///
+    /// Holds until the branch is merged or closed, or until main moves and
+    /// the branch no longer merges cleanly (exit 5, with the conflicting
+    /// files and the commands that fix it: `oak pull`, resolve, test,
+    /// `oak push`, then wait again). A clean move of main needs nothing, so
+    /// it keeps waiting. Refuses to wait on a stale head: if this checkout has
+    /// commits the server doesn't, it says to push first.
+    Wait {
+        /// Branch to wait on (default: the current branch)
+        name: Option<String>,
+
+        /// Give up after this many seconds (prints event "timeout", exit 0)
+        #[arg(long, value_name = "SECONDS")]
+        timeout: Option<u64>,
+
+        /// Also return when main moves and the branch still merges
+        #[arg(long)]
+        on_main_move: bool,
+
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Triage many branches without switching
     Triage {
         /// Read branch metadata from the configured remote

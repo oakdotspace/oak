@@ -752,7 +752,11 @@ const HEAD_ANCESTRY_WALK_LIMIT: usize = 100_000;
 
 /// Distance from `descendant` back to `ancestor` along any parent edge, or
 /// `None` when `ancestor` is not reachable within the walk bound.
-fn ancestry_distance(repo: &SqliteRepository, descendant: &Hash, ancestor: &Hash) -> Option<usize> {
+pub(crate) fn ancestry_distance(
+    repo: &SqliteRepository,
+    descendant: &Hash,
+    ancestor: &Hash,
+) -> Option<usize> {
     let mut seen = std::collections::HashSet::new();
     let mut queue = std::collections::VecDeque::from([(descendant.clone(), 0usize)]);
     while let Some((hash, depth)) = queue.pop_front() {

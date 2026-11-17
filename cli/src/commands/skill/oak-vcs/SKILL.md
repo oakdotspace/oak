@@ -72,6 +72,22 @@ publishes. If a phase fails, its JSON names the exact next command: run that.
 **Don't `oak merge` your own branch unless the user asked you to land it.**
 Pushing makes work reviewable; merging changes main.
 
+## After pushing: wait until it lands
+
+A pushed branch goes stale as other work lands on main. When the user wants
+the branch kept mergeable until they land it, wait on it instead of stopping:
+
+```bash
+oak branch wait --json      # holds until merged, closed, or main moves and it conflicts
+```
+
+On `event: conflicts` (exit 5) run its `recommended_next_commands`:
+`oak pull`, resolve, test, `oak push`, then `oak branch wait` again. Stop at
+`merged` or `closed`. Run it in the background, or pass `--timeout SECONDS`
+and call it again on `timeout`. `--on-main-move` also returns on clean moves
+of main, to re-test against them. Details:
+[references/merging.md](references/merging.md#waiting-until-a-branch-lands).
+
 ## Staying up to date
 
 Run `oak pull` when `oak status` says main has moved. If it reports a

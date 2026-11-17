@@ -1203,6 +1203,20 @@ fn main() {
                             commands::branch::rename_branch(&cwd, &old_name, &new_name)
                         }
                     }
+                    Some(BranchCommands::Wait {
+                        name,
+                        timeout,
+                        on_main_move,
+                        json: wait_json,
+                    }) => rt.block_on(commands::branch_wait::run(
+                        &cwd,
+                        commands::branch_wait::WaitArgs {
+                            branch: name,
+                            timeout,
+                            on_main_move,
+                            json: json || wait_json,
+                        },
+                    )),
                     Some(BranchCommands::Triage {
                         remote,
                         against,

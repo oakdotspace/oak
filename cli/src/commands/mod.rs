@@ -399,6 +399,7 @@ pub mod blob_fetch;
 pub mod branch;
 pub mod branch_close;
 pub mod branch_target;
+pub mod branch_wait;
 pub mod change;
 pub mod clone_seed;
 pub mod commit;

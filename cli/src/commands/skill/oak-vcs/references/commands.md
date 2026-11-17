@@ -397,6 +397,13 @@ Picks before the first `split` rewrite the source branch in place. Split
 segments are parented on main, so each must stand alone on main — a dependent
 segment conflicts and **nothing is written**. Preview with `--dry-run`.
 
+### oak branch wait [BRANCH] [--timeout SECONDS] [--on-main-move] [--json]
+Wait on a pushed branch until it is merged or closed, or until main moves
+and it no longer merges cleanly (exit 5, `event: conflicts`, with the files
+and the commands that fix it). Says `unpublished` instead of waiting when
+the checkout has commits the server doesn't. See
+[merging.md](merging.md#waiting-until-a-branch-lands).
+
 ## Review & merge
 
 Ownership-boundary approvals ([Approvals](#approvals)) gate the merge.

@@ -75,6 +75,43 @@ oak merge --json                               # land it
 If push or merge reports an unconfirmed publication, inspect the exact remote
 branch with the emitted read-only command before deciding whether to retry.
 
+## Waiting until a branch lands
+
+`oak branch wait [BRANCH] [--timeout SECONDS] [--on-main-move] [--json]`
+holds a pushed branch (default: the current one) until it needs you or is
+finished, then prints one result. It long-polls the server, and each time
+main or the branch moves it asks the server's merge preview whether the
+branch still merges.
+
+| `event` | exit | meaning |
+|---|---|---|
+| `merged` | 0 | squash-merged; `merge_commit` is the commit on main |
+| `closed` | 0 | closed without merging |
+| `conflicts` | 5 | main moved and the branch no longer merges; `merge_check.conflict_files` lists the paths |
+| `unpublished` | 0 | this checkout has commits the server doesn't (or never pushed): push first |
+| `main_moved` | 0 | only with `--on-main-move`: main moved, the branch still merges |
+| `timeout` | 0 | only with `--timeout`: still open and clean |
+
+A clean move of main needs nothing (the server's three-way squash merge
+doesn't need the branch up to date), so by default it keeps waiting. The loop
+for an agent keeping its branch mergeable until someone lands it:
+
+```bash
+oak push --json
+oak branch wait --json          # exit 5 → conflicts
+oak pull --json                 # merges the latest main; resolve what it reports
+oak conflict status --json
+oak pull --continue
+# run the tests
+oak push --json
+oak branch wait --json          # again, until merged or closed
+```
+
+The fix is always `oak pull` in the branch's own checkout: it fetches the
+branch and merges the newest main, however far behind the checkout was.
+Against a server without the wait endpoint it re-reads the branch every 15
+seconds and can't tell `merged` from `closed`.
+
 ## Did this branch land?
 
 A server merge closes the remote branch and creates a new squash commit on its
