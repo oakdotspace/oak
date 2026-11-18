@@ -982,6 +982,9 @@ async fn request_clone_pull(
     if let Some(cone) = request.sparse {
         req = req.query(&[("paths", cone.prefixes().join(","))]);
     }
+    if let (Some(held), Some(_)) = (held_view(), crate::http::active_view()) {
+        req = req.query(&[(oak_core::protocol::HAVE_VIEW_PARAM, held)]);
+    }
     if let Some(snapshot) = request.snapshot_token {
         req = req.query(&[("integrity_snapshot", snapshot)]);
     }
@@ -1438,6 +1441,27 @@ async fn get_single_repo(
     // an order the bulk import doesn't guarantee.
     repo.set_foreign_keys(false)?;
     let _fk_guard = super::FkGuard { repo: &repo };
+    // The server left out what the replaced checkout holds: copy it over
+    // before anything reads the trees. Without a seed there is nowhere to
+    // copy from, which only a server ignoring our request could cause.
+    if pull_resp
+        .view
+        .as_ref()
+        .is_some_and(|view| view.held_view_applied)
+    {
+        let filled = match seed {
+            Some(seed) => seed.fill_held_objects(&repo, &pull_resp),
+            None => Err(OakError::Server(
+                "the server left out held objects, but there is no checkout to copy them from"
+                    .to_string(),
+            )),
+        }
+        .inspect_err(|_| cleanup())?;
+        output::vlog(&format!(
+            "clone: copied {} tree(s) and {} blob(s) ({} bytes) from the replaced checkout",
+            filled.trees, filled.blobs, filled.bytes
+        ));
+    }
     let seed_receipt = match seed {
         Some(seed) => {
             let mut receipt = seed.receipt();
@@ -2140,6 +2164,31 @@ impl Drop for KeepExistingFiles {
             .unwrap_or_else(|p| p.into_inner())
             .take();
     }
+}
+
+/// The view the checkout a clone will replace holds (canonical form), sent
+/// as the view pull's `have_view` so the server leaves out what it already
+/// has. The clone then copies those objects from its `--from` seed.
+static HELD_VIEW: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// While alive, view clones in this process send `have_view`.
+pub(crate) struct HeldView(());
+
+impl HeldView {
+    pub(crate) fn install(view: String) -> Self {
+        *HELD_VIEW.lock().unwrap_or_else(|p| p.into_inner()) = Some(view);
+        HeldView(())
+    }
+}
+
+impl Drop for HeldView {
+    fn drop(&mut self) {
+        HELD_VIEW.lock().unwrap_or_else(|p| p.into_inner()).take();
+    }
+}
+
+fn held_view() -> Option<String> {
+    HELD_VIEW.lock().unwrap_or_else(|p| p.into_inner()).clone()
 }
 
 fn write_working_directory(

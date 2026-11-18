@@ -79,6 +79,14 @@ impl CloneSeedReceipt {
     }
 }
 
+/// What [`CloneSeedSource::fill_held_objects`] copied.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct HeldFill {
+    pub trees: u64,
+    pub blobs: u64,
+    pub bytes: u64,
+}
+
 fn identity_error(detail: String) -> OakError {
     OakError::InvalidArgument(format!(
         "clone --from refused: {detail}; nothing was created or downloaded"
@@ -332,6 +340,99 @@ impl CloneSeedSource {
             }
         }
         bulk.commit()
+    }
+
+    /// After a view pull that honoured `have_view`
+    /// ([`oak_core::protocol::ViewResponseData::held_view_applied`]): copy
+    /// from the source every tree the response refers to but left out, and
+    /// every blob under those trees, into `dest`. Trees are verified by hash
+    /// on read; each blob is re-stored from its bytes and must hash to the
+    /// name it was copied under. Anything the source can't supply is an
+    /// error, and the caller falls back to an ordinary pull.
+    ///
+    /// Unlike [`Self::seed_chunks`] this takes objects the server never
+    /// described, so it is only for re-acquiring the same user's own
+    /// checkout (`oak sparse` in a view), never for `oak clone --from`.
+    pub fn fill_held_objects(
+        &self,
+        dest: &SqliteRepository,
+        response: &oak_core::protocol::PullResponse,
+    ) -> Result<HeldFill> {
+        let source = SqliteRepository::open_read_only(&self.db_path)?;
+        let sent: HashSet<&str> = response.trees.iter().map(|t| t.hash.as_str()).collect();
+        let empty = oak_core::Tree::empty_hash();
+        let mut pending: Vec<Hash> = Vec::new();
+        let mut seen: HashSet<Hash> = HashSet::new();
+        let mut want = |hash: Hash, pending: &mut Vec<Hash>| {
+            if hash != empty && !sent.contains(hash.as_str()) && seen.insert(hash.clone()) {
+                pending.push(hash);
+            }
+        };
+        for commit in &response.commits {
+            want(Hash(commit.manifest_hash.clone()), &mut pending);
+        }
+        for tree in &response.trees {
+            for entry in tree.entries.iter().filter(|e| e.kind == "tree") {
+                want(Hash(entry.hash.clone()), &mut pending);
+            }
+        }
+        let mut fill = HeldFill::default();
+        let mut blobs: HashSet<Hash> = HashSet::new();
+        // One relaxed-durability transaction, flushed every so often, as the
+        // rest of a clone's import does.
+        const FLUSH_EVERY: u64 = 4096;
+        let bulk = super::BulkTxn::begin(dest)?;
+        while let Some(hash) = pending.pop() {
+            if dest.has_tree(&hash)? {
+                continue;
+            }
+            let tree = source.get_tree(&hash)?.ok_or_else(|| {
+                OakError::Server(format!(
+                    "the checkout being replaced doesn't hold tree {}",
+                    hash.short()
+                ))
+            })?;
+            for entry in &tree.entries {
+                match entry.kind {
+                    oak_core::TreeEntryKind::Tree => want(entry.hash.clone(), &mut pending),
+                    oak_core::TreeEntryKind::Blob => {
+                        blobs.insert(entry.hash.clone());
+                    }
+                }
+            }
+            dest.store_tree(&tree)?;
+            fill.trees += 1;
+            if fill.trees % FLUSH_EVERY == 0 {
+                bulk.flush()?;
+            }
+        }
+        for hash in blobs {
+            if dest.has_blob(&hash)? {
+                continue;
+            }
+            let blob = source.get_blob(&hash)?.ok_or_else(|| {
+                OakError::Server(format!(
+                    "the checkout being replaced doesn't hold blob {}",
+                    hash.short()
+                ))
+            })?;
+            let size = blob.content.len() as u64;
+            let stored = dest.put_blob(blob.content)?;
+            if stored != hash {
+                return Err(OakError::Server(format!(
+                    "blob {} in the checkout being replaced hashes to {}",
+                    hash.short(),
+                    stored.short()
+                )));
+            }
+            fill.blobs += 1;
+            fill.bytes += size;
+            if fill.blobs % FLUSH_EVERY == 0 {
+                bulk.flush()?;
+            }
+        }
+        bulk.commit()?;
+        Ok(fill)
     }
 
     pub fn receipt(&self) -> CloneSeedReceipt {

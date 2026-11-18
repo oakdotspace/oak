@@ -538,7 +538,17 @@ pub struct ViewResponseData {
     /// caller can't read them. Names are never listed.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub excluded_by_permission: u32,
+    /// The server honoured the pull's `have_view`: it left out the trees,
+    /// and the blobs under them, of every directory both that view and this
+    /// one hold whole, so the client must supply those from its own store.
+    /// Older servers never set it (and send everything).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held_view_applied: bool,
 }
+
+/// Query parameter on a view `pull`: the view the client already holds, in
+/// canonical form. See [`ViewResponseData::held_view_applied`].
+pub const HAVE_VIEW_PARAM: &str = "have_view";
 
 fn is_zero(value: &u32) -> bool {
     *value == 0
@@ -1013,6 +1023,7 @@ mod tests {
                     view_hash: "v".to_string(),
                 }],
                 excluded_by_permission: 0,
+                held_view_applied: false,
             }),
         };
         assert_eq!(

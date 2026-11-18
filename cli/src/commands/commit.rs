@@ -1051,7 +1051,12 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
     let comparison_old = manifest_in_cone(&old_manifest, cone.as_ref());
     let comparison_new = manifest_in_cone(&new_manifest, cone.as_ref());
     if let Some(c) = &cone {
-        warn_ignored_outside_cone(&changes_outside_cone(&new_manifest, &old_manifest, c));
+        warn_ignored_outside_cone(&changes_outside_cone(
+            repo.as_ref(),
+            &new_manifest,
+            &old_manifest,
+            c,
+        )?);
     }
 
     // Compute file changes. The manifest-level diff catches exact-hash
@@ -1231,7 +1236,21 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
     // when `unselected == 0`: the working-tree scan omits those paths, so
     // `new_manifest` lacks them and only the parent-manifest-based scoped build
     // preserves them.
-    let entries = if unselected == 0 && cone.is_none() {
+    // A sparse checkout's HEAD holds only its in-cone entries, so its commit
+    // edits HEAD's tree: only the directories on the way to a change are
+    // read and rebuilt, and everything else keeps its hash.
+    let sparse_root = match &cone {
+        Some(_) => Some(edit_head_tree(
+            repo.as_ref(),
+            &old_manifest,
+            &new_manifest,
+            &changes,
+        )?),
+        None => None,
+    };
+    let entries = if sparse_root.is_some() {
+        Vec::new()
+    } else if unselected == 0 {
         new_manifest.entries.clone()
     } else {
         scoped_manifest_entries(&old_manifest, &new_manifest, &changes)
@@ -1250,16 +1269,29 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
         })
         .collect();
 
-    let commit_hash = repo.put_commit_and_advance_refs(
-        branch_name.clone(),
-        parent_hash.clone(),
-        None,
-        entries,
-        get_author(),
-        None,
-        chrono::Utc::now(),
-        files,
-    )?;
+    let commit_hash = match sparse_root {
+        Some(built) => repo.put_tree_commit_and_advance_refs(
+            branch_name.clone(),
+            parent_hash.clone(),
+            None,
+            built.root_hash,
+            &built.trees,
+            get_author(),
+            None,
+            chrono::Utc::now(),
+            files,
+        )?,
+        None => repo.put_commit_and_advance_refs(
+            branch_name.clone(),
+            parent_hash.clone(),
+            None,
+            entries,
+            get_author(),
+            None,
+            chrono::Utc::now(),
+            files,
+        )?,
+    };
     output::vlog("commit: stored commit object and updated refs");
 
     let mut outcome = CommitOutcome {
@@ -1329,6 +1361,41 @@ pub(crate) fn scoped_manifest_entries(
         }
     }
     merged.into_values().collect()
+}
+
+/// HEAD's tree (`old.hash`) with `selected` applied: what a sparse commit
+/// stores. Equal to building the tree from the full parent snapshot with
+/// [`scoped_manifest_entries`], without reading the rest of it.
+fn edit_head_tree(
+    repo: &dyn Repository,
+    old: &Manifest,
+    new: &Manifest,
+    selected: &[FileChange],
+) -> Result<oak_core::BuiltTree> {
+    let new_by_path: HashMap<&str, &ManifestEntry> =
+        new.entries.iter().map(|e| (e.path.as_str(), e)).collect();
+    let mut upserts: Vec<ManifestEntry> = Vec::new();
+    let mut removals: Vec<String> = Vec::new();
+    for change in selected {
+        if let Some(old_path) = change.old_path.as_deref() {
+            removals.push(old_path.to_string());
+        }
+        if change.change_type == ChangeType::Deleted {
+            removals.push(change.path.clone());
+        } else if let Some(entry) = new_by_path.get(change.path.as_str()) {
+            upserts.push((*entry).clone());
+        }
+    }
+    // A path both removed (a rename's old side) and re-added stays added.
+    let upserted: HashSet<&str> = upserts.iter().map(|e| e.path.as_str()).collect();
+    removals.retain(|p| !upserted.contains(p.as_str()));
+    removals.sort();
+    removals.dedup();
+    let mut fetch = |hash: &Hash| -> Result<oak_core::Tree> {
+        repo.get_tree(hash)?
+            .ok_or_else(|| OakError::ManifestNotFound(hash.to_string()))
+    };
+    oak_core::edit_tree(&old.hash, &upserts, &removals, &mut fetch)
 }
 
 fn finalize_commit_outcome(
@@ -2502,38 +2569,157 @@ fn manifest_for_head_or_empty(
     let cone = oak_core::SparseCone::from_metadata(
         repo.get_metadata(MetadataKey::SparsePaths)?.as_deref(),
     );
-    super::merge::manifest_for_commit_or_unavailable_in_cone(
-        repo,
-        &head_commit,
-        branch_name,
-        "HEAD",
-        cone.as_ref(),
-    )
+    match cone {
+        Some(cone) => scoped_head_manifest(repo, &head_commit, branch_name, &cone),
+        None => super::merge::manifest_for_commit_or_unavailable_in_cone(
+            repo,
+            &head_commit,
+            branch_name,
+            "HEAD",
+            None,
+        ),
+    }
+}
+
+/// HEAD for a sparse checkout: the commit's root hash with only the entries
+/// inside `cone`, read from the trees on the way to the cone's prefixes and
+/// the trees under them, never the rest. So status and commit cost what is
+/// checked out, not the size of the repo. Every in-cone blob must be stored
+/// (or withheld, or declared lost), as for a full checkout.
+///
+/// The entries are *not* the whole snapshot: nothing may rebuild a tree from
+/// them. A sparse commit edits HEAD's tree instead ([`edit_tree`]), and the
+/// out-of-cone checks resolve paths in it.
+///
+/// [`edit_tree`]: oak_core::edit_tree
+fn scoped_head_manifest(
+    repo: &dyn Repository,
+    commit: &oak_core::Commit,
+    branch_name: &str,
+    cone: &oak_core::SparseCone,
+) -> Result<Manifest> {
+    let root = commit.manifest_hash.clone();
+    if !repo.has_tree(&root)? {
+        return Err(super::merge::incomplete_manifest_error(
+            branch_name,
+            "HEAD",
+            std::slice::from_ref(&root),
+        ));
+    }
+    let mut fetch = |hash: &Hash| -> Result<oak_core::Tree> {
+        repo.get_tree(hash)?
+            .ok_or_else(|| OakError::ManifestNotFound(hash.to_string()))
+    };
+    let mut entries = Vec::new();
+    collect_in_cone(&root, "", cone, &mut fetch, &mut entries)?;
+    let manifest = Manifest {
+        hash: root,
+        entries,
+    };
+    oak_core::ensure_empty_blobs_in_manifest(repo, &manifest)?;
+    let restricted = super::restricted::load_restricted_blobs(repo);
+    let known_lost = super::known_loss::load_known_lost_blobs(repo);
+    let candidates: Vec<&Hash> = manifest
+        .entries
+        .iter()
+        .map(|entry| &entry.blob_hash)
+        .filter(|hash| !restricted.contains(hash.as_str()) && !known_lost.contains(hash.as_str()))
+        .collect();
+    let present = repo.has_blobs(&candidates)?;
+    let missing: Vec<Hash> = candidates
+        .into_iter()
+        .zip(present)
+        .filter(|(_, present)| !present)
+        .map(|(hash, _)| hash.clone())
+        .collect();
+    if !missing.is_empty() {
+        return Err(super::merge::incomplete_blob_error(
+            &format!("snapshot for '{branch_name}' while merging with 'HEAD'"),
+            &missing,
+        ));
+    }
+    Ok(manifest)
+}
+
+/// Append the files under the directory `dir` (tree `hash`) that `cone`
+/// covers, reading only directories that lead into the cone.
+fn collect_in_cone(
+    hash: &Hash,
+    dir: &str,
+    cone: &oak_core::SparseCone,
+    fetch: &mut dyn FnMut(&Hash) -> Result<oak_core::Tree>,
+    out: &mut Vec<ManifestEntry>,
+) -> Result<()> {
+    if hash == &oak_core::Tree::empty_hash() {
+        return Ok(());
+    }
+    if !dir.is_empty() && cone.covers(dir) {
+        let mut fetch = |h: &Hash| fetch(h);
+        for mut entry in oak_core::flatten_tree(hash, &mut fetch)? {
+            entry.path = format!("{dir}/{}", entry.path);
+            out.push(entry);
+        }
+        return Ok(());
+    }
+    let tree = fetch(hash)?;
+    for entry in &tree.entries {
+        let path = if dir.is_empty() {
+            entry.name.clone()
+        } else {
+            format!("{dir}/{}", entry.name)
+        };
+        match entry.kind {
+            oak_core::TreeEntryKind::Tree => {
+                if cone.intersects(&path) {
+                    collect_in_cone(&entry.hash, &path, cone, fetch, out)?;
+                }
+            }
+            oak_core::TreeEntryKind::Blob => {
+                if cone.covers(&path) {
+                    out.push(ManifestEntry {
+                        path,
+                        blob_hash: entry.hash.clone(),
+                        mode: entry.mode,
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Paths outside `cone` whose working-tree file differs from `old` (edited,
 /// or created). Sparse commits carry the out-of-cone tree forward verbatim,
 /// so these edits are never recorded. Sorted.
+///
+/// `old` may be a sparse HEAD (in-cone entries only), so each out-of-cone
+/// file is looked up in `old`'s tree by path.
 fn changes_outside_cone(
+    repo: &dyn Repository,
     scanned: &Manifest,
     old: &Manifest,
     cone: &oak_core::SparseCone,
-) -> Vec<String> {
-    let old_entries: HashMap<&str, &ManifestEntry> =
-        old.entries.iter().map(|e| (e.path.as_str(), e)).collect();
-    let mut out: Vec<String> = scanned
-        .entries
-        .iter()
-        .filter(|e| !cone.covers(&e.path))
-        .filter(|e| {
-            old_entries
-                .get(e.path.as_str())
-                .is_none_or(|o| o.blob_hash != e.blob_hash || o.mode != e.mode)
-        })
-        .map(|e| e.path.clone())
-        .collect();
+) -> Result<Vec<String>> {
+    let mut fetch = |hash: &Hash| -> Result<oak_core::Tree> {
+        repo.get_tree(hash)?
+            .ok_or_else(|| OakError::ManifestNotFound(hash.to_string()))
+    };
+    let mut out = Vec::new();
+    for e in scanned.entries.iter().filter(|e| !cone.covers(&e.path)) {
+        let tracked = if old.hash == oak_core::Tree::empty_hash() || !repo.has_tree(&old.hash)? {
+            None
+        } else {
+            oak_core::resolve_path(&old.hash, &e.path, &mut fetch)?
+        };
+        let same = tracked.is_some_and(|t| {
+            t.kind == oak_core::TreeEntryKind::Blob && t.hash == e.blob_hash && t.mode == e.mode
+        });
+        if !same {
+            out.push(e.path.clone());
+        }
+    }
     out.sort();
-    out
+    Ok(out)
 }
 
 /// Files on disk outside the active sparse cone. Status and commit scope

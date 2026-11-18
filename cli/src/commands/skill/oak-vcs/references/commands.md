@@ -762,8 +762,9 @@ checkout, one branch, one merge) over several.
 
 Changing a view's directories changes every commit hash, so it re-acquires
 the checkout (a clone of the same repo and branch next to it, at the same
-history depth, reusing local content) and moves over only the files that
-differ; files already in place are left alone. It **refuses** while there are
+history depth; the server leaves out the directories the checkout already
+holds and they're copied locally) and moves over only the files that differ;
+files already in place are left alone. It **refuses** while there are
 uncommitted or untracked files (exit 4) or commits the server doesn't have —
 commit and `oak push` first. `oak sparse disable` refuses in a view: clone the
 repo without `--path` for a full checkout.

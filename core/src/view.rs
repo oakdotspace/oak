@@ -235,6 +235,13 @@ impl ViewSpec {
             && self.dir_state(dir) != DirState::Outside
     }
 
+    /// Does the view hold the whole directory `dir`: included, with nothing
+    /// under it excluded? Such a directory keeps its full tree hash in a
+    /// pruned tree. The repo root (`""`) only when the view is the whole repo.
+    pub fn holds_whole_dir(&self, dir: &str) -> bool {
+        self.dir_state(&normalize_prefix(dir)) == DirState::Full
+    }
+
     fn dir_state(&self, dir: &str) -> DirState {
         if self.is_excluded(dir) {
             return DirState::Outside;

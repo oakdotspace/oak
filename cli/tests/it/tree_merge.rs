@@ -742,8 +742,8 @@ async fn merge_guard_refuses_untracked_and_edited_files() {
 /// the way to the cone (here the root and `src`): the out-of-cone `docs`
 /// tree and every out-of-cone blob can be missing, and out-of-cone files on
 /// disk are ignored, as `oak status` ignores them. A difference falls
-/// through to the status comparison, which reads HEAD whole — it reports the
-/// missing tree, then, with the tree back, in-cone edits as dirty.
+/// through to the status comparison, which also reads only toward the cone,
+/// so in-cone edits show as dirty with the `docs` tree still missing.
 #[test]
 fn clean_check_in_a_sparse_cone_reads_only_toward_the_cone() {
     let temp = TempDir::new().unwrap();
@@ -766,7 +766,6 @@ fn clean_check_in_a_sparse_cone_reads_only_toward_the_cone() {
     check_out_feature(temp.path(), &repo);
     assert!(!temp.path().join("docs").exists());
     let docs = subtree(&repo, &root_of(&repo, &head), "docs");
-    let docs_tree = repo.get_tree(&docs).unwrap().unwrap();
     let out_of_cone: Vec<Hash> = entries
         .iter()
         .filter(|e| !e.path.starts_with("src/lib/"))
@@ -785,12 +784,9 @@ fn clean_check_in_a_sparse_cone_reads_only_toward_the_cone() {
 
     fs::write(temp.path().join("src/lib/a.rs"), "edited\n").unwrap();
     assert!(
-        matches!(clean(&repo), Err(OakError::ManifestNotFound(_))),
-        "the status comparison reads HEAD whole"
+        !clean(&repo).unwrap(),
+        "the status comparison reads only toward the cone"
     );
-
-    repo.store_tree(&docs_tree).unwrap();
-    assert!(!clean(&repo).unwrap());
     fs::write(temp.path().join("src/lib/a.rs"), "src/lib/a.rs\n").unwrap();
     assert!(clean(&repo).unwrap(), "restored content is clean again");
     fs::write(temp.path().join("src/lib/new.rs"), "new\n").unwrap();

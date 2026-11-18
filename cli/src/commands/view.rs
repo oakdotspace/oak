@@ -511,22 +511,38 @@ fn change(
         output::begin_capture();
     }
     let keep_guard = super::repo::KeepExistingFiles::install(keep.clone());
-    let acquired = rt.block_on(super::repo::clone_repo_with_seed(
-        &remote,
-        &active.repo,
-        &staging,
-        shallow,
-        None,
-        on_server.map(|_| branch.as_str()),
-        None,
-        super::integrity::CloneIntegrityPolicy {
-            allow_legacy_scope: false,
-            allow_unverified_budget: false,
-        },
-        false,
-        false,
-        Some(work_tree),
-    ));
+    // First ask the server to leave out the directories this checkout
+    // already holds whole, copying them from here instead; if that copy
+    // can't be completed (this store disagrees with what the server
+    // assumed), fetch the new view in full.
+    let acquire = |held: bool| {
+        let _held = held.then(|| super::repo::HeldView::install(active.spec.clone()));
+        if staging.exists() {
+            std::fs::remove_dir_all(&staging)?;
+        }
+        rt.block_on(super::repo::clone_repo_with_seed(
+            &remote,
+            &active.repo,
+            &staging,
+            shallow,
+            None,
+            on_server.map(|_| branch.as_str()),
+            None,
+            super::integrity::CloneIntegrityPolicy {
+                allow_legacy_scope: false,
+                allow_unverified_budget: false,
+            },
+            false,
+            false,
+            Some(work_tree),
+        ))
+    };
+    let acquired = acquire(true).or_else(|error| {
+        output::vlog(&format!(
+            "view change: reusing held directories failed ({error}); fetching the view in full"
+        ));
+        acquire(false)
+    });
     drop(keep_guard);
     if json {
         let _ = output::end_capture();
