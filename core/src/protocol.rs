@@ -224,6 +224,10 @@ pub struct TreeEntryData {
     pub hash: String,
     /// "regular" | "executable" | "symlink" for blobs; "tree" for trees.
     pub mode: String,
+    /// A blob entry's size in bytes, when the sender knows it. Not part of
+    /// the tree's hash; peers that predate it leave it out and ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -843,6 +847,8 @@ pub fn tree_data_to_core(td: &TreeData) -> Result<Tree, String> {
             kind,
             hash: Hash::from_hex(&e.hash).map_err(|err| err.to_string())?,
             mode,
+            // Only a file has a size.
+            size: e.size.filter(|_| kind == TreeEntryKind::Blob),
         });
     }
     // `Tree::new` sorts entries into canonical order and recomputes the hash
@@ -967,6 +973,7 @@ pub fn tree_to_wire(tree: &Tree) -> TreeData {
                     (TreeEntryKind::Blob, FileMode::Executable) => "executable".to_string(),
                     (TreeEntryKind::Blob, FileMode::Symlink) => "symlink".to_string(),
                 },
+                size: e.size.filter(|_| e.kind == TreeEntryKind::Blob),
             })
             .collect(),
     }
@@ -1435,12 +1442,14 @@ mod tests {
                 kind: TreeEntryKind::Blob,
                 hash: Hash::from_hex(&"11".repeat(32)).unwrap(),
                 mode: FileMode::Regular,
+                size: None,
             },
             TreeEntry {
                 name: "b.txt".to_string(),
                 kind: TreeEntryKind::Blob,
                 hash: Hash::from_hex(&"22".repeat(32)).unwrap(),
                 mode: FileMode::Regular,
+                size: None,
             },
         ])
         .unwrap()

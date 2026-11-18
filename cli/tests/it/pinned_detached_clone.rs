@@ -25,6 +25,7 @@ impl Fixture {
             kind: TreeEntryKind::Blob,
             hash: blob.clone(),
             mode: FileMode::Regular,
+            size: None,
         }])
         .unwrap();
         let main = Commit::with_timestamp(

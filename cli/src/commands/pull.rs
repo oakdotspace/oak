@@ -4048,6 +4048,7 @@ mod pull_ingest_publish_tests {
             kind: TreeEntryKind::Blob,
             hash: current_blob.clone(),
             mode: FileMode::Regular,
+            size: None,
         }])
         .unwrap();
         let commit = Commit::with_timestamp(

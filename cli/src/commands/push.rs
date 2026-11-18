@@ -9071,6 +9071,7 @@ mod tests {
             kind: TreeEntryKind::Blob,
             hash: blob,
             mode: FileMode::Regular,
+            size: None,
         }])
         .unwrap();
         repo.store_tree(&leaf).unwrap();
@@ -9082,6 +9083,7 @@ mod tests {
                     kind: TreeEntryKind::Tree,
                     hash: leaf.hash.clone(),
                     mode: FileMode::Regular,
+                    size: None,
                 })
                 .collect(),
         )
@@ -9619,6 +9621,7 @@ mod tests {
             kind: TreeEntryKind::Blob,
             hash: blob_hash.clone(),
             mode: FileMode::Regular,
+            size: None,
         }])
         .unwrap();
         repo.store_tree(&tree).unwrap();
@@ -9721,6 +9724,7 @@ mod tests {
                 kind: TreeEntryKind::Blob,
                 hash: blob_hash.clone(),
                 mode: FileMode::Regular,
+                size: None,
             }])
             .unwrap();
             repo.store_tree(&leaf).unwrap();
@@ -9729,6 +9733,7 @@ mod tests {
                 kind: TreeEntryKind::Tree,
                 hash: leaf.hash,
                 mode: FileMode::Regular,
+                size: None,
             });
         }
         let root = Tree::new(root_entries).unwrap();
@@ -9775,6 +9780,7 @@ mod tests {
             kind: TreeEntryKind::Blob,
             hash: blob_hash.clone(),
             mode: FileMode::Regular,
+            size: None,
         }])
         .unwrap();
         let middle = Tree::new(vec![TreeEntry {
@@ -9782,6 +9788,7 @@ mod tests {
             kind: TreeEntryKind::Tree,
             hash: leaf.hash.clone(),
             mode: FileMode::Regular,
+            size: None,
         }])
         .unwrap();
         let root = Tree::new(vec![TreeEntry {
@@ -9789,6 +9796,7 @@ mod tests {
             kind: TreeEntryKind::Tree,
             hash: middle.hash.clone(),
             mode: FileMode::Regular,
+            size: None,
         }])
         .unwrap();
         let tree_batches = split_staged_tree_batches_with_limits(

@@ -287,6 +287,7 @@ where
                     kind: TreeEntryKind::Tree,
                     hash,
                     mode: FileMode::Regular,
+                    size: None,
                 });
             }
         } else if let Some(entry) =
@@ -356,6 +357,7 @@ where
             kind: TreeEntryKind::Blob,
             hash: file.blob_hash,
             mode: file.mode,
+            size: None,
         })),
         (Some(_), false) => {
             children.sort_by(|a, b| a.path.cmp(&b.path));
@@ -374,6 +376,7 @@ where
                 kind: TreeEntryKind::Tree,
                 hash,
                 mode: FileMode::Regular,
+                size: None,
             }))
         }
     }

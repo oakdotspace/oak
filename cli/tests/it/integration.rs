@@ -2028,6 +2028,7 @@ async fn test_switch_create_without_name_fetches_remote_main_when_not_recently_c
         kind: TreeEntryKind::Blob,
         hash: remote_blob.hash.clone(),
         mode: FileMode::Regular,
+        size: None,
     }])
     .unwrap();
     let remote_manifest_hash = remote_tree.hash.clone();

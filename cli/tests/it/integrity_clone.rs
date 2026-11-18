@@ -643,6 +643,7 @@ async fn full_clone_preserves_adjudicated_historical_loss_with_healthy_head() {
         kind: TreeEntryKind::Blob,
         hash: lost_hash.clone(),
         mode: FileMode::Regular,
+        size: None,
     }])
     .unwrap();
     let current_tree = Tree::new(vec![TreeEntry {
@@ -650,6 +651,7 @@ async fn full_clone_preserves_adjudicated_historical_loss_with_healthy_head() {
         kind: TreeEntryKind::Blob,
         hash: healthy_hash.clone(),
         mode: FileMode::Regular,
+        size: None,
     }])
     .unwrap();
     let historical = Commit::with_timestamp(
@@ -1416,6 +1418,7 @@ async fn selected_head_known_loss_is_rejected_even_when_default_head_is_healthy(
         kind: TreeEntryKind::Blob,
         hash: lost_hash.clone(),
         mode: FileMode::Regular,
+        size: None,
     }])
     .unwrap();
     let empty_tree = Tree::new(Vec::new()).unwrap();

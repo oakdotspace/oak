@@ -738,6 +738,7 @@ async fn test_ensure_commits_local_accepts_omitted_canonical_empty_child_tree() 
         kind: oak_core::TreeEntryKind::Tree,
         hash: oak_core::Tree::empty_hash(),
         mode: oak_core::FileMode::Regular,
+        size: None,
     }])
     .unwrap();
     let timestamp = chrono::DateTime::parse_from_rfc3339("2026-04-23T10:00:00Z")

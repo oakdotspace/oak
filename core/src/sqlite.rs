@@ -382,6 +382,7 @@ fn read_tree_entries(conn: &Connection, hash: &Hash) -> Result<Tree> {
                 kind,
                 hash: Hash(entry_hash),
                 mode,
+                size: None,
             })
         })
         .map_err(|e| OakError::Database(e.to_string()))?
@@ -3677,6 +3678,7 @@ mod tests {
             kind: TreeEntryKind::Blob,
             hash: Hash::from_hex(&"a".repeat(64)).unwrap(),
             mode: FileMode::Regular,
+            size: None,
         }])
         .unwrap();
         let mut tampered = tree.clone();
@@ -3699,6 +3701,7 @@ mod tests {
             kind: TreeEntryKind::Blob,
             hash: Hash::from_hex(&"a".repeat(64)).unwrap(),
             mode: FileMode::Regular,
+            size: None,
         }])
         .unwrap();
         let claimed = Hash::from_hex(&"c".repeat(64)).unwrap();
@@ -3731,12 +3734,14 @@ mod tests {
                 kind: TreeEntryKind::Blob,
                 hash: Hash::from_hex(&"a".repeat(64)).unwrap(),
                 mode: FileMode::Executable,
+                size: None,
             },
             TreeEntry {
                 name: "sub".to_string(),
                 kind: TreeEntryKind::Tree,
                 hash: Hash::from_hex(&"b".repeat(64)).unwrap(),
                 mode: FileMode::Regular,
+                size: None,
             },
         ];
         let tree = Tree::new(entries).unwrap();
@@ -3786,6 +3791,7 @@ mod tests {
             kind: TreeEntryKind::Blob,
             hash: Hash::from_hex(&"c".repeat(64)).unwrap(),
             mode: FileMode::Regular,
+            size: None,
         }])
         .unwrap();
         // A legacy raw blob: codec 0, compressible.

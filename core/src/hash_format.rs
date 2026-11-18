@@ -337,12 +337,14 @@ mod tests {
                 kind: TreeEntryKind::Blob,
                 hash: hash_string("a"),
                 mode: FileMode::Regular,
+                size: None,
             },
             TreeEntry {
                 name: "sub".to_string(),
                 kind: TreeEntryKind::Tree,
                 hash: hash_string("sub"),
                 mode: FileMode::Regular,
+                size: None,
             },
         ])
         .unwrap();

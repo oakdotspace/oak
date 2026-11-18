@@ -39,6 +39,12 @@ impl TreeEntryKind {
 /// A single entry in a tree: one direct child (file or subdirectory).
 /// `mode` is meaningful only when `kind == Blob`; for trees it is canonicalized
 /// to `Regular` and serialized as `"tree"` in the hash recipe.
+///
+/// `size` is a blob entry's length in bytes when it is known. It rides beside
+/// the hash recipe, never in it: a tree's hash is the same with or without
+/// sizes, so trees written before sizes existed keep their identity. Whoever
+/// stores a tree decides which sizes to trust (the server fills them in from
+/// the blobs it holds). Always `None` for a tree entry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TreeEntry {
     pub name: String,
@@ -46,6 +52,8 @@ pub struct TreeEntry {
     pub hash: Hash,
     #[serde(default)]
     pub mode: FileMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
 }
 
 /// A content-addressed tree object. `entries` are sorted by `name`.
@@ -139,6 +147,7 @@ impl Tree {
                     kind,
                     hash: entry_hash,
                     mode,
+                    size: None,
                 });
             }
         }
@@ -162,6 +171,96 @@ impl Tree {
     pub fn get(&self, name: &str) -> Option<&TreeEntry> {
         self.entries.iter().find(|e| e.name == name)
     }
+
+    /// The blob entries' sizes in the compact form stored beside a tree's
+    /// canonical bytes: one LEB128 varint per blob entry, in entry order
+    /// (entries are kept sorted by name). `None` unless every blob entry has a
+    /// size, and for a tree with no blob entries, so a stored value always
+    /// covers the whole tree. See [`Tree::apply_entry_sizes`].
+    pub fn encode_entry_sizes(&self) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut any = false;
+        for entry in &self.entries {
+            if entry.kind != TreeEntryKind::Blob {
+                continue;
+            }
+            write_varint(&mut out, entry.size?);
+            any = true;
+        }
+        any.then_some(out)
+    }
+
+    /// Set the blob entries' sizes from [`Tree::encode_entry_sizes`]'s form.
+    /// Rejects bytes that don't hold exactly one size per blob entry, leaving
+    /// the entries untouched.
+    pub fn apply_entry_sizes(&mut self, bytes: &[u8]) -> Result<()> {
+        let mut sizes = Vec::new();
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            let (value, used) = read_varint(rest)
+                .ok_or_else(|| OakError::Database("malformed tree entry sizes".to_string()))?;
+            sizes.push(value);
+            rest = &rest[used..];
+        }
+        let blobs = self
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == TreeEntryKind::Blob)
+            .count();
+        if sizes.len() != blobs {
+            return Err(OakError::Database(format!(
+                "tree entry sizes cover {} entries, the tree has {blobs} files",
+                sizes.len()
+            )));
+        }
+        let mut sizes = sizes.into_iter();
+        for entry in &mut self.entries {
+            if entry.kind == TreeEntryKind::Blob {
+                entry.size = sizes.next();
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether every blob entry carries a size.
+    pub fn has_entry_sizes(&self) -> bool {
+        self.entries
+            .iter()
+            .all(|entry| entry.kind != TreeEntryKind::Blob || entry.size.is_some())
+    }
+}
+
+fn write_varint(out: &mut Vec<u8>, mut value: u64) {
+    loop {
+        let byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value == 0 {
+            out.push(byte);
+            return;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+/// One LEB128 value and the bytes it used, or `None` when it's truncated,
+/// longer than ten bytes, overflows, or isn't minimal (so each list of sizes
+/// has exactly one encoding).
+fn read_varint(bytes: &[u8]) -> Option<(u64, usize)> {
+    let mut value = 0_u64;
+    for (index, byte) in bytes.iter().enumerate().take(10) {
+        let part = u64::from(byte & 0x7f);
+        if index == 9 && part > 1 {
+            return None;
+        }
+        value |= part << (7 * index);
+        if byte & 0x80 == 0 {
+            if index > 0 && *byte == 0 {
+                return None;
+            }
+            return Some((value, index + 1));
+        }
+    }
+    None
 }
 
 /// Why `name` can't be a tree entry name, or `None` if it's fine.
@@ -456,6 +555,7 @@ fn build_subtree(entries: Vec<ManifestEntry>, trees: &mut Vec<Tree>) -> Tree {
                     kind: TreeEntryKind::Blob,
                     hash: e.blob_hash,
                     mode: e.mode,
+                    size: None,
                 });
             }
         }
@@ -470,6 +570,7 @@ fn build_subtree(entries: Vec<ManifestEntry>, trees: &mut Vec<Tree>) -> Tree {
             kind: TreeEntryKind::Tree,
             hash: sub_hash,
             mode: FileMode::Regular,
+            size: None,
         });
     }
 
@@ -808,6 +909,7 @@ where
                             kind: TreeEntryKind::Tree,
                             hash,
                             mode: FileMode::Regular,
+                            size: None,
                         });
                 }
             }
@@ -827,6 +929,7 @@ where
                 kind: TreeEntryKind::Blob,
                 hash: file.blob_hash.clone(),
                 mode: file.mode,
+                size: None,
             });
         }
         if let Some(node) = node {
@@ -1172,12 +1275,14 @@ mod tests {
                 kind: TreeEntryKind::Blob,
                 hash: hash_string("a"),
                 mode: FileMode::Regular,
+                size: None,
             },
             TreeEntry {
                 name: "b".to_string(),
                 kind: TreeEntryKind::Blob,
                 hash: hash_string("b"),
                 mode: FileMode::Regular,
+                size: None,
             },
         ];
         let t1 = Tree::new(entries.clone()).unwrap();
@@ -1194,18 +1299,21 @@ mod tests {
                 kind: TreeEntryKind::Blob,
                 hash: hash_string("a"),
                 mode: FileMode::Executable,
+                size: None,
             },
             TreeEntry {
                 name: "sub".to_string(),
                 kind: TreeEntryKind::Tree,
                 hash: hash_string("sub"),
                 mode: FileMode::Regular,
+                size: None,
             },
             TreeEntry {
                 name: "link".to_string(),
                 kind: TreeEntryKind::Blob,
                 hash: hash_string("l"),
                 mode: FileMode::Symlink,
+                size: None,
             },
         ];
         let t = Tree::new(entries).unwrap();
@@ -1221,12 +1329,14 @@ mod tests {
                 kind: TreeEntryKind::Blob,
                 hash: hash_string("a"),
                 mode: FileMode::Executable,
+                size: None,
             },
             TreeEntry {
                 name: "sub".to_string(),
                 kind: TreeEntryKind::Tree,
                 hash: hash_string("sub"),
                 mode: FileMode::Regular,
+                size: None,
             },
         ];
         let t = Tree::new(entries).unwrap();
@@ -1628,7 +1738,56 @@ mod tests {
             kind: TreeEntryKind::Blob,
             hash: hash_string("content"),
             mode: FileMode::Regular,
+            size: None,
         }
+    }
+
+    #[test]
+    fn entry_sizes_round_trip_and_stay_out_of_the_hash() {
+        let mut big = blob_named("b.bin");
+        big.size = Some(u64::MAX);
+        let mut small = blob_named("a.txt");
+        small.size = Some(0);
+        let mut dir = blob_named("dir");
+        dir.kind = TreeEntryKind::Tree;
+        let tree = Tree::new(vec![big, dir, small]).unwrap();
+        let bare: Vec<TreeEntry> = tree
+            .entries
+            .iter()
+            .cloned()
+            .map(|mut entry| {
+                entry.size = None;
+                entry
+            })
+            .collect();
+        assert_eq!(Tree::new(bare.clone()).unwrap().hash, tree.hash);
+
+        let encoded = tree.encode_entry_sizes().unwrap();
+        let mut decoded = Tree::new(bare).unwrap();
+        assert!(!decoded.has_entry_sizes());
+        decoded.apply_entry_sizes(&encoded).unwrap();
+        assert!(decoded.has_entry_sizes());
+        let sizes: Vec<Option<u64>> = decoded.entries.iter().map(|entry| entry.size).collect();
+        assert_eq!(sizes, vec![Some(0), Some(u64::MAX), None]);
+    }
+
+    #[test]
+    fn entry_sizes_need_every_file_and_exactly_one_value_each() {
+        let mut sized = blob_named("a");
+        sized.size = Some(5);
+        let unsized_entry = blob_named("b");
+        let partial = Tree::new(vec![sized.clone(), unsized_entry]).unwrap();
+        assert_eq!(partial.encode_entry_sizes(), None);
+        assert_eq!(Tree::empty().encode_entry_sizes(), None);
+
+        let mut tree = Tree::new(vec![blob_named("a"), blob_named("b")]).unwrap();
+        // One value for two files, a truncated value, a non-minimal value.
+        for bad in [&[5_u8][..], &[5, 0x80][..], &[5, 0x80, 0x00][..]] {
+            assert!(tree.apply_entry_sizes(bad).is_err(), "{bad:?}");
+            assert!(tree.entries.iter().all(|entry| entry.size.is_none()));
+        }
+        tree.apply_entry_sizes(&[5, 0x80, 0x01]).unwrap();
+        assert_eq!(tree.entries[1].size, Some(128));
     }
 
     #[test]

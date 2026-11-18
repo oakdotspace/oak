@@ -487,6 +487,7 @@ where
                 kind: TreeEntryKind::Tree,
                 hash,
                 mode: crate::FileMode::Regular,
+                size: None,
             }),
             (None, Some(blob)) => entries.push(blob),
             (None, None) => {}

@@ -685,6 +685,7 @@ impl TreeConversion<'_> {
                         kind: TreeEntryKind::Tree,
                         hash: sub_hash,
                         mode: FileMode::Regular,
+                        size: None,
                     });
                 }
             } else if let Some(oak_mode) = git_file_mode_to_oak(mode) {
@@ -705,6 +706,7 @@ impl TreeConversion<'_> {
                     kind: TreeEntryKind::Blob,
                     hash: blob_hash,
                     mode: oak_mode,
+                    size: None,
                 });
             }
         }
@@ -920,6 +922,7 @@ mod tests {
             kind: TreeEntryKind::Blob,
             hash: h_c,
             mode: FileMode::Regular,
+            size: None,
         }])
         .unwrap();
         let tree_a = Tree::new(vec![
@@ -928,12 +931,14 @@ mod tests {
                 kind: TreeEntryKind::Tree,
                 hash: tree_b.hash,
                 mode: FileMode::Regular,
+                size: None,
             },
             TreeEntry {
                 name: "d.txt".into(),
                 kind: TreeEntryKind::Blob,
                 hash: h_d,
                 mode: FileMode::Executable,
+                size: None,
             },
         ])
         .unwrap();
@@ -943,12 +948,14 @@ mod tests {
                 kind: TreeEntryKind::Tree,
                 hash: tree_a.hash,
                 mode: FileMode::Regular,
+                size: None,
             },
             TreeEntry {
                 name: "e.txt".into(),
                 kind: TreeEntryKind::Blob,
                 hash: h_e,
                 mode: FileMode::Regular,
+                size: None,
             },
         ])
         .unwrap();

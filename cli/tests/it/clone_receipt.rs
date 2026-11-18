@@ -217,6 +217,7 @@ async fn clone_json_counts_verified_download_and_materialization_without_rescann
         kind: TreeEntryKind::Blob,
         hash: blob_hash.clone(),
         mode: FileMode::Regular,
+        size: None,
     }])
     .unwrap();
     let feature = Commit::with_timestamp(
@@ -364,18 +365,21 @@ async fn legacy_selected_clone_materializes_once_after_both_pulls() {
             kind: TreeEntryKind::Blob,
             hash: blob_hash.clone(),
             mode: FileMode::Regular,
+            size: None,
         },
         TreeEntry {
             name: "tool.sh".to_string(),
             kind: TreeEntryKind::Blob,
             hash: executable_hash.clone(),
             mode: FileMode::Executable,
+            size: None,
         },
         TreeEntry {
             name: "empty.txt".to_string(),
             kind: TreeEntryKind::Blob,
             hash: empty_hash.clone(),
             mode: FileMode::Regular,
+            size: None,
         },
     ])
     .unwrap();
@@ -1043,12 +1047,14 @@ async fn sparse_clone_json_counts_only_observed_manifest_dispositions() {
             kind: TreeEntryKind::Blob,
             hash: in_hash.clone(),
             mode: FileMode::Regular,
+            size: None,
         },
         TreeEntry {
             name: "out.txt".into(),
             kind: TreeEntryKind::Blob,
             hash: out_hash,
             mode: FileMode::Regular,
+            size: None,
         },
     ])
     .unwrap();
@@ -1158,6 +1164,7 @@ async fn clone_json_reports_historical_known_loss_without_calling_it_materialize
         kind: TreeEntryKind::Blob,
         hash: lost_hash.clone(),
         mode: FileMode::Regular,
+        size: None,
     }])
     .unwrap();
     let healthy_bytes = b"visible".to_vec();
@@ -1167,6 +1174,7 @@ async fn clone_json_reports_historical_known_loss_without_calling_it_materialize
         kind: TreeEntryKind::Blob,
         hash: healthy_hash.clone(),
         mode: FileMode::Regular,
+        size: None,
     }])
     .unwrap();
     let timestamp = |value| {
@@ -1292,6 +1300,7 @@ async fn clone_json_reports_current_permission_withholding_separately() {
         kind: TreeEntryKind::Blob,
         hash: restricted_hash.clone(),
         mode: FileMode::Regular,
+        size: None,
     }])
     .unwrap();
     let main = Commit::with_timestamp(
@@ -1381,6 +1390,7 @@ async fn clone_json_reports_explicit_partial_recovery_as_missing_required_path()
         kind: TreeEntryKind::Blob,
         hash: missing_hash,
         mode: FileMode::Regular,
+        size: None,
     }])
     .unwrap();
     let main = Commit::with_timestamp(
@@ -1473,6 +1483,7 @@ async fn clone_detached_lands_on_default_head_without_a_branch() {
         kind: TreeEntryKind::Blob,
         hash: blob_hash.clone(),
         mode: FileMode::Regular,
+        size: None,
     }])
     .unwrap();
     let main = Commit::with_timestamp(

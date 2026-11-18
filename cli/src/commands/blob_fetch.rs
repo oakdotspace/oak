@@ -1099,6 +1099,7 @@ mod tests {
             kind: oak_core::TreeEntryKind::Blob,
             hash: oak_core::hash_bytes(b"x"),
             mode: FileMode::Regular,
+            size: None,
         }])
         .unwrap()];
         for _ in 0..depth {
@@ -1112,6 +1113,7 @@ mod tests {
                             kind: oak_core::TreeEntryKind::Tree,
                             hash: child.clone(),
                             mode: FileMode::Regular,
+                            size: None,
                         })
                         .collect(),
                 )

@@ -45,6 +45,7 @@ async fn merge_with_refresh(
         kind: TreeEntryKind::Blob,
         hash: oak_core::hash_bytes(content),
         mode: FileMode::Regular,
+        size: None,
     }])
     .unwrap();
     let merged = Commit::with_timestamp(

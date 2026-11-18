@@ -207,6 +207,7 @@ mod tests {
                 kind: TreeEntryKind::Blob,
                 hash: oak_core::hash_bytes(b"x"),
                 mode: FileMode::Regular,
+                size: None,
             }])
             .unwrap();
             let mut root = leaf.hash.clone();
@@ -219,6 +220,7 @@ mod tests {
                             kind: TreeEntryKind::Tree,
                             hash: root.clone(),
                             mode: FileMode::Regular,
+                            size: None,
                         })
                         .collect(),
                 )
