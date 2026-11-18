@@ -2006,7 +2006,7 @@ fn main() {
                 commands::access::RepoTarget::resolve(&cwd, repo.as_deref(), remote.as_deref())?;
             use commands::mark;
             match action {
-                MarkCommands::List => rt.block_on(mark::list(target, json)),
+                MarkCommands::List { changed } => rt.block_on(mark::list(target, changed, json)),
                 MarkCommands::Show { mark: m } => rt.block_on(mark::show(target, &m, json)),
                 MarkCommands::Create {
                     name,
@@ -2018,6 +2018,7 @@ fn main() {
                     allow_group_rollback,
                     description,
                     followers,
+                    paths,
                 } => rt.block_on(mark::create(
                     target,
                     mark::CreateArgs {
@@ -2030,9 +2031,26 @@ fn main() {
                         allow_group_rollback,
                         description,
                         followers,
+                        paths,
                     },
                     json,
                 )),
+                MarkCommands::Paths {
+                    mark: m,
+                    paths,
+                    clear,
+                } => rt.block_on(mark::set_paths(
+                    target,
+                    &m,
+                    if clear { Vec::new() } else { paths },
+                    json,
+                )),
+                MarkCommands::Pause { mark: m, note } => {
+                    rt.block_on(mark::set_paused(target, &m, true, note.as_deref(), json))
+                }
+                MarkCommands::Resume { mark: m } => {
+                    rt.block_on(mark::set_paused(target, &m, false, None, json))
+                }
                 MarkCommands::Move {
                     mark: m,
                     commit,
@@ -2101,6 +2119,8 @@ fn main() {
                 }
                 MarkCommands::Follow {
                     mark: m,
+                    pattern,
+                    jobs,
                     run,
                     script_args,
                     dir,
@@ -2110,10 +2130,13 @@ fn main() {
                     no_grant,
                     report_name,
                     wait,
+                    on,
                 } => rt.block_on(mark::follow(
                     target,
                     mark::FollowArgs {
-                        mark: m,
+                        mark: m.unwrap_or_default(),
+                        pattern,
+                        jobs: jobs.clamp(1, 64),
                         run: std::iter::once(run).chain(script_args).collect(),
                         dir,
                         state_file,
@@ -2122,6 +2145,7 @@ fn main() {
                         no_grant,
                         report_name,
                         wait_seconds: wait.clamp(1, 55),
+                        on,
                     },
                     json,
                 )),

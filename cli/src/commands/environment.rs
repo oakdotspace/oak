@@ -323,7 +323,7 @@ pub(crate) const EXPORTED: &[(&str, &str)] = &[
     ("OAK_HOOK", "Set for hook scripts to the event being run."),
     (
         "OAK_COMMIT",
-        "Set by `oak mark follow` for its script: the commit the mark moved to.",
+        "Set by `oak mark follow` for its script: the commit the mark moved to, or main's head for a change.",
     ),
     (
         "OAK_MARK",
@@ -340,6 +340,18 @@ pub(crate) const EXPORTED: &[(&str, &str)] = &[
     (
         "OAK_LINE",
         "Set by `oak mark follow` for its script: `main`, or `~ROOT` for a mark on a root.",
+    ),
+    (
+        "OAK_EVENT",
+        "Set by `oak mark follow` for its script: `move`, or `change` when main changed the mark's paths.",
+    ),
+    (
+        "OAK_INPUTS",
+        "Set by `oak mark follow` for a change: a hash of what is under the mark's paths at OAK_COMMIT.",
+    ),
+    (
+        "OAK_MARK_PATHS",
+        "Set by `oak mark follow` for a change: the mark's paths, one per line.",
     ),
     (
         "OAK_REPO_ID",

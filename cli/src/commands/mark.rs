@@ -9,6 +9,13 @@
 //! move is signed with the server's release grant key, and `oak mark follow`
 //! hands the grant to its script (`OAK_GRANT`, `OAK_GRANT_SIGNATURE`) along
 //! with `OAK_COMMIT`, `OAK_MOVE_ID` and the rest.
+//!
+//! A mark can name folders (`--path`). Its followers then also hear when
+//! `main`'s head changes what is under them (a change event): the follower
+//! checks the head out, runs its script, and moves the mark there when the
+//! script succeeds, or files a failing report and leaves the mark where it
+//! was. So one mark and one script build, test and deploy a folder, and the
+//! mark always points at the last commit that worked.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -65,7 +72,7 @@ const RENAMED_FOLLOW_ENV: [(&str, &str); 3] = [
 ];
 
 /// Names `oak mark follow` sets itself.
-const OWN_FOLLOW_ENV_NAMES: [&str; 7] = [
+const OWN_FOLLOW_ENV_NAMES: [&str; 10] = [
     "OAK_COMMIT",
     "OAK_MARK",
     "OAK_MOVE_ID",
@@ -73,6 +80,9 @@ const OWN_FOLLOW_ENV_NAMES: [&str; 7] = [
     "OAK_LINE",
     "OAK_REPO",
     "OAK_REMOTE",
+    "OAK_EVENT",
+    "OAK_INPUTS",
+    "OAK_MARK_PATHS",
 ];
 
 /// One mark, as the server describes it.
@@ -103,6 +113,14 @@ pub struct MarkWire {
     pub commit_hidden: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub legacy_identity: Option<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub paused_note: String,
     #[serde(default)]
     pub can_move: bool,
     #[serde(default)]
@@ -183,11 +201,21 @@ fn short(hash: &str) -> &str {
 }
 
 fn behind_text(m: &MarkWire) -> String {
-    match m.behind {
+    let mut text = match m.behind {
         Some(0) => "at head".to_string(),
         Some(n) => format!("{n} behind"),
         None => "far behind".to_string(),
+    };
+    // For a mark with paths, what matters is whether they changed.
+    match m.changed {
+        Some(false) if m.behind != Some(0) => text.push_str(", its paths unchanged"),
+        Some(true) => text.push_str(", its paths changed"),
+        _ => {}
     }
+    if m.paused {
+        text.push_str(", paused");
+    }
+    text
 }
 
 fn parse<T: for<'de> Deserialize<'de>>(value: Value, what: &str) -> Result<T> {
@@ -195,14 +223,18 @@ fn parse<T: for<'de> Deserialize<'de>>(value: Value, what: &str) -> Result<T> {
         .map_err(|e| OakError::Server(format!("unreadable {what} from the server: {e}")))
 }
 
-/// `oak mark list`.
-pub async fn list(target: RepoTarget, json: bool) -> Result<()> {
+/// `oak mark list`; with `changed`, only marks whose paths hold something
+/// different at main's head than at the mark's commit.
+pub async fn list(target: RepoTarget, changed: bool, json: bool) -> Result<()> {
     let value = send(
         &target,
         target.request(reqwest::Method::GET, target.url("marks"), REQUEST_TIMEOUT),
     )
     .await?;
-    let marks: Vec<MarkWire> = parse(value["marks"].clone(), "marks")?;
+    let mut marks: Vec<MarkWire> = parse(value["marks"].clone(), "marks")?;
+    if changed {
+        marks.retain(|m| m.changed == Some(true));
+    }
     let slug = target.slug();
     if json {
         return output::print_json(&json!({
@@ -217,7 +249,13 @@ pub async fn list(target: RepoTarget, json: bool) -> Result<()> {
         }));
     }
     if marks.is_empty() {
-        output::print_line(&format!("{slug} has no marks yet."));
+        if changed {
+            output::print_line(&format!(
+                "No mark of {slug} has changed paths at main's head."
+            ));
+        } else {
+            output::print_line(&format!("{slug} has no marks yet."));
+        }
         return Ok(());
     }
     for m in &marks {
@@ -293,6 +331,19 @@ pub async fn show(target: RepoTarget, mark: &str, json: bool) -> Result<()> {
     if !m.followers.is_empty() {
         output::print_line(&format!("Followers: {}", m.followers.join(", ")));
     }
+    if !m.paths.is_empty() {
+        output::print_line(&format!("Paths: {}", m.paths.join(", ")));
+    }
+    if m.paused {
+        output::print_line(&format!(
+            "Paused: no change events{}",
+            if m.paused_note.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", m.paused_note)
+            }
+        ));
+    }
     if m.legacy_identity.is_some() {
         output::print_line(
             "Grants: carry a fixed identity set through the API (an existing deploy box checks it)",
@@ -327,6 +378,7 @@ pub struct CreateArgs {
     pub allow_group_rollback: bool,
     pub description: Option<String>,
     pub followers: Vec<String>,
+    pub paths: Vec<String>,
 }
 
 /// `oak mark create NAME`.
@@ -355,6 +407,9 @@ pub async fn create(target: RepoTarget, args: CreateArgs, json: bool) -> Result<
     }
     if !args.followers.is_empty() {
         body["followers"] = json!(args.followers);
+    }
+    if !args.paths.is_empty() {
+        body["paths"] = json!(args.paths);
     }
     let value = send(
         &target,
@@ -425,6 +480,86 @@ pub async fn move_to(
     )
     .await?;
     report_move(&target, value, tail, json)
+}
+
+/// `oak mark pause MARK` / `oak mark resume MARK`.
+pub async fn set_paused(
+    target: RepoTarget,
+    mark: &str,
+    paused: bool,
+    note: Option<&str>,
+    json: bool,
+) -> Result<()> {
+    let tail = if paused { "pause" } else { "resume" };
+    let mut req = target.request(
+        reqwest::Method::POST,
+        target.url(&mark_path(mark, tail)),
+        REQUEST_TIMEOUT,
+    );
+    if let Some(n) = note {
+        req = req.json(&json!({ "note": n }));
+    }
+    let value = send(&target, req).await?;
+    let m: MarkWire = parse(value, "mark")?;
+    if json {
+        return output::print_json(&json!({
+            "schema_version": SCHEMA_VERSION,
+            "repo": target.slug(),
+            "action": tail,
+            "mark": m,
+            "recommended_next_commands": [format!(
+                "oak mark show {} --repo {} --json",
+                output::shell_quote(&m.name),
+                output::shell_quote(&target.slug())
+            )],
+        }));
+    }
+    if paused {
+        output::success(&format!(
+            "Paused {}: its followers won't hear about changes until it's resumed",
+            m.name
+        ));
+    } else {
+        output::success(&format!("Resumed {} ({})", m.name, behind_text(&m)));
+    }
+    Ok(())
+}
+
+/// `oak mark paths MARK [PATH...]`: replace a mark's paths (repo admins);
+/// with `clear`, make it a whole-repo mark again.
+pub async fn set_paths(
+    target: RepoTarget,
+    mark: &str,
+    paths: Vec<String>,
+    json: bool,
+) -> Result<()> {
+    let value = send(
+        &target,
+        target
+            .request(
+                reqwest::Method::PATCH,
+                target.url(&mark_path(mark, "")),
+                REQUEST_TIMEOUT,
+            )
+            .json(&json!({ "paths": paths })),
+    )
+    .await?;
+    let m: MarkWire = parse(value, "mark")?;
+    if json {
+        return output::print_json(&json!({
+            "schema_version": SCHEMA_VERSION,
+            "repo": target.slug(),
+            "action": "paths",
+            "mark": m,
+            "recommended_next_commands": Vec::<String>::new(),
+        }));
+    }
+    if m.paths.is_empty() {
+        output::success(&format!("{} covers the whole repo", m.name));
+    } else {
+        output::success(&format!("{} covers {}", m.name, m.paths.join(", ")));
+    }
+    Ok(())
 }
 
 /// `oak mark delete MARK`.
@@ -526,7 +661,12 @@ pub async fn log(target: RepoTarget, mark: &str, limit: u32, json: bool) -> Resu
 /// What `oak mark follow` was asked to do.
 #[derive(Debug, Clone)]
 pub struct FollowArgs {
+    /// One mark, or empty with `pattern`.
     pub mark: String,
+    /// Follow every mark whose name matches.
+    pub pattern: Option<String>,
+    /// With `pattern`, how many scripts run at once.
+    pub jobs: usize,
     /// The script, relative to the work dir or absolute, then its arguments.
     pub run: Vec<String>,
     pub dir: Option<PathBuf>,
@@ -539,6 +679,29 @@ pub struct FollowArgs {
     pub report_name: Option<String>,
     /// Seconds each request waits (tests shorten it).
     pub wait_seconds: u64,
+    /// Which events to act on.
+    pub on: FollowOn,
+}
+
+/// What a follower acts on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum FollowOn {
+    /// Moves, and changes under the mark's paths (the default).
+    #[default]
+    Both,
+    /// Only moves: deploy what someone moved the mark to.
+    Move,
+    /// Only changes under the mark's paths.
+    Change,
+}
+
+impl FollowOn {
+    fn moves(self) -> bool {
+        self != FollowOn::Change
+    }
+    fn changes(self) -> bool {
+        self != FollowOn::Move
+    }
 }
 
 /// The follower's memory: the last move it handled, and the one it is
@@ -552,6 +715,13 @@ pub struct FollowState {
     pub running_move_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub running_commit: Option<String>,
+    /// The last commit a change was handled for (built and moved to, or
+    /// reported failing). The server compares main's head with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_change_commit: Option<String>,
+    /// The change being handled, so a restart can say it was interrupted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_change: Option<String>,
 }
 
 impl FollowState {
@@ -634,6 +804,21 @@ pub struct FollowWire {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub line: Option<String>,
+    /// A change under the mark's paths (never with a move).
+    #[serde(default)]
+    pub change: Option<ChangeWire>,
+}
+
+/// `main`'s head changed what is under a mark's paths.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChangeWire {
+    pub commit: String,
+    #[serde(default)]
+    pub from: String,
+    #[serde(default)]
+    pub inputs: String,
+    #[serde(default)]
+    pub paths: Vec<String>,
 }
 
 /// The environment a follower's script runs with: `OAK_COMMIT`,
@@ -677,6 +862,33 @@ pub fn follow_env(
         "OAK_LINE".into(),
         wire.line.clone().unwrap_or_else(|| "main".to_string()),
     );
+    env.insert("OAK_REPO".into(), target.slug());
+    env.insert("OAK_REMOTE".into(), target.remote.clone());
+    env.insert("OAK_EVENT".into(), "move".into());
+    env
+}
+
+/// The environment for a change event: `OAK_COMMIT` (main's head),
+/// `OAK_EVENT=change`, `OAK_INPUTS`, `OAK_MARK_PATHS` (one per line),
+/// `OAK_MARK`, `OAK_LINE`, `OAK_REPO`, `OAK_REMOTE` and `OAK_REPO_ID` when
+/// the server sent it. No move, so no grant.
+pub fn change_env(
+    target: &RepoTarget,
+    wire: &FollowWire,
+    change: &ChangeWire,
+) -> BTreeMap<String, String> {
+    let mut env: BTreeMap<String, String> = wire
+        .env
+        .iter()
+        .filter(|(k, v)| k.as_str() == "OAK_REPO_ID" && !v.contains('\0'))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    env.insert("OAK_COMMIT".into(), change.commit.clone());
+    env.insert("OAK_MARK".into(), wire.mark.clone());
+    env.insert("OAK_EVENT".into(), "change".into());
+    env.insert("OAK_INPUTS".into(), change.inputs.clone());
+    env.insert("OAK_MARK_PATHS".into(), change.paths.join("\n"));
+    env.insert("OAK_LINE".into(), "main".into());
     env.insert("OAK_REPO".into(), target.slug());
     env.insert("OAK_REMOTE".into(), target.remote.clone());
     env
@@ -824,6 +1036,9 @@ fn checkout(slug: &str, remote: &str, dir: &Path, commit: &str) -> Result<()> {
             .unwrap_or(Path::new("."));
         std::fs::create_dir_all(parent)?;
         let dest = dir.to_string_lossy().into_owned();
+        // The whole tree, even for a mark with paths: a sparse clone holds
+        // commits rebuilt over its folders, whose hashes aren't main's, so
+        // it can't restore the exact commit a move or change names.
         oak(parent, &["clone", slug, &dest, "-r", remote])?;
     } else {
         oak(dir, &["fetch"])?;
@@ -835,8 +1050,11 @@ fn default_dir(mark: &str) -> PathBuf {
     PathBuf::from(format!("oak-mark-{mark}"))
 }
 
-/// `oak mark follow MARK --run SCRIPT`.
+/// `oak mark follow MARK --run SCRIPT`, or `--match PATTERN`.
 pub async fn follow(target: RepoTarget, args: FollowArgs, json: bool) -> Result<()> {
+    if args.pattern.is_some() {
+        return follow_many(target, args, json).await;
+    }
     let mark = args.mark.trim().to_string();
     let dir = args.dir.clone().unwrap_or_else(|| default_dir(&mark));
     let dir = if dir.is_absolute() {
@@ -882,15 +1100,40 @@ pub async fn follow(target: RepoTarget, args: FollowArgs, json: bool) -> Result<
             "Move #{interrupted} of {mark} was interrupted; it won't run again"
         ));
     }
+    // Likewise a change: the next change tries again.
+    if let Some(commit) = state.running_change.take() {
+        let _ = post_report(
+            &target,
+            &ReportArgs {
+                commit: commit.clone(),
+                name: report_name.clone(),
+                body: "failed (change)\n\nThe follower stopped while running it; the next change on main tries again.".to_string(),
+                ..ReportArgs::default()
+            },
+        )
+        .await;
+        state.last_change_commit = Some(commit.clone());
+        state.save(&state_path)?;
+        output::warning(&format!(
+            "The change at {} for {mark} was interrupted; it won't run again",
+            short(&commit)
+        ));
+    }
 
     let mut backoff = Duration::from_secs(2);
     loop {
-        let url = format!(
+        let mut url = format!(
             "{}?after={}&timeout={}",
             target.url(&mark_path(&mark, "follow")),
             state.last_move_id,
             args.wait_seconds
         );
+        if args.on.changes() {
+            url.push_str("&changes=true");
+            if let Some(since) = &state.last_change_commit {
+                url.push_str(&format!("&since={since}"));
+            }
+        }
         let answer = send(
             &target,
             target.request(
@@ -913,8 +1156,22 @@ pub async fn follow(target: RepoTarget, args: FollowArgs, json: bool) -> Result<
                 continue;
             }
         };
-        let Some(mv) = wire.mv.clone() else {
-            if args.once {
+        let event = match (&wire.mv, &wire.change) {
+            (Some(mv), _) if mv.id > state.last_move_id => {
+                if args.on.moves() {
+                    Some(Event::Move(mv.clone()))
+                } else {
+                    // A change-only follower notes the move and goes on.
+                    state.last_move_id = mv.id;
+                    state.save(&state_path)?;
+                    None
+                }
+            }
+            (_, Some(change)) if args.on.changes() => Some(Event::Change(change.clone())),
+            _ => None,
+        };
+        let Some(event) = event else {
+            if args.once && wire.mv.is_none() && wire.change.is_none() {
                 if json {
                     output::print_json(&json!({
                         "schema_version": SCHEMA_VERSION,
@@ -922,45 +1179,67 @@ pub async fn follow(target: RepoTarget, args: FollowArgs, json: bool) -> Result<
                         "mark": mark,
                         "handled": Value::Null,
                         "last_move_id": state.last_move_id,
+                        "last_change_commit": state.last_change_commit,
                         "recommended_next_commands": Vec::<String>::new(),
                     }))?;
                 } else {
-                    output::info(&format!("{mark} didn't move"));
+                    output::info(&format!("Nothing new for {mark}"));
                 }
                 return Ok(());
             }
             continue;
         };
-        if mv.id <= state.last_move_id {
-            continue;
-        }
-        let ok = handle_move(
-            &target,
-            &args,
-            &dir,
-            &state_path,
-            &mut state,
-            &report_name,
-            &wire,
-            &mv,
+        let f = Follower {
+            target: &target,
+            args: &args,
+            dir: &dir,
+            report_name: &report_name,
             json,
-        )
-        .await?;
+        };
+        let (ok, handled) = match &event {
+            Event::Move(mv) => {
+                let ok = handle_move(
+                    &f,
+                    &mut |s: &FollowState| s.save(&state_path),
+                    &mut state,
+                    &wire,
+                    mv,
+                )
+                .await?;
+                (ok, json!(mv))
+            }
+            Event::Change(change) => {
+                let ok = handle_change(
+                    &f,
+                    &mut |s: &FollowState| s.save(&state_path),
+                    &mut state,
+                    &wire,
+                    change,
+                )
+                .await?;
+                (ok, json!(change))
+            }
+        };
         if args.once {
             if !ok {
-                return Err(OakError::Server(format!(
-                    "the script failed for move #{} of {mark}",
-                    mv.id
-                )));
+                return Err(OakError::Server(match &event {
+                    Event::Move(mv) => format!("the script failed for move #{} of {mark}", mv.id),
+                    Event::Change(c) => format!(
+                        "the script failed for the change at {} of {mark}",
+                        short(&c.commit)
+                    ),
+                }));
             }
             if json {
                 output::print_json(&json!({
                     "schema_version": SCHEMA_VERSION,
                     "repo": target.slug(),
                     "mark": mark,
-                    "handled": mv,
+                    "handled": handled,
+                    "event": match &event { Event::Move(_) => "move", Event::Change(_) => "change" },
                     "succeeded": ok,
                     "last_move_id": state.last_move_id,
+                    "last_change_commit": state.last_change_commit,
                     "recommended_next_commands": Vec::<String>::new(),
                 }))?;
             }
@@ -969,18 +1248,172 @@ pub async fn follow(target: RepoTarget, args: FollowArgs, json: bool) -> Result<
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn handle_move(
-    target: &RepoTarget,
-    args: &FollowArgs,
-    dir: &Path,
-    state_path: &Path,
+/// One thing for a follower to act on.
+enum Event {
+    Move(MoveWire),
+    Change(ChangeWire),
+}
+
+/// What every event handler needs.
+struct Follower<'a> {
+    target: &'a RepoTarget,
+    args: &'a FollowArgs,
+    dir: &'a Path,
+    report_name: &'a str,
+    json: bool,
+}
+
+/// Check `commit` out into the work dir, or just make the dir with
+/// `--no-checkout`.
+async fn prepare(f: &Follower<'_>, commit: &str) -> Result<()> {
+    if !f.args.checkout {
+        return std::fs::create_dir_all(f.dir).map_err(OakError::Io);
+    }
+    let (slug, remote, dir, commit) = (
+        f.target.slug(),
+        f.target.remote.clone(),
+        f.dir.to_path_buf(),
+        commit.to_string(),
+    );
+    tokio::task::spawn_blocking(move || checkout(&slug, &remote, &dir, &commit))
+        .await
+        .map_err(|e| OakError::Server(format!("checkout task: {e}")))
+        .and_then(|r| r)
+}
+
+/// Run the script in the work dir with `env`: `(succeeded, end of output)`.
+async fn run_in_dir(f: &Follower<'_>, env: BTreeMap<String, String>) -> (bool, String) {
+    let run = f.args.run.clone();
+    let dir = f.dir.to_path_buf();
+    let json = f.json;
+    match tokio::task::spawn_blocking(move || run_script(&dir, &run, &env, json)).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(e)) => (false, format!("[oak mark follow] {e}\n")),
+        Err(e) => (false, format!("[oak mark follow] {e}\n")),
+    }
+}
+
+/// A change under the mark's paths: check main's head out, run the script,
+/// and move the mark there when it succeeds (reporting "live"), or report
+/// "failed" and leave the mark where it was. Either way the change is done:
+/// the next one is compared with this commit.
+async fn handle_change(
+    f: &Follower<'_>,
+    save: &mut (dyn FnMut(&FollowState) -> Result<()> + Send),
     state: &mut FollowState,
-    report_name: &str,
+    wire: &FollowWire,
+    change: &ChangeWire,
+) -> Result<bool> {
+    let commit = change.commit.clone();
+    output::info(&format!(
+        "{}: main's head changed {} ({})",
+        wire.mark,
+        if change.paths.is_empty() {
+            "its paths".to_string()
+        } else {
+            change.paths.join(", ")
+        },
+        short(&commit)
+    ));
+    state.running_change = Some(commit.clone());
+    save(state)?;
+    let report = |body: String, move_id: Option<i64>| ReportArgs {
+        commit: commit.clone(),
+        name: f.report_name.to_string(),
+        body,
+        url: None,
+        move_id,
+    };
+    if let Err(e) = post_report(f.target, &report("building (change)".to_string(), None)).await {
+        output::warning(&format!("couldn't report building: {e}"));
+    }
+    let (ok, tail) = match prepare(f, &commit).await {
+        Ok(()) => run_in_dir(f, change_env(f.target, wire, change)).await,
+        Err(e) => (false, format!("[oak mark follow] checkout failed: {e}\n")),
+    };
+    let ok = if ok {
+        // It worked: move the mark here, which is what makes it live.
+        let moved = send(
+            f.target,
+            f.target
+                .request(
+                    reqwest::Method::POST,
+                    f.target.url(&mark_path(&wire.mark, "move")),
+                    REQUEST_TIMEOUT,
+                )
+                .json(&json!({
+                    "commit": commit,
+                    "note": format!("{} passed at {}", f.report_name, short(&commit)),
+                })),
+        )
+        .await
+        .and_then(|v| parse::<MoveWire>(v["move"].clone(), "move"));
+        match moved {
+            Ok(mv) => {
+                // This follower made the move: don't run it again as a move.
+                state.last_move_id = state.last_move_id.max(mv.id);
+                if let Err(e) = post_report(
+                    f.target,
+                    &report(follow_report_body("live", mv.id, &tail), Some(mv.id)),
+                )
+                .await
+                {
+                    output::warning(&format!("couldn't report live: {e}"));
+                }
+                output::success(&format!(
+                    "{} is live at {} (move #{})",
+                    wire.mark,
+                    short(&commit),
+                    mv.id
+                ));
+                true
+            }
+            Err(e) => {
+                let body = format!(
+                    "failed (change)\n\nThe script succeeded, but moving {} failed: {e}\n\n{}",
+                    wire.mark,
+                    tail.trim_end()
+                );
+                let _ = post_report(f.target, &report(body, None)).await;
+                output::warning(&format!(
+                    "the script passed at {}, but moving {} failed: {e}",
+                    short(&commit),
+                    wire.mark
+                ));
+                false
+            }
+        }
+    } else {
+        let tail = tail.trim_end();
+        let body = if tail.is_empty() {
+            "failed (change)".to_string()
+        } else {
+            format!("failed (change)\n\n{tail}")
+        };
+        if let Err(e) = post_report(f.target, &report(body, None)).await {
+            output::warning(&format!("couldn't report failed: {e}"));
+        }
+        output::warning(&format!(
+            "{} failed at {}; it stays at its last good commit",
+            wire.mark,
+            short(&commit)
+        ));
+        false
+    };
+    state.running_change = None;
+    state.last_change_commit = Some(commit);
+    save(state)?;
+    Ok(ok)
+}
+
+async fn handle_move(
+    f: &Follower<'_>,
+    save: &mut (dyn FnMut(&FollowState) -> Result<()> + Send),
+    state: &mut FollowState,
     wire: &FollowWire,
     mv: &MoveWire,
-    json: bool,
 ) -> Result<bool> {
+    let (target, args, report_name) = (f.target, f.args, f.report_name);
     output::info(&format!(
         "{} moved to {} (move #{}, {} by {})",
         wire.mark,
@@ -1005,7 +1438,7 @@ async fn handle_move(
     }
     state.running_move_id = Some(mv.id);
     state.running_commit = Some(mv.to.clone());
-    state.save(state_path)?;
+    save(state)?;
     let report = |body: String| ReportArgs {
         commit: mv.to.clone(),
         name: report_name.to_string(),
@@ -1033,31 +1466,11 @@ async fn handle_move(
             wire.mark,
             wire.line.as_deref().unwrap_or("a root")
         )))
-    } else if args.checkout {
-        let (slug, remote, dir, commit) = (
-            target.slug(),
-            target.remote.clone(),
-            dir.to_path_buf(),
-            mv.to.clone(),
-        );
-        tokio::task::spawn_blocking(move || checkout(&slug, &remote, &dir, &commit))
-            .await
-            .map_err(|e| OakError::Server(format!("checkout task: {e}")))
-            .and_then(|r| r)
     } else {
-        std::fs::create_dir_all(dir).map_err(OakError::Io)
+        prepare(f, &mv.to).await
     };
     let (ok, tail) = match prepared {
-        Ok(()) => {
-            let env = follow_env(target, wire, mv);
-            let run = args.run.clone();
-            let dir = dir.to_path_buf();
-            match tokio::task::spawn_blocking(move || run_script(&dir, &run, &env, json)).await {
-                Ok(Ok(result)) => result,
-                Ok(Err(e)) => (false, format!("[oak mark follow] {e}\n")),
-                Err(e) => (false, format!("[oak mark follow] {e}\n")),
-            }
-        }
+        Ok(()) => run_in_dir(f, follow_env(target, wire, mv)).await,
         Err(e) => (false, format!("[oak mark follow] checkout failed: {e}\n")),
     };
     let st = if ok { "live" } else { "failed" };
@@ -1067,7 +1480,7 @@ async fn handle_move(
     state.running_move_id = None;
     state.running_commit = None;
     state.last_move_id = mv.id;
-    state.save(state_path)?;
+    save(state)?;
     if ok {
         output::success(&format!(
             "{} #{} is live at {}",
@@ -1084,6 +1497,340 @@ async fn handle_move(
         ));
     }
     Ok(ok)
+}
+
+// ---------------------------------------------------------------------------
+// Following many marks
+// ---------------------------------------------------------------------------
+
+/// A follower of many marks remembers each one as `oak mark follow MARK`
+/// would, in one file.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ManyFollowState {
+    pub pattern: String,
+    #[serde(default)]
+    pub marks: BTreeMap<String, FollowState>,
+}
+
+impl ManyFollowState {
+    fn load(path: &Path, pattern: &str) -> Result<Self> {
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                let state: ManyFollowState = serde_json::from_slice(&bytes).map_err(|e| {
+                    OakError::InvalidArgument(format!(
+                        "{} isn't a follower state file ({e}); move it away to start over",
+                        path.display()
+                    ))
+                })?;
+                if state.pattern != pattern {
+                    return Err(OakError::InvalidArgument(format!(
+                        "{} belongs to --match {}, not {pattern}",
+                        path.display(),
+                        state.pattern
+                    )));
+                }
+                Ok(state)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ManyFollowState {
+                pattern: pattern.to_string(),
+                ..ManyFollowState::default()
+            }),
+            Err(e) => Err(OakError::Io(e)),
+        }
+    }
+
+    fn save(&self, path: &Path) -> Result<()> {
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(self).unwrap_or_default())?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct FollowManyWire {
+    #[serde(default)]
+    events: Vec<FollowWire>,
+    #[serde(default)]
+    cursors: BTreeMap<String, Value>,
+}
+
+/// Run one event of one mark in its own work dir: `(mark, succeeded)`.
+async fn run_event(
+    target: RepoTarget,
+    args: FollowArgs,
+    dir: PathBuf,
+    shared: Arc<Mutex<ManyFollowState>>,
+    state_path: PathBuf,
+    wire: FollowWire,
+    json: bool,
+) -> (String, Result<bool>) {
+    let name = wire.mark.clone();
+    let mut state = shared
+        .lock()
+        .ok()
+        .and_then(|s| s.marks.get(&name).cloned())
+        .unwrap_or_else(|| FollowState {
+            mark: name.clone(),
+            ..FollowState::default()
+        });
+    let mark_dir = dir.join(&name);
+    let f = Follower {
+        target: &target,
+        args: &args,
+        dir: &mark_dir,
+        report_name: &name,
+        json,
+    };
+    let mut save = |st: &FollowState| -> Result<()> {
+        let mut all = shared
+            .lock()
+            .map_err(|_| OakError::Server("follower state lock poisoned".to_string()))?;
+        all.marks.insert(st.mark.clone(), st.clone());
+        all.save(&state_path)
+    };
+    let result = match (&wire.mv, &wire.change) {
+        (Some(mv), _) => handle_move(&f, &mut save, &mut state, &wire, mv).await,
+        (None, Some(change)) => handle_change(&f, &mut save, &mut state, &wire, change).await,
+        (None, None) => Ok(true),
+    };
+    (name, result)
+}
+
+/// `oak mark follow --match PATTERN --run SCRIPT`.
+async fn follow_many(target: RepoTarget, args: FollowArgs, json: bool) -> Result<()> {
+    let pattern = args.pattern.clone().unwrap_or_default();
+    let dir = args
+        .dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("oak-marks"));
+    let dir = if dir.is_absolute() {
+        dir
+    } else {
+        std::env::current_dir()?.join(dir)
+    };
+    std::fs::create_dir_all(&dir)?;
+    let state_path = args
+        .state_file
+        .clone()
+        .unwrap_or_else(|| dir.join(".follow.json"));
+    let mut lock_path = state_path.clone().into_os_string();
+    lock_path.push(".lock");
+    let _lock = FollowLock::acquire(Path::new(&lock_path))?;
+    let shared = Arc::new(Mutex::new(ManyFollowState::load(&state_path, &pattern)?));
+
+    // Anything that was running when the follower stopped isn't run again.
+    let interrupted: Vec<FollowState> = shared
+        .lock()
+        .map(|s| {
+            s.marks
+                .values()
+                .filter(|m| m.running_move_id.is_some() || m.running_change.is_some())
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    for mut st in interrupted {
+        let (commit, move_id) = match (&st.running_move_id, &st.running_commit, &st.running_change)
+        {
+            (Some(id), Some(c), _) => (c.clone(), Some(*id)),
+            (_, _, Some(c)) => (c.clone(), None),
+            _ => continue,
+        };
+        let _ = post_report(
+            &target,
+            &ReportArgs {
+                commit: commit.clone(),
+                name: st.mark.clone(),
+                body: "failed\n\nThe follower stopped while running it.".to_string(),
+                move_id,
+                ..ReportArgs::default()
+            },
+        )
+        .await;
+        if let Some(id) = st.running_move_id.take() {
+            st.last_move_id = st.last_move_id.max(id);
+        }
+        st.running_commit = None;
+        if let Some(c) = st.running_change.take() {
+            st.last_change_commit = Some(c);
+        }
+        output::warning(&format!("{}: an interrupted run won't run again", st.mark));
+        if let Ok(mut all) = shared.lock() {
+            all.marks.insert(st.mark.clone(), st);
+            all.save(&state_path)?;
+        }
+    }
+
+    let mut running: tokio::task::JoinSet<(String, Result<bool>)> = tokio::task::JoinSet::new();
+    let mut busy: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut handled: Vec<Value> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
+    let mut backoff = Duration::from_secs(2);
+    loop {
+        // While scripts run, ask briefly so finished ones are noticed.
+        let wait = if running.is_empty() {
+            args.wait_seconds
+        } else {
+            args.wait_seconds.min(5)
+        };
+        let cursors: BTreeMap<String, Value> = shared
+            .lock()
+            .map(|s| {
+                s.marks
+                    .iter()
+                    .map(|(name, st)| {
+                        (
+                            name.clone(),
+                            json!({ "after": st.last_move_id, "since": st.last_change_commit }),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let body = json!({
+            "match": pattern,
+            "cursors": cursors,
+            "skip": busy.iter().collect::<Vec<_>>(),
+            "changes": args.on.changes(),
+            "timeout": wait,
+        });
+        let request = send(
+            &target,
+            target
+                .request(
+                    reqwest::Method::POST,
+                    target.url("marks/follow"),
+                    Duration::from_secs(wait + 30),
+                )
+                .json(&body),
+        );
+        let answer = tokio::select! {
+            answer = request => Some(answer),
+            Some(done) = running.join_next(), if !running.is_empty() => {
+                match done {
+                    Ok((name, result)) => {
+                        busy.remove(&name);
+                        match result {
+                            Ok(true) => {}
+                            Ok(false) => failed.push(name),
+                            Err(e) => {
+                                output::warning(&format!("{name}: {e}"));
+                                failed.push(name);
+                            }
+                        }
+                    }
+                    Err(e) => output::warning(&format!("a follower task failed: {e}")),
+                }
+                None
+            }
+        };
+        let Some(answer) = answer else {
+            continue;
+        };
+        let wire: FollowManyWire = match answer.and_then(|v| parse(v, "follow answer")) {
+            Ok(w) => {
+                backoff = Duration::from_secs(2);
+                w
+            }
+            Err(e) if args.once => return Err(e),
+            Err(e) => {
+                output::warning(&format!("following {pattern}: {e}; retrying"));
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(60));
+                continue;
+            }
+        };
+        // Marks seen for the first time start where the server says.
+        if !wire.cursors.is_empty() {
+            if let Ok(mut all) = shared.lock() {
+                for (name, c) in &wire.cursors {
+                    all.marks
+                        .entry(name.clone())
+                        .or_insert_with(|| FollowState {
+                            mark: name.clone(),
+                            last_move_id: c["after"].as_i64().unwrap_or(0),
+                            ..FollowState::default()
+                        });
+                }
+                all.save(&state_path)?;
+            }
+        }
+        for event in wire.events {
+            if busy.contains(&event.mark) || busy.len() >= args.jobs {
+                continue;
+            }
+            let last_move = shared
+                .lock()
+                .ok()
+                .and_then(|s| s.marks.get(&event.mark).map(|m| m.last_move_id))
+                .unwrap_or(0);
+            let event = match (&event.mv, &event.change) {
+                (Some(mv), _) if mv.id <= last_move => continue,
+                (Some(mv), _) if !args.on.moves() => {
+                    // A change-only follower notes the move and goes on.
+                    if let Ok(mut all) = shared.lock() {
+                        if let Some(st) = all.marks.get_mut(&event.mark) {
+                            st.last_move_id = mv.id;
+                        }
+                        all.save(&state_path)?;
+                    }
+                    continue;
+                }
+                (None, None) => continue,
+                _ => event,
+            };
+            handled.push(json!({
+                "mark": event.mark,
+                "event": if event.mv.is_some() { "move" } else { "change" },
+                "commit": event.mv.as_ref().map(|m| m.to.clone())
+                    .or_else(|| event.change.as_ref().map(|c| c.commit.clone())),
+            }));
+            busy.insert(event.mark.clone());
+            running.spawn(run_event(
+                target.clone(),
+                args.clone(),
+                dir.clone(),
+                shared.clone(),
+                state_path.clone(),
+                event,
+                json,
+            ));
+        }
+        if args.once && (running.is_empty() || !handled.is_empty()) {
+            while let Some(done) = running.join_next().await {
+                if let Ok((name, result)) = done {
+                    match result {
+                        Ok(true) => {}
+                        Ok(false) => failed.push(name),
+                        Err(e) => {
+                            output::warning(&format!("{name}: {e}"));
+                            failed.push(name);
+                        }
+                    }
+                }
+            }
+            if json {
+                output::print_json(&json!({
+                    "schema_version": SCHEMA_VERSION,
+                    "repo": target.slug(),
+                    "match": pattern,
+                    "handled": handled,
+                    "failed": failed,
+                    "recommended_next_commands": Vec::<String>::new(),
+                }))?;
+            } else if handled.is_empty() {
+                output::info(&format!("Nothing new for {pattern}"));
+            }
+            if !failed.is_empty() {
+                return Err(OakError::Server(format!(
+                    "the script failed for {}",
+                    failed.join(", ")
+                )));
+            }
+            return Ok(());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1149,6 +1896,7 @@ mod tests {
             last_move_id: 4,
             running_move_id: Some(5),
             running_commit: Some("c".into()),
+            ..FollowState::default()
         };
         s.save(&path).unwrap();
         assert_eq!(FollowState::load(&path, "m").unwrap(), s);

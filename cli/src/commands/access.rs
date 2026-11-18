@@ -51,6 +51,7 @@ pub struct Boundary {
 }
 
 /// The repo (and server) a command talks to.
+#[derive(Clone)]
 pub struct RepoTarget {
     pub remote: String,
     pub owner: String,

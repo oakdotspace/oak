@@ -865,6 +865,11 @@ oak mark move server-good main --note "tests pass" --json
 oak mark rollback server-prod 1d9e0c77 --json   # admins, or owners with --allow-group-rollback
 oak mark log server-prod -n 20 --json      # moves, newest first, with their reports
 oak mark follow server-prod --run scripts/deploy.sh [--dir DIR] [--once] [-- ARGS]
+oak mark create web --path services/web,libs/ui --owner-group web   # a mark about folders
+oak mark list --changed --json             # marks whose folders changed at main's head
+oak mark pause web --note "bad config"     # stop change events; `oak mark resume web`
+oak mark follow web --run build-and-deploy.sh   # builds changes, moves the mark on success
+oak mark follow --match 'web-*' --jobs 8 --run deploy.sh   # many marks, one long-poll
 ```
 
 - `move` is forward only along `main`'s first parents (the same commit again
@@ -889,6 +894,20 @@ oak mark follow server-prod --run scripts/deploy.sh [--dir DIR] [--once] [-- ARG
   followed by the output's tail. Newest move
   wins; the state file makes restarts safe. `--once` exits after one move (0
   when none came). Under `--json` the script's stdout goes to stderr.
+- A mark with paths (`--path`, `oak mark paths MARK PATH...`, admins) also
+  sends **change events** when main's head holds something different under
+  them (`changed: true` in `list`/`show`). `follow` then checks the head out,
+  runs the script with `OAK_EVENT=change`, `OAK_COMMIT`, `OAK_INPUTS` and
+  `OAK_MARK_PATHS`, and moves the mark there when it exits 0 (report "live
+  (move #N)"), or reports "failed (change)" and leaves the mark on its last
+  good commit. Each change runs once; the next change tries again. The
+  follower's credential must be allowed to move the mark. `--on move`
+  ignores changes, `--on change` ignores moves.
+- `pause` (owners) stops change events, `resume` restarts them; a rollback of
+  a mark with paths pauses it. `--match PATTERN` (`*` wildcard) follows every
+  matching mark in one long-poll, each in `<DIR>/<MARK>` (default
+  `./oak-marks`), up to `--jobs` scripts at once; `--once` handles one round
+  and prints `handled[]` and `failed[]`.
 
 ### oak report COMMIT [--name NAME] [--body TEXT | --body-file FILE] [--repo ORG/REPO] [-r URL] [--json]
 Free text about a commit, filed under a name (`tests`, `server-prod`, `review`).

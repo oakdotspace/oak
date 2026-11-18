@@ -2666,7 +2666,12 @@ impl SiteCommands {
 #[derive(Subcommand)]
 pub(super) enum MarkCommands {
     /// List the repo's marks and how far behind main each is
-    List,
+    List {
+        /// Only marks whose paths hold something different at main's head
+        /// than at the mark's commit.
+        #[arg(long)]
+        changed: bool,
+    },
     /// Show a mark: its commit, owners, requirements, last move
     Show {
         /// The mark's name.
@@ -2706,6 +2711,46 @@ pub(super) enum MarkCommands {
         /// reports on them, but can't move it (repeatable).
         #[arg(long = "follower", value_name = "AGENT")]
         followers: Vec<String>,
+        /// A folder (or file) of main the mark is about; its followers hear
+        /// when main's head changes it (repeatable or comma-separated).
+        /// Without any, the mark covers the whole repo.
+        #[arg(long = "path", value_delimiter = ',', value_name = "PATH")]
+        paths: Vec<String>,
+    },
+    /// Set the folders a mark is about (repo admins)
+    ///
+    /// Replace the paths a mark covers. Its followers hear when main's head
+    /// changes what is under them. `--clear` makes it cover the whole repo.
+    Paths {
+        /// The mark's name.
+        mark: String,
+        /// The folders (or files); repeatable or comma-separated.
+        #[arg(
+            value_delimiter = ',',
+            value_name = "PATH",
+            required_unless_present = "clear"
+        )]
+        paths: Vec<String>,
+        /// Cover the whole repo again.
+        #[arg(long, conflicts_with = "paths")]
+        clear: bool,
+    },
+    /// Stop a mark's followers hearing about changes
+    ///
+    /// Pause a mark with paths: its followers stop getting change events,
+    /// so nothing new deploys until it's resumed. Moving or rolling it back
+    /// by hand still works. A rollback pauses it too.
+    Pause {
+        /// The mark's name.
+        mark: String,
+        /// Why, shown on the mark.
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Let a paused mark's followers hear about changes again
+    Resume {
+        /// The mark's name.
+        mark: String,
     },
     /// Move a mark forward to a commit on main
     ///
@@ -2774,19 +2819,40 @@ pub(super) enum MarkCommands {
         #[arg(long)]
         move_id: Option<i64>,
     },
-    /// Wait for a mark to move and run a script for each move
+    /// Run a script when a mark moves or its paths change
     ///
     /// Wait for MARK to move, check the commit out into a work dir (a clone
     /// of the repo, made the first time), and run the script there with
     /// OAK_COMMIT, OAK_MARK, OAK_MOVE_ID, OAK_REPO_ID and the move's signed
     /// grant (OAK_GRANT, OAK_GRANT_SIGNATURE). Files a report on the commit
     /// under the mark's name (see `oak report`): "deploying", then "live" or
-    /// "failed" with the end of the output. One move at a time; when
-    /// several land meanwhile, only the newest runs. The last move handled is
-    /// kept in a state file, so a restart picks up where it stopped.
+    /// "failed" with the end of the output.
+    ///
+    /// For a mark with paths, it also acts when main's head changes what is
+    /// under them (OAK_EVENT=change): it checks the head out (only those
+    /// paths), runs the script, and moves the mark there when the script
+    /// succeeds, or reports "failed" and leaves the mark at its last good
+    /// commit. Moving the mark takes a credential that may move it.
+    ///
+    /// One event at a time; when several land meanwhile, only the newest
+    /// runs. What it handled is kept in a state file, so a restart picks up
+    /// where it stopped.
+    ///
+    /// `--match PATTERN` follows every mark whose name matches (`*` is any
+    /// run of characters) in one long-poll, each in its own work dir under
+    /// `--dir` (default `./oak-marks/<MARK>`), running up to `--jobs` at a
+    /// time. A mark it starts following isn't deployed until it moves or
+    /// changes again.
     Follow {
-        /// The mark's name.
-        mark: String,
+        /// The mark's name (or use --match).
+        #[arg(required_unless_present = "pattern", conflicts_with = "pattern")]
+        mark: Option<String>,
+        /// Follow every mark whose name matches, such as `web-*`.
+        #[arg(long = "match", value_name = "PATTERN")]
+        pattern: Option<String>,
+        /// With --match, how many marks' scripts run at once.
+        #[arg(long, default_value_t = 4, requires = "pattern")]
+        jobs: usize,
         /// The script to run, relative to the work dir or absolute (its
         /// arguments go after `--`).
         #[arg(long, value_name = "SCRIPT")]
@@ -2817,6 +2883,9 @@ pub(super) enum MarkCommands {
         /// Seconds each request waits for a move.
         #[arg(long, default_value_t = 50, hide = true)]
         wait: u64,
+        /// What to act on: moves, changes under the mark's paths, or both.
+        #[arg(long, value_enum, default_value_t = crate::commands::mark::FollowOn::Both)]
+        on: crate::commands::mark::FollowOn,
     },
 }
 
