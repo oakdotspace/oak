@@ -229,10 +229,7 @@ pub fn list_branches_json(path: &Path, status: Option<&str>) -> Result<()> {
 /// or materializing any worktree files.
 pub async fn list_remote_branches_json(path: &Path, status: Option<&str>) -> Result<()> {
     let remote = RemoteWorkspace::open(path)?.remote;
-    let mut branches = fetch_remote_branches(&remote).await?;
-    if let Some(status) = status {
-        branches.retain(|branch| branch.status == status);
-    }
+    let branches = fetch_remote_branches_with_status(&remote, status.unwrap_or("all")).await?;
     output::print_json(
         &branches
             .into_iter()
@@ -319,7 +316,8 @@ pub async fn close_remote_branch_json(
     let repo = workspace.repo;
     let remote = workspace.remote;
     let observed_generation = repo.description_generation()?;
-    let mut branches = fetch_remote_branches(&remote).await?;
+    let mut branches =
+        fetch_remote_branches_named(&remote, &[name, oak_core::DEFAULT_BRANCH]).await?;
     let relation = store_remote_branch_metadata(
         &repo,
         &mut branches,
@@ -494,10 +492,8 @@ pub fn show_branch_json(path: &Path, name: &str) -> Result<()> {
 pub async fn show_remote_branch_json(path: &Path, name: &str) -> Result<()> {
     let workspace = RemoteWorkspace::open(path)?;
     let remote = workspace.remote;
-    let branches = fetch_remote_branches(&remote).await?;
-    let branch = branches
-        .into_iter()
-        .find(|branch| branch.name == name)
+    let branch = fetch_remote_branch(&remote, name)
+        .await?
         .ok_or_else(|| OakError::BranchNotFound(name.to_string()))?;
     let identity = super::RepoIdentityJson::from_parts(
         Some(remote.remote_url.clone()),
@@ -653,6 +649,9 @@ fn default_branch_status() -> String {
 #[derive(Deserialize)]
 struct RemoteBranchList {
     branches: Vec<RemoteBranchData>,
+    /// Set by servers that page the list while more branches follow.
+    #[serde(default)]
+    next_cursor: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -687,15 +686,76 @@ impl From<RemoteBranchData> for RemoteBranchJson {
     }
 }
 
+/// Every branch on the remote, open and closed. Servers that page the list
+/// are read page by page; older ones answer everything at once.
 pub(crate) async fn fetch_remote_branches(
     remote: &RemoteIdentity,
 ) -> Result<Vec<RemoteBranchData>> {
+    fetch_remote_branches_with_status(remote, "all").await
+}
+
+/// The remote's branches with this status (`open`, `closed` or `all`).
+pub(crate) async fn fetch_remote_branches_with_status(
+    remote: &RemoteIdentity,
+    status: &str,
+) -> Result<Vec<RemoteBranchData>> {
+    let mut branches = Vec::new();
+    let mut after: Option<String> = None;
+    loop {
+        let mut params = vec![("status", status.to_string())];
+        if let Some(cursor) = after.take() {
+            params.push(("after", cursor));
+        }
+        let page = fetch_remote_branch_page(remote, &params).await?;
+        branches.extend(page.branches);
+        match page.next_cursor {
+            Some(cursor) => after = Some(cursor),
+            None => break,
+        }
+    }
+    // An older server ignores `status` and answers every branch.
+    if status != "all" {
+        branches.retain(|branch| branch.status == status);
+    }
+    Ok(branches)
+}
+
+/// One branch on the remote, whatever its status, or `None` when it isn't
+/// there.
+pub(crate) async fn fetch_remote_branch(
+    remote: &RemoteIdentity,
+    name: &str,
+) -> Result<Option<RemoteBranchData>> {
+    let page = fetch_remote_branch_page(remote, &[("name", name.to_string())]).await?;
+    // An older server ignores `name` and answers every branch.
+    Ok(page.branches.into_iter().find(|branch| branch.name == name))
+}
+
+/// These branches on the remote, each looked up by name; missing ones are
+/// left out.
+pub(crate) async fn fetch_remote_branches_named(
+    remote: &RemoteIdentity,
+    names: &[&str],
+) -> Result<Vec<RemoteBranchData>> {
+    let mut branches = Vec::new();
+    for name in names {
+        if let Some(branch) = fetch_remote_branch(remote, name).await? {
+            branches.push(branch);
+        }
+    }
+    Ok(branches)
+}
+
+async fn fetch_remote_branch_page(
+    remote: &RemoteIdentity,
+    params: &[(&str, String)],
+) -> Result<RemoteBranchList> {
     let client = crate::http::api_client();
     let url = format!(
         "{}/api/{}/{}/branches",
         remote.remote_url, remote.owner, remote.repo_name
     );
-    let mut req = client.get(&url);
+    let mut req = client.get(&url).query(params);
     if let Some(token) = remote.token.as_deref() {
         req = req.header("authorization", format!("Bearer {token}"));
     }
@@ -706,11 +766,7 @@ pub(crate) async fn fetch_remote_branches(
     if !resp.status().is_success() {
         return Err(crate::http::server_error(resp).await);
     }
-    let list: RemoteBranchList = resp
-        .json()
-        .await
-        .map_err(|e| OakError::Http(e.to_string()))?;
-    Ok(list.branches)
+    resp.json().await.map_err(|e| OakError::Http(e.to_string()))
 }
 
 /// How the local head of a branch relates to the remote head observed while
@@ -1040,7 +1096,7 @@ async fn probe_remote_description(
         "{}/api/{}/{}/branches",
         remote.remote_url, remote.owner, remote.repo_name
     );
-    let resp = with_token(client.get(&list_url))
+    let resp = with_token(client.get(&list_url).query(&[("name", branch)]))
         .send()
         .await
         .map_err(|e| OakError::Http(e.to_string()))?;

@@ -34,10 +34,8 @@ async fn resolve_revision(remote: &RemoteIdentity, revision: &str) -> Result<(Ha
             "--rev {revision}: abbreviated hashes are ambiguous remotely; pass a branch name or the full 64-character commit hash"
         )));
     }
-    let branches = crate::commands::branch::fetch_remote_branches(remote).await?;
-    let branch = branches
-        .iter()
-        .find(|b| b.name == revision)
+    let branch = crate::commands::branch::fetch_remote_branch(remote, revision)
+        .await?
         .ok_or_else(|| OakError::BranchNotFound(revision.to_string()))?;
     let head = branch
         .head

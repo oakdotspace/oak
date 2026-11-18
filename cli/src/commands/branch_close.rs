@@ -264,15 +264,30 @@ fn exit_code_for(results: &[CloseRow]) -> i32 {
 /// Wall bound for each branch listing (the shared API client has none).
 const LISTING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// The branches a close needs from the remote: the open ones when
+/// `with_open`, plus each of `names` whatever its status.
 async fn list_branches(
     remote: &super::branch::RemoteIdentity,
+    names: &[&str],
+    with_open: bool,
 ) -> std::result::Result<Vec<RemoteBranchData>, String> {
-    match tokio::time::timeout(
-        LISTING_TIMEOUT,
-        super::branch::fetch_remote_branches(remote),
-    )
-    .await
-    {
+    let listing = async {
+        let mut branches = if with_open {
+            super::branch::fetch_remote_branches_with_status(remote, "open").await?
+        } else {
+            Vec::new()
+        };
+        for name in names {
+            if branches.iter().any(|branch| branch.name == *name) {
+                continue;
+            }
+            if let Some(branch) = super::branch::fetch_remote_branch(remote, name).await? {
+                branches.push(branch);
+            }
+        }
+        Ok::<_, oak_core::OakError>(branches)
+    };
+    match tokio::time::timeout(LISTING_TIMEOUT, listing).await {
         Ok(Ok(branches)) => Ok(branches),
         Ok(Err(error)) => Err(error.to_string()),
         Err(_) => Err(format!(
@@ -321,7 +336,7 @@ pub async fn close_many_remote_json(
         };
         // Read as late as possible: a fresh listing per target keeps the
         // read-then-close window to one round trip for every branch.
-        let mut branches = match list_branches(&remote).await {
+        let mut branches = match list_branches(&remote, &[target.branch.as_str()], false).await {
             Ok(branches) => branches,
             Err(error) => {
                 row.detail = Some(format!(
@@ -454,7 +469,15 @@ pub async fn close_many_remote_json(
 
     // Final listing: the open-branch list the caller asked for, plus
     // post-hoc detection of pushes that raced the read-then-close fence.
-    let (open_branches, open_branches_unavailable_reason) = match list_branches(&remote).await {
+    let target_names: Vec<String> = results.iter().map(|row| row.branch.clone()).collect();
+    let target_refs: Vec<&str> = target_names.iter().map(String::as_str).collect();
+    let (open_branches, open_branches_unavailable_reason) = match list_branches(
+        &remote,
+        &target_refs,
+        true,
+    )
+    .await
+    {
         Ok(final_branches) => {
             for row in &mut results {
                 if let Some(branch) = find(&final_branches, &row.branch) {

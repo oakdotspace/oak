@@ -12,7 +12,7 @@ use crate::agent_action::{
     AgentActionContext, AgentActionDetailInput, AgentActionState, RemoteFreshnessInput,
 };
 use crate::commands::branch::{
-    fetch_remote_branches, RemoteBranchData, RemoteIdentity, RemoteWorkspace,
+    fetch_remote_branches_with_status, RemoteBranchData, RemoteIdentity, RemoteWorkspace,
 };
 use crate::commands::review::{branch_triage_evidence, BranchComparison, MergePreviewJson};
 use crate::output;
@@ -1004,7 +1004,8 @@ pub async fn remote_branch_triage_json(
     let workspace = RemoteWorkspace::open(path)?;
     let repo = workspace.repo;
     let remote = workspace.remote;
-    let remote_branches = fetch_remote_branches(&remote).await?;
+    let remote_branches =
+        fetch_remote_branches_with_status(&remote, status.unwrap_or("all")).await?;
     let mut branches: Vec<(String, Option<String>)> = remote_branches
         .iter()
         .filter(|branch| branch.name != against)

@@ -452,9 +452,12 @@ fn change(
     }
     // ...and no commits the server doesn't have.
     let workspace = super::branch::RemoteWorkspace::open(work_tree)?;
-    let remote_branches = rt.block_on(super::branch::fetch_remote_branches(&workspace.remote))?;
+    let on_server = rt.block_on(super::branch::fetch_remote_branch(
+        &workspace.remote,
+        &branch,
+    ))?;
     let local_head = repo.get_branch_head(&branch)?;
-    let on_server = remote_branches.iter().find(|b| b.name == branch);
+    let on_server = on_server.as_ref();
     let unpushed = match on_server {
         Some(b) => b.head.as_deref() != local_head.as_ref().map(|h| h.as_str()),
         None => local_head != repo.get_branch_head(oak_core::DEFAULT_BRANCH)?,

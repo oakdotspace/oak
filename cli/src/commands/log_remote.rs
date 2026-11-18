@@ -304,13 +304,10 @@ pub async fn run_json(
         Some(hash) => (hash, "from_argument", branch.map(str::to_string)),
         None => {
             let name = branch.unwrap_or(oak_core::DEFAULT_BRANCH);
-            let branches =
-                crate::commands::branch::fetch_remote_branches(&workspace.remote).await?;
-            walker.budget.record_branch_list_request();
-            let listed = branches
-                .iter()
-                .find(|candidate| candidate.name == name)
+            let listed = crate::commands::branch::fetch_remote_branch(&workspace.remote, name)
+                .await?
                 .ok_or_else(|| OakError::BranchNotFound(name.to_string()))?;
+            walker.budget.record_branch_list_request();
             let head = listed
                 .head
                 .as_deref()
