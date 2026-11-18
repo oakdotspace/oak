@@ -1,58 +1,23 @@
 # Oak
 
-This repository is [Oak](https://oak.space), version control built for you
-and your agents. The root is a Cargo workspace: a reusable VCS library and the
-`oak` command-line client. The server, web app and public site live in
-[`server/`](server/), a workspace of its own.
+Version control for agents.
 
-Oak doesn't run agents. Bring your own (Claude Code, Codex, Cursor, …) and it
-works through the `oak` CLI. A branch is one unit of work, usually one agent
-session. The branch description takes the place of per-commit messages, and
-shallow and sparse clones let you start on a big repo without pulling all of it.
+We're building a new collaboration system for a non-human future. Below is
+why you might use Oak instead of git.
 
-| Crate | Path | crates.io | What it is |
-|-------|------|-----------|------------|
-| `oakvcs-core` | [`core/`](core/) | [`oakvcs-core`](https://crates.io/crates/oakvcs-core) | The VCS foundation: BLAKE3 content hashing, content-defined chunking, diff/merge, the Blob/Manifest/Commit/Tree data model, and an optional client-side local repository (SQLite + git backends). |
-| `oakvcs-cli` | [`cli/`](cli/) | [`oakvcs-cli`](https://crates.io/crates/oakvcs-cli) | The `oak` binary that builds on `oakvcs-core`. |
-
-## Using the library in your own project
-
-`oakvcs-core` is usable on its own — e.g. to build an Oak integration into
-another tool or engine. Pull in just the content-addressed data model and
-hashing (no SQLite/git) with default features off:
-
-```toml
-[dependencies]
-oakvcs-core = { version = "0.114.0", default-features = false }
-```
-
-The crate is published as `oakvcs-core` but imported as `oak_core`.
-
-Add the default `local-repo` feature when you also want the on-disk
-`Repository` (SQLite) backend.
-
-## Installing the CLI
-
-Oak is in **public beta** (v0.114.0). The quickest way in is the prebuilt
-`oak` binary:
+Install the CLI:
 
 ```bash
 curl -fsSL oak.space/install | sh
 ```
 
-The `sh` installer supports **macOS (Apple Silicon and Intel)** and **Linux
-(x86_64)** — it picks the native binary for the machine it runs on. After
-install, `oak upgrade` updates the binary in place.
+On Windows, in PowerShell:
 
-There is one release line during the beta. We release once a day, at 2 PM
-Pacific, on days when something landed.
+```powershell
+irm https://oak.space/install.ps1 | iex
+```
 
-Linux ARM64 binaries are published too, but the installer doesn't select them
-yet; download the Linux ARM64 build below for now.
-
-### Downloads
-
-Each link serves the latest `oak` for that platform:
+Or download a binary:
 
 | Platform | Download |
 |---|---|
@@ -62,170 +27,117 @@ Each link serves the latest `oak` for that platform:
 | Linux ARM64 | [oak-linux-arm64](https://oak.space/api/releases/latest/linux-arm64) |
 | Windows x86_64 | [oak-windows-x86_64.exe](https://oak.space/api/releases/latest/windows-x86_64) |
 
-Add `/sha256` or `/minisig` to a link for its checksum or minisign signature,
-and swap `latest` for a version (`v0.114.0`) to pin one. Make the file
-executable, rename it `oak` (`oak.exe` on Windows) and put it on your `PATH`.
-What changed in each release is in [`docs/`](docs/) as `release-X.Y.Z.md`.
+The install script covers macOS and Linux x86_64. On Linux ARM64, use the
+download above. Rename the file to `oak` (`oak.exe` on Windows), make it
+executable and put it on your `PATH`. `oak upgrade` keeps it current.
 
-### Windows (x86_64)
-
-The `curl … | sh` installer is Unix-only; Windows has a PowerShell
-counterpart:
-
-```powershell
-irm https://oak.space/install.ps1 | iex
-```
-
-It installs `oak.exe` to `%USERPROFILE%\.local\bin` and adds that directory to
-your user `PATH`. You can also take `oak-windows-x86_64.exe` from
-[Downloads](#downloads), or build from crates.io with
-`cargo install oakvcs-cli`. `oak upgrade` then updates it in place.
-
-Prefer to build from crates.io? Install with Cargo instead (works on macOS,
-Linux, and Windows — the TLS stack uses rustls + `ring`, so no C/NASM build
-toolchain is required):
+## Quick start
 
 ```bash
-cargo install oakvcs-cli   # builds and installs the `oak` binary
+oak clone acme/app            # or `oak init` in a new directory
+cd app
+oak switch -c fix-login       # a new branch off the latest main
+# ...make changes...
+oak commit                    # checkpoint everything; commits have no message
+oak desc "Fix the login redirect"   # the branch description becomes the merge message
+oak push                      # publish the branch
+oak merge                     # squash-merge it onto main
 ```
 
-To set up shell completion for bash, zsh or fish:
+`oak finish --desc-file desc.md` sets the description, checkpoints and pushes
+in one step. To teach your agent how Oak differs from git, run
+`oak skill install`.
+
+Full docs are at [oak.space/docs](https://oak.space/docs), and every command
+has `oak <command> --help`.
+
+## Philosophy
+
+Imagine what making software will be like in two years. Agents are going to
+write a _lot_ of perfect code, and we're nearly there already.
+
+If agents can write perfect code, several things change.
+
+**Reviews are meaningless.** In the old world, reviews were useful for
+improving code, catching bugs and enforcing conventions. Agents don't make
+those kinds of mistakes. They already write code better than humans, and
+having agents review code that other agents wrote is duplicate effort, and
+slow. Good code doesn't need to be reviewed.
+
+**CI is useless.** Agents already run tests locally while they make their
+changes. Running builds and tests in the cloud, separate from development, is
+expensive and slow compared to leaving that work with the agent already doing
+the task.
+
+**Coordination is hard.** With agents rapidly changing huge amounts of code,
+every agent needs to stay as up to date as possible so it doesn't change, or
+depend on, stale code.
+
+**Security and permissions matter.** If you want your agents to be as
+powerful as possible, they need as much context as possible. That also makes
+it important to limit that power and put guardrails in place where you can.
+
+We're building Oak to be opinionated for these extremes:
+
+- No review system
+- No CI system
+- Monorepos are first-class
+- Trunk-based development is first-class
+
+**No review system.** Agents push their work when it's done and merge it in.
+There are no extra steps between done and merged.
+
+**No CI system.** Agents test their work locally and merge when it passes.
+That cuts the time and cost of every merge. When you want a shared record of
+what has passed, [marks](https://oak.space/docs/marks) are named pointers on
+`main` that people and bots move forward.
+
+**Monorepos are first-class.** Coordinating changes across groups and
+services becomes linear, which makes keeping agents up to date simpler. Path
+rules let you control who can see and change each folder, and shallow and
+sparse clones let an agent start on a big repo without pulling all of it.
+
+**Trunk-based development is first-class.** Every branch comes off `main`
+and merges back as soon as possible, which reduces the chance of conflicts.
+Changes land quickly, and get fixed quickly when needed.
+
+## Scale
+
+Oak is aiming to meet the needs of software development two years from now.
+That means:
+
+- 1M+ open branches
+- 1K+ merges a second into one `main`
+- 100M to 1B files per repo
+- 1 PB per repo
+- 100K+ repos
+
+These are goals, not where Oak is today.
+
+## This repository
+
+| Path | What it is |
+|---|---|
+| [`cli/`](cli/) | The `oak` command-line client, published as [`oakvcs-cli`](https://crates.io/crates/oakvcs-cli) |
+| [`core/`](core/) | The VCS library the CLI builds on, published as [`oakvcs-core`](https://crates.io/crates/oakvcs-core) |
+| [`docs/`](docs/) | Release notes (`release-X.Y.Z.md`) and design notes |
+
+Build from source with Cargo:
 
 ```bash
-oak completions --install
+cargo install oakvcs-cli      # install the latest release
+cargo build --workspace       # or build this checkout
 ```
 
-It writes the script where your shell loads completions from and prints any
-line your startup file still needs. `oak completions <shell>` prints the
-script instead (`elvish` and `powershell` too).
-
-## Teaching your agent to drive Oak
-
-Oak bundles an agent skill in the open [Agent
-Skills](https://code.claude.com/docs/en/skills) format — a `SKILL.md` plus
-reference files that tell a coding agent how Oak differs from git (flat
-branches off main, messageless commits, branch descriptions, marks) so it
-stops reaching for `git status`:
-
-```bash
-oak skill install            # into this repo's .claude/skills/ — commit it
-oak skill install --global   # into ~/.claude/skills/ for every project
-```
-
-The files are baked into the binary, so the installed skill always documents
-the CLI version that wrote it; re-run after `oak upgrade` to refresh it. The
-source of truth is
-[`cli/src/commands/skill/oak-vcs/`](cli/src/commands/skill/oak-vcs/).
-
-A task starts and ends with two commands:
-
-```bash
-oak start "fix the login redirect"   # branch from main, described, pushed
-oak finish --desc-file desc.md       # describe, checkpoint, publish
-```
-
-## Using Oak from an MCP client
-
-Agents with a shell do best with the CLI and its skill (`oak skill install`).
-For clients that connect to a URL, like Claude's connectors, Oak runs an
-[MCP](https://modelcontextprotocol.io) server at `https://oak.space/mcp`. See
-[MCP server](https://oak.space/docs/mcp).
-
-## Marks
-
-Oak runs none of your code on the server: test locally, and merge once you're
-up to date with main. A **mark** records what has passed what: a named pointer
-to a commit on `main` that people and bots move forward (`server-good`,
-`server-prod`, `cli-released`). A mark can require others to be at or past a
-commit before it moves there, and a deploy is a mark a machine follows.
-
-```bash
-oak mark list                                   # each mark and how far behind main it is
-oak mark move server-good main --note "tests pass"
-oak mark follow server-prod --run scripts/deploy.sh   # on the deploy machine
-oak report main --name tests --body "412 passed"      # say how it went
-```
-
-A report is free text about a commit under a name; its first line shows on
-History. See [the marks docs](https://oak.space/docs/marks) and
-[reports](https://oak.space/docs/reports).
-
-## Working with large monorepos
-
-Two ways to avoid pulling a whole monorepo, and they combine:
-
-- **Shallow clones** — `oak clone <org>/<repo> --shallow` takes only the newest
-  commit, with the full working tree and none of the history.
-- **Sparse (partial) clones** — Perforce-style, when you want a plain on-disk
-  checkout scoped to a subtree:
-
-  ```bash
-  oak clone acme/monorepo --path services/api --path libs/shared
-  oak sparse add libs/proto   # widen the cone
-  oak sparse disable          # back to a full checkout
-  ```
-
-  Add `--json` to a named Oak clone for one machine-readable acquisition
-  receipt. It records the requested history and cone, the resulting exact
-  head/manifest, observed object and unique chunk counts, materialization
-  counts, and explicitly unavailable transport/disk measurements. Legacy
-  fallback phases remain visible rather than being folded into a false
-  single-pass claim.
-
-  Only files under the cone are downloaded and written; the rest of the tree
-  is listed but its content is withheld, and commits carry the out-of-cone
-  paths forward untouched (narrowing never deletes them). The same
-  withhold-content mechanism powers server-side **path permissions** —
-  directory-level access set on the server as path rules owned by
-  groups (see `oak access`, `oak owners` and `oak group`).
-  `OAK_ALLOW_PARTIAL_CLONE=1` is a separate recovery flag that skips, rather
-  than errors on, blobs a broken server failed to ship.
-
-Every clone first negotiates a bounded metadata integrity profile; merely
-being logged in does not trigger object-store probes. If the proof runs out
-of its history/tree/path or wall-time budget, the result is *inconclusive*
-(exit 8), not a content failure: Oak never narrows or waives on its own, and
-recommends the exact `--shallow` retry first. When the server issued a
-snapshot pin for that inconclusive proof, it also offers the explicit
-`--allow-unverified-integrity` retry, which proceeds without proving
-completeness while the pull still verifies transferred hashes. `--allow-legacy-scope` is the separate, explicit compatibility waiver
-for an accessible older server that cannot prove branch/depth/sparse scope.
-Use `oak doctor --repo ORG/REPO --verify metadata --json` for a cheap bounded
-diagnostic and the platform-admin `oak doctor blob HASH --repo ORG/REPO --json`
-for bounded target byte evidence (`--depth N --branch NAME` selects a wider
-explicit history scope).
-
-## Building from source
-
-```bash
-cargo build --workspace        # builds oak-core + the oak binary
-cargo test  -p oakvcs-cli      # CLI tests (incl. wiremock HTTP tests)
-make build                     # release build + the CLI release tooling
-make release-proof             # non-mutating launch/release readiness proof
-```
-
-The CLI depends on `oak-core` via an in-workspace path, so a plain
-`cargo build` works against the local `core/` checkout with no extra setup.
-See [`docs/release-readiness.md`](docs/release-readiness.md) for the release
-proof and crates.io publish-order checks.
-
-## Feedback
-
-`oak feedback` files a feature request or bug report against Oak from the
-terminal and prints back a tracking reference (`fb-N`). It takes `-m`, a file,
-or stdin, opens `$EDITOR` with a template when given nothing on a TTY, and
-exits rather than blocking when there's no terminal — so an agent can file one
-mid-task without stalling:
-
-```bash
-oak feedback -m "oak diff --print panics on a closed pipe" --json
-```
+Found a bug or want something? `oak feedback -m "..."` files it from the
+terminal.
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE). The server in [`server/`](server/) is
-AGPL-3.0-only; see [server/LICENSE](server/LICENSE).
+Apache-2.0. See [LICENSE](LICENSE).
 
 ## AI
 
-This repo was written almost entirely using AI with human oversight. If you see anything that needs fixed or would like to contribute, please email zach@oak.space or reach out on [Discord](https://discord.gg/UUPfUaeDnS).
+Much of Oak's code and documentation is written by AI agents, with human
+oversight. If you see anything that needs fixing or would like to contribute,
+email zach@oak.space or reach out on [Discord](https://discord.gg/UUPfUaeDnS).
