@@ -101,13 +101,6 @@ pub(crate) const REGISTRY: &[EnvVar] = &[
     },
     EnvVar {
         read_by: "oak",
-        name: "OAK_NO_AUTO_UPDATE",
-        category: "network",
-        policy: ValuePolicy::Shown,
-        description: "Any value stops the nightly channel from installing new builds in the background; the update notice still prints.",
-    },
-    EnvVar {
-        read_by: "oak",
         name: "OAK_URL",
         category: "network",
         policy: ValuePolicy::NormalizedUrl,
@@ -307,7 +300,7 @@ pub(crate) const REGISTRY: &[EnvVar] = &[
         name: "HOME",
         category: "paths",
         policy: ValuePolicy::Shown,
-        description: "Locates ~/.config/oak (credentials, update channel and check state).",
+        description: "Locates ~/.config/oak (credentials and update-check state).",
     },
     EnvVar {
         read_by: "oak",
@@ -414,12 +407,6 @@ pub(crate) const EXPORTED: &[(&str, &str)] = &[
     ),
 ];
 
-/// Read by the compiler when a release workflow builds oak (the build's
-/// channel and id, see `update_channel`); never read at runtime. The report
-/// shows their baked-in values as `oak_build_channel` / `oak_build_id`.
-#[cfg(test)]
-pub(crate) const BUILD_TIME: &[&str] = &["OAK_BUILD_CHANNEL", "OAK_BUILD_ID"];
-
 /// Read only by Oak's own test suite; never consulted by user commands.
 #[cfg(test)]
 pub(crate) const TEST_ONLY: &[&str] = &[
@@ -470,9 +457,10 @@ struct UpdateCheck {
     enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     disabled_by: Option<&'static str>,
-    /// `stable` or `nightly`, as saved by `oak upgrade --channel`.
+    /// Always `stable`: there is one release line. Kept for the append-only
+    /// JSON contract.
     channel: &'static str,
-    /// Where the channel choice is saved (absent file means stable).
+    /// Always null (there is no channel setting). Kept for the JSON contract.
     channel_file: Option<String>,
     endpoint: String,
     interval_secs: u64,
@@ -485,15 +473,9 @@ struct UpdateCheck {
     last_check_unix: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     next_check_due_unix: Option<u64>,
-    /// On the nightly channel, whether a new build is installed in the
-    /// background by a detached `oak upgrade --auto`.
+    /// Always false: the check only prints a notice. Kept for the JSON
+    /// contract.
     auto_update: bool,
-    /// Why it isn't (nightly channel only): `OAK_NO_AUTO_UPDATE`,
-    /// `debug_build`, `cargo_target_dir`, or `unknown_executable`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    auto_update_blocked_by: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    auto_update_log: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -501,13 +483,6 @@ struct Report {
     schema_version: u32,
     kind: &'static str,
     oak_version: &'static str,
-    /// Channel a release build was stamped with (`OAK_BUILD_CHANNEL` at
-    /// compile time); absent for stable and local builds.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    oak_build_channel: Option<&'static str>,
-    /// The build's id within that channel, e.g. `20261027.b8d19ad`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    oak_build_id: Option<&'static str>,
     /// What `variables` covers: every variable Oak's own code reads, plus
     /// the dependency-honored ones Oak knows about. Not exhaustive for
     /// dependencies.
@@ -603,22 +578,12 @@ fn update_check() -> UpdateCheck {
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
         .and_then(|value| value.get("last_check").and_then(|v| v.as_u64()));
     let interval = super::version_check::CHECK_INTERVAL_SECS;
-    let channel = super::update_channel::selected();
-    let nightly = channel == super::update_channel::Channel::Nightly;
-    let auto_blocked_by = super::version_check::auto_update_blocked_by();
     UpdateCheck {
         enabled: !disabled,
         disabled_by: disabled.then_some("OAK_NO_UPDATE_CHECK"),
-        channel: channel.as_str(),
-        channel_file: super::update_channel::settings_path().map(|path| path.display().to_string()),
-        endpoint: match channel {
-            super::update_channel::Channel::Stable => {
-                format!("{}/api/releases/latest", super::upgrade::release_base_url())
-            }
-            super::update_channel::Channel::Nightly => super::upgrade::detect_platform()
-                .map(super::update_channel::nightly_signature_url)
-                .unwrap_or_default(),
-        },
+        channel: "stable",
+        channel_file: None,
+        endpoint: format!("{}/api/releases/latest", super::upgrade::release_base_url()),
         interval_secs: interval,
         timeout_secs: super::version_check::TIMEOUT_SECS,
         blocking_after_success: true,
@@ -632,12 +597,7 @@ fn update_check() -> UpdateCheck {
         state_file: state_file.map(|path| path.display().to_string()),
         last_check_unix: last,
         next_check_due_unix: last.map(|last| last.saturating_add(interval)),
-        auto_update: nightly && !disabled && auto_blocked_by.is_none(),
-        auto_update_blocked_by: if nightly { auto_blocked_by } else { None },
-        auto_update_log: nightly
-            .then(super::version_check::auto_update_log_path)
-            .flatten()
-            .map(|path| path.display().to_string()),
+        auto_update: false,
     }
 }
 
@@ -646,8 +606,6 @@ pub fn run(json: bool) -> Result<()> {
         schema_version: 1,
         kind: "environment",
         oak_version: env!("CARGO_PKG_VERSION"),
-        oak_build_channel: super::update_channel::build_channel(),
-        oak_build_id: super::update_channel::build_id(),
         coverage: "oak_reads_plus_known_dependency_vars",
         variables: REGISTRY.iter().map(report_variable).collect(),
         exported_to_child_processes: EXPORTED
@@ -676,27 +634,16 @@ pub fn run(json: bool) -> Result<()> {
     let check = &report.background_network.update_check;
     crate::output::print_line("");
     crate::output::print_line(&format!(
-        "Update check: {} on the {} channel — at most once per {} h after a successful command, {} s timeout, {}",
+        "Update check: {} — at most once per {} h after a successful command, {} s timeout, {}",
         if check.enabled {
             "enabled"
         } else {
             "disabled (OAK_NO_UPDATE_CHECK)"
         },
-        check.channel,
         check.interval_secs / 3600,
         check.timeout_secs,
         check.endpoint
     ));
-    if check.auto_update {
-        crate::output::print_line(&format!(
-            "Auto-update: a new nightly build is installed in the background by `oak upgrade --auto` (log: {}).",
-            check.auto_update_log.as_deref().unwrap_or("~/.config/oak/auto-update.log")
-        ));
-    } else if let Some(reason) = check.auto_update_blocked_by {
-        crate::output::print_line(&format!(
-            "Auto-update: off ({reason}); new nightly builds are only announced."
-        ));
-    }
     crate::output::print_line("No other background network activity.");
     Ok(())
 }
@@ -760,7 +707,6 @@ mod tests {
             .map(|var| var.name)
             .chain(EXPORTED.iter().map(|(name, _)| *name))
             .chain(TEST_ONLY.iter().copied())
-            .chain(BUILD_TIME.iter().copied())
             .map(str::to_string)
             .collect();
         let missing: Vec<_> = found.difference(&known).collect();

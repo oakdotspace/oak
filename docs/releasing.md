@@ -1,8 +1,14 @@
 # Releasing the CLI
 
-A stable `oak` release builds, signs and publishes on one Apple Silicon Mac,
-the release Mac. It follows oak/oak's `cli-released` mark: moving the mark to
-a commit on `main` releases that commit. The follower
+There is one release line during the beta: no stable or nightly channels.
+Every `oak` release builds, signs and publishes on one Apple Silicon Mac, the
+release Mac, in one of two ways:
+
+- **The daily release**, at 2 PM Pacific, of `main`'s head (see below).
+- **A mark move**: the Mac follows oak/oak's `cli-released` mark, so moving
+  the mark to a commit on `main` releases that commit.
+
+The follower
 ([`server/ops/marks/cli-release-follow.sh`](../server/ops/marks/cli-release-follow.sh),
 run by `oak mark follow cli-released`) runs every phase of
 [`scripts/release-oak-ci.sh`](../scripts/release-oak-ci.sh) at the move's
@@ -45,27 +51,40 @@ oak/oak's CLI marks (runbook 17 creates them):
 A move to a commit the marks it requires haven't reached is refused, and the
 refusal names them.
 
-## Nightly builds
+## The daily release
 
 A launchd timer on the release Mac
-([`server/ops/marks/cli-nightly.sh`](../server/ops/marks/cli-nightly.sh),
-`space.oak.cli-nightly.plist`) builds what `cli-good` points at (main's head
-when there is no such mark) once a day with the same script
-(`RELEASE_CHANNEL=nightly`). It ships every target, stamped
-`OAK_BUILD_CHANNEL=nightly` and `OAK_BUILD_ID=YYYYMMDD.<first 8 hex of the Oak
-commit>`, and minisigned with the release key under the trusted comment
-`oak-nightly version=vX.Y.Z build=<id> commit=<Oak commit>`. It stages them on
-oak.space as the release version `nightly`, replacing the previous night's,
-and never promotes it, so `/api/releases/latest`, `install.sh` and stable
-`oak upgrade` never see it. When every platform already serves a nightly of
-the commit, the build stops after the preflight. To build one now:
-`launchctl kickstart gui/$(id -u)/space.oak.cli-nightly` on the Mac.
-`NIGHTLY_FORCE=true` in the plist's environment rebuilds an unchanged commit.
+([`server/ops/marks/cli-daily.sh`](../server/ops/marks/cli-daily.sh),
+`space.oak.cli-daily.plist`) starts every hour and goes ahead once a day, at
+the first run at or after 2 PM America/Los_Angeles (so daylight saving time
+and the Mac's own time zone don't matter), when someone is awake to fix what
+it ships. It releases `main`'s head:
 
-Users opt in with `oak upgrade --channel nightly`. The client fetches
-`/api/releases/nightly/<platform>/minisig`, reads the version and build from
-its trusted comment, and installs the binary only after it verifies against
-that signature.
+1. [`scripts/release-daily-version.sh`](../scripts/release-daily-version.sh)
+   reads the latest release. If it was built from the same commit (every
+   release's signatures carry the trusted comment
+   `oak-release version=vX.Y.Z commit=<Oak commit>`), there is nothing to do.
+2. It picks the version. `Cargo.toml` holds the base version: when the base
+   hasn't been released yet it is the version, and otherwise the next patch
+   after the latest release (`v0.117.0` released, then `v0.117.1`,
+   `v0.117.2`, ...). The patch version is written into the Mac's own checkout
+   only; nothing is committed to `main`.
+3. `cli-release-follow.sh` runs every phase of the release script, as for a
+   mark move.
+
+A run that fails isn't retried hourly. To run it again, or to release right
+now, run `DAILY_FORCE=true ~/oak-runner/bin/cli-daily.sh` on the Mac as the
+release user; that skips the clock and the already-released check.
+`DAILY_MARK=<mark>` releases that mark's commit instead of `main`'s head.
+
+### CLIs from before the single line
+
+Binaries that followed the retired nightly channel only look at oak.space's
+old `nightly` version, which no longer changes, so they need the installer
+once (`curl -fsSL https://oak.space/install | sh`). Binaries on stable pick
+the daily releases up as ordinary updates. The installers and `oak upgrade`
+ignore an old `OAK_CHANNEL`, `--channel`, `--canary` or
+`~/.config/oak/update.json`.
 
 ## One-time setup
 
@@ -74,7 +93,7 @@ that signature.
    colima + docker, llvm, cargo-xwin, minisign, jq and the darwin and
    windows-msvc rust targets, and checks for the `oak` CLI. Keep the Mac awake
    on power: a release waits until it wakes.
-2. **The follower and the timer:** runbook 17, step 6
+2. **The follower and the daily timer:** runbook 17, step 6
    (`server/ops/runbooks/17-marks-cutover.md`, internal). The secrets are files
    in `~/.config/oak-release/secrets/`, each going only to the phases that use
    it:
@@ -90,12 +109,16 @@ that signature.
    `RELEASE_DRY_RUN=true` in the follower's plist environment builds and signs
    without publishing.
 
-## Each release
+## A release with notes
 
-1. **Bump** `[workspace.package].version` in `Cargo.toml`, add the release
-   notes as `docs/release-X.Y.Z.md` (they become the release's notes), and
-   merge to `main`.
-2. **Move the marks** once the CLI tests pass at that commit:
+The daily release ships whatever landed, with no notes. For a release worth
+notes:
+
+1. **Bump** `[workspace.package].version`, `core/Cargo.toml`'s version and the
+   `oak-core` dependency version in `Cargo.toml` (and both lockfiles), add the
+   notes as `docs/release-X.Y.Z.md`, and merge to `main`.
+2. **Release it**: wait for the next daily release, which picks up the new
+   base version, or move the marks once the CLI tests pass at that commit:
 
    ```sh
    oak mark move cli-good <commit> --repo oak/oak --note "cli tests pass"
@@ -113,11 +136,13 @@ that signature.
 4. **Publish the crates** by hand, from a checkout at the release commit with
    a crates.io token: `cargo publish -p oakvcs-core`, wait for crates.io's
    index to show it, then `cargo publish -p oakvcs-cli`
-   (`scripts/release-proof.sh` checks the versions line up first).
+   (`scripts/release-proof.sh` checks the versions line up first). Daily
+   patch versions aren't committed, so only these releases go to crates.io.
 
 ## When a release fails
 
-Move `cli-released` to the same commit again: each move is a fresh run. The
+Run the daily release again with `DAILY_FORCE=true`, or move `cli-released`
+to the same commit again: each run is fresh. The
 preflight reads oak.space's promotion state before building anything and
 picks the mode (`release_decide_mode` in `scripts/release-state.sh`):
 

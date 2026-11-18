@@ -55,8 +55,9 @@ MINISIGN_SECKEY ?=
 # prompt locally, or for a passwordless key (`minisign -G -W`).
 MINISIGN_PASSWORD ?=
 # Optional trusted comment for every signature (`minisign -t`); empty keeps
-# minisign's default. Nightly builds put their version and build id here,
-# which `oak upgrade --channel nightly` reads (scripts/release-oak-ci.sh).
+# minisign's default. scripts/release-oak-ci.sh puts the version and Oak
+# commit here, which the daily release reads back to skip days with nothing
+# new (scripts/release-daily-version.sh).
 MINISIGN_TRUSTED_COMMENT ?=
 
 # macOS notarization. Requires a stored notarytool credential profile, created
@@ -125,13 +126,15 @@ release-proof:
 # CAS hash-map construction, the post-promotion confirmation gate, and the
 # signing-identity derivation (scripts/derive-sign-identity.sh against fixture
 # `security find-identity` output — the 0/1/2/expired identity matrix and the
-# MACOS_SIGN_IDENTITY cross-check).
+# MACOS_SIGN_IDENTITY cross-check), and the daily release's version rule
+# (scripts/release-daily-version.sh).
 # No network; nothing real is staged or promoted; no macOS or keychain needed.
 # Needs jq + python3.
 test-release-scripts:
 	@bash scripts/tests/release-state-test.sh
 	@bash scripts/tests/derive-sign-identity-test.sh
 	@bash scripts/tests/macos-signing-keychain-test.sh
+	@bash scripts/tests/release-daily-version-test.sh
 
 # ----------------------------------------------------------------------------
 # Release binaries

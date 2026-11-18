@@ -2456,14 +2456,14 @@ fn main() {
             force,
             channel,
             canary,
-            auto,
-        } => rt.block_on(async {
-            if auto {
-                commands::upgrade::run_auto().await
-            } else {
-                commands::upgrade::run(force, canary, channel).await
+        } => {
+            if channel.is_some() || canary {
+                output::info(
+                    "There is one release line now, so --channel and --canary are ignored.",
+                );
             }
-        }),
+            rt.block_on(commands::upgrade::run(force))
+        }
 
         Commands::Login { remote } => (|| {
             let remote = remote_arg_or_env_or_default(remote.as_deref())?;
@@ -3033,7 +3033,7 @@ fn run_doctor_subcommand(
 fn print_help() {
     use output::colors::*;
 
-    let version = commands::update_channel::version_line();
+    let version = env!("CARGO_PKG_VERSION");
 
     // Monochrome wordmark banner. The old green tree-glyph mark is retired
     // — the oak symbol is now the compass mark used on oak.space, which a

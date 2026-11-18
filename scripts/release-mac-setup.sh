@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Set up an Apple Silicon Mac as Oak's release Mac: the toolchain the
 # `cli-released` follower (server/ops/marks/cli-release-follow.sh) and the
-# nightly timer (server/ops/marks/cli-nightly.sh) build with. Idempotent;
+# daily release timer (server/ops/marks/cli-daily.sh) build with. Idempotent;
 # re-run it after a macOS or Command Line Tools update. Installing the
 # follower itself is runbook 17, step 6 (server/ops/runbooks/).
 #
@@ -84,6 +84,6 @@ cat <<'NEXT'
 Next (runbook 17, step 6):
   * Keep this Mac awake on power, or releases wait until it wakes:
     System Settings → Energy → "Prevent automatic sleeping".
-  * Install the release secrets, the follower and the nightly timer from
+  * Install the release secrets, the follower and the daily release timer from
     server/ops/marks/.
 NEXT

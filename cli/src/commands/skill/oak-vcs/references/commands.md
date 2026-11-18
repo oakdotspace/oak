@@ -1181,18 +1181,13 @@ a remote mutation committed; remote failures set `retryable: false` and do
 not prescribe an automatic retry. The
 anonymous-capable feedback submission command retains its separate reporting.
 
-### oak completions SHELL / oak completions --install [SHELL] / oak upgrade [-f] [--channel stable|nightly | --canary]
+### oak completions SHELL / oak completions --install [SHELL] / oak upgrade [-f]
 Shell completions: print the script, or `--install` it into the shell's
 completions directory (bash, zsh, fish; shell from `$SHELL` if not named),
 printing any startup-file line still needed without editing the file.
-Self-upgrade: `oak upgrade` follows the saved update
-channel (stable by default). `--channel nightly` switches to the daily build of
-the tip of `main` and remembers it for later upgrades and the daily notice;
-`--channel stable` switches back. `--canary` installs the current nightly build
-once without changing the channel. Every channel downloads from oak.space
-(`OAK_URL`). `oak environment --json` reports the channel
-(`background_network.update_check.channel`) and a nightly binary's
-`oak_build_channel` / `oak_build_id`.
+Self-upgrade: `oak upgrade` installs the latest release from oak.space
+(`OAK_URL`), after checking its signature. There is one release line,
+released daily; `-f` skips the confirmation.
 
 ### oak skill install [--global]
 Install this agent skill into the repo's `.claude/skills/` (or

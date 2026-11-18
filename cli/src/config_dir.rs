@@ -2,10 +2,11 @@
 //! `XDG_CONFIG_HOME` is unset, empty or not an absolute path (the XDG rule).
 //!
 //! It holds everything the CLI keeps for the user rather than for one
-//! repository: saved logins (`credentials`), the update channel
-//! (`update.json`), the update-check state (`version_check`), the contact
-//! email `oak feedback` remembers (`feedback.json`) and the background
-//! auto-update log and lock.
+//! repository: saved logins (`credentials`), the update-check state
+//! (`version_check`) and the contact email `oak feedback` remembers
+//! (`feedback.json`). Older versions also kept an update channel
+//! (`update.json`) and an auto-update log and lock here; nothing reads them
+//! now.
 //!
 //! Versions before 0.118 kept these files in `~/.oak`. [`file`] moves a file
 //! from there the first time it is asked for, so an existing login keeps

@@ -459,7 +459,6 @@ pub mod switch;
 pub mod sync;
 pub mod tree;
 pub mod triage;
-pub mod update_channel;
 pub mod upgrade;
 pub mod version_check;
 pub mod view;

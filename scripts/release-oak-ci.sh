@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# Stable `oak` releases and nightly builds, phase by phase. The release Mac
-# runs every phase in order for each move of oak/oak's `cli-released` mark
-# (server/ops/marks/cli-release-follow.sh, run by `oak mark follow`), and for
-# the nightly timer (server/ops/marks/cli-nightly.sh). docs/releasing.md has
-# the whole procedure. (The name is from when Oak CI ran it.)
+# `oak` releases, phase by phase. There is one release line. The release Mac
+# runs every phase in order for the daily release at 2 PM Pacific
+# (server/ops/marks/cli-daily.sh, which picks the version with
+# scripts/release-daily-version.sh) and for each move of oak/oak's
+# `cli-released` mark (server/ops/marks/cli-release-follow.sh, run by
+# `oak mark follow`). docs/releasing.md has the whole procedure. (The name is
+# from when Oak CI ran it.)
 #
 # The whole release is ONE run on ONE machine: the release Mac (Apple
 # Silicon) builds every artifact, signs it, and publishes, so nothing is
@@ -44,31 +46,18 @@
 # release is never rebuilt (minisign signatures are timestamped, so a rebuild
 # never byte-matches the promoted sidecars).
 #
-# Nightly (RELEASE_CHANNEL=nightly, from the nightly timer): the same
-# build, signing and verification phases, with these differences.
-#   * Every binary is stamped OAK_BUILD_CHANNEL=nightly and
-#     OAK_BUILD_ID=YYYYMMDD.<first 8 hex of the Oak commit>, so `oak --version`
-#     reads `oak 0.106.0 (nightly 20261027.b8d19ad7)`.
-#   * minisign signs with the trusted comment
-#     `oak-nightly version=vX.Y.Z build=<id> commit=<Oak commit>`, which is
-#     how `oak upgrade --channel nightly` learns what's published without
-#     downloading a binary (cli/src/commands/update_channel.rs).
-#   * Publishing stages everything on oak.space as the fixed version
-#     `nightly`, replacing last night's, and never promotes it: no outbox, and
-#     /api/releases/latest never moves. The preflight skips the build when
-#     every platform already serves this commit (NIGHTLY_FORCE=true rebuilds
-#     anyway).
+# Every artifact is minisigned with the trusted comment
+# `oak-release version=vX.Y.Z commit=<Oak commit>`, which is how the daily
+# run tells whether the latest release already has main's head.
 #
 # Publishing happens only for a build of `main` with RELEASE_DRY_RUN unset.
 # Anything else (a dry run, a local run) builds and signs, then stops. A dry run may also lack
 # the signing secrets: it then builds ad-hoc-signed binaries.
 #
 # Environment: OAK_COMMIT, OAK_MOVE_ID and OAK_LINE (set by `oak mark follow`
-# for the move, or by cli-nightly.sh; the deprecated OAK_CI_COMMIT,
+# for the move, or by cli-daily.sh; the deprecated OAK_CI_COMMIT,
 # OAK_CI_RUN_ID and OAK_CI_BRANCH are read when they are unset),
-# RELEASE_CHANNEL (stable, the
-# default, or nightly), NIGHTLY_FORCE, RELEASE_DRY_RUN, RELEASE_VERSION
-# (optional vX.Y.Z check), OAK_URL, RELEASE_OUTBOX, SIGNING_KEYCHAIN (from
+# RELEASE_DRY_RUN, RELEASE_VERSION (optional vX.Y.Z check), OAK_URL, RELEASE_OUTBOX, SIGNING_KEYCHAIN (from
 # prepare), and per-step secrets: OAK_ADMIN_API_KEY, MINISIGN_SECKEY,
 # MINISIGN_PASSWORD,
 # MACOS_CERT_P12_BASE64, MACOS_CERT_PASSWORD, MACOS_KEYCHAIN_PASSWORD,
@@ -98,15 +87,8 @@ PLATFORMS=(darwin-arm64 darwin-x86_64 linux-x86_64 linux-arm64 windows-x86_64)
 die() { echo "error: $*" >&2; exit 1; }
 warn() { echo "warning: $*" >&2; }
 
-CHANNEL="${RELEASE_CHANNEL:-stable}"
-case "$CHANNEL" in
-  stable|nightly) ;;
-  *) die "RELEASE_CHANNEL must be stable or nightly, not '$CHANNEL'." ;;
-esac
-# The oak.space release version the nightly occupies. Never promoted.
-NIGHTLY_VERSION=nightly
-
-is_nightly() { [ "$CHANNEL" = nightly ]; }
+[ -z "${RELEASE_CHANNEL:-}" ] || [ "$RELEASE_CHANNEL" = stable ] \
+  || die "RELEASE_CHANNEL=$RELEASE_CHANNEL: there is one release line now (server/ops/marks/cli-daily.sh releases daily)."
 
 # The move this build is for. `oak mark follow` sets OAK_COMMIT, OAK_MOVE_ID
 # and OAK_LINE (`main` for a mark on main); the OAK_CI_* names are the
@@ -136,49 +118,14 @@ fresh_only() {
   fi
 }
 
-# Export the nightly stamp for a build phase (cargo bakes it in through
-# option_env!); a stable build carries none.
-stamp_build() {
-  if is_nightly; then
-    OAK_BUILD_CHANNEL=nightly
-    OAK_BUILD_ID="$(state_get build)"
-    export OAK_BUILD_CHANNEL OAK_BUILD_ID
-  else
-    unset OAK_BUILD_CHANNEL OAK_BUILD_ID
-  fi
-}
+# Older release builds read these at compile time; make sure a stray value
+# in the runner's environment never reaches a binary.
+unset OAK_BUILD_CHANNEL OAK_BUILD_ID
 
-# What `oak --version` must print for this run's binaries.
-expected_version_line() {
-  local version
-  version="$(state_get version)"
-  if is_nightly; then
-    echo "oak ${version#v} (nightly $(state_get build))"
-  else
-    echo "oak ${version#v}"
-  fi
-}
-
-# The trusted comment every nightly artifact is signed with.
-nightly_comment() {
-  echo "oak-nightly version=$(state_get version) build=$(state_get build) commit=$(state_get commit)"
-}
-
-# The Oak commit oak.space's nightly for platform $1 was built from, read off
-# its signature's trusted comment; empty when no nightly is served. Any other
-# failure fails, so an unreadable server never reads as "nothing served".
-served_nightly_commit() {
-  local platform="$1" out="$STATE_DIR/served-$1.minisig" code
-  code=$(curl -sS -o "$out" -w '%{http_code}' "$OAK_URL/api/releases/$NIGHTLY_VERSION/$platform/minisig") || return 1
-  case "$code" in
-    200) sed -nE 's/^trusted comment: oak-nightly .*commit=([0-9a-f]+).*/\1/p' "$out" ;;
-    404) ;;
-    *)
-      echo "GET $OAK_URL/api/releases/$NIGHTLY_VERSION/$platform/minisig returned HTTP $code. Body:" >&2
-      cat "$out" >&2 || true
-      return 1
-      ;;
-  esac
+# The trusted comment every artifact is signed with. scripts/release-daily-version.sh
+# reads the commit back off the latest release's signature.
+release_comment() {
+  echo "oak-release version=$(state_get version) commit=$(state_get commit)"
 }
 
 platform_file() {
@@ -241,10 +188,7 @@ phase_preflight() {
     die "RELEASE_VERSION '$RELEASE_VERSION' != Cargo.toml version '$version'. Bump Cargo.toml or fix the variable."
   fi
   state_put version "$version"
-  if is_nightly; then
-    preflight_nightly "$version"
-    return 0
-  fi
+  state_put commit "${MOVE_COMMIT:-local}"
   echo "Release $version from Oak commit ${MOVE_COMMIT:-(local)} on branch ${MOVE_LINE:-(local)}, run ${MOVE_RUN_ID:-(local)}"
 
   if is_dry_run; then
@@ -297,63 +241,13 @@ phase_preflight() {
   echo "Release mode: $mode"
 }
 
-# The nightly half of the preflight: the build id, the secrets a published
-# nightly needs, and whether oak.space already serves a nightly of this commit.
-preflight_nightly() {
-  local version="$1" commit build
-  commit="${MOVE_COMMIT:-local}"
-  build="$(date -u +%Y%m%d).${commit:0:8}"
-  state_put commit "$commit"
-  state_put build "$build"
-  echo "Nightly $build ($version) from Oak commit $commit on branch ${MOVE_LINE:-(local)}, run ${MOVE_RUN_ID:-(local)}"
-
-  if is_dry_run; then
-    state_put mode fresh
-    echo "Dry run (RELEASE_DRY_RUN=${RELEASE_DRY_RUN:-unset}, branch ${MOVE_LINE:-unset}): build and sign only; nothing is published."
-    return 0
-  fi
-
-  local missing="" name
-  [ -n "${OAK_ADMIN_API_KEY:-}" ] || missing="$missing OAK_ADMIN_API_KEY"
-  for name in MINISIGN_SECKEY MACOS_CERT_P12_BASE64 MACOS_CERT_PASSWORD MACOS_KEYCHAIN_PASSWORD; do
-    local flag="HAS_$name"
-    [ "${!flag:-false}" = "true" ] || missing="$missing $name"
-  done
-  [ -z "$missing" ] || die "a nightly needs these environment secrets:$missing. Add them in Settings -> Environments -> nightly, or set RELEASE_DRY_RUN=true."
-  local code
-  code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$OAK_URL/api/releases/stage" -H 'Content-Type: application/json' -d '{}')
-  case "$code" in
-    400|401) ;;
-    *) die "stage endpoint probe got HTTP $code (expected 400/401): the server can't stage releases." ;;
-  esac
-
-  local platform served mode=current
-  for platform in "${PLATFORMS[@]}"; do
-    served=$(served_nightly_commit "$platform") || die "can't read the nightly oak.space serves for $platform (details above)."
-    echo "Served nightly for $platform: ${served:-none}"
-    [ "$served" = "$commit" ] || mode=fresh
-  done
-  if [ "$mode" = current ] && [ "${NIGHTLY_FORCE:-false}" = true ]; then
-    echo "NIGHTLY_FORCE=true: rebuilding although every platform already serves this commit."
-    mode=fresh
-  fi
-  state_put mode "$mode"
-  if [ "$mode" = fresh ]; then
-    echo "Building nightly $build."
-  else
-    echo "Every platform already serves a nightly of ${commit:0:12}; nothing to do (NIGHTLY_FORCE=true rebuilds)."
-  fi
-}
-
 phase_build_macos() {
   fresh_only
-  stamp_build
   make build-release-macos SIGN_IDENTITY= CARGO="cargo --locked"
 }
 
 phase_build_linux() {
   fresh_only
-  stamp_build
   local image="oak-release-linux-toolchain" cid
   # The toolchain image (cached between releases); its context is just the
   # Dockerfile and rust-toolchain.toml, without macOS extended attributes
@@ -362,8 +256,7 @@ phase_build_linux() {
     | docker build -f scripts/release-linux.Dockerfile -t "$image" -
   # The build runs in a throwaway container, removed with everything it built
   # once the two binaries are out. Zig's linker opens many files at once.
-  # -e NAME passes the stamp through when it's set, and nothing when it isn't.
-  cid="$(docker create --ulimit nofile=65536:65536 -e OAK_BUILD_CHANNEL -e OAK_BUILD_ID "$image" sh -c '
+  cid="$(docker create --ulimit nofile=65536:65536 "$image" sh -c '
     make build-release-linux CARGO="cargo --locked"')"
   # shellcheck disable=SC2064 # expand $cid now
   trap "docker rm -f $cid >/dev/null 2>&1 || true" EXIT
@@ -381,7 +274,6 @@ phase_build_linux() {
 
 phase_build_windows() {
   fresh_only
-  stamp_build
   make build-release-windows-xwin
 }
 
@@ -415,19 +307,12 @@ phase_remove_keychain() {
 phase_verify() {
   fresh_only
   local want b info
-  want="$(expected_version_line)"
+  want="oak $(state_get version | sed 's/^v//')"
   cd target/releases
   [ "$(lipo -archs oak-darwin-arm64)" = arm64 ] || die "oak-darwin-arm64 is not an arm64 binary."
   [ "$(lipo -archs oak-darwin-x86_64)" = x86_64 ] || die "oak-darwin-x86_64 is not an x86_64 binary."
-  # The tag `oak upgrade` compares is the binary's CARGO_PKG_VERSION; a
-  # nightly's build id is what the nightly channel compares.
+  # The tag `oak upgrade` compares is the binary's CARGO_PKG_VERSION.
   [ "$(./oak-darwin-arm64 --version)" = "$want" ] || die "oak-darwin-arm64 reports '$(./oak-darwin-arm64 --version)', expected '$want'."
-  if is_nightly; then
-    # The binaries this Mac can't run carry the id as a string.
-    for b in oak-darwin-x86_64 oak-linux-x86_64 oak-linux-arm64 oak-windows-x86_64.exe; do
-      LC_ALL=C grep -qaF -- "$(state_get build)" "$b" || die "$b doesn't carry the nightly build id $(state_get build)."
-    done
-  fi
   file oak-linux-x86_64 | grep -q 'ELF 64-bit LSB.*x86-64' || die "oak-linux-x86_64 is not an x86-64 ELF."
   file oak-linux-arm64 | grep -q 'ELF 64-bit LSB.*ARM aarch64' || die "oak-linux-arm64 is not an aarch64 ELF."
   file oak-windows-x86_64.exe | grep -q 'PE32+ executable.*x86-64' || die "oak-windows-x86_64.exe is not an x86-64 PE."
@@ -452,28 +337,25 @@ phase_sign() {
     is_dry_run || die "MINISIGN_SECKEY is not set: oak upgrade and install.sh refuse unsigned artifacts."
     warn "dry run without MINISIGN_SECKEY: artifacts are not minisigned."
   else
-    local key="$STATE_DIR/release.key" comment=""
-    is_nightly && comment="$(nightly_comment)"
+    local key="$STATE_DIR/release.key" comment f
+    comment="$(release_comment)"
     ( umask 077; printf '%s\n' "$MINISIGN_SECKEY" > "$key" )
     trap 'rm -f "$STATE_DIR/release.key"' EXIT
     make sign-release MINISIGN_SECKEY="$key" MINISIGN_PASSWORD="${MINISIGN_PASSWORD:-}" MINISIGN_TRUSTED_COMMENT="$comment"
     rm -f "$key"
     # Key agreement: every signature must verify against the RELEASE_PUBKEY
     # baked into the CLI, or clients would refuse the release.
-    local pubkey f
+    local pubkey
     pubkey=$(sed -nE 's/.*RELEASE_PUBKEY: &str = "([^"]+)".*/\1/p' cli/src/commands/upgrade.rs)
     [ -n "$pubkey" ] || die "couldn't read RELEASE_PUBKEY from cli/src/commands/upgrade.rs."
     for f in "${SUMMED[@]}"; do
       [ -f "target/releases/$f" ] || continue
       minisign -Vq -P "$pubkey" -m "target/releases/$f" -x "target/releases/$f.minisig" \
         || die "target/releases/$f.minisig doesn't verify against the CLI's RELEASE_PUBKEY: wrong signing key."
-      if is_nightly; then
-        grep -qxF "trusted comment: $comment" "target/releases/$f.minisig" \
-          || die "target/releases/$f.minisig doesn't carry the nightly comment '$comment'."
-      fi
+      grep -qxF "trusted comment: $comment" "target/releases/$f.minisig" \
+        || die "target/releases/$f.minisig doesn't carry the trusted comment '$comment'."
     done
-    echo "Every signature verifies against the CLI's RELEASE_PUBKEY."
-    if is_nightly; then echo "Every signature carries the trusted comment: $comment"; fi
+    echo "Every signature verifies against the CLI's RELEASE_PUBKEY and carries: $comment"
   fi
   local present=() f
   for f in "${SUMMED[@]}"; do
@@ -543,10 +425,6 @@ phase_publish() {
     ls -la target/releases 2>/dev/null || true
     return 0
   fi
-  if is_nightly; then
-    publish_nightly
-    return 0
-  fi
   # shellcheck source=scripts/release-state.sh
   source scripts/release-state.sh
   local version mode
@@ -559,42 +437,7 @@ phase_publish() {
     publish_verify "$version"
   fi
   publish_promote "$version" "$mode"
-  echo "Published $version on $OAK_URL (notes: docs/release-${version#v}.md)."
-}
-
-# Stage this run's build as oak.space's `nightly` version, which replaces
-# last night's (re-staging an unpromoted version is allowed) and is never
-# promoted, then check that every platform serves exactly these bytes and
-# signatures.
-publish_nightly() {
-  local build platform file want got url dl="$STATE_DIR/nightly-verify"
-  build="$(state_get build)"
-  if [ "$(state_get mode)" != fresh ]; then
-    echo "Nothing to publish: oak.space already serves this commit's nightly."
-    return 0
-  fi
-  for platform in "${PLATFORMS[@]}"; do
-    file="target/releases/$(platform_file "$platform")"
-    [ -f "$file" ] && [ -f "$file.minisig" ] || die "$file or its signature is missing; a nightly ships every platform."
-  done
-
-  make upload-release VERSION="$NIGHTLY_VERSION" OAK_URL="$OAK_URL" OAK_ADMIN_API_KEY="$OAK_ADMIN_API_KEY"
-  rm -rf "$dl"
-  mkdir -p "$dl"
-  for platform in "${PLATFORMS[@]}"; do
-    file="target/releases/$(platform_file "$platform")"
-    want=$(shasum -a 256 "$file" | awk '{print $1}')
-    url="$OAK_URL/api/releases/$NIGHTLY_VERSION/$platform"
-    curl --fail-with-body -sS -o "$dl/$platform.bin" "$url" || die "$url is not being served."
-    got=$(shasum -a 256 "$dl/$platform.bin" | awk '{print $1}')
-    [ "$got" = "$want" ] || die "$url serves sha256 $got, expected $want."
-    got=$(curl --fail-with-body -sS "$url/sha256") || die "$url/sha256 is not being served."
-    [ "$(printf '%s' "$got" | tr -d '[:space:]')" = "$want" ] || die "$url/sha256 publishes '$got', expected $want."
-    curl --fail-with-body -sS -o "$dl/$platform.minisig" "$url/minisig" || die "$url/minisig is not being served."
-    cmp -s "$file.minisig" "$dl/$platform.minisig" || die "$url/minisig doesn't byte-match."
-    echo "OK $platform"
-  done
-  echo "Published nightly $build on $OAK_URL (version '$NIGHTLY_VERSION'; never promoted)."
+  echo "Published $version on $OAK_URL."
 }
 
 # Stage on oak.space (content-addressed, unpromoted, not selectable yet).

@@ -271,14 +271,9 @@ These are interactive without flags and will hang or fail unattended:
 - `OAK_NO_UPDATE_CHECK` — any value disables the update check. Otherwise, at
   most once per 24 h and only after a command succeeds without structured
   output, Oak synchronously asks `<OAK_URL or https://oak.space>` for the
-  latest release on the saved update channel (`/api/releases/latest`, or the
-  nightly's signature on the nightly channel; 2 s timeout) and may print an
-  upgrade hint on stderr. `--json` commands never run it. On the nightly
-  channel a new build is also installed in the background by a detached
-  `oak upgrade --auto` (log: `~/.config/oak/auto-update.log`); development builds
-  never replace themselves. This is Oak's only background network activity.
-- `OAK_NO_AUTO_UPDATE` — any value keeps the nightly channel to the upgrade
-  hint instead of installing new builds in the background.
+  latest release (`/api/releases/latest`; 2 s timeout) and may print an
+  upgrade hint on stderr. `--json` commands never run it, and it never
+  installs anything. This is Oak's only background network activity.
 - `OAK_PROBE_TIMEOUT_SECS` — per-request bound (1..=300) for read-only
   diagnostics (`oak auth status`, `oak repo list`; default 20) and for the
   main-head check in `oak start`, `oak switch -c`, `oak merge --dry-run`,

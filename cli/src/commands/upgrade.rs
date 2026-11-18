@@ -7,7 +7,6 @@ use dialoguer::Confirm;
 use minisign_verify::{PublicKey, Signature};
 use oak_core::{OakError, Result};
 
-use crate::commands::update_channel::{self, Channel};
 use crate::output;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -55,8 +54,8 @@ pub(crate) fn release_base_url() -> String {
         .unwrap_or_else(|| "https://oak.space".to_string())
 }
 
-/// The `platform` binary of release `version` (`v0.106.0`, or
-/// [`update_channel::NIGHTLY_VERSION`]). Its signature is at `<url>/minisig`.
+/// The `platform` binary of release `version` (`v0.106.0`). Its signature is
+/// at `<url>/minisig`.
 pub(crate) fn release_url(version: &str, platform: &str) -> String {
     format!("{}/api/releases/{version}/{platform}", release_base_url())
 }
@@ -88,10 +87,9 @@ fn parse_latest_version(body: &str) -> Result<String> {
     Ok(latest.version)
 }
 
-/// The newest stable release (`v0.106.0`), from oak.space's
-/// `/api/releases/latest`: the lookup `install.sh` makes too, so the
-/// installer, `oak upgrade` and the daily check always agree on "latest". Only
-/// promoted releases count; staged ones and the nightly never show up here.
+/// The newest release (`v0.106.0`), from oak.space's `/api/releases/latest`:
+/// the lookup `install.sh` makes too, so the installer, `oak upgrade` and the
+/// daily check always agree on "latest". Only promoted releases count.
 /// Returns `Ok(None)` when nothing has been released.
 pub(crate) async fn fetch_latest_version(client: &reqwest::Client) -> Result<Option<String>> {
     let resp = client
@@ -156,8 +154,7 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
 ///
 /// The signing key lives off the distribution server, so a valid signature is
 /// what proves the bytes are a genuine Oak release. Fails closed — a missing or
-/// bad signature aborts. Used by the stable path; the nightly paths check
-/// against the signature they already read (see [`download_nightly`]).
+/// bad signature aborts.
 async fn download_and_verify(
     client: &reqwest::Client,
     version: &str,
@@ -187,33 +184,6 @@ async fn download_and_verify(
     verify_release_signature(RELEASE_PUBKEY, &signature, &binary_data)?;
     output::success("Signature verified!");
 
-    Ok(binary_data)
-}
-
-/// Download the current nightly binary for `platform` and verify it against
-/// `signature`, which the caller fetched first to read the build from.
-async fn download_nightly(
-    client: &reqwest::Client,
-    platform: &str,
-    signature: &str,
-) -> Result<Vec<u8>> {
-    let binary_data = download_binary(
-        client,
-        &release_url(update_channel::NIGHTLY_VERSION, platform),
-        update_channel::NIGHTLY_VERSION,
-        platform,
-    )
-    .await?;
-    output::info("Verifying signature...");
-    // The signature was fetched before the binary, so a nightly published in
-    // between fails here too.
-    verify_release_signature(RELEASE_PUBKEY, signature, &binary_data).map_err(|e| match e {
-        OakError::Server(msg) => OakError::Server(format!(
-            "{msg}. If a new nightly was published while this ran, run `oak upgrade` again."
-        )),
-        other => other,
-    })?;
-    output::success("Signature verified!");
     Ok(binary_data)
 }
 
@@ -298,66 +268,15 @@ fn confirm_upgrade(force: bool) -> Result<bool> {
     Ok(confirm)
 }
 
-/// Run the upgrade command. Every release comes from oak.space (see
-/// [`release_base_url`]); the downloaded binary is verified against its
-/// `.minisig` before being swapped into place. `channel`, when given, is saved
-/// as the channel to follow from now on (see [`update_channel`]); otherwise
-/// the saved one is used. With `canary`, installs the current nightly build
-/// once, leaving the saved channel alone.
-pub async fn run(force: bool, canary: bool, channel: Option<Channel>) -> Result<()> {
+/// Run the upgrade command. There is one release line, and every release
+/// comes from oak.space (see [`release_base_url`]); the downloaded binary is
+/// verified against its `.minisig` before being swapped into place.
+pub async fn run(force: bool) -> Result<()> {
     let platform = detect_platform()?;
     let current_version = format!("v{VERSION}");
 
-    output::info(&format!(
-        "Current version: {}",
-        update_channel::describe_current()
-    ));
+    output::info(&format!("Current version: {current_version}"));
     output::info(&format!("Platform: {platform}"));
-
-    if canary {
-        return run_canary(platform, force).await;
-    }
-
-    let channel = match channel {
-        Some(channel) => {
-            let previous = update_channel::selected();
-            update_channel::select(channel)?;
-            if previous != channel {
-                output::success(&format!(
-                    "Update channel set to {} (`oak upgrade` and the daily update notice follow it from now on).",
-                    channel.as_str()
-                ));
-            }
-            channel
-        }
-        None => update_channel::selected(),
-    };
-    output::info(&format!("Channel: {}", channel.as_str()));
-
-    match channel {
-        Channel::Stable => run_stable(platform, force, &current_version).await,
-        Channel::Nightly => run_nightly(platform, force, &current_version).await,
-    }
-}
-
-/// `oak upgrade --auto`: what the daily check starts, detached and logging to
-/// `~/.config/oak/auto-update.log`, when it finds a new nightly build (see
-/// [`crate::commands::version_check`]). Installs the current nightly without
-/// prompting, unless the channel has since moved off nightly or another
-/// automatic update is already running.
-pub async fn run_auto() -> Result<()> {
-    if update_channel::selected() != Channel::Nightly {
-        output::info("The update channel is no longer nightly; nothing to do.");
-        return Ok(());
-    }
-    let Some(_lock) = crate::commands::version_check::AutoUpdateLock::acquire() else {
-        output::info("Another automatic update is already running.");
-        return Ok(());
-    };
-    run(true, false, None).await
-}
-
-async fn run_stable(platform: &str, force: bool, current_version: &str) -> Result<()> {
     output::info("Checking for updates...");
 
     let client = download_client()?;
@@ -371,22 +290,14 @@ async fn run_stable(platform: &str, force: bool, current_version: &str) -> Resul
 
     output::info(&format!("Latest version: {latest_version}"));
 
-    let running_nightly = update_channel::running_nightly_build().is_some();
-    if !update_channel::stable_is_update(current_version, running_nightly, &latest_version) {
-        if running_nightly {
-            output::info(&format!(
-                "This nightly build is ahead of the latest stable release; `oak upgrade` moves you to stable once a release newer than {current_version} ships."
-            ));
-        } else {
-            output::success("You are already running the latest version!");
-        }
+    if !is_newer_version(&current_version, &latest_version) {
+        output::success("You are already running the latest version!");
         return Ok(());
     }
 
-    let current = update_channel::describe_current();
     output::print_line("");
     output::info(&format!(
-        "A new version is available: {current} -> {latest_version}"
+        "A new version is available: {current_version} -> {latest_version}"
     ));
 
     if !confirm_upgrade(force)? {
@@ -398,99 +309,7 @@ async fn run_stable(platform: &str, force: bool, current_version: &str) -> Resul
 
     output::print_line("");
     output::success(&format!(
-        "Successfully upgraded oak from {current} to {latest_version}!"
-    ));
-    if let Some(hint) = crate::commands::skill::upgrade_hint() {
-        output::info(&hint);
-    }
-
-    Ok(())
-}
-
-/// Nightly path: the rolling [`update_channel::NIGHTLY_VERSION`] on oak.space.
-/// Its signature names the build, so the up-to-date check needs no binary
-/// download, and the binary is then verified against that same signature.
-async fn run_nightly(platform: &str, force: bool, current_version: &str) -> Result<()> {
-    output::info("Checking for nightly builds...");
-
-    let client = download_client()?;
-    let signature = update_channel::fetch_nightly_signature(&client, platform).await?;
-    let manifest = update_channel::NightlyManifest::from_signature(&signature)?;
-    let latest = manifest.describe();
-    output::info(&format!("Latest nightly: {latest}"));
-
-    let current_build = update_channel::running_nightly_build();
-    if !update_channel::nightly_is_update(current_version, current_build, &manifest) {
-        if current_build == Some(manifest.build.as_str()) {
-            output::success("You are already running the latest nightly build!");
-        } else {
-            output::info(&format!(
-                "{current_version} is newer than the latest nightly build; nothing to install."
-            ));
-        }
-        return Ok(());
-    }
-
-    let current = update_channel::describe_current();
-    output::print_line("");
-    output::info(&format!(
-        "A new nightly build is available: {current} -> {latest}"
-    ));
-
-    if !confirm_upgrade(force)? {
-        return Ok(());
-    }
-
-    let binary_data = download_nightly(&client, platform, &signature).await?;
-    install_in_place(&binary_data)?;
-
-    output::print_line("");
-    output::success(&format!(
-        "Successfully upgraded oak from {current} to {latest}!"
-    ));
-    if let Some(hint) = crate::commands::skill::upgrade_hint() {
-        output::info(&hint);
-    }
-
-    Ok(())
-}
-
-/// Canary path: install the current nightly build once, whatever the saved
-/// channel, and leave the channel alone (so a later `oak upgrade` returns to
-/// it). Canary builds used to be a separate GitHub pre-release built on every
-/// push; the nightly is now the only pre-release build, and deploying the
-/// `nightly` environment publishes a fresh one of `main` at any time.
-async fn run_canary(platform: &str, force: bool) -> Result<()> {
-    output::info(
-        "Canary: installing the current nightly build once; your update channel doesn't change.",
-    );
-
-    let client = download_client()?;
-    let signature = update_channel::fetch_nightly_signature(&client, platform).await?;
-    let manifest = update_channel::NightlyManifest::from_signature(&signature)?;
-    let latest = manifest.describe();
-    output::info(&format!("Latest nightly: {latest}"));
-
-    if update_channel::running_nightly_build() == Some(manifest.build.as_str()) {
-        output::success("Already running the latest nightly build.");
-        return Ok(());
-    }
-
-    let current = update_channel::describe_current();
-    output::print_line("");
-    output::info(&format!("Install {latest} (now {current})?"));
-
-    if !confirm_upgrade(force)? {
-        return Ok(());
-    }
-
-    let binary_data = download_nightly(&client, platform, &signature).await?;
-    install_in_place(&binary_data)?;
-
-    output::print_line("");
-    output::success(&format!(
-        "Installed {latest}. `oak upgrade` returns you to the {} channel.",
-        update_channel::selected().as_str()
+        "Successfully upgraded oak from {current_version} to {latest_version}!"
     ));
     if let Some(hint) = crate::commands::skill::upgrade_hint() {
         output::info(&hint);

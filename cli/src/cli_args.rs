@@ -43,7 +43,7 @@ Partial clones:
 #[derive(Parser)]
 #[command(name = "oak")]
 #[command(about = "Oak: version control built for you and your agents")]
-#[command(version = commands::update_channel::version_line())]
+#[command(version)]
 #[command(styles = help_styles())]
 // Wrap help to the terminal, but no wider than this: long lines are hard to
 // read on a wide terminal. clap propagates it to every subcommand.
@@ -927,26 +927,20 @@ pub(super) enum Commands {
 
     /// Upgrade oak to the latest version
     ///
-    /// Downloads from oak.space and follows your update channel: stable
-    /// (tagged releases, the default) or nightly (a build of the tip of main,
-    /// published once a day).
-    /// `--channel` switches channel and remembers the choice for later
-    /// upgrades and the daily update notice.
+    /// Downloads the latest release from oak.space and checks its signature
+    /// before replacing this binary. There is one release line, published
+    /// daily.
     Upgrade {
         /// Skip confirmation prompt
         #[arg(short, long)]
         force: bool,
-        /// Switch to this update channel (remembered), then upgrade on it
-        #[arg(long, value_enum, value_name = "CHANNEL", conflicts_with = "canary")]
-        channel: Option<commands::update_channel::Channel>,
-        /// Install the current nightly build once, without changing your
-        /// update channel (a later `oak upgrade` returns to it)
-        #[arg(long)]
+        /// Ignored: there is one release line now. Accepted so scripts that
+        /// still pass it keep working.
+        #[arg(long, hide = true, value_name = "CHANNEL")]
+        channel: Option<String>,
+        /// Ignored, like `--channel`.
+        #[arg(long, hide = true)]
         canary: bool,
-        /// Install the current nightly unattended (what the daily check runs
-        /// in the background on the nightly channel)
-        #[arg(long, hide = true, conflicts_with_all = ["force", "channel", "canary"])]
-        auto: bool,
     },
 
     /// Log in to an Oak server
