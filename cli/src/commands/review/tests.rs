@@ -4,7 +4,7 @@ use super::*;
 fn next_commands_shell_quote_branch_names() {
     let hostile = "x;touch${IFS}pwned";
     let quoted = "'x;touch${IFS}pwned'";
-    let commands = merge_next_commands(hostile, false, false, MergeReadiness::Conflicts);
+    let commands = merge_next_commands(hostile, false, MergeReadiness::Conflicts);
     assert_eq!(
         commands,
         vec![
@@ -13,28 +13,18 @@ fn next_commands_shell_quote_branch_names() {
             format!("oak merge {quoted}"),
         ]
     );
-    for command in branch_diff_recommendations(hostile, "main", false, DiffMode::Tree)
+    for command in branch_diff_recommendations(hostile, "main", DiffMode::Tree)
         .into_iter()
-        .chain([review_page_command(hostile, true, true, 10, 20)])
-        .chain([diff_page_command(
-            hostile,
-            "m$(id)",
-            false,
-            DiffMode::Tree,
-            1,
-            2,
-        )])
+        .chain([review_page_command(hostile, true, 10, 20)])
+        .chain([diff_page_command(hostile, "m$(id)", DiffMode::Tree, 1, 2)])
     {
         assert!(command.contains(quoted), "{command}");
         assert!(!command.contains(&format!(" {hostile}")), "{command}");
     }
-    assert!(
-        diff_page_command("b", "m$(id)", false, DiffMode::Tree, 1, 2)
-            .contains("--against 'm$(id)'")
-    );
+    assert!(diff_page_command("b", "m$(id)", DiffMode::Tree, 1, 2).contains("--against 'm$(id)'"));
     // Plain names are unchanged.
     assert_eq!(
-        merge_next_commands("feature-1", true, false, MergeReadiness::Clean),
+        merge_next_commands("feature-1", true, MergeReadiness::Clean),
         vec!["oak merge feature-1".to_string()]
     );
 }
@@ -102,7 +92,7 @@ fn fork_point_partial_graph_never_certifies_stale_base_behind_target_gap() {
 /// shallow boundaries and holes, the bounded (partial-graph) result of
 /// both resolvers is the complete-graph result or unavailable; the
 /// complete-graph result is a best common ancestor (independent oracle);
-/// and replaying the review hydration loop (fetch the reported gaps,
+/// and replaying a hydration loop (fetch the reported gaps,
 /// retry) converges on the complete-graph result.
 #[test]
 fn partial_graph_merge_base_is_full_graph_result_or_unavailable() {
@@ -297,7 +287,6 @@ fn merge_preview(clean: Option<bool>) -> ReviewMergePreviewJson {
             overlap_count: 0,
             overlap_paths_sample: Vec::new(),
             reasons: Vec::new(),
-            server: None,
         }),
         merge_would_succeed: None,
         merge_lineage_evidence: LineageJson {
@@ -316,8 +305,25 @@ fn merge_preview(clean: Option<bool>) -> ReviewMergePreviewJson {
     }
 }
 
+/// The review recommendations with no remote configured.
+fn review_recommendations(
+    branch: &str,
+    remote_configured: bool,
+    preview: Option<&ReviewMergePreviewJson>,
+    triage_action: RecommendedAction,
+    triage_command: &str,
+) -> Vec<String> {
+    review_recommendations_with_remote(
+        branch,
+        remote_configured,
+        preview,
+        triage_action,
+        triage_command,
+    )
+}
+
 #[test]
-fn remote_conflict_review_recommends_non_destructive_switch() {
+fn conflict_review_recommends_switch_pull_merge() {
     assert_eq!(
         review_recommendations(
             "remote-feature",
@@ -330,18 +336,6 @@ fn remote_conflict_review_recommends_non_destructive_switch() {
             "oak switch remote-feature",
             "oak pull",
             "oak merge remote-feature"
-        ]
-    );
-}
-
-#[test]
-fn remote_branch_diff_recommends_non_destructive_switch() {
-    assert_eq!(
-        branch_diff_recommendations("remote-feature", "main", true, DiffMode::Tree),
-        vec![
-            "oak branch diff remote-feature --remote --against main --diff-mode net-merge --json",
-            "oak branch review remote-feature --remote --merge-preview --json",
-            "oak switch remote-feature",
         ]
     );
 }
@@ -932,8 +926,8 @@ fn every_merge_next_command_names_its_branch() {
     ];
     for readiness in readiness {
         for on_branch in [true, false] {
-            for remote in [true, false] {
-                let commands = merge_next_commands("topic", on_branch, remote, readiness);
+            {
+                let commands = merge_next_commands("topic", on_branch, readiness);
                 assert!(!commands.is_empty(), "{readiness:?}");
                 let mut switched = on_branch;
                 for command in &commands {
@@ -946,7 +940,7 @@ fn every_merge_next_command_names_its_branch() {
                         ),
                         _ => assert!(
                             names_branch,
-                            "{readiness:?} on_branch={on_branch} remote={remote}: \
+                            "{readiness:?} on_branch={on_branch}: \
                                  branch-less command {command:?} in {commands:?}"
                         ),
                     }
@@ -1373,7 +1367,6 @@ fn preview_with_violation(path: &str) -> MergePreviewJson {
             overlap_count: 0,
             overlap_paths_sample: Vec::new(),
             reasons: vec![format!("merge invariant violation: '{path}' ...")],
-            server: None,
         }),
         merge_would_succeed: Some(false),
         merge_lineage_evidence: LineageJson {
@@ -1538,7 +1531,6 @@ fn triage_fails_closed_on_uncertified_prediction() {
     assert!(commands.is_empty(), "{commands:?}");
     let configured = review_recommendations_with_remote(
         "feature",
-        false,
         true,
         Some(&review_preview),
         triage.recommended_action,
@@ -1640,7 +1632,6 @@ fn triage_fails_closed_when_claimed_prediction_has_no_safety_block() {
     assert!(commands.is_empty(), "{commands:?}");
     let configured = review_recommendations_with_remote(
         "feature",
-        false,
         true,
         Some(&review_preview),
         triage.recommended_action,
@@ -1715,7 +1706,7 @@ fn review_recommendations_never_merge_for_any_uncertified_shape() {
                 RecommendedAction::Unknown,
             ] {
                 for remote in [false, true] {
-                    let commands = review_recommendations(
+                    let commands = review_recommendations_with_remote(
                         "remote-feature",
                         remote,
                         Some(preview),
@@ -1730,10 +1721,7 @@ fn review_recommendations_never_merge_for_any_uncertified_shape() {
                     // Never the identical command (a remote re-run
                     // cannot acquire more) and never a bare `oak fetch`.
                     let expected = if remote {
-                        "# bounded remote evidence could not certify this merge; \
-                             `oak fetch` performs a full ancestry walk and updates local \
-                             refs, after which run: oak branch review remote-feature \
-                             --merge-preview --json"
+                        "oak merge --dry-run remote-feature --json"
                     } else {
                         ""
                     };

@@ -3126,7 +3126,7 @@ async fn commit_push_json_quiet_contacts_remote_and_reports_publish() {
         .await
         .unwrap()
         .iter()
-        .filter(|request| !request.url.path().ends_with("/merge-preview"))
+        .filter(|request| !request.url.path().ends_with("/conflicts"))
         .count();
     assert_eq!(
         protocol_requests, 3,
@@ -3443,7 +3443,7 @@ fn branch_show_json_reports_missing_branch() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn remote_branch_list_show_diff_review_do_not_switch_checkout() {
+async fn remote_branch_list_and_show_do_not_switch_checkout() {
     let temp = fixture_repo();
     let dir = temp.path();
     let main_head = seed_local_main_from_current_head(dir);
@@ -3474,107 +3474,6 @@ async fn remote_branch_list_show_diff_review_do_not_switch_checkout() {
     assert_eq!(show["head"], feature_head.as_str());
     assert_eq!(show["current"], false);
     assert_eq!(current_branch(dir), original_branch);
-
-    let diff = json_stdout(&oak(
-        dir,
-        &[
-            "branch",
-            "diff",
-            "remote-feature",
-            "--remote",
-            "--against",
-            "main",
-            "--json",
-        ],
-    ));
-    assert_eq!(diff["schema_version"], 1);
-    assert_eq!(diff["kind"], "remote_branch_diff");
-    assert_eq!(diff["branch"], "remote-feature");
-    assert_eq!(diff["changed_file_count"], 1);
-    assert_eq!(diff["changed_files"][0]["path"], "tracked.txt");
-    assert_eq!(current_branch(dir), original_branch);
-
-    let review = json_stdout(&oak(
-        dir,
-        &[
-            "branch",
-            "review",
-            "remote-feature",
-            "--remote",
-            "--merge-preview",
-            "--json",
-        ],
-    ));
-    assert_eq!(review["schema_version"], 1);
-    assert_eq!(review["branch"], "remote-feature");
-    assert!(review["merge_preview"]["prediction_available"]
-        .as_bool()
-        .unwrap());
-    assert_eq!(
-        review["recommended_next_commands"],
-        serde_json::json!(["oak merge remote-feature"])
-    );
-    assert_eq!(current_branch(dir), original_branch);
-    assert_eq!(
-        std::fs::read_to_string(dir.join("tracked.txt")).unwrap(),
-        "base\n",
-        "remote review must not rewrite the worktree"
-    );
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn remote_branch_diff_hunks_do_not_use_local_checkout_bytes_when_blob_missing() {
-    let temp = fixture_repo();
-    let dir = temp.path();
-    let main_head = seed_local_main_from_current_head(dir);
-    let feature_head = seed_remote_feature_commit_with_missing_blob(dir, main_head.clone());
-    std::fs::write(dir.join("tracked.txt"), "misleading local checkout\n").unwrap();
-
-    let server = MockServer::start().await;
-    mount_remote_branch_list(&server, &main_head, &feature_head).await;
-    link_remote(dir, &server);
-
-    let diff = json_stdout(&oak(
-        dir,
-        &[
-            "branch",
-            "diff",
-            "remote-feature",
-            "--remote",
-            "--against",
-            "main",
-            "--json",
-            "--hunks",
-        ],
-    ));
-
-    assert_eq!(diff["kind"], "remote_branch_diff");
-    assert_eq!(diff["hunks_truncated"], true);
-    assert_ne!(diff["changed_files"][0]["binary_or_large"], true);
-    assert_eq!(
-        diff["changed_files"][0]["content_unavailable_reason"],
-        "missing_blob"
-    );
-    assert_eq!(diff["changed_files"][0]["stats_available"], false);
-    assert_eq!(diff["changed_files"][0]["patch_omitted"], true);
-    assert!(diff["changed_files"][0].get("patch").is_none());
-    assert!(
-        !stdout(&oak(
-            dir,
-            &[
-                "branch",
-                "diff",
-                "remote-feature",
-                "--remote",
-                "--against",
-                "main",
-                "--json",
-                "--hunks",
-            ],
-        ))
-        .contains("misleading local checkout"),
-        "remote hunks must not fall back to unrelated local checkout bytes"
-    );
 }
 
 #[test]
@@ -4967,10 +4866,8 @@ fn merge_dry_run_json_exits_uncertified_when_no_prediction_ran_at_all() {
         "an uncertified prediction never recommends the merge itself"
     );
     assert!(
-        stderr(&out).contains(&format!(
-            "oak branch review {branch} --remote --merge-preview --json"
-        )),
-        "the remote-review hint must be a complete command: {}",
+        stderr(&out).contains(&format!("oak merge --dry-run {branch} --json")),
+        "the hint must be a complete command: {}",
         stderr(&out)
     );
     assert!(
@@ -5537,44 +5434,6 @@ fn branch_review_triage_missing_against_head_stays_safe() {
         .unwrap()
         .iter()
         .any(|item| item.as_str() == Some("against_head_unavailable")));
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn branch_review_triage_remote_does_not_switch_checkout() {
-    let temp = fixture_repo();
-    let dir = temp.path();
-    let main_head = seed_local_main_from_current_head(dir);
-    let feature_head = seed_remote_only_feature_commit(dir, main_head.clone());
-    let original_branch = current_branch(dir);
-
-    let server = MockServer::start().await;
-    mount_remote_branch_list(&server, &main_head, &feature_head).await;
-    link_remote(dir, &server);
-
-    let review = json_stdout(&oak(
-        dir,
-        &["branch", "review", "remote-feature", "--remote", "--json"],
-    ));
-
-    assert_eq!(review["recommended_action"], "validate_then_merge");
-    assert_eq!(review["recommended_action_detail"]["kind"], "merge");
-    assert_eq!(
-        review["recommended_action_detail"]["command"],
-        "oak merge remote-feature"
-    );
-    assert_eq!(review["recommended_action_detail"]["mutates"], true);
-    assert_eq!(review["recommended_action_detail"]["needs_network"], true);
-    assert_eq!(
-        review["recommended_action_detail"]["remote_freshness"],
-        "fresh"
-    );
-    assert_eq!(review["contribution"], "contributes");
-    assert_eq!(review["mergeability"], "clean");
-    assert_eq!(review["vcs_merge_safe"], true);
-    assert_eq!(review["merge_allowed"], true); // the VCS gates hold; no CI gate any more
-    assert_eq!(review["worktree_dirty"], Value::Null);
-    assert_eq!(review["dirty_file_count"], Value::Null);
-    assert_eq!(current_branch(dir), original_branch);
 }
 
 fn seed_local_triage_branches(dir: &Path) -> String {
@@ -6214,11 +6073,11 @@ fn local_branch_not_found_recommends_exact_remote_variant_when_remote_configured
                 "--json",
                 "--merge-preview",
             ],
-            "oak branch review remote-only --remote --json --merge-preview",
+            "oak branch show remote-only --remote --json",
         ),
         (
             vec!["branch", "diff", "remote-only", "--json"],
-            "oak branch diff remote-only --remote --json",
+            "oak branch show remote-only --remote --json",
         ),
         (
             vec!["branch", "show", "remote-only", "--json"],

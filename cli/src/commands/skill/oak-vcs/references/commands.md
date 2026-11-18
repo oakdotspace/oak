@@ -258,13 +258,11 @@ not migrate or backfill them.
 ### oak branch [list|show|diff|review|triage|rename|close] [--json]
 - bare / `list` — list branches; `--show-current` prints the current name
 - `show NAME` — one branch
-- `diff NAME` — checkout-free diff summary; `--remote` pins the remote heads,
-  and with `--hunks` (or `--remote --print` for a plain unified patch) hydrates
-  only the returned files' bytes through the verified raw route (bounded,
-  hash-checked, ref-free). Per-file `patch_omitted_reason` says why a patch is
-  missing; `acquisition` reports requests/objects/bytes (zero when warm)
+- `diff NAME` — checkout-free diff summary of a branch in this checkout;
+  `--json --hunks` adds patches. Per-file `patch_omitted_reason` says why a
+  patch is missing
 - `review NAME` — checkout-free review evidence; `--merge-preview` adds local
-  conflict prediction; `--remote` reviews the remote branch without switching
+  conflict prediction
 - `triage` — batch analysis over many branches (`--against`, `--status`,
   `--only BUCKET`, `--limit`, `--analysis-depth`)
 - `rename OLD NEW`

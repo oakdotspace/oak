@@ -181,15 +181,15 @@ pub fn derive_branch_triage(
     derive_branch_triage_inner(Some(repo), input, None)
 }
 
-/// [`derive_branch_triage`] for evidence computed elsewhere (the server's
-/// checkout-free review API): there is no local repository, and the caller
-/// supplies the contribution state the server's diffs established instead of
-/// proving supersession from local blobs.
-pub(crate) fn derive_branch_triage_from_evidence(
-    input: BranchTriageInput<'_>,
-    contribution: ContributionState,
-) -> Result<BranchTriageJson> {
-    derive_branch_triage_inner(None, input, Some(contribution))
+/// The next look at one branch: a local review, or for a branch only on the
+/// remote, its remote record (switch to it to review it).
+fn review_command(branch: &str, remote: bool) -> String {
+    let branch = output::shell_quote(branch);
+    if remote {
+        format!("oak branch show {branch} --remote --json")
+    } else {
+        format!("oak branch review {branch} --merge-preview --json")
+    }
 }
 
 fn derive_branch_triage_inner(
@@ -197,12 +197,7 @@ fn derive_branch_triage_inner(
     input: BranchTriageInput<'_>,
     contribution_override: Option<ContributionState>,
 ) -> Result<BranchTriageJson> {
-    let remote_flag = if input.remote { " --remote" } else { "" };
-    let next_detail_command = format!(
-        "oak branch review {}{} --merge-preview --json",
-        output::shell_quote(input.branch),
-        remote_flag
-    );
+    let next_detail_command = review_command(input.branch, input.remote);
 
     let mut missing_data = Vec::new();
     if input.local_snapshot_missing {
@@ -1232,11 +1227,7 @@ fn deferred_row(
     limit_deferred: bool,
     missing_data: Vec<String>,
 ) -> BranchTriageRow {
-    let remote_flag = if remote { " --remote" } else { "" };
-    let next_detail_command = format!(
-        "oak branch review {}{remote_flag} --merge-preview --json",
-        output::shell_quote(branch)
-    );
+    let next_detail_command = review_command(branch, remote);
     BranchTriageRow {
         branch: branch.to_string(),
         branch_head,
@@ -1689,8 +1680,7 @@ mod tests {
             action: RecommendedAction::Resolve,
             confidence: "medium",
             reason: "merge_conflicts",
-            next_detail_command:
-                "oak branch review remote-conflict --remote --merge-preview --json",
+            next_detail_command: "oak branch show remote-conflict --remote --json",
         });
 
         assert_eq!(

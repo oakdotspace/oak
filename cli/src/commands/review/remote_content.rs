@@ -61,156 +61,6 @@ pub(super) fn snapshot_content_verified(
     Ok(true)
 }
 
-/// After failed preparation, retain structural evidence without reading any
-/// unverified bytes. Exact-hash renames are structural; similarity is unknown.
-pub(super) fn unverified_tree_evidence(
-    comparison: &BranchComparison,
-    against: &str,
-) -> TreeDiffEvidence {
-    let caveat = "Required remote review content is unverified; file statistics and content-similarity rename evidence are unavailable.".to_string();
-    if !comparison.branch_snapshot_available || !comparison.comparison_snapshot_available {
-        return TreeDiffEvidence {
-            changes: Vec::new(),
-            changed_files: Vec::new(),
-            changed_file_count: 0,
-            identical: identical_files_unavailable(against, vec![caveat.clone()]),
-            extra_caveats: vec![caveat],
-        };
-    }
-    let changes = comparison
-        .comparison_manifest
-        .diff(&comparison.branch_manifest);
-    let changed_files = changes
-        .iter()
-        .map(|change| {
-            let mut summary = file_summary(change, None, None);
-            summary.content_unavailable_reason = Some("unverified_content");
-            summary
-        })
-        .collect();
-    TreeDiffEvidence {
-        changed_file_count: changes.len(),
-        changes,
-        changed_files,
-        identical: identical_files(
-            &comparison.branch_manifest,
-            &comparison.comparison_manifest,
-            against,
-        ),
-        extra_caveats: vec![caveat],
-    }
-}
-
-pub(super) async fn prepare(
-    repo: &dyn Repository,
-    remote: &RemoteIdentity,
-    source: &RemoteAnalysisBranch,
-    target: &RemoteAnalysisBranch,
-    comparison: &BranchComparison,
-    budget: &mut ReviewPreparationBudget,
-) -> Result<Option<VerifiedContent>> {
-    if source.parent.as_deref() != Some(target.name.as_str())
-        || source.head.is_none()
-        || (target.head.is_none() && !target.is_initialization_target())
-        || !comparison.branch_snapshot_available
-        || !comparison.comparison_snapshot_available
-    {
-        return Ok(None);
-    }
-    let base_head = if target.is_initialization_target() {
-        None
-    } else {
-        match crate::commands::merge::resolve_merge_base_identity_from_heads(
-            repo,
-            &source.name,
-            source.head.as_ref(),
-            source.parent.as_deref(),
-            &target.name,
-            target.head.as_ref(),
-        )? {
-            crate::commands::merge::MergeBaseIdentity::Commit(hash) => Some(hash),
-            crate::commands::merge::MergeBaseIdentity::DeclaredRoot => None,
-            crate::commands::merge::MergeBaseIdentity::Unavailable(_) => return Ok(None),
-        }
-    };
-    let base = match manifest_for_head(repo, base_head.as_ref()) {
-        Ok(base) => base,
-        Err(error) if is_local_merge_data_unavailable(&error) => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    let branch = &comparison.branch_manifest;
-    let parent = &comparison.comparison_manifest;
-    // The public top-level summary compares M -> F, not fork -> F. Include
-    // every endpoint of that diff (also the candidates for similarity renames).
-    // M -> predicted-merge summaries consume a subset of these plus generated
-    // in-memory merge blobs. The independently resolved lineage fork is used
-    // only for manifest-signature merge-safety classification, not blob reads.
-    budget.check_deadline()?;
-    let mut required = snapshot_requirements(comparison);
-    budget.check_deadline()?;
-    // Content prediction and target-risk classification read conflict triples.
-    // Never let a missing required base become predict_conflicts' empty default.
-    let base_paths: HashMap<_, _> = base.entries.iter().map(|e| (&e.path, e)).collect();
-    let merge =
-        crate::commands::merge_tree::merge_manifests(repo, &HashMap::new(), &base, branch, parent);
-    for conflict in merge.conflicts {
-        for (entry, head) in [
-            (base_paths.get(&conflict.path).copied(), base_head.as_ref()),
-            (conflict.branch_entry.as_ref(), source.head.as_ref()),
-            (conflict.parent_entry.as_ref(), target.head.as_ref()),
-        ] {
-            if let (Some(entry), Some(head)) = (entry, head) {
-                required
-                    .entry(entry.blob_hash.to_string())
-                    .or_insert_with(|| (head.clone(), entry.path.clone()));
-            }
-        }
-    }
-    let restricted = crate::commands::restricted::load_restricted_blobs(repo);
-    let lost = crate::commands::known_loss::load_known_lost_blobs(repo);
-    let mut missing = Vec::new();
-    for (hash, location) in &required {
-        budget.check_deadline()?;
-        if !repo.has_blob(&Hash(hash.clone()))? {
-            // Canonical empty content is implied by its hash, even when an
-            // older server omitted the optional blob row. No raw read is needed.
-            if oak_core::ensure_empty_blob(repo, &Hash(hash.clone()))? {
-                continue;
-            }
-            // Markers are not proof of content, and do not authorize an access
-            // bypass. A stale marker is inert only when the blob exists.
-            if restricted.contains(hash) || lost.contains(hash) {
-                return Ok(None);
-            }
-            missing.push((Hash(hash.clone()), location));
-        }
-    }
-    budget.record_reused_objects(required.len() - missing.len());
-    if missing.len() > 256 {
-        budget.record_exhaustion("object_count");
-        return Ok(None);
-    }
-    let client = crate::http::api_client(); // no redirects or credential forwarding
-    for (hash, (head, path)) in missing {
-        let Some(bytes) = read_raw(&client, remote, head, path, &hash, budget).await else {
-            return Ok(None);
-        };
-        // read_raw verified the frozen manifest hash, never an advertised hash.
-        repo.put_blob(bytes)?;
-    }
-    // Recheck the complete requirement set before admitting any content reader.
-    for hash in required.keys() {
-        budget.check_deadline()?;
-        if repo
-            .get_blob(&Hash(hash.clone()))?
-            .is_none_or(|blob| oak_core::hash_bytes(&blob.content).as_str() != hash)
-        {
-            return Ok(None);
-        }
-    }
-    Ok(Some(VerifiedContent { base }))
-}
-
 fn raw_url(remote: &RemoteIdentity, head: &Hash, path: &str) -> Option<reqwest::Url> {
     // Reject dot components before Url can normalize them into another route.
     // Segment encoding preserves literal ?, #, %, slashes in identities, and UTF-8.
@@ -239,19 +89,6 @@ fn raw_url(remote: &RemoteIdentity, head: &Hash, path: &str) -> Option<reqwest::
         ])
         .extend(segments);
     Some(url)
-}
-
-async fn read_raw(
-    client: &reqwest::Client,
-    remote: &RemoteIdentity,
-    head: &Hash,
-    path: &str,
-    hash: &Hash,
-    budget: &mut ReviewPreparationBudget,
-) -> Option<Vec<u8>> {
-    read_raw_verified(client, remote, head, path, hash, budget)
-        .await
-        .ok()
 }
 
 /// Why a verified raw read produced no bytes. Never carries response bodies.
@@ -512,7 +349,7 @@ mod tests {
         budget.bytes_left = 64;
         let client = crate::http::api_client();
         for _ in 0..2 {
-            assert!(read_raw(
+            assert!(read_raw_verified(
                 &client,
                 &remote(server.uri()),
                 &hash,
@@ -521,10 +358,10 @@ mod tests {
                 &mut budget
             )
             .await
-            .is_some());
+            .is_ok());
         }
         assert_eq!(budget.bytes_left, 0);
-        assert!(read_raw(
+        assert!(read_raw_verified(
             &client,
             &remote(server.uri()),
             &hash,
@@ -533,7 +370,7 @@ mod tests {
             &mut budget
         )
         .await
-        .is_none());
+        .is_err());
         assert_eq!(server.received_requests().await.unwrap().len(), 3);
     }
 
@@ -556,7 +393,7 @@ mod tests {
             let hash = oak_core::hash_bytes(&vec![b'x'; size]);
             let mut budget = ReviewPreparationBudget::new();
             budget.bytes_left = 64;
-            let result = read_raw(
+            let result = read_raw_verified(
                 &crate::http::api_client(),
                 &remote(format!("http://{address}")),
                 &hash,
@@ -565,7 +402,7 @@ mod tests {
                 &mut budget,
             )
             .await;
-            assert_eq!(result.is_some(), size == 64);
+            assert_eq!(result.is_ok(), size == 64);
             server.await.unwrap();
         }
     }
@@ -590,7 +427,7 @@ mod tests {
         let mut remote = remote(server.uri());
         remote.token = Some("test-only-credential".into());
         let hash = oak_core::hash_bytes(b"x");
-        assert!(read_raw(
+        assert!(read_raw_verified(
             &crate::http::api_client(),
             &remote,
             &hash,
@@ -599,7 +436,7 @@ mod tests {
             &mut ReviewPreparationBudget::new()
         )
         .await
-        .is_none());
+        .is_err());
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
@@ -624,7 +461,7 @@ mod tests {
             let mut budget =
                 ReviewPreparationBudget::with_limits(64, std::time::Duration::from_millis(50));
             let start = std::time::Instant::now();
-            assert!(read_raw(
+            assert!(read_raw_verified(
                 &crate::http::api_client(),
                 &remote(format!("http://{address}")),
                 &hash,
@@ -633,126 +470,9 @@ mod tests {
                 &mut budget
             )
             .await
-            .is_none());
+            .is_err());
             assert!(start.elapsed() < std::time::Duration::from_secs(2));
             server.abort();
-        }
-    }
-
-    #[tokio::test]
-    async fn acquisition_cap_is_deduplicated_and_does_not_reject_warm_content() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        for (count, cached, duplicate, expected_requests, available) in [
-            (257, false, false, 0, false),
-            (257, true, false, 0, true),
-            (257, false, true, 1, true),
-            (256, false, false, 256, true),
-        ] {
-            let temp = tempfile::tempdir().unwrap();
-            let repo = oak_core::SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
-            let base = Manifest::empty();
-            repo.store_manifest(&base).unwrap();
-            let main = oak_core::Commit::with_timestamp(
-                "main".into(),
-                None,
-                None,
-                base.hash,
-                "qa".into(),
-                None,
-                vec![],
-                chrono::Utc::now(),
-            )
-            .unwrap();
-            repo.store_commit(&main).unwrap();
-            let entries = (0..count)
-                .map(|i| {
-                    let content = if duplicate { "0".into() } else { i.to_string() };
-                    let hash = oak_core::hash_bytes(content.as_bytes());
-                    if cached {
-                        repo.put_blob(content.into_bytes()).unwrap();
-                    }
-                    ManifestEntry {
-                        path: i.to_string(),
-                        blob_hash: hash,
-                        mode: FileMode::Regular,
-                    }
-                })
-                .collect();
-            let manifest = Manifest::new(entries);
-            repo.store_manifest(&manifest).unwrap();
-            let feature = oak_core::Commit::with_timestamp(
-                "feature".into(),
-                Some(main.hash.clone()),
-                None,
-                manifest.hash,
-                "qa".into(),
-                None,
-                vec![],
-                chrono::Utc::now(),
-            )
-            .unwrap();
-            repo.store_commit(&feature).unwrap();
-            let source = RemoteAnalysisBranch {
-                initialization_target: false,
-                name: "feature".into(),
-                head: Some(feature.hash),
-                parent: Some("main".into()),
-            };
-            let target = RemoteAnalysisBranch {
-                initialization_target: false,
-                name: "main".into(),
-                head: Some(main.hash),
-                parent: None,
-            };
-            let comparison = remote_branch_comparison(&repo, &source, &target).unwrap();
-            let server = MockServer::start().await;
-            if cached {
-                let mut incompatible = source.clone();
-                incompatible.parent = Some("another-target".into());
-                assert!(prepare(
-                    &repo,
-                    &remote(server.uri()),
-                    &incompatible,
-                    &target,
-                    &comparison,
-                    &mut ReviewPreparationBudget::new()
-                )
-                .await
-                .unwrap()
-                .is_none());
-                assert!(snapshot_content_verified(&repo, &comparison).unwrap());
-                assert!(tree_diff_evidence(&repo, &comparison, "feature", "main")
-                    .unwrap()
-                    .changed_files
-                    .iter()
-                    .all(|file| file.stats_available));
-            }
-            Mock::given(method("GET"))
-                .respond_with(move |request: &wiremock::Request| {
-                    let content = if duplicate {
-                        "0"
-                    } else {
-                        request.url.path().rsplit('/').next().unwrap()
-                    };
-                    ResponseTemplate::new(200).set_body_bytes(content.as_bytes())
-                })
-                .mount(&server)
-                .await;
-            let result = prepare(
-                &repo,
-                &remote(server.uri()),
-                &source,
-                &target,
-                &comparison,
-                &mut ReviewPreparationBudget::new(),
-            )
-            .await
-            .unwrap();
-            assert_eq!(result.is_some(), available);
-            assert_eq!(
-                server.received_requests().await.unwrap().len(),
-                expected_requests
-            );
         }
     }
 }

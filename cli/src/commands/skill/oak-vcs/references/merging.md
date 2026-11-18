@@ -150,9 +150,8 @@ commit (`--from` works only with `--remote`).
 ## Reviewing branches without switching
 
 ```bash
-oak branch review NAME [--merge-preview] [--remote [--repo OWNER/NAME]] [--json]
+oak branch review NAME [--merge-preview] [--json]
 oak branch diff NAME            # checkout-free diff summary
-oak branch diff NAME --remote --repo OWNER/NAME --json [--hunks]  # no checkout at all
 oak diff NAME [--json --hunks]  # full contribution diff, checkout-free
 oak branch triage [--against main] [--only BUCKET] [--json]
 ```
@@ -160,15 +159,6 @@ oak branch triage [--against main] [--only BUCKET] [--json]
 `--merge-preview` adds local conflict prediction (no request, so never
 certified against `main`); `oak merge --dry-run --json` verifies `main`'s head
 against the remote and gives the certified prediction for the current branch.
-
-With `--remote`, `oak branch diff` and `oak branch review` ask the server's
-checkout-free review API for the file list, hunks and merge verdict, pinned
-to the heads the first response reports (`prediction_method:
-"server_review_api"`). Nothing is cloned or downloaded, so `--repo
-OWNER/NAME` (or a full `https://host/OWNER/NAME` URL) works from any
-directory. Only a server without that API makes the CLI fall back to local
-evidence, which needs a checkout. A 429 means slow down; a 503 means the
-server is busy — retry after `Retry-After`.
 
 Reviews and triage rows keep a `checks` object for the JSON contract. Oak
 runs no checks on the server any more, so it is always `required: false`,
@@ -180,32 +170,15 @@ merge.
 Both carry a four-tree `merge_safety` verdict (see `docs/merge-safety.md`):
 `invariant_violations` lists paths whose target-side state the predicted
 merge would destroy — a violation makes the dry-run exit 5 and review
-recommend `do_not_merge`. From the *local* commands (no `--remote`) that
-list is complete for the local classification (no cap, no filtering), so
+recommend `do_not_merge`. That list is complete (no cap, no filtering), so
 `[]` really does mean "checked and clean"; absent means the classification
-could not run. Do not assume the same of a `--remote` review (whose verdict
-now comes from the server) or of any field with that name from a *server* API response —
-oakspace's checkout-free review API caps it (10,000 paths) and filters it by
-path policy, and reports the shortfall in `invariant_violations_truncated`
-alongside a `violations_digest` that covers the complete set. Gate on the
-verdict and those flags, never on the list looking short or empty. That
-digest is a keyed MAC under a server-side secret (it covers the complete sets
-including paths path policy hides from you, which is why you can neither
-recompute nor verify it): relay it verbatim, never recompute or synthesize
-one, and never read `violations_digest: null` as "no violations" — its nullity
-says nothing about the classified sets. `null` has two causes, told apart by
-`ack_key_id`: `""` means the server has no acknowledgement key configured, so
-overrides are unavailable and an attempt fails fast; a non-empty `ack_key_id`
-means the classification itself could not be completed
-(`uncertified_cause: "classification_incomplete"` — a transient blob-fetch
-failure, so retry). Never send a merge request with a missing or invented
-token.
+could not run.
 `verdict: "uncertified"` means no authoritative
 target head backed the check (local `main` that this command did not verify
 against the remote — `--offline`, an unreachable remote, or a local review —
 or a fetch that covered a different target); the dry-run then exits 7 and
 review fails closed (`vcs_merge_safe: false`, no merge recommendation) — run
-`oak merge --dry-run --json` online (or review with `--remote`).
+`oak merge --dry-run --json` online.
 `merge_safety.target_head_observed_at` says when the target head was last
 verified.
 
@@ -220,8 +193,8 @@ still exits 0 (the prediction ran and is certified); read
 
 The head check has a short deadline (5 s; `OAK_PROBE_TIMEOUT_SECS`
 overrides): a stalled or unreachable remote yields the uncertified result
-(exit 7) instead of hanging. `oak branch review` and `oak branch triage`
-without `--remote` stay read-only: no request for `main`, no ref moved, never
+(exit 7) instead of hanging. `oak branch review` and local `oak branch triage`
+stay read-only: no request for `main`, no ref moved, never
 certified; their recommendation is `oak merge --dry-run BRANCH --json`. So
 local `oak branch triage --only mergeable` no longer lists branches parented
 on `main` — use `oak branch triage --remote --only mergeable --json` (the

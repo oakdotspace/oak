@@ -128,28 +128,6 @@ impl Fixture {
             .count()
     }
 
-    async fn diff(
-        &self,
-        options: oak_cli::commands::review::DiffJsonOptions,
-        paths: &[&str],
-    ) -> serde_json::Value {
-        let paths: Vec<std::path::PathBuf> = paths.iter().map(Into::into).collect();
-        oak_cli::output::begin_capture();
-        let result = oak_cli::commands::review::remote_branch_diff_json(
-            &self.root,
-            "feature",
-            "main",
-            oak_cli::commands::review::DiffMode::Tree,
-            &paths,
-            options,
-        )
-        .await;
-        let captured = oak_cli::output::end_capture();
-        result.unwrap();
-        assert!(!captured.contains("SECRET_ERROR_BODY"));
-        serde_json::from_str(captured.trim()).unwrap()
-    }
-
     fn assert_refs_unchanged(&self) {
         assert_eq!(
             self.repo.get_branch_head("feature").unwrap(),
@@ -185,138 +163,7 @@ fn hunks() -> oak_cli::commands::review::DiffJsonOptions {
 }
 
 #[tokio::test]
-async fn remote_diff_hunks_hydrate_exact_files_and_warm_rerun_acquires_nothing() {
-    let fx = fixture().await;
-    fx.serve_raw(&[], 200).await;
-
-    let summary = fx.diff(Default::default(), &[]).await;
-    assert_eq!(
-        fx.raw_requests().await,
-        0,
-        "summary-only diff stays metadata-only"
-    );
-    assert_eq!(summary["acquisition"]["raw_requests"], 0);
-
-    let cold = fx.diff(hunks(), &[]).await;
-    assert_eq!(cold["changed_file_count"], 3);
-    for file in cold["changed_files"].as_array().unwrap() {
-        assert!(file["patch"].is_string(), "{file}");
-        assert!(file.get("patch_omitted").is_none(), "{file}");
-        assert!(file.get("content_unavailable_reason").is_none(), "{file}");
-        assert_eq!(file["additions"], 1);
-        assert_eq!(file["deletions"], 1);
-    }
-    assert!(cold["changed_files"][1]["patch"]
-        .as_str()
-        .unwrap()
-        .contains("+fn b() -> u8 { 1 }"));
-    assert_eq!(
-        fx.raw_requests().await,
-        6,
-        "exactly both sides of three files"
-    );
-    assert_eq!(cold["acquisition"]["raw_requests"], 6);
-    assert_eq!(cold["acquisition"]["objects_verified"], 6);
-    assert_eq!(cold["acquisition"]["commit_info_requests"], 0);
-    assert!(cold.get("hunks_truncated").is_none());
-
-    let warm = fx.diff(hunks(), &[]).await;
-    assert_eq!(fx.raw_requests().await, 6, "warm rerun issues no raw reads");
-    assert_eq!(warm["acquisition"]["raw_requests"], 0);
-    assert_eq!(warm["acquisition"]["commit_info_requests"], 0);
-    assert_eq!(warm["acquisition"]["objects_reused"], 6);
-    assert_eq!(warm["changed_files"], cold["changed_files"]);
-    fx.assert_refs_unchanged();
-}
-
-#[tokio::test]
-async fn path_filtered_remote_hunks_hydrate_only_that_file_and_honor_text_budget() {
-    // fb-331: `-a --max-bytes 200000 -- <small file>` returns the patch.
-    let fx = fixture().await;
-    fx.serve_raw(&[], 200).await;
-    let json = fx
-        .diff(
-            oak_cli::commands::review::DiffJsonOptions {
-                hunks: true,
-                max_bytes: Some(200_000),
-                force_text: true,
-                ..Default::default()
-            },
-            &["b.rs"],
-        )
-        .await;
-    assert_eq!(json["changed_file_count"], 1);
-    assert!(json["changed_files"][0]["patch"].is_string());
-    assert_eq!(json["changed_files"][0].get("binary_or_large"), None);
-    assert_eq!(fx.raw_requests().await, 2);
-    fx.assert_refs_unchanged();
-}
-
-#[tokio::test]
-async fn one_unservable_file_never_hides_later_patches_or_loops_recommendations() {
-    // fb-328: the refused middle file is omitted with its own reason; the
-    // later file still renders; no command re-runs the identical request.
-    let fx = fixture().await;
-    let feature = fx.feature.hash.clone();
-    fx.serve_raw(&[(&feature, "b.rs")], 403).await;
-    let json = fx.diff(hunks(), &[]).await;
-    let files = json["changed_files"].as_array().unwrap();
-    assert!(files[0]["patch"].is_string());
-    assert_eq!(files[1]["patch_omitted"], true);
-    assert_eq!(
-        files[1]["patch_omitted_reason"],
-        "remote_content_unavailable"
-    );
-    assert!(files[2]["patch"].is_string(), "no cascade: {json}");
-    assert!(files[2].get("patch_omitted_reason").is_none());
-    assert_eq!(json["hunks_truncated"], true);
-    let commands = json["recommended_next_commands"].as_array().unwrap();
-    assert!(
-        !commands
-            .iter()
-            .any(|c| c.as_str().unwrap().contains("-- b.rs")),
-        "unservable content must not be re-requested: {commands:?}"
-    );
-    assert!(!commands.iter().any(|c| c == "oak fetch"));
-    assert!(json["caveats"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|c| c.as_str().unwrap().contains("full ancestry walk")));
-    fx.assert_refs_unchanged();
-}
-
-#[tokio::test]
-async fn byte_budget_omissions_are_labeled_and_individually_fetchable() {
-    let fx = fixture().await;
-    fx.serve_raw(&[], 200).await;
-    let json = fx
-        .diff(
-            oak_cli::commands::review::DiffJsonOptions {
-                hunks: true,
-                max_bytes: Some(100),
-                ..Default::default()
-            },
-            &[],
-        )
-        .await;
-    let files = json["changed_files"].as_array().unwrap();
-    assert!(files[0]["patch"].is_string());
-    for file in &files[1..] {
-        assert_eq!(file["patch_omitted_reason"], "byte_budget", "{file}");
-    }
-    let commands: Vec<&str> = json["recommended_next_commands"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|c| c.as_str().unwrap())
-        .collect();
-    assert!(commands
-        .contains(&"oak branch diff feature --remote --against main --json --hunks -- b.rs"));
-}
-
-#[tokio::test]
-async fn local_missing_blob_is_per_file_and_points_to_the_remote_variant() {
+async fn local_missing_blob_is_per_file() {
     let fx = fixture().await;
     // Only the first and last files' content is local; the middle is not.
     for (file, main, branch) in FILES {
@@ -347,17 +194,8 @@ async fn local_missing_blob_is_per_file_and_points_to_the_remote_variant() {
         .iter()
         .map(|c| c.as_str().unwrap())
         .collect();
-    // QA-L6 M1(b): the branch may never have been pushed, so the remote
-    // variant is offered only conditionally, never as a runnable command
-    // that could fail with "branch not found".
-    assert_eq!(
-        commands[0],
-        "# 1 file(s) have no local content (missing_blob); if 'feature' is pushed, hydrate them checkout-free with: oak branch diff feature --remote --against main --json --hunks -- <path>"
-    );
     assert!(
-        !commands
-            .iter()
-            .any(|c| c.starts_with("oak ") && c.contains("--remote")),
+        !commands.iter().any(|c| c.contains("--remote")),
         "{commands:?}"
     );
     assert!(
@@ -371,64 +209,6 @@ async fn local_missing_blob_is_per_file_and_points_to_the_remote_variant() {
         0,
         "local diff never touches the network"
     );
-}
-
-#[tokio::test]
-async fn remote_print_renders_the_hydrated_patch() {
-    let fx = fixture().await;
-    fx.serve_raw(&[], 200).await;
-    oak_cli::output::begin_capture();
-    let result = oak_cli::commands::review::remote_branch_diff_print(
-        &fx.root,
-        "feature",
-        "main",
-        oak_cli::commands::review::DiffMode::Tree,
-        &["c.md".into()],
-        Default::default(),
-    )
-    .await;
-    let captured = oak_cli::output::end_capture();
-    result.unwrap();
-    assert!(
-        captured.starts_with("diff --oak a/c.md b/c.md\n"),
-        "{captured}"
-    );
-    assert!(captured.contains("-old prose\n+new prose"), "{captured}");
-    fx.assert_refs_unchanged();
-}
-
-#[tokio::test]
-async fn remote_review_reports_acquisition_and_warm_rerun_is_zero() {
-    let fx = fixture().await;
-    fx.serve_raw(&[], 200).await;
-    let review = || async {
-        oak_cli::output::begin_capture();
-        let result = oak_cli::commands::review::remote_branch_review_json(
-            &fx.root, "feature", true, "main", None, 0,
-        )
-        .await;
-        let captured = oak_cli::output::end_capture();
-        result.unwrap();
-        serde_json::from_str::<serde_json::Value>(captured.trim()).unwrap()
-    };
-    let cold = review().await;
-    assert_eq!(
-        cold["merge_preview"]["prediction_available"], true,
-        "{cold}"
-    );
-    assert!(cold["acquisition"]["raw_requests"].as_u64().unwrap() > 0);
-    assert_eq!(
-        cold["acquisition"]["raw_requests"],
-        cold["acquisition"]["objects_verified"]
-    );
-    assert!(cold["acquisition"]["bytes_downloaded"].as_u64().unwrap() > 0);
-    let warm = review().await;
-    assert_eq!(warm["acquisition"]["branch_list_requests"], 1);
-    assert_eq!(warm["acquisition"]["raw_requests"], 0, "{warm}");
-    assert_eq!(warm["acquisition"]["commit_info_requests"], 0);
-    assert_eq!(warm["acquisition"]["bytes_downloaded"], 0);
-    assert!(warm["acquisition"].get("budget_exhausted").is_none());
-    fx.assert_refs_unchanged();
 }
 
 async fn inspect(fx: &Fixture, at: &str, file: &str) -> (bool, serde_json::Value) {

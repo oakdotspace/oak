@@ -16,7 +16,7 @@ async fn protocol_requests(server: &MockServer) -> usize {
         .await
         .unwrap()
         .iter()
-        .filter(|request| !request.url.path().ends_with("/merge-preview"))
+        .filter(|request| !request.url.path().ends_with("/conflicts"))
         .count()
 }
 

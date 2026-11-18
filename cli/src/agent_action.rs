@@ -183,6 +183,10 @@ fn needs_network(
     if command.starts_with("oak merge ") && has_flag(command, "--offline") {
         return false;
     }
+    // A read of the remote (`oak branch show NAME --remote`, `oak log --remote`).
+    if has_flag(command, "--remote") {
+        return true;
+    }
     matches!(
         kind,
         ActionKind::CommitPush
@@ -379,7 +383,7 @@ mod tests {
     #[test]
     fn remote_review_is_read_only_but_networked() {
         let action = detail(
-            "oak branch review feature --remote --merge-preview --json",
+            "oak branch review feature --merge-preview --json",
             AgentActionContext::BranchTriage { remote: true },
         );
 

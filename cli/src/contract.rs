@@ -82,17 +82,6 @@ pub enum NextCommand {
     BranchListJson,
     /// `oak branch show NAME --remote --json`
     BranchShowRemote { name: String },
-    /// `oak branch diff NAME --remote --json [--against B] [--diff-mode M] [-- PATHS]`
-    BranchDiffRemote {
-        name: String,
-        /// `None` for the default (`main`).
-        against: Option<String>,
-        /// `None` for the default (`tree`).
-        diff_mode: Option<String>,
-        paths: Vec<String>,
-    },
-    /// `oak branch review NAME --remote --json [--merge-preview]`
-    BranchReviewRemote { name: String, merge_preview: bool },
     /// The exact command line this process was invoked with ("try the same
     /// thing again"), already shell-quoted with credentials redacted.
     SameInvocation(String),
@@ -137,8 +126,6 @@ oak_core::closed_vocabulary! {
         RepoListJson => "repo_list_json",
         BranchListJson => "branch_list_json",
         BranchShowRemote => "branch_show_remote",
-        BranchDiffRemote => "branch_diff_remote",
-        BranchReviewRemote => "branch_review_remote",
         SameInvocation => "same_invocation",
         SameInvocationClean => "same_invocation_clean",
         Carried => "carried",
@@ -172,8 +159,6 @@ impl NextCommand {
             NextCommand::RepoListJson => NextCommandKind::RepoListJson,
             NextCommand::BranchListJson => NextCommandKind::BranchListJson,
             NextCommand::BranchShowRemote { .. } => NextCommandKind::BranchShowRemote,
-            NextCommand::BranchDiffRemote { .. } => NextCommandKind::BranchDiffRemote,
-            NextCommand::BranchReviewRemote { .. } => NextCommandKind::BranchReviewRemote,
             NextCommand::SameInvocation(_) => NextCommandKind::SameInvocation,
             NextCommand::SameInvocationClean(_) => NextCommandKind::SameInvocationClean,
             NextCommand::Carried(_) => NextCommandKind::Carried,
@@ -211,22 +196,6 @@ impl NextCommand {
             NextCommand::BranchListJson,
             NextCommand::BranchShowRemote {
                 name: "feature/x".to_string(),
-            },
-            NextCommand::BranchDiffRemote {
-                name: "feature/x".to_string(),
-                against: Some("other".to_string()),
-                diff_mode: Some("contribution".to_string()),
-                paths: vec!["src/a b.rs".to_string()],
-            },
-            NextCommand::BranchDiffRemote {
-                name: "feature/x".to_string(),
-                against: None,
-                diff_mode: None,
-                paths: Vec::new(),
-            },
-            NextCommand::BranchReviewRemote {
-                name: "feature/x".to_string(),
-                merge_preview: true,
             },
             NextCommand::SameInvocation("oak merge --dry-run --json".to_string()),
             NextCommand::SameInvocationClean("oak switch -c work --clean".to_string()),
@@ -268,37 +237,6 @@ impl NextCommand {
             NextCommand::BranchListJson => "oak branch list --json".to_string(),
             NextCommand::BranchShowRemote { name } => {
                 format!("oak branch show {} --remote --json", shell_quote(name))
-            }
-            NextCommand::BranchDiffRemote {
-                name,
-                against,
-                diff_mode,
-                paths,
-            } => {
-                let mut line = format!("oak branch diff {} --remote --json", shell_quote(name));
-                if let Some(against) = against {
-                    line.push_str(&format!(" --against {}", shell_quote(against)));
-                }
-                if let Some(diff_mode) = diff_mode {
-                    line.push_str(&format!(" --diff-mode {}", shell_quote(diff_mode)));
-                }
-                if !paths.is_empty() {
-                    line.push_str(" --");
-                    for path in paths {
-                        line.push_str(&format!(" {}", shell_quote(path)));
-                    }
-                }
-                line
-            }
-            NextCommand::BranchReviewRemote {
-                name,
-                merge_preview,
-            } => {
-                let mut line = format!("oak branch review {} --remote --json", shell_quote(name));
-                if *merge_preview {
-                    line.push_str(" --merge-preview");
-                }
-                line
             }
             NextCommand::SameInvocation(command)
             | NextCommand::SameInvocationClean(command)

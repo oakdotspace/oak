@@ -2,9 +2,9 @@
 //! branch still merges into its parent, so an agent learns about conflicts in
 //! the same command that published them instead of being sent back later.
 //!
-//! The verdict comes from the server's checkout-free `merge-preview`, which is
-//! pinned to the head just pushed, always judged against the live target, and
-//! filtered by the caller's path policy. The check is advisory: publication
+//! The verdict comes from the server's `branches/:b/conflicts`, which runs the
+//! merge `oak merge` would against the live target, is pinned to the head just
+//! pushed, and names only paths the caller may read. The check is advisory: publication
 //! has already succeeded, so every failure degrades to `status: "unknown"` and
 //! never changes the exit code of the command that pushed.
 
@@ -14,7 +14,6 @@ use oak_core::{Repository, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::commands::branch::RemoteIdentity;
 use crate::output;
 
 /// Publication already finished, so a slow verdict must not hold the command.
@@ -69,15 +68,10 @@ pub(crate) struct MergeCheckTarget<'a> {
     pub head: &'a str,
 }
 
-#[derive(Debug, Deserialize)]
-struct PreviewPins {
-    target_head: Option<String>,
-}
-
-/// The fields of the server's merge-preview this check depends on.
+/// The fields of the server's conflicts answer this check depends on.
 #[derive(Debug, Deserialize)]
 struct Verdict {
-    pins: PreviewPins,
+    target_head: Option<String>,
     reason: Option<String>,
     clean: Option<bool>,
     conflict_file_count: usize,
@@ -100,23 +94,47 @@ pub(crate) fn merge_target(repo: &dyn Repository, branch: &str) -> Option<String
 
 /// Ask the server for the verdict. Never fails: see the module docs.
 pub(crate) async fn check(target: MergeCheckTarget<'_>) -> MergeCheckJson {
-    let identity = RemoteIdentity {
-        remote_url: target.remote_url.to_string(),
-        owner: target.owner.to_string(),
-        repo_name: target.repo_name.to_string(),
-        token: target.token,
-    };
-    let request = crate::commands::review::server_review::merge_verdict(
-        identity,
-        target.branch,
-        target.target,
-        target.head,
+    let url = format!(
+        "{}/api/{}/{}/branches/{}/conflicts?against={}&branch_head={}",
+        target.remote_url.trim_end_matches('/'),
+        urlencoding::encode(target.owner),
+        urlencoding::encode(target.repo_name),
+        urlencoding::encode(target.branch),
+        urlencoding::encode(target.target),
+        urlencoding::encode(target.head),
     );
+    let request = fetch_verdict(url, target.token);
     let answer = match tokio::time::timeout(CHECK_TIMEOUT, request).await {
         Ok(answer) => answer,
         Err(_) => return unknown(target.branch, target.target, target.head, "timed_out"),
     };
     from_answer(answer, target.branch, target.target, target.head)
+}
+
+/// `Ok(None)` is a server without the conflicts route.
+async fn fetch_verdict(url: String, token: Option<String>) -> Result<Option<Value>> {
+    let mut req = crate::http::api_client()
+        .get(&url)
+        .timeout(crate::http::read_only_probe_timeout());
+    if let Some(token) = token {
+        req = req.header("authorization", format!("Bearer {token}"));
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|error| oak_core::OakError::Http(error.to_string()))?;
+    match resp.status().as_u16() {
+        200 => resp
+            .json()
+            .await
+            .map(Some)
+            .map_err(|error| oak_core::OakError::Server(error.to_string())),
+        404 | 405 => Ok(None),
+        status => Err(oak_core::OakError::Server(format!(
+            "HTTP {status}: {}",
+            crate::http::error_text(resp).await
+        ))),
+    }
 }
 
 fn from_answer(
@@ -136,7 +154,7 @@ fn from_answer(
     let verdict: Verdict = match serde_json::from_value(body) {
         Ok(verdict) => verdict,
         Err(error) => {
-            output::vlog(&format!("unexpected merge-preview response: {error}"));
+            output::vlog(&format!("unexpected conflicts response: {error}"));
             return unknown(branch, target, head, "unexpected_response");
         }
     };
@@ -150,7 +168,7 @@ fn from_answer(
         status,
         target: target.to_string(),
         branch_head: head.to_string(),
-        target_head: verdict.pins.target_head,
+        target_head: verdict.target_head,
         // An undecided verdict can carry paths that were merely unreadable;
         // reporting them here would read as a confirmed conflict.
         conflict_file_count: if conflicted {
@@ -202,7 +220,7 @@ fn recommended_commands(status: &str, branch: &str) -> Vec<String> {
             "oak push --json".to_string(),
         ],
         STATUS_UNKNOWN => vec![format!(
-            "oak branch review {} --remote --merge-preview --json",
+            "oak merge --dry-run --json {}",
             output::shell_quote(branch)
         )],
         _ => Vec::new(),
@@ -215,7 +233,7 @@ impl MergeCheckJson {
     }
 
     /// Human narration. Silent when clean; a verdict from a server without
-    /// the review API is not worth a line on every push.
+    /// the conflicts route is not worth a line on every push.
     pub(crate) fn report(&self, branch: &str) {
         if self.has_conflicts() {
             output::warning(&self.warning_lines(branch).join("\n"));
@@ -264,7 +282,7 @@ mod tests {
 
     fn preview(clean: Value, count: usize, files: Value, reason: Value) -> Result<Option<Value>> {
         Ok(Some(json!({
-            "pins": { "branch_head": "b", "target_head": "t" },
+            "branch_head": "b", "target_head": "t",
             "reason": reason,
             "clean": clean,
             "conflict_file_count": count,

@@ -1319,7 +1319,7 @@ pub(super) enum BranchCommands {
         #[arg(long, requires = "json")]
         hunks: bool,
 
-        /// Byte budget across all --hunks (or --remote --print) patches
+        /// Byte budget across all --hunks patches
         #[arg(long)]
         max_bytes: Option<usize>,
 
@@ -1327,32 +1327,14 @@ pub(super) enum BranchCommands {
         #[arg(short = 'U', long = "unified", value_name = "N")]
         unified: Option<usize>,
 
-        /// Treat oversized text files as text in --hunks (or --remote
-        /// --print) output. NUL-containing binary files still stay binary.
+        /// Treat oversized text files as text in --hunks output.
+        /// NUL-containing binary files still stay binary.
         #[arg(short = 'a', long = "text")]
         text: bool,
 
-        /// Review the configured remote branch without switching to it.
-        /// Pins both heads from one branch listing; with --hunks/--print it
-        /// hydrates only the returned files' content (bounded, hash-verified)
-        /// into the object cache. Local refs are never changed.
-        #[arg(long)]
-        remote: bool,
-
-        /// With --remote: print the pinned diff as a unified patch instead of
-        /// JSON. Files whose patch is omitted are named on stderr with why.
-        #[arg(long, requires = "remote", conflicts_with = "json")]
-        print: bool,
-
-        /// Number hunk lines: structured `hunks` per file with
-        /// --hunks, or old/new line-number gutters with --remote --print
+        /// Number hunk lines: structured `hunks` per file with --hunks
         #[arg(long)]
         line_numbers: bool,
-
-        /// With --remote: the repository as OWNER/NAME, so no checkout is
-        /// needed (default: this checkout's repository)
-        #[arg(long, requires = "remote", value_name = "OWNER/NAME")]
-        repo: Option<String>,
 
         /// Limit the diff to these files or directories
         paths: Vec<PathBuf>,
@@ -1378,17 +1360,6 @@ pub(super) enum BranchCommands {
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
-
-        /// Review the remote branch without switching to it. The server
-        /// computes the file list and merge verdict; no checkout or object
-        /// download is needed (older servers fall back to local evidence).
-        #[arg(long)]
-        remote: bool,
-
-        /// With --remote: the repository as OWNER/NAME, so no checkout is
-        /// needed (default: this checkout's repository)
-        #[arg(long, requires = "remote", value_name = "OWNER/NAME")]
-        repo: Option<String>,
     },
 
     /// Wait until a pushed branch is merged or needs updating

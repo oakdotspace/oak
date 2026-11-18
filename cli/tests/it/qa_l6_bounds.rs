@@ -129,24 +129,6 @@ impl Fx {
             .await;
         hits
     }
-    async fn diff(&self) -> serde_json::Value {
-        oak_cli::output::begin_capture();
-        let result = oak_cli::commands::review::remote_branch_diff_json(
-            &self.root,
-            "feature",
-            "main",
-            oak_cli::commands::review::DiffMode::Tree,
-            &[],
-            oak_cli::commands::review::DiffJsonOptions {
-                hunks: true,
-                ..Default::default()
-            },
-        )
-        .await;
-        let captured = oak_cli::output::end_capture();
-        result.unwrap();
-        serde_json::from_str(captured.trim()).unwrap()
-    }
     fn refs_unchanged(&self) {
         assert_eq!(
             self.repo.get_branch_head("feature").unwrap(),
@@ -161,88 +143,6 @@ impl Fx {
             Some("main")
         );
     }
-}
-
-fn many(n: usize) -> Vec<(String, Vec<u8>, Vec<u8>, FileMode)> {
-    (0..n)
-        .map(|i| {
-            (
-                format!("f{i:04}.txt"),
-                format!("main {i}\n").into_bytes(),
-                format!("feature {i}\n").into_bytes(),
-                FileMode::Regular,
-            )
-        })
-        .collect()
-}
-
-#[tokio::test]
-async fn qa_object_cap_is_honoured_and_labelled() {
-    // 200 modified files = 400 objects needed; cap is 256 raw reads.
-    let files = many(200);
-    let fx = fixture(&files).await;
-    let hits = fx.serve(&files).await;
-    let json = fx.diff().await;
-    let raw = *hits.lock().unwrap();
-    eprintln!("raw hits = {raw}");
-    eprintln!("acquisition = {}", json["acquisition"]);
-    assert!(raw <= 256, "raw requests {raw} exceed the 256-object cap");
-    assert_eq!(json["acquisition"]["raw_requests"], raw);
-    assert_eq!(json["acquisition"]["budget_exhausted"], "object_count");
-    let cf = json["changed_files"].as_array().unwrap();
-    assert_eq!(cf.len(), 200);
-    let with_patch = cf.iter().filter(|f| f["patch"].is_string()).count();
-    let budget = cf
-        .iter()
-        .filter(|f| f["patch_omitted_reason"] == "remote_content_budget")
-        .count();
-    eprintln!("with_patch={with_patch} budget={budget}");
-    assert_eq!(with_patch + budget, 200, "every omitted file is labelled");
-    assert!(with_patch >= 128);
-    // No unlabeled omissions, no silent missing_blob.
-    for f in cf {
-        if f["patch"].is_null() {
-            assert_eq!(f["patch_omitted"], true, "{f}");
-        }
-    }
-    let next = json["recommended_next_commands"].as_array().unwrap();
-    eprintln!("next[0..3] = {:?}", &next[..next.len().min(3)]);
-    eprintln!("next len = {}", next.len());
-    eprintln!("caveats = {}", json["caveats"]);
-    assert!(json["hunks_truncated"] == true);
-    fx.refs_unchanged();
-}
-
-#[tokio::test]
-async fn qa_diff_hash_mismatch_is_not_stored_and_is_per_file() {
-    let mut files = many(3);
-    let fx = fixture(&files).await;
-    // Serve wrong bytes for the feature side of the middle file.
-    let wrong = b"TAMPERED\n".to_vec();
-    let good_feature = files[1].2.clone();
-    files[1].2 = wrong.clone();
-    let _hits = fx.serve(&files).await;
-    let json = fx.diff().await;
-    let cf = json["changed_files"].as_array().unwrap();
-    assert!(cf[0]["patch"].is_string());
-    assert!(cf[2]["patch"].is_string(), "later file must still render");
-    assert!(cf[1]["patch"].is_null());
-    assert_eq!(cf[1]["patch_omitted_reason"], "remote_content_unavailable");
-    assert!(!fx.repo.has_blob(&oak_core::hash_bytes(&wrong)).unwrap());
-    assert!(!fx
-        .repo
-        .has_blob(&oak_core::hash_bytes(&good_feature))
-        .unwrap());
-    let text = json.to_string();
-    assert!(!text.contains("TAMPERED"), "unverified bytes displayed");
-    let next = json["recommended_next_commands"].as_array().unwrap();
-    assert!(
-        !next
-            .iter()
-            .any(|c| c.as_str().unwrap().contains("f0001.txt")),
-        "no per-file rerun for unservable content: {next:?}"
-    );
-    fx.refs_unchanged();
 }
 
 async fn inspect(fx: &Fx, at: &str, file: &str, max: u64) -> (bool, serde_json::Value) {

@@ -28,7 +28,7 @@ impl Pushed {
     }
 }
 
-/// Publish a one-commit branch to a mock server that answers `merge-preview`
+/// Publish a one-commit branch to a mock server that answers `conflicts`
 /// with `preview`, or with a bare 404 like an older server when it is `None`.
 async fn push(args: &[&str], preview: Option<ResponseTemplate>) -> Pushed {
     run(args, preview, false).await
@@ -79,7 +79,7 @@ async fn run(args: &[&str], preview: Option<ResponseTemplate>, dirty: bool) -> P
     if let Some(preview) = preview {
         let mock = Mock::given(method("GET"))
             .and(path(format!(
-                "/api/agents/widget/branches/{branch}/merge-preview"
+                "/api/agents/widget/branches/{branch}/conflicts"
             )))
             .and(query_param("against", "main"));
         let mock = if dirty {
@@ -112,7 +112,8 @@ async fn run(args: &[&str], preview: Option<ResponseTemplate>, dirty: bool) -> P
 fn preview_body(clean: Value, files: Value, reason: Value) -> Value {
     json!({
         "schema_version": 1,
-        "pins": { "branch_head": "ignored", "target_head": TARGET_HEAD, "diff_base": null },
+        "branch_head": "ignored",
+        "target_head": TARGET_HEAD,
         "prediction": "available",
         "reason": reason,
         "clean": clean,

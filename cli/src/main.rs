@@ -389,37 +389,11 @@ fn branch_remote_retry_command(command: &Commands) -> Option<oak_cli::contract::
             remote: false,
             ..
         } => (name, NextCommand::BranchShowRemote { name: name.clone() }),
-        BranchCommands::Diff {
-            name,
-            against,
-            diff_mode,
-            paths,
-            remote: false,
-            ..
-        } => (
-            name,
-            NextCommand::BranchDiffRemote {
-                name: name.clone(),
-                against: (against != "main").then(|| against.clone()),
-                diff_mode: (diff_mode != "tree").then(|| diff_mode.clone()),
-                paths: paths
-                    .iter()
-                    .map(|path| path.display().to_string())
-                    .collect(),
-            },
-        ),
-        BranchCommands::Review {
-            name,
-            merge_preview,
-            remote: false,
-            ..
-        } => (
-            name,
-            NextCommand::BranchReviewRemote {
-                name: name.clone(),
-                merge_preview: *merge_preview,
-            },
-        ),
+        // A branch that isn't here can be read from the remote, and
+        // switched to for a diff or review.
+        BranchCommands::Diff { name, .. } | BranchCommands::Review { name, .. } => {
+            (name, NextCommand::BranchShowRemote { name: name.clone() })
+        }
         _ => return None,
     };
     Some(RemoteRetry {
@@ -1083,18 +1057,15 @@ fn main() {
                         max_bytes,
                         unified,
                         text,
-                        remote,
-                        print,
                         line_numbers,
-                        repo,
                         paths,
                     }) => match commands::review::DiffMode::parse(&diff_mode) {
                         Err(err) => Err(err),
-                        Ok(_) if !(hunks || print)
+                        Ok(_) if !hunks
                             && (max_bytes.is_some() || unified.is_some() || text || line_numbers) =>
                         {
                             Err(oak_core::OakError::InvalidArgument(
-                                "--max-bytes, -U/--unified, -a/--text and --line-numbers require --hunks (or --remote --print)"
+                                "--max-bytes, -U/--unified, -a/--text and --line-numbers require --hunks"
                                     .to_string(),
                             ))
                         }
@@ -1108,38 +1079,7 @@ fn main() {
                                 force_text: text,
                                 line_numbers,
                             };
-                            if remote {
-                                if json || diff_json {
-                                    rt.block_on(
-                                        commands::review::server_review::branch_diff_json(
-                                            &cwd,
-                                            repo.as_deref(),
-                                            &name,
-                                            &against,
-                                            diff_mode,
-                                            &paths,
-                                            options,
-                                        ),
-                                    )
-                                } else if print {
-                                    rt.block_on(
-                                        commands::review::server_review::branch_diff_print(
-                                            &cwd,
-                                            repo.as_deref(),
-                                            &name,
-                                            &against,
-                                            diff_mode,
-                                            &paths,
-                                            options,
-                                        ),
-                                    )
-                                } else {
-                                    Err(oak_core::OakError::InvalidArgument(
-                                        "`oak branch diff --remote` requires --json or --print"
-                                            .to_string(),
-                                    ))
-                                }
-                            } else if json || diff_json {
+                            if json || diff_json {
                                 commands::review::branch_diff_json(
                                     &cwd, &name, &against, diff_mode, &paths, options,
                                 )
@@ -1160,27 +1100,8 @@ fn main() {
                         changed_files_limit,
                         changed_files_offset,
                         json: review_json,
-                        remote,
-                        repo,
                     }) => {
-                        if remote {
-                            if json || review_json {
-                                rt.block_on(commands::review::server_review::branch_review_json(
-                                    &cwd,
-                                    repo.as_deref(),
-                                    &name,
-                                    merge_preview,
-                                    "main",
-                                    changed_files_limit,
-                                    changed_files_offset,
-                                ))
-                            } else {
-                                Err(oak_core::OakError::InvalidArgument(
-                                    "`oak branch review --remote` currently requires --json"
-                                        .to_string(),
-                                ))
-                            }
-                        } else if json || review_json {
+                        if json || review_json {
                             commands::review::branch_review_json(
                                 &cwd,
                                 &name,

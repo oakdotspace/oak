@@ -235,10 +235,9 @@ pub(crate) fn random_oak_dag(rng: &mut Rng) -> RandomDag {
     }
 }
 
-/// Replay `prepare_remote_review_ancestry`'s hydration policy against a
-/// complete in-memory graph: fetch the blocking gaps each round, plus the
-/// candidate's first-parent link gap once a candidate stays uncertified for a
-/// second round. Returns the final identity and the number of rounds.
+/// Hydrate a partial graph from a complete in-memory one the simple way:
+/// fetch the blocking gaps each round and retry. Returns the final identity
+/// and the number of rounds.
 pub(crate) fn hydrate_like_review(
     graph: &Graph,
     repo: &SqliteRepository,
@@ -248,31 +247,19 @@ pub(crate) fn hydrate_like_review(
 ) -> Result<(super::MergeBaseIdentity, usize), String> {
     use super::{MergeBaseIdentity, MergeBaseUnavailable};
     let mut requested: HashSet<Hash> = HashSet::new();
-    let mut uncertified_candidate_rounds = 0usize;
     for round in 1..=max_rounds {
         let identity =
             super::resolve_merge_base_identity_from_heads(repo, "a", Some(a), None, "b", Some(b))
                 .map_err(|e| e.to_string())?;
-        let MergeBaseIdentity::Unavailable(MergeBaseUnavailable::IncompleteAncestry {
-            missing,
-            link_gaps,
-        }) = identity
+        let MergeBaseIdentity::Unavailable(MergeBaseUnavailable::IncompleteAncestry { missing }) =
+            identity
         else {
             return Ok((identity, round));
         };
         if missing.is_empty() || missing.iter().any(|h| requested.contains(h)) {
             return Err(format!("no progress at round {round}"));
         }
-        let mut wanted = missing;
-        if link_gaps.is_empty() {
-            uncertified_candidate_rounds = 0;
-        } else {
-            uncertified_candidate_rounds += 1;
-            if uncertified_candidate_rounds >= 2 {
-                wanted.extend(link_gaps.into_iter().filter(|g| !requested.contains(g)));
-            }
-        }
-        for hash in wanted {
+        for hash in missing {
             let commit = graph
                 .get(&hash)
                 .ok_or_else(|| format!("reported gap {} is not in the graph", hash.short()))?;

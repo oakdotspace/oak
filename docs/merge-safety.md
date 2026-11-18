@@ -13,7 +13,7 @@ state is a **merge invariant violation** — a blocking verdict, not a caveat.
 |------|---------|----------------------|
 | **FORK BASE** | What the branch forked from | `merge_lineage_evidence.fork_point`: the first common ancestor of the branch head and the target head (`cli/src/commands/review.rs::branch_comparison` → `first_common_ancestor`), resolved independently of the base the merge machinery uses |
 | **BRANCH HEAD** | The branch's contribution | `resolve_effective_head(branch)` and its manifest |
-| **CURRENT TARGET HEAD** | Where the target is *now* | A live remote verification by the same invocation (`oak merge --dry-run`, which asks the remote for `main`'s head and fetches `main` only when it moved, or a checkout-free `--remote` review) **bound to the exact `(target, head)` pair it fetched** — a fetch of a different `--against` branch or of a different head than the one assessed is an authority mismatch and does not certify. Local `main` on record from an earlier fetch is *cached* evidence however recent (`cli/src/remote_head.rs`; `fresh_local` inside the 60 s cache window, `stale_local` outside it): detection still runs, but it must say so and refuse to certify — the remote may have moved since, and a timestamp cannot vouch for that (fb-629) |
+| **CURRENT TARGET HEAD** | Where the target is *now* | A live remote verification by the same invocation (`oak merge --dry-run`, which asks the remote for `main`'s head and fetches `main` only when it moved) **bound to the exact `(target, head)` pair it fetched** — a fetch of a different `--against` branch or of a different head than the one assessed is an authority mismatch and does not certify. Local `main` on record from an earlier fetch is *cached* evidence however recent (`cli/src/remote_head.rs`; `fresh_local` inside the 60 s cache window, `stale_local` outside it): detection still runs, but it must say so and refuse to certify — the remote may have moved since, and a timestamp cannot vouch for that (fb-629) |
 | **PREDICTED RESULT** | The three-way merge output | The three-way merge's clean entries (`merge_tree::merge_manifests`: `three_way_merge_trees(base, branch, target)`, falling back to `three_way_merge_manifests` when the trees aren't stored; the two agree path for path) + content-merge-resolved entries (`merge_preview_for_branch`) |
 
 ## Per-path classification
@@ -45,15 +45,15 @@ entry counts; a per-path `Manifest::get` would be quadratic).
 
 ## CLI surfaces (detection)
 
-`oak merge --dry-run --json` and `oak branch review [--remote]
+`oak merge --dry-run --json` and `oak branch review
 --merge-preview --json` gain:
 
 `oak merge --dry-run` verifies `main`'s head against the remote before it
 classifies: one request, plus a fetch of `main` (objects and the local `main`
 ref — never the working tree or your branch) only when the head moved. With
 `--offline`, or when the remote cannot be reached, it predicts from local data
-and reports the result uncertified (exit 7). A local `branch review
---merge-preview` (no `--remote`) makes no request and therefore never
+and reports the result uncertified (exit 7). A `branch review
+--merge-preview` makes no request and therefore never
 certifies a `main` target; neither does `branch triage`. Both stay
 read-only (no request for `main`, no ref moved) and recommend
 `oak merge --dry-run BRANCH --json`. The head request has a short total
@@ -67,40 +67,12 @@ invariant violations are predicted, `true` only for a clean prediction
 certified against a verified target head, absent otherwise. Exit codes are
 unchanged (a certified but conflicted prediction still exits 0).
 
-Remote review pins source and target names, heads, and source-parent metadata
-from its single branch-list response. It may cache verified immutable objects,
-but it never updates local branch refs, status, descriptions, or parents; a
-missing remote head remains unavailable rather than falling back to a local one.
-
-For a single `branch review --remote`, preparation can also acquire missing
-content through the existing raw-file endpoint at exact pinned commit/path
-identities. It verifies plaintext hashes before caching and before admitting
-content prediction. Acquisition shares the preparation's 30-second/128-MiB
-budget and allows at most 256 distinct missing blobs; already-cached blobs do
-not consume that request cap. Required content covers the top-level **target
-snapshot → branch snapshot** summary and actual merge-conflict triples; the
-preview's changed files describe **target → predicted result**. Neither view
-should be relabeled as a fork-based contribution diff. Unchanged, unread base
-blobs do not require hydration.
-
-Unavailable required merge content, including an unsupported raw route on
-older/local servers, leaves prediction unconfirmed. Snapshot statistics remain
-available only when their own M/F content independently verifies; otherwise
-the structural summary marks content evidence unavailable. There is no
-ordinary-fetch/full-history fallback. Local refs and worktree state remain
-untouched; shared local/batch review and mutating merge completeness guards
-remain unchanged. These acquisition bounds do not impose a file-count limit on
-warm reviews or claim a new bound on all cached graph/content processing.
-
 - per-file `merge_safety` on `changed_files` entries
   (`"invariant_violation" | "branch_change" | "overlap"`; absent elsewhere);
 - top-level `invariant_violations: [paths]` — the **canonical** field for
   this payload and, for a CLI-local classification, the **complete** list of
   paths that classification judged violations (`[]` = checked and clean;
-  absent = classification could not run). Completeness is a property of the
-  local path, not of the field name — the server API's field of the same
-  name is capped and filtered; see
-  [Same field name, different guarantee](#same-field-name-different-guarantee);
+  absent = classification could not run);
 - a `merge_safety` block: `certified`, `verdict`
   (`"safe" | "do_not_merge" | "uncertified"`), `uncertified_cause`
   (`"stale_local_target" | "cached_local_target" |
@@ -118,30 +90,6 @@ warm reviews or claim a new bound on all cached graph/content processing.
   and `reasons` (each capped at 5 entries plus a count — the full path list
   appears exactly once, in the top-level `invariant_violations`).
 
-### Same field name, different guarantee
-
-`invariant_violations` is complete **for the classification that produced
-it**, and the two producers do not offer the same guarantee:
-
-- **This CLI (local classification).** `oak` classifies the whole predicted
-  tree from local data, caps nothing and filters nothing, so every path it
-  judged a violation is in the list. Reading it as exhaustive is correct.
-- **The server's merge-preview / checkout-free review API**
-  ([`server/docs/checkout-free-review-api.md`](../server/docs/checkout-free-review-api.md)). The same-named response field is
-  explicitly **not** complete: it is capped (10,000 paths) and filtered by
-  path policy, so paths the caller may not read are omitted. It carries an
-  `invariant_violations_truncated` flag saying when the list is short of the
-  real set, and a server-issued `violations_digest` that binds the
-  **complete** pre-cap, pre-filter sets (see
-  [Server-side enforcement](#server-side-enforcement-design--not-in-this-changeset)
-  below).
-
-So: never treat a *server* response's `invariant_violations` as exhaustive,
-and never derive anything binding from it — the digest, not the list, is the
-artifact that covers the whole classified set. A client that saw an empty or
-short list has not seen proof there are no violations; the verdict fields and
-the truncation flag are what it must gate on.
-
 Verdicts are enforced fail-closed:
 
 - **Violation** — blocking. `oak merge --dry-run` exits **5**
@@ -155,8 +103,7 @@ Verdicts are enforced fail-closed:
   stdout stays a single JSON document). Review triage returns
   `vcs_merge_safe: false` with reason `merge_safety_uncertified: <cause>`,
   never `validate_then_merge`, and recommendations steer through `oak merge
-  --dry-run --json` / `--remote` review (both verify the target head) —
-  never to `oak merge`.
+  --dry-run --json` (which verifies the target head) — never to `oak merge`.
   **"Uncertified" includes "no prediction at all."** When no prediction
   could be produced from local data (`prediction_available: false` — no
   local parent head, incomplete ancestry, missing manifests or blobs; the
@@ -210,10 +157,6 @@ the exact `(branch_head, target_head)` pair it was computed for *and* to a
 **keyed** digest of what was classified at that pair. The values are stated
 byte-exactly because the server mints and verifies the digest while the
 client derives the token: two repositories must produce identical bytes.
-
-**[`server/docs/checkout-free-review-api.md`](../server/docs/checkout-free-review-api.md) §C is normative** for this
-contract. Where this document states any of it loosely, it defers to that
-text; nothing here may be read as a variant of it.
 
 **Canonical framing (`F`) — how `‖` is defined in every preimage below.**
 Each preimage is a concatenation of **length-prefixed** fields, never a bare
@@ -273,9 +216,7 @@ field: `ack_key_id`, `K_ack`, `OAK_MERGE_ACK_KEY` and the domain strings
 a key epoch, a secret, an env var and two constants, none of which is the
 token on the wire.
 
-**`classified_sets` — canonical serialization.** The normative definition
-lives in `docs/checkout-free-review-api.md` §C and **this document defers to
-it**. Summary, for orientation:
+**`classified_sets` — canonical serialization.**
 
 ```
 classified_sets = concat over paths, ascending by raw escaped-path bytes, of
@@ -476,8 +417,7 @@ through a merge against a newer target.
 
 This is what makes `classified_sets` complete and the digest
 principal-independent — the reason the digest can safely bind paths the caller
-may never see. `server/docs/checkout-free-review-api.md` §2 is normative;
-the rule has two halves and both are stated here because the merge side must
+may never see. The rule has two halves and both are stated here because the merge side must
 state them identically.
 
 - **READ — privileged, principal-independent.** While computing the four-tree

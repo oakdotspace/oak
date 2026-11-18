@@ -517,13 +517,8 @@ pub(crate) enum MergeBaseResolution {
 #[derive(Debug, Clone)]
 pub(crate) enum MergeBaseUnavailable {
     /// `missing`: the gaps that prevent certification (what an error names).
-    /// `link_gaps`: when a local candidate exists, the first-parent gap below
-    /// it. Fetching it never certifies anything by itself; a hydrating caller
-    /// may add it so later rounds can link deep blocking gaps into the
-    /// candidate's ancestry instead of walking them to the root.
     IncompleteAncestry {
         missing: Vec<Hash>,
-        link_gaps: Vec<Hash>,
     },
     IncompleteManifestData {
         missing: Vec<Hash>,
@@ -699,15 +694,14 @@ pub(crate) fn resolve_merge_base_identity_from_heads(
                 return Ok(MergeBaseIdentity::Unavailable(
                     MergeBaseUnavailable::IncompleteAncestry {
                         missing: vec![hash],
-                        link_gaps: Vec::new(),
                     },
                 ));
             }
             return Ok(MergeBaseIdentity::Commit(hash));
         }
-        CommonAncestorCertificate::Uncertified { missing, link_gaps } => {
+        CommonAncestorCertificate::Uncertified { missing, .. } => {
             return Ok(MergeBaseIdentity::Unavailable(
-                MergeBaseUnavailable::IncompleteAncestry { missing, link_gaps },
+                MergeBaseUnavailable::IncompleteAncestry { missing },
             ));
         }
         CommonAncestorCertificate::NoCommonAncestor => {}
@@ -729,7 +723,6 @@ pub(crate) fn resolve_merge_base_identity_from_heads(
         return Ok(MergeBaseIdentity::Unavailable(
             MergeBaseUnavailable::IncompleteAncestry {
                 missing: missing_edges,
-                link_gaps: Vec::new(),
             },
         ));
     }
@@ -5943,44 +5936,6 @@ mod tests {
             "hydration certified {} (C = {})",
             base.short(),
             s.c.short()
-        );
-    }
-
-    /// A merged branch forked far below the candidate leaves a blocking gap
-    /// that is really an old main ancestor. The review hydration policy must
-    /// link it into the candidate's first-parent history (bounded work) rather
-    /// than walk it to the root or give up.
-    #[test]
-    fn merge_base_hydration_links_deep_merged_branch_fork_into_candidate_history() {
-        let mut g = fx::Graph::new();
-        let mut main = vec![g.add("main", None, None)];
-        for _ in 1..300 {
-            let head = main.last().unwrap().clone();
-            main.push(g.add("main", Some(&head), None));
-        }
-        // Branch z forked at main[250], merged after the candidate main[280].
-        let z1 = g.add("z", Some(&main[250]), None);
-        let z2 = g.add("z", Some(&z1), None);
-        let a1 = g.add("a", Some(&main[280]), None);
-        let h = g.add("main", Some(&main[299]), Some(&z2));
-        // Shallow worker: main[270..] plus the heads' own rows.
-        let keep: std::collections::HashSet<Hash> = main[270..]
-            .iter()
-            .cloned()
-            .chain([z1.clone(), z2.clone(), a1.clone(), h.clone()])
-            .collect();
-        let (_dir, partial) = g.materialize(|c| keep.contains(&c.hash));
-        let before = partial.get_all_commits().unwrap().len();
-        let (identity, rounds) = fx::hydrate_like_review(&g, &partial, &a1, &h, 64).unwrap();
-        let MergeBaseIdentity::Commit(base) = identity else {
-            panic!("unexpected {}", identity_label(&identity));
-        };
-        assert_eq!(base, main[280]);
-        let fetched = partial.get_all_commits().unwrap().len() - before;
-        eprintln!("rounds={rounds} fetched={fetched}");
-        assert!(
-            fetched <= 64,
-            "linking must stay bounded, fetched {fetched}"
         );
     }
 
