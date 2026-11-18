@@ -232,31 +232,31 @@ where
     let base_tree = load(base, fetch)?;
     let branch_tree = load(branch, fetch)?;
     let parent_tree = load(parent, fetch)?;
-    let by_name = |t: &Tree| -> HashMap<String, TreeEntry> {
-        t.entries
-            .iter()
-            .map(|e| (e.name.clone(), e.clone()))
-            .collect()
-    };
+    // Borrowed, not cloned: a merge passes through directories with
+    // thousands of entries and keeps only the few that differ.
+    fn by_name(t: &Tree) -> HashMap<&str, &TreeEntry> {
+        t.entries.iter().map(|e| (e.name.as_str(), e)).collect()
+    }
     let (base_map, branch_map, parent_map) = (
         by_name(&base_tree),
         by_name(&branch_tree),
         by_name(&parent_tree),
     );
-    let mut names: Vec<&String> = base_map
+    let mut names: Vec<&str> = base_map
         .keys()
         .chain(branch_map.keys())
         .chain(parent_map.keys())
+        .copied()
         .collect();
-    names.sort();
+    names.sort_unstable();
     names.dedup();
 
     let mut merged: Vec<TreeEntry> = Vec::new();
     for name in names {
         let (b0, b1, b2) = (
-            base_map.get(name),
-            branch_map.get(name),
-            parent_map.get(name),
+            base_map.get(name).copied(),
+            branch_map.get(name).copied(),
+            parent_map.get(name).copied(),
         );
         let (s0, s1, s2) = (entry_sig(b0), entry_sig(b1), entry_sig(b2));
         let taken = if s1 == s2 || s2 == s0 {
@@ -283,7 +283,7 @@ where
             );
             if let Some(hash) = merge_dirs(h0, h1, h2, &path, fetch, trees, conflicts)? {
                 merged.push(TreeEntry {
-                    name: name.clone(),
+                    name: name.to_string(),
                     kind: TreeEntryKind::Tree,
                     hash,
                     mode: FileMode::Regular,
