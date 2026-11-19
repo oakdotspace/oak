@@ -689,7 +689,7 @@ closed_vocabulary! {
 /// [`WorktreeTransition::Other`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorktreeTransition {
-    /// `oak pull` (parent sync), and the watch daemon's pull.
+    /// `oak pull` (parent sync).
     Pull,
     /// `oak switch -c` / `oak start`: a new branch from the newer main.
     CreateBranch,
