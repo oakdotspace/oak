@@ -124,7 +124,7 @@ what people move; without `--run` a pass only moves the mark.
 ### Who moves the mark
 
 The follower moves the mark, so the follower's agent needs to be allowed to:
-it's on the mark's owner group. For a protected mark (approvers or a fixed
+it's on the mark's owner group. For a protected mark (one with a fixed
 grant identity) the agent's key needs the `release` scope, which organization
 agents can hold and a person's agent key can't. That key lives on the deploy
 machine, so teammates and their agents ship by merging and never need release
