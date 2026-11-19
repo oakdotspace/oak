@@ -1,6 +1,8 @@
 # Marks for many deploys in one repo
 
-Status: design, not built. Phases at the end.
+Status: phases 1–3 are built (folders, change events, pause, many marks per
+follower), and the check-then-deploy split below replaced `--on`. oak/oak
+moves over (phase 6) with runbook 19 (internal). Phases 4 and 5 are not built.
 
 ## What we want
 
@@ -27,17 +29,18 @@ folders it's about, and its followers hear when those folders change.
 
 Marks (`docs-pages/marks.md`, migration 0185, `oak_storage::marks`,
 `server::marks`, `server::api::marks`) are named pointers to a commit on
-`main`'s first-parent history, with an owner, optional `requires`, approvers
-and followers (organization agents). Moves are forward-only, rollback takes an
+`main`'s first-parent history, with an owner and followers (organization
+agents). `requires` and required approvers existed for mark chains and were
+dropped (migration 0200). Moves are forward-only, rollback takes an
 admin or the owner group with `allow_group_rollback`, and every move is
 appended to `mark_moves` and signed as an `oak-release-grant-v1` grant.
 `oak mark follow MARK --run SCRIPT` long-polls one mark and runs the script
 when the mark **moves**. History reads only the marks at the commits on screen,
 so thousands of marks are already fine there.
 
-oak/oak uses two marks per thing: someone runs the tests and moves
-`server-good`, then a person with release rights moves `server-prod`, which
-the deploy machine follows. For thousands of deploys that means twice the
+oak/oak used two or three marks per thing: someone ran the tests and moved
+`server-good`, then a person with release rights moved `server-prod`, which
+the deploy machine followed. For thousands of deploys that means twice the
 marks, a person in every deploy, and a long-poll per mark.
 
 ## The change
@@ -80,30 +83,33 @@ mark's inputs at the new head differ from its inputs at the cursor commit.
 Changes elsewhere in the repo never wake it. Changes coalesce: a follower that
 was busy hears only about the newest head.
 
-### One follower builds, tests, deploys and moves the mark
+### One follower checks, moves and deploys
 
 ```bash
-oak mark follow api --run scripts/deploy.sh
+oak mark follow api --check scripts/test.sh --run scripts/deploy.sh
 ```
 
-On a **change** event the follower checks the new head out (the mark's folders
-only, as a sparse checkout at that exact commit), runs the script, and:
+On a **change** event the follower checks the new head out and runs the
+check:
 
-- if it exits 0, moves the mark to that commit and files "live" on it;
+- if it exits 0, moves the mark to that commit, then runs `--run` for that
+  move with its grant, like any move;
 - if it fails, files a failing report on that commit (the end of the log) and
   leaves the mark where it is, on the last commit that worked.
 
 The next change tries again from the newest head, so a fix that lands after a
 break deploys on its own. On a **move** event (someone rolled back, or moved
-it by hand) the follower deploys the mark's commit, as today.
+it by hand) the follower deploys the mark's commit. When the deploy of a move
+the follower made itself fails, it rolls the mark back to where it was, which
+pauses it (or pauses it, when it may not roll back).
 
-So the mark's commit always means "what's live and passed", the reports on
-the commits after it say why they didn't go out, and there's one mark and one
-script per deployable thing. The script decides what "tests" means; Oak only
-sees the move or the report.
-
-`--on change|move|both` (default both) lets a follower that only deploys
-what someone moved ignore changes, which is today's behaviour.
+Splitting the check from the deploy is what lets a deploy that checks a
+grant work: the check needs no grant, the move makes one, and the deploy
+gets it. So the mark's commit always means "passed and went out", the
+reports on the commits after it say why they didn't, and there's one mark
+per deployable thing. The scripts decide what "tests" and "deploy" mean; Oak
+only sees the move or the report. Without `--check` the follower deploys only
+what people move; without `--run` a pass only moves the mark.
 
 ### Holding, rolling back, signing off
 
@@ -112,9 +118,8 @@ what someone moved ignore changes, which is today's behaviour.
   Resuming sends one change event if the mark is behind.
 - **Rollback** is the existing rollback. It pauses the mark too, so the next
   change doesn't redeploy what was just rolled back.
-- **Sign-off.** A thing that needs a person to look first keeps its follower
-  on `--on move` and a person moves the mark. Or two marks: a change-driven
-  `api-tested` and a hand-moved `api` that `requires` it.
+- **Sign-off.** A thing that needs a person to look first gets a follower
+  with only `--run`, and an owner group of the people who sign off.
 
 ### Who moves the mark
 
@@ -195,13 +200,13 @@ in each mark's row.
 
 ## oak/oak itself
 
-`server-prod` gets the folders `server/` and `core/` and its deploy follower
-switches to change events, moving the mark itself after the build and tests
-pass; `server-good` goes away. It starts with `--on move` so a deploy stays a
-deliberate move until we trust the tests and migration checks on their own,
-then switches to both. The CLI's release stays as it is, since a release is
-versioned and published rather than deployed. How the deploy machine changes
-over is in the internal runbooks, not here.
+`server-prod` has the folders `server/` and `core/`; its follower checks each
+change, moves the mark when the build and tests pass, and deploys the move.
+`cli` has `cli/` and `core/`; its follower only checks and moves, and the
+2 PM daily release ships `cli`'s commit (a release is versioned and
+published once a day rather than deployed per change). `server-good`,
+`cli-good`, `cli-approved` and `cli-released` go away. How the machines
+change over is in the internal runbooks, not here.
 
 ## Phases
 

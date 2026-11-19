@@ -1,21 +1,22 @@
-//! `oak mark`: named pointers to a commit on `main` that people and bots move
-//! to record what has passed what (`server-good`, `cli-approved`), and that
-//! target machines follow to deploy (`oak mark follow`).
+//! `oak mark`: named pointers to a commit on `main`, one per thing you
+//! deploy or release (`server-prod`, `cli`), that target machines follow
+//! (`oak mark follow`).
 //!
 //! Marks live on the server (`/api/:owner/:name/marks`). A mark moves
-//! forward along `main`'s first-parent history, and only when the marks it
-//! requires are already at or past the commit; moving it back is a rollback,
-//! which takes a repo admin (or its owners, when the mark allows it). Every
-//! move is signed with the server's release grant key, and `oak mark follow`
-//! hands the grant to its script (`OAK_GRANT`, `OAK_GRANT_SIGNATURE`) along
-//! with `OAK_COMMIT`, `OAK_MOVE_ID` and the rest.
+//! forward along `main`'s first-parent history; moving it back is a
+//! rollback, which takes a repo admin (or its owners, when the mark allows
+//! it). Every move is signed with the server's release grant key, and
+//! `oak mark follow` hands the grant to its `--run` script (`OAK_GRANT`,
+//! `OAK_GRANT_SIGNATURE`) along with `OAK_COMMIT`, `OAK_MOVE_ID` and the rest.
 //!
-//! A mark can name folders (`--path`). Its followers then also hear when
-//! `main`'s head changes what is under them (a change event): the follower
-//! checks the head out, runs its script, and moves the mark there when the
-//! script succeeds, or files a failing report and leaves the mark where it
-//! was. So one mark and one script build, test and deploy a folder, and the
-//! mark always points at the last commit that worked.
+//! A mark can name folders (`--path`). A follower with `--check` hears when
+//! `main`'s head changes what is under them (a change event): it checks the
+//! head out and runs the check. When the check passes it moves the mark
+//! there and runs `--run` for that move, with its grant, as for any move; a
+//! failing check is reported on the commit and the mark stays where it was.
+//! When the deploy of a move the follower made itself fails, it rolls the
+//! mark back to where it was (which pauses it) or, if it may not, pauses it,
+//! so the mark always points at the last commit that passed and went out.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -102,10 +103,6 @@ pub struct MarkWire {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_move_id: Option<i64>,
     #[serde(default)]
-    pub requires: Vec<String>,
-    #[serde(default)]
-    pub required_approvers: Vec<String>,
-    #[serde(default)]
     pub allow_group_rollback: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub followers: Vec<String>,
@@ -139,8 +136,6 @@ pub struct MoveWire {
     pub from: Option<String>,
     pub to: String,
     pub mover: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub approver: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub note: String,
     #[serde(default)]
@@ -269,13 +264,8 @@ pub async fn list(target: RepoTarget, changed: bool, json: bool) -> Result<()> {
             .as_deref()
             .map(|r| format!(" on ~{r}"))
             .unwrap_or_default();
-        let requires = if m.requires.is_empty() {
-            String::new()
-        } else {
-            format!("  requires {}", m.requires.join(", "))
-        };
         output::print_line(&format!(
-            "{:<24} {}  {}{line}  {owner}{requires}",
+            "{:<24} {}  {}{line}  {owner}",
             m.name,
             short(&m.commit),
             behind_text(m)
@@ -322,12 +312,6 @@ pub async fn show(target: RepoTarget, mark: &str, json: bool) -> Result<()> {
             "repo admins"
         }
     ));
-    if !m.requires.is_empty() {
-        output::print_line(&format!("Requires: {}", m.requires.join(", ")));
-    }
-    if !m.required_approvers.is_empty() {
-        output::print_line(&format!("Approvers: {}", m.required_approvers.join(", ")));
-    }
     if !m.followers.is_empty() {
         output::print_line(&format!("Followers: {}", m.followers.join(", ")));
     }
@@ -373,8 +357,6 @@ pub struct CreateArgs {
     pub commit: Option<String>,
     pub owner_group: Option<String>,
     pub root: Option<String>,
-    pub requires: Vec<String>,
-    pub approvers: Vec<String>,
     pub allow_group_rollback: bool,
     pub description: Option<String>,
     pub followers: Vec<String>,
@@ -392,12 +374,6 @@ pub async fn create(target: RepoTarget, args: CreateArgs, json: bool) -> Result<
     }
     if let Some(r) = &args.root {
         body["root"] = json!(r);
-    }
-    if !args.requires.is_empty() {
-        body["requires"] = json!(args.requires);
-    }
-    if !args.approvers.is_empty() {
-        body["required_approvers"] = json!(args.approvers);
     }
     if args.allow_group_rollback {
         body["allow_group_rollback"] = json!(true);
@@ -667,8 +643,12 @@ pub struct FollowArgs {
     pub pattern: Option<String>,
     /// With `pattern`, how many scripts run at once.
     pub jobs: usize,
-    /// The script, relative to the work dir or absolute, then its arguments.
+    /// The deploy script, relative to the work dir or absolute, then its
+    /// arguments; empty for a follower that only checks and moves.
     pub run: Vec<String>,
+    /// The check script for change events (build and test). Without one the
+    /// follower acts only on moves.
+    pub check: Option<String>,
     pub dir: Option<PathBuf>,
     pub state_file: Option<PathBuf>,
     pub once: bool,
@@ -679,28 +659,16 @@ pub struct FollowArgs {
     pub report_name: Option<String>,
     /// Seconds each request waits (tests shorten it).
     pub wait_seconds: u64,
-    /// Which events to act on.
-    pub on: FollowOn,
 }
 
-/// What a follower acts on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
-pub enum FollowOn {
-    /// Moves, and changes under the mark's paths (the default).
-    #[default]
-    Both,
-    /// Only moves: deploy what someone moved the mark to.
-    Move,
-    /// Only changes under the mark's paths.
-    Change,
-}
-
-impl FollowOn {
-    fn moves(self) -> bool {
-        self != FollowOn::Change
+impl FollowArgs {
+    /// Runs a deploy for moves (`--run`).
+    fn moves(&self) -> bool {
+        !self.run.is_empty()
     }
-    fn changes(self) -> bool {
-        self != FollowOn::Move
+    /// Checks changes under the mark's paths (`--check`).
+    fn changes(&self) -> bool {
+        self.check.is_some()
     }
 }
 
@@ -1128,7 +1096,7 @@ pub async fn follow(target: RepoTarget, args: FollowArgs, json: bool) -> Result<
             state.last_move_id,
             args.wait_seconds
         );
-        if args.on.changes() {
+        if args.changes() {
             url.push_str("&changes=true");
             if let Some(since) = &state.last_change_commit {
                 url.push_str(&format!("&since={since}"));
@@ -1158,7 +1126,7 @@ pub async fn follow(target: RepoTarget, args: FollowArgs, json: bool) -> Result<
         };
         let event = match (&wire.mv, &wire.change) {
             (Some(mv), _) if mv.id > state.last_move_id => {
-                if args.on.moves() {
+                if args.moves() {
                     Some(Event::Move(mv.clone()))
                 } else {
                     // A change-only follower notes the move and goes on.
@@ -1167,7 +1135,7 @@ pub async fn follow(target: RepoTarget, args: FollowArgs, json: bool) -> Result<
                     None
                 }
             }
-            (_, Some(change)) if args.on.changes() => Some(Event::Change(change.clone())),
+            (_, Some(change)) if args.changes() => Some(Event::Change(change.clone())),
             _ => None,
         };
         let Some(event) = event else {
@@ -1204,6 +1172,7 @@ pub async fn follow(target: RepoTarget, args: FollowArgs, json: bool) -> Result<
                     &mut state,
                     &wire,
                     mv,
+                    false,
                 )
                 .await?;
                 (ok, json!(mv))
@@ -1281,9 +1250,13 @@ async fn prepare(f: &Follower<'_>, commit: &str) -> Result<()> {
         .and_then(|r| r)
 }
 
-/// Run the script in the work dir with `env`: `(succeeded, end of output)`.
-async fn run_in_dir(f: &Follower<'_>, env: BTreeMap<String, String>) -> (bool, String) {
-    let run = f.args.run.clone();
+/// Run `run` (the check or the deploy) in the work dir with `env`:
+/// `(succeeded, end of output)`.
+async fn run_in_dir(
+    f: &Follower<'_>,
+    run: Vec<String>,
+    env: BTreeMap<String, String>,
+) -> (bool, String) {
     let dir = f.dir.to_path_buf();
     let json = f.json;
     match tokio::task::spawn_blocking(move || run_script(&dir, &run, &env, json)).await {
@@ -1293,10 +1266,12 @@ async fn run_in_dir(f: &Follower<'_>, env: BTreeMap<String, String>) -> (bool, S
     }
 }
 
-/// A change under the mark's paths: check main's head out, run the script,
-/// and move the mark there when it succeeds (reporting "live"), or report
-/// "failed" and leave the mark where it was. Either way the change is done:
-/// the next one is compared with this commit.
+/// A change under the mark's paths: check main's head out and run the
+/// check. When it passes, move the mark there; with `--run`, that move is
+/// then deployed like any other (with its grant), and a failed deploy rolls
+/// the mark back. When the check fails, report it and leave the mark where
+/// it was. Either way the change is done: the next one is compared with this
+/// commit.
 async fn handle_change(
     f: &Follower<'_>,
     save: &mut (dyn FnMut(&FollowState) -> Result<()> + Send),
@@ -1324,15 +1299,17 @@ async fn handle_change(
         url: None,
         move_id,
     };
-    if let Err(e) = post_report(f.target, &report("building (change)".to_string(), None)).await {
-        output::warning(&format!("couldn't report building: {e}"));
+    if let Err(e) = post_report(f.target, &report("checking (change)".to_string(), None)).await {
+        output::warning(&format!("couldn't report checking: {e}"));
     }
+    let check = vec![f.args.check.clone().unwrap_or_default()];
     let (ok, tail) = match prepare(f, &commit).await {
-        Ok(()) => run_in_dir(f, change_env(f.target, wire, change)).await,
+        Ok(()) => run_in_dir(f, check, change_env(f.target, wire, change)).await,
         Err(e) => (false, format!("[oak mark follow] checkout failed: {e}\n")),
     };
+    let mut deploy: Option<i64> = None;
     let ok = if ok {
-        // It worked: move the mark here, which is what makes it live.
+        // It passed: move the mark here.
         let moved = send(
             f.target,
             f.target
@@ -1343,25 +1320,27 @@ async fn handle_change(
                 )
                 .json(&json!({
                     "commit": commit,
-                    "note": format!("{} passed at {}", f.report_name, short(&commit)),
+                    "note": format!("checks passed at {}", short(&commit)),
                 })),
         )
         .await
         .and_then(|v| parse::<MoveWire>(v["move"].clone(), "move"));
         match moved {
             Ok(mv) => {
-                // This follower made the move: don't run it again as a move.
-                state.last_move_id = state.last_move_id.max(mv.id);
-                if let Err(e) = post_report(
-                    f.target,
-                    &report(follow_report_body("live", mv.id, &tail), Some(mv.id)),
-                )
-                .await
-                {
-                    output::warning(&format!("couldn't report live: {e}"));
+                let body = if f.args.moves() {
+                    // The deploy reports on the move itself.
+                    deploy = Some(mv.id);
+                    format!("passed (change), moved (move #{})", mv.id)
+                } else {
+                    // Nothing to deploy: the move is the whole job.
+                    state.last_move_id = state.last_move_id.max(mv.id);
+                    follow_report_body("passed", mv.id, &tail)
+                };
+                if let Err(e) = post_report(f.target, &report(body, Some(mv.id))).await {
+                    output::warning(&format!("couldn't report passed: {e}"));
                 }
                 output::success(&format!(
-                    "{} is live at {} (move #{})",
+                    "{} passed at {} (move #{})",
                     wire.mark,
                     short(&commit),
                     mv.id
@@ -1370,13 +1349,13 @@ async fn handle_change(
             }
             Err(e) => {
                 let body = format!(
-                    "failed (change)\n\nThe script succeeded, but moving {} failed: {e}\n\n{}",
+                    "failed (change)\n\nThe check passed, but moving {} failed: {e}\n\n{}",
                     wire.mark,
                     tail.trim_end()
                 );
                 let _ = post_report(f.target, &report(body, None)).await;
                 output::warning(&format!(
-                    "the script passed at {}, but moving {} failed: {e}",
+                    "the check passed at {}, but moving {} failed: {e}",
                     short(&commit),
                     wire.mark
                 ));
@@ -1394,7 +1373,7 @@ async fn handle_change(
             output::warning(&format!("couldn't report failed: {e}"));
         }
         output::warning(&format!(
-            "{} failed at {}; it stays at its last good commit",
+            "{} failed its check at {}; it stays at its last good commit",
             wire.mark,
             short(&commit)
         ));
@@ -1403,15 +1382,62 @@ async fn handle_change(
     state.running_change = None;
     state.last_change_commit = Some(commit);
     save(state)?;
-    Ok(ok)
+    match deploy {
+        Some(id) => deploy_own_move(f, save, state, &wire.mark, id).await,
+        None => Ok(ok),
+    }
 }
 
+/// Deploy move `id`, which this follower just made after a passing check:
+/// ask the server for it (that's where its grant comes from) and run it as
+/// a move. When someone moved the mark again meanwhile, the newer move is
+/// what the next request brings, so this one is left alone.
+async fn deploy_own_move(
+    f: &Follower<'_>,
+    save: &mut (dyn FnMut(&FollowState) -> Result<()> + Send),
+    state: &mut FollowState,
+    mark: &str,
+    id: i64,
+) -> Result<bool> {
+    let url = format!(
+        "{}?after={}&timeout=1",
+        f.target.url(&mark_path(mark, "follow")),
+        id - 1
+    );
+    let answer = send(
+        f.target,
+        f.target.request(reqwest::Method::GET, url, REQUEST_TIMEOUT),
+    )
+    .await
+    .and_then(|v| parse::<FollowWire>(v, "follow answer"));
+    let wire = match answer {
+        Ok(w) => w,
+        Err(e) => {
+            // The move is past this follower's cursor, so the next request
+            // brings it and deploys it (as an ordinary move).
+            output::warning(&format!(
+                "couldn't fetch move #{id} of {mark} to deploy it: {e}; the next request will"
+            ));
+            return Ok(true);
+        }
+    };
+    match wire.mv.clone() {
+        Some(mv) if mv.id == id => handle_move(f, save, state, &wire, &mv, true).await,
+        _ => Ok(true),
+    }
+}
+
+/// A move: check its commit out and run the deploy (`--run`) with the move's
+/// grant, reporting "deploying", then "live" or "failed". `own` is a move
+/// this follower made after a passing check; when its deploy fails the mark
+/// goes back to where it was (see [`undo_own_move`]).
 async fn handle_move(
     f: &Follower<'_>,
     save: &mut (dyn FnMut(&FollowState) -> Result<()> + Send),
     state: &mut FollowState,
     wire: &FollowWire,
     mv: &MoveWire,
+    own: bool,
 ) -> Result<bool> {
     let (target, args, report_name) = (f.target, f.args, f.report_name);
     output::info(&format!(
@@ -1470,7 +1496,7 @@ async fn handle_move(
         prepare(f, &mv.to).await
     };
     let (ok, tail) = match prepared {
-        Ok(()) => run_in_dir(f, follow_env(target, wire, mv)).await,
+        Ok(()) => run_in_dir(f, args.run.clone(), follow_env(target, wire, mv)).await,
         Err(e) => (false, format!("[oak mark follow] checkout failed: {e}\n")),
     };
     let st = if ok { "live" } else { "failed" };
@@ -1495,8 +1521,61 @@ async fn handle_move(
             mv.id,
             short(&mv.to)
         ));
+        if own {
+            undo_own_move(f, &wire.mark, mv).await;
+        }
     }
     Ok(ok)
+}
+
+/// The deploy of a move this follower made failed: roll the mark back to
+/// the commit it came from (the server pauses a rolled-back mark with paths,
+/// so the next change doesn't deploy over it, and the rollback is deployed
+/// as a move). When this credential may not roll back, pause the mark
+/// instead, so nothing new goes out until someone looks.
+async fn undo_own_move(f: &Follower<'_>, mark: &str, mv: &MoveWire) {
+    let note = format!("deploy of {} failed (move #{})", short(&mv.to), mv.id);
+    if let Some(from) = mv.from.as_deref().filter(|c| *c != mv.to) {
+        let rolled = send(
+            f.target,
+            f.target
+                .request(
+                    reqwest::Method::POST,
+                    f.target.url(&mark_path(mark, "rollback")),
+                    REQUEST_TIMEOUT,
+                )
+                .json(&json!({ "commit": from, "note": note })),
+        )
+        .await;
+        match rolled {
+            Ok(_) => {
+                output::warning(&format!(
+                    "rolled {mark} back to {} and paused it; resume it once the deploy is fixed",
+                    short(from)
+                ));
+                return;
+            }
+            Err(e) => output::warning(&format!("couldn't roll {mark} back: {e}")),
+        }
+    }
+    let paused = send(
+        f.target,
+        f.target
+            .request(
+                reqwest::Method::POST,
+                f.target.url(&mark_path(mark, "pause")),
+                REQUEST_TIMEOUT,
+            )
+            .json(&json!({ "note": note })),
+    )
+    .await;
+    match paused {
+        Ok(_) => output::warning(&format!(
+            "paused {mark} at {}, which didn't deploy; roll it back and resume it",
+            short(&mv.to)
+        )),
+        Err(e) => output::warning(&format!("couldn't pause {mark} either: {e}")),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1590,7 +1669,7 @@ async fn run_event(
         all.save(&state_path)
     };
     let result = match (&wire.mv, &wire.change) {
-        (Some(mv), _) => handle_move(&f, &mut save, &mut state, &wire, mv).await,
+        (Some(mv), _) => handle_move(&f, &mut save, &mut state, &wire, mv, false).await,
         (None, Some(change)) => handle_change(&f, &mut save, &mut state, &wire, change).await,
         (None, None) => Ok(true),
     };
@@ -1692,7 +1771,7 @@ async fn follow_many(target: RepoTarget, args: FollowArgs, json: bool) -> Result
             "match": pattern,
             "cursors": cursors,
             "skip": busy.iter().collect::<Vec<_>>(),
-            "changes": args.on.changes(),
+            "changes": args.changes(),
             "timeout": wait,
         });
         let request = send(
@@ -1767,7 +1846,7 @@ async fn follow_many(target: RepoTarget, args: FollowArgs, json: bool) -> Result
                 .unwrap_or(0);
             let event = match (&event.mv, &event.change) {
                 (Some(mv), _) if mv.id <= last_move => continue,
-                (Some(mv), _) if !args.on.moves() => {
+                (Some(mv), _) if !args.moves() => {
                     // A change-only follower notes the move and goes on.
                     if let Ok(mut all) = shared.lock() {
                         if let Some(st) = all.marks.get_mut(&event.mark) {

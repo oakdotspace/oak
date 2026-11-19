@@ -853,56 +853,54 @@ need no root name; elsewhere they need one (exit `2` without it).
 ## Marks
 
 ### oak mark SUBCOMMAND [--repo ORG/REPO] [-r URL] [--json]
-A mark is a named pointer to a commit on `main` (`server-good`, `cli-approved`,
-`server-prod`) that people and bots move to record what has passed what. A
-deploy is a mark a machine follows. Marks live on the server.
+A mark is a named pointer to a commit on `main`, one per thing that deploys or
+releases (`server-prod`, `cli`). A machine follows it: it checks each change
+under the mark's paths, moves the mark when the check passes, and deploys
+the move. Marks live on the server.
 
 ```bash
-oak mark list --json                       # name, commit, behind, owner_group, requires, can_move
+oak mark list --json                       # name, commit, behind, owner_group, paths, can_move
 oak mark show server-prod --json           # + current_move (mover, note, authorization_id)
-oak mark create server-prod --owner-group deploy --requires server-good   # org owners/admins
-oak mark move server-good main --note "tests pass" --json
-oak mark rollback server-prod 1d9e0c77 --json   # admins, or owners with --allow-group-rollback
-oak mark log server-prod -n 20 --json      # moves, newest first, with their reports
-oak mark follow server-prod --run scripts/deploy.sh [--dir DIR] [--once] [-- ARGS]
-oak mark create web --path services/web,libs/ui --owner-group web   # a mark about folders
+oak mark create web --path services/web,libs/ui --owner-group web   # org owners/admins
+oak mark move web main --note "redeploy" --json
+oak mark rollback web 1d9e0c77 --json      # admins, or owners with --allow-group-rollback
+oak mark log web -n 20 --json              # moves, newest first, with their reports
 oak mark list --changed --json             # marks whose folders changed at main's head
 oak mark pause web --note "bad config"     # stop change events; `oak mark resume web`
-oak mark follow web --run build-and-deploy.sh   # builds changes, moves the mark on success
-oak mark follow --match 'web-*' --jobs 8 --run deploy.sh   # many marks, one long-poll
+oak mark follow web --check test.sh --run deploy.sh [--dir DIR] [--once] [-- ARGS]
+oak mark follow --match 'web-*' --jobs 8 --check test.sh --run deploy.sh   # many marks
 ```
 
 - `move` is forward only along `main`'s first parents (the same commit again
-  is allowed, to redeploy); a commit off `main` is refused. A move whose
-  `--requires` marks are behind the commit is refused with
-  `requirements_unmet`, naming them. Commits: `main`, a full hash, or a
-  unique prefix (7+).
+  is allowed, to redeploy); a commit off `main` is refused. Commits: `main`,
+  a full hash, or a unique prefix (7+).
 - Moving takes the owner group (org agents on it count), or any writer
-  for a mark with no owner group; `--approver USER` marks move only for those
-  people acting as themselves. A mark with approvers (or a fixed grant identity,
-  set through the API) is protected: an API key needs the `release` scope, an agent key never moves
-  it.
+  for a mark with no owner group. A mark with a fixed grant identity (set
+  through the API) is protected: an API key needs the `release` scope (an
+  org agent's key can hold it), and a person's agent key never moves it.
 - `--follower AGENT` lists who follows it: only followers get a
   move's grant (`OAK_GRANT`), and report on its moves with a
   read-only key; they can't move it. A create move is never deployed.
   `follow` as a non-follower stops with an error unless `--no-grant`.
-- `follow` waits for a move, checks the commit out into the work dir (a clone
-  made the first time), runs the script with `OAK_COMMIT`, `OAK_MARK`,
+- `follow --run` deploys each move: it checks the commit out into the work
+  dir (a clone made the first time), runs the script with `OAK_COMMIT`, `OAK_MARK`,
   `OAK_MOVE_ID`, `OAK_MOVE_KIND`, `OAK_LINE`, `OAK_REPO_ID`, and the move's
   signed grant (`OAK_GRANT`, `OAK_GRANT_SIGNATURE`, base64; the deprecated
   `OAK_CI_*` names are still set), and reports "deploying (move #N …)", then "live (move #N)" or "failed (move #N)"
   followed by the output's tail. Newest move
   wins; the state file makes restarts safe. `--once` exits after one move (0
   when none came). Under `--json` the script's stdout goes to stderr.
-- A mark with paths (`--path`, `oak mark paths MARK PATH...`, admins) also
-  sends **change events** when main's head holds something different under
-  them (`changed: true` in `list`/`show`). `follow` then checks the head out,
-  runs the script with `OAK_EVENT=change`, `OAK_COMMIT`, `OAK_INPUTS` and
-  `OAK_MARK_PATHS`, and moves the mark there when it exits 0 (report "live
-  (move #N)"), or reports "failed (change)" and leaves the mark on its last
-  good commit. Each change runs once; the next change tries again. The
-  follower's credential must be allowed to move the mark. `--on move`
-  ignores changes, `--on change` ignores moves.
+- A mark with paths (`--path`, `oak mark paths MARK PATH...`, admins) sends
+  **change events** when main's head holds something different under them
+  (`changed: true` in `list`/`show`). `follow --check SCRIPT` then checks the
+  head out, runs the check with `OAK_EVENT=change`, `OAK_COMMIT`,
+  `OAK_INPUTS` and `OAK_MARK_PATHS`, and moves the mark there when it exits 0
+  (then `--run` deploys that move), or reports "failed (change)" and leaves
+  the mark on its last good commit. Each change runs once; the next change
+  tries again. The follower's credential must be allowed to move the mark.
+  When the deploy of its own move fails, it rolls the mark back (pausing it)
+  or, without rollback rights, pauses it. Without `--check` changes are
+  ignored; without `--run` a pass only moves the mark.
 - `pause` (owners) stops change events, `resume` restarts them; a rollback of
   a mark with paths pauses it. `--match PATTERN` (`*` wildcard) follows every
   matching mark in one long-poll, each in `<DIR>/<MARK>` (default

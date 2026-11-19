@@ -32,9 +32,9 @@ Check with `ls .oak` or `oak status`.
 4. **Commits are local until published** with `oak push`,
    `oak commit --push` or `oak finish`.
 5. **Merging is a server-side squash** (`oak merge`), and nothing runs on the
-   server: test locally first. Teams record what passed by moving **marks**,
-   named pointers on main (`oak mark move server-good <commit>`), and deploy
-   machines follow marks. Path rules can require an owner's approval before
+   server: test locally first. Each deployable thing has a **mark**, a named
+   pointer on main that a machine follows: it tests each change, moves the
+   mark when the tests pass, and deploys the move. Path rules can require an owner's approval before
    a merge. There is no `oak ci` or `oak workflow`. See
    [references/merging.md](references/merging.md).
 6. **No stash.** `oak switch -c` carries dirty files that main didn't change

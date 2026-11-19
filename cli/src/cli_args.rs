@@ -602,12 +602,11 @@ pub(super) enum Commands {
 
     /// Move and follow marks: named pointers to commits on main
     ///
-    /// A mark records what has passed what (`server-good`, `cli-approved`):
-    /// people and bots move it forward along main, only once the marks it
-    /// requires are at or past the commit, and a rollback moves it back. A
-    /// deploy is a mark a machine follows with `oak mark follow`. Marks live
-    /// on the server; creating and changing them takes an organization owner
-    /// or admin
+    /// One mark per thing you deploy or release (`server-prod`, `cli`). Its
+    /// follower (`oak mark follow`) checks each change under the mark's
+    /// paths, moves the mark when the check passes, and deploys the move. A
+    /// rollback moves it back. Marks live on the server; creating and
+    /// changing them takes an organization owner or admin
     Mark {
         #[command(subcommand)]
         action: MarkCommands,
@@ -2672,7 +2671,7 @@ pub(super) enum MarkCommands {
         #[arg(long)]
         changed: bool,
     },
-    /// Show a mark: its commit, owners, requirements, last move
+    /// Show a mark: its commit, owners, paths, last move
     Show {
         /// The mark's name.
         mark: String,
@@ -2683,7 +2682,7 @@ pub(super) enum MarkCommands {
     /// Without `--owner-group` anyone who can write the repo moves it.
     Create {
         /// The name: lowercase letters, digits, `.`, `_` and `-`, such as
-        /// `server-good` (`<area>-<state>` reads well).
+        /// `server-prod` or `cli` (name the thing it deploys).
         name: String,
         /// Where it starts: `main`, a full hash or a unique prefix.
         #[arg(long)]
@@ -2694,13 +2693,6 @@ pub(super) enum MarkCommands {
         /// Point into this root instead of main.
         #[arg(long)]
         root: Option<String>,
-        /// Marks that must be at or past a commit before this one moves
-        /// there. Repeatable or comma-separated.
-        #[arg(long, value_delimiter = ',', value_name = "MARK")]
-        requires: Vec<String>,
-        /// People who may move it; then only they can (repeatable).
-        #[arg(long = "approver", value_name = "USER")]
-        approvers: Vec<String>,
         /// Let its owners roll it back, not only repo admins.
         #[arg(long)]
         allow_group_rollback: bool,
@@ -2755,7 +2747,7 @@ pub(super) enum MarkCommands {
     /// Move a mark forward to a commit on main
     ///
     /// Move a mark to COMMIT, which must be its current commit or after it
-    /// on main. Refused while a mark it requires is behind COMMIT.
+    /// on main.
     Move {
         /// The mark's name.
         mark: String,
@@ -2819,20 +2811,25 @@ pub(super) enum MarkCommands {
         #[arg(long)]
         move_id: Option<i64>,
     },
-    /// Run a script when a mark moves or its paths change
+    /// Check, move and deploy a mark
     ///
-    /// Wait for MARK to move, check the commit out into a work dir (a clone
-    /// of the repo, made the first time), and run the script there with
-    /// OAK_COMMIT, OAK_MARK, OAK_MOVE_ID, OAK_REPO_ID and the move's signed
-    /// grant (OAK_GRANT, OAK_GRANT_SIGNATURE). Files a report on the commit
-    /// under the mark's name (see `oak report`): "deploying", then "live" or
-    /// "failed" with the end of the output.
-    ///
-    /// For a mark with paths, it also acts when main's head changes what is
-    /// under them (OAK_EVENT=change): it checks the head out (only those
-    /// paths), runs the script, and moves the mark there when the script
-    /// succeeds, or reports "failed" and leaves the mark at its last good
+    /// With `--check`, act when main's head changes what is under the mark's
+    /// paths (OAK_EVENT=change): check the head out into a work dir (a clone
+    /// of the repo, made the first time), run the check there (build and
+    /// test), and move the mark to that commit when it passes. A failing
+    /// check is reported on the commit and the mark stays at its last good
     /// commit. Moving the mark takes a credential that may move it.
+    ///
+    /// With `--run`, deploy each move of the mark (the follower's own and
+    /// anyone's by hand or rollback): check the commit out and run the
+    /// script with OAK_COMMIT, OAK_MARK, OAK_MOVE_ID, OAK_REPO_ID and the
+    /// move's signed grant (OAK_GRANT, OAK_GRANT_SIGNATURE). When the deploy
+    /// of a move the follower made fails, it rolls the mark back (which
+    /// pauses it), or pauses it when it may not roll back.
+    ///
+    /// Reports go on each commit under the mark's name (see `oak report`):
+    /// "checking", "passed" or "failed", then "deploying", "live" or
+    /// "failed" with the end of the output.
     ///
     /// One event at a time; when several land meanwhile, only the newest
     /// runs. What it handled is kept in a state file, so a restart picks up
@@ -2853,12 +2850,18 @@ pub(super) enum MarkCommands {
         /// With --match, how many marks' scripts run at once.
         #[arg(long, default_value_t = 4, requires = "pattern")]
         jobs: usize,
-        /// The script to run, relative to the work dir or absolute (its
-        /// arguments go after `--`).
+        /// The check for changes under the mark's paths (build and test),
+        /// relative to the work dir or absolute. Without it, changes are
+        /// ignored and only moves are deployed.
         #[arg(long, value_name = "SCRIPT")]
-        run: String,
-        /// Arguments for the script.
-        #[arg(last = true, value_name = "ARGS")]
+        check: Option<String>,
+        /// The deploy for each move, relative to the work dir or absolute
+        /// (its arguments go after `--`). Without it, a passing check only
+        /// moves the mark.
+        #[arg(long, value_name = "SCRIPT", required_unless_present = "check")]
+        run: Option<String>,
+        /// Arguments for the deploy script.
+        #[arg(last = true, value_name = "ARGS", requires = "run")]
         script_args: Vec<String>,
         /// The work dir (default `./oak-mark-<MARK>`).
         #[arg(long)]
@@ -2883,9 +2886,6 @@ pub(super) enum MarkCommands {
         /// Seconds each request waits for a move.
         #[arg(long, default_value_t = 50, hide = true)]
         wait: u64,
-        /// What to act on: moves, changes under the mark's paths, or both.
-        #[arg(long, value_enum, default_value_t = crate::commands::mark::FollowOn::Both)]
-        on: crate::commands::mark::FollowOn,
     },
 }
 

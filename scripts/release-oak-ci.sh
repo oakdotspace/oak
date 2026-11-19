@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
 # `oak` releases, phase by phase. There is one release line. The release Mac
-# runs every phase in order for the daily release at 2 PM Pacific
-# (server/ops/marks/cli-daily.sh, which picks the version with
-# scripts/release-daily-version.sh) and for each move of oak/oak's
-# `cli-released` mark (server/ops/marks/cli-release-follow.sh, run by
-# `oak mark follow`). docs/releasing.md has the whole procedure. (The name is
-# from when Oak CI ran it.)
+# runs every phase in order for the daily release at 2 PM Pacific, at the
+# commit of oak/oak's `cli` mark (server/ops/marks/cli-daily.sh, which picks
+# the version with scripts/release-daily-version.sh, then
+# server/ops/marks/cli-release-follow.sh). docs/releasing.md has the whole
+# procedure. (The name is from when Oak CI ran it.)
 #
 # The whole release is ONE run on ONE machine: the release Mac (Apple
 # Silicon) builds every artifact, signs it, and publishes, so nothing is

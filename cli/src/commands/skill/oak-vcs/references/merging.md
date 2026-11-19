@@ -9,9 +9,10 @@ flow:
 1. Test locally (the project's own test commands).
 2. Merge as soon as the branch is up to date with main (`oak pull`, then
    `oak merge`).
-3. Whatever checks the project runs (its own CI, a person, a bot) record what
-   passed by moving a mark: `oak mark move server-good <commit>`. A deploy is
-   a mark a machine follows (`oak mark follow`). See "Marks" below.
+3. Each deployable thing has a mark that a machine follows
+   (`oak mark follow --check ... --run ...`): it tests each change on main,
+   moves the mark when the tests pass and deploys the move. See "Marks"
+   below.
 4. If something breaks on main, fix it on main: start a new task
    (`oak start "..."`, which branches from main's head), fix, test locally,
    merge.
@@ -44,24 +45,23 @@ changes main.
 
 ## Marks
 
-A mark is a named pointer to a commit on `main` (or a root) that people and
-bots move to record what has passed what (`server-good`, `server-prod`,
-`cli-released`). It moves forward along main only, and only once every mark
-it `requires` is at or past the commit; rolling back takes a repo admin (or
-the owners, with `allow_group_rollback`). Its owner group's members move it;
-org agents on that group count.
+A mark is a named pointer to a commit on `main` (or a root), one per thing
+that deploys or releases (`server-prod`, `cli`). Its follower checks each
+change under the mark's paths and moves it when the check passes. It moves
+forward along main only; rolling back takes a repo admin (or the owners,
+with `allow_group_rollback`). Its owner group's members move it; org agents
+on that group count.
 
 ```bash
 oak mark list --json                          # each mark, its commit, how far behind main
 oak mark show server-prod --json
-oak mark move server-good main --note "tests pass" --json
 oak mark log server-prod -n 20 --json         # moves with their reports
 oak report main --name tests --body "412 passed"   # `oak report main` lists them
 ```
 
-**Agent norm: never move a mark that deploys (`server-prod`, `cli-released`)
-unless the user explicitly asked for that release.** Moving `server-good`
-after the tests passed is fine when the user asked you to record it.
+**Agent norm: never move, pause, resume or roll back a mark that deploys or
+releases (`server-prod`, `cli`) unless the user explicitly asked for that.**
+Its follower moves it when the checks pass.
 
 ## Typical landing sequence (when asked to land)
 

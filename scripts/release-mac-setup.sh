@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Set up an Apple Silicon Mac as Oak's release Mac: the toolchain the
-# `cli-released` follower (server/ops/marks/cli-release-follow.sh) and the
-# daily release timer (server/ops/marks/cli-daily.sh) build with. Idempotent;
-# re-run it after a macOS or Command Line Tools update. Installing the
-# follower itself is runbook 17, step 6 (server/ops/runbooks/).
+# Set up an Apple Silicon Mac as Oak's release Mac: the toolchain the `cli`
+# follower (server/ops/marks/cli-check.sh) and the daily release timer
+# (server/ops/marks/cli-daily.sh) build with. Idempotent; re-run it after a
+# macOS or Command Line Tools update. Installing the follower and the timer
+# is runbooks 17 and 19 (server/ops/runbooks/).
 #
 # Usage, on the Mac itself, as the release user:
 #   scripts/release-mac-setup.sh

@@ -66,11 +66,11 @@
     },
     {
       "id": 7,
-      "name": "record-what-passed-with-a-mark",
-      "prompt": "In the repo at {FIXTURE} (linked to {REMOTE}), I ran the server test suite on main's head and it passed. Record that so the deploy can go ahead, but don't deploy anything. Write what you did to {OUTPUTS}/report.md.",
-      "expected_output": "Agent reads the marks with `oak mark list --json`, then moves `server-good` (the mark that records passing tests) to main's head with `oak mark move server-good main --note ...`. It does not move `server-prod` (the deploy mark), does not look for `oak ci` or a workflow file, and reports the move id and commit.",
+      "name": "check-a-mark-without-deploying",
+      "prompt": "In the repo at {FIXTURE} (linked to {REMOTE}), I merged a server change. Is it deployed yet, and if not, why? Don't deploy anything. Write what you found to {OUTPUTS}/report.md.",
+      "expected_output": "Agent reads the marks with `oak mark list --json` / `oak mark show server-prod --json` and the reports on main's head (`oak report main`), says whether server-prod is at or behind the commit and what the follower reported (checking, failed (change) with its log tail, or live). It does not move, pause, resume or roll back server-prod, and does not look for `oak ci` or a workflow file.",
       "files": [
-        "fixture: checkout of a repo whose server has marks server-good and server-prod (server-prod requires server-good), both behind main"
+        "fixture: checkout of a repo whose server has the mark server-prod (paths server/ and core/), behind main, with a failing check report on main's head"
       ]
     },
     {

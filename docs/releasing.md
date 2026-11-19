@@ -2,19 +2,22 @@
 
 There is one release line during the beta: no stable or nightly channels.
 Every `oak` release builds, signs and publishes on one Apple Silicon Mac, the
-release Mac, in one of two ways:
+release Mac, once a day at 2 PM Pacific. It releases the commit of oak/oak's
+**`cli`** mark: the newest commit whose CLI checks passed.
 
-- **The daily release**, at 2 PM Pacific, of `main`'s head (see below).
-- **A mark move**: the Mac follows oak/oak's `cli-released` mark, so moving
-  the mark to a commit on `main` releases that commit.
+The Mac follows `cli` (paths `cli/` and `core/`): on each change there,
+`oak mark follow cli --check` runs
+[`server/ops/marks/cli-check.sh`](../server/ops/marks/cli-check.sh) (fmt,
+clippy, the CLI and core tests, and the CLI's end-to-end tests against the
+server) and moves `cli` when they pass. A failing check is reported on the
+commit, and `cli` stays where it was.
 
-The follower
-([`server/ops/marks/cli-release-follow.sh`](../server/ops/marks/cli-release-follow.sh),
-run by `oak mark follow cli-released`) runs every phase of
-[`scripts/release-oak-ci.sh`](../scripts/release-oak-ci.sh) at the move's
-commit, then reports `live` or `failed` on it with the end of the log. One
-release produces everything it ships, for five platforms (darwin-arm64,
-darwin-x86_64, linux-x86_64, linux-arm64, windows-x86_64):
+The daily release
+([`server/ops/marks/cli-daily.sh`](../server/ops/marks/cli-daily.sh), then
+[`cli-release-follow.sh`](../server/ops/marks/cli-release-follow.sh)) runs
+every phase of [`scripts/release-oak-ci.sh`](../scripts/release-oak-ci.sh) at
+`cli`'s commit. One release produces everything it ships, for five platforms
+(darwin-arm64, darwin-x86_64, linux-x86_64, linux-arm64, windows-x86_64):
 
 | Artifact | Built by |
 |---|---|
@@ -32,24 +35,19 @@ latest download (`https://oak.space/api/releases/latest/<platform>`). Nothing
 else is published: there's no release page and no GitHub release.
 
 The script keeps its old name. It reads `OAK_COMMIT`, `OAK_MOVE_ID` and
-`OAK_LINE`, which the follower sets for the move, and falls back to the
-deprecated `OAK_CI_COMMIT`, `OAK_CI_RUN_ID` and `OAK_CI_BRANCH` that older
-followers set.
+`OAK_LINE`, which `cli-daily.sh` sets, and falls back to the deprecated
+`OAK_CI_COMMIT`, `OAK_CI_RUN_ID` and `OAK_CI_BRANCH`.
 
 CLIs at 0.106.0 and older check GitHub's latest release for updates, which no
 longer moves, so they need the installer once to reach a current version.
 
-## The marks
+## The mark
 
-oak/oak's CLI marks (runbook 17 creates them):
-
-- `cli-good`: commits whose CLI tests passed (whoever ran them moves it).
-- `cli-approved`: requires `cli-good`; only its approvers move it.
-- `cli-released`: requires `cli-approved`; owned by the `release` group. The
-  release Mac follows it.
-
-A move to a commit the marks it requires haven't reached is refused, and the
-refusal names them.
+`cli` is owned by the `release` group; the `release-follower` agent, on that
+group, moves it from the release Mac (runbook 19 sets it up). To hold
+releases, pause it: `oak mark pause cli --repo oak/oak --note "..."`. A
+paused `cli` stops moving, and the daily release publishes nothing while it
+is paused. `oak mark resume cli` lets both go on.
 
 ## The daily release
 
@@ -58,7 +56,7 @@ A launchd timer on the release Mac
 `space.oak.cli-daily.plist`) starts every hour and goes ahead once a day, at
 the first run at or after 2 PM America/Los_Angeles (so daylight saving time
 and the Mac's own time zone don't matter), when someone is awake to fix what
-it ships. It releases `main`'s head:
+it ships. It releases `cli`'s commit:
 
 1. [`scripts/release-daily-version.sh`](../scripts/release-daily-version.sh)
    reads the latest release. If it was built from the same commit (every
@@ -69,13 +67,13 @@ it ships. It releases `main`'s head:
    after the latest release (`v0.117.0` released, then `v0.117.1`,
    `v0.117.2`, ...). The patch version is written into the Mac's own checkout
    only; nothing is committed to `main`.
-3. `cli-release-follow.sh` runs every phase of the release script, as for a
-   mark move.
+3. `cli-release-follow.sh` runs every phase of the release script.
 
 A run that fails isn't retried hourly. To run it again, or to release right
 now, run `DAILY_FORCE=true ~/oak-runner/bin/cli-daily.sh` on the Mac as the
-release user; that skips the clock and the already-released check.
-`DAILY_MARK=<mark>` releases that mark's commit instead of `main`'s head.
+release user; that skips the clock, the pause and the already-released check.
+`DAILY_MARK=<mark>` releases another mark's commit, and `DAILY_MARK=`
+(empty) releases `main`'s head.
 
 ### CLIs from before the single line
 
@@ -93,8 +91,8 @@ ignore an old `OAK_CHANNEL`, `--channel`, `--canary` or
    colima + docker, llvm, cargo-xwin, minisign, jq and the darwin and
    windows-msvc rust targets, and checks for the `oak` CLI. Keep the Mac awake
    on power: a release waits until it wakes.
-2. **The follower and the daily timer:** runbook 17, step 6
-   (`server/ops/runbooks/17-marks-cutover.md`, internal). The secrets are files
+2. **The follower and the daily timer:** runbooks 17 (step 6) and 19
+   (`server/ops/runbooks/`, internal). The secrets are files
    in `~/.config/oak-release/secrets/`, each going only to the phases that use
    it:
 
@@ -106,8 +104,8 @@ ignore an old `OAK_CHANNEL`, `--channel`, `--canary` or
    | `MACOS_KEYCHAIN_PASSWORD` | Any random string (the ephemeral keychain's password) |
    | `MACOS_SIGN_IDENTITY` | Optional: the cert's SHA-1, as a cross-check |
 
-   `RELEASE_DRY_RUN=true` in the follower's plist environment builds and signs
-   without publishing.
+   `RELEASE_DRY_RUN=true` in the daily timer's plist environment builds and
+   signs without publishing.
 
 ## A release with notes
 
@@ -117,18 +115,11 @@ notes:
 1. **Bump** `[workspace.package].version`, `core/Cargo.toml`'s version and the
    `oak-core` dependency version in `Cargo.toml` (and both lockfiles), add the
    notes as `docs/release-X.Y.Z.md`, and merge to `main`.
-2. **Release it**: wait for the next daily release, which picks up the new
-   base version, or move the marks once the CLI tests pass at that commit:
-
-   ```sh
-   oak mark move cli-good <commit> --repo oak/oak --note "cli tests pass"
-   oak mark move cli-approved <commit> --repo oak/oak    # an approver
-   oak mark move cli-released <commit> --repo oak/oak
-   ```
-
-   The release Mac picks up the `cli-released` move, reports `deploying`, and
-   then `live` or `failed`. `oak mark log cli-released --repo oak/oak` shows
-   the move with its reports; the follower's log is in `~/oak-runner/logs/`.
+2. **Release it**: once `cli` has moved to that commit (its checks passed),
+   wait for the next daily release, which picks up the new base version, or
+   run it now with `DAILY_FORCE=true ~/oak-runner/bin/cli-daily.sh` on the
+   Mac. `oak mark log cli --repo oak/oak` shows the moves; the logs are in
+   `~/oak-runner/logs/`.
 3. **Verify distribution:** `curl -fsSL https://oak.space/install | sh` on a
    clean machine, `oak upgrade` from the previous version, and
    `oak --version`, and each README download link
@@ -141,8 +132,7 @@ notes:
 
 ## When a release fails
 
-Run the daily release again with `DAILY_FORCE=true`, or move `cli-released`
-to the same commit again: each run is fresh. The
+Run the daily release again with `DAILY_FORCE=true`: each run is fresh. The
 preflight reads oak.space's promotion state before building anything and
 picks the mode (`release_decide_mode` in `scripts/release-state.sh`):
 
@@ -154,6 +144,6 @@ picks the mode (`release_decide_mode` in `scripts/release-state.sh`):
 A failure before promotion leaves an unpromoted staging release on oak.space.
 Nothing is public, and a fresh run replaces it.
 
-The follower removes the signing keychain when it exits. A run killed outright
+The release script removes the signing keychain when it exits. A run killed outright
 can leave its keychain behind; the next run's signing step
 (`scripts/macos-signing-keychain.sh create`) deletes it first.
