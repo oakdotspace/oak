@@ -126,3 +126,7 @@ status	json
 switch	json	
 upgrade	exempt	self-update with human progress output
 whoami	json	
+worktree add	json	
+worktree list	json	
+worktree prune	json	
+worktree remove	json	

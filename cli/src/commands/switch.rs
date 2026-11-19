@@ -123,6 +123,12 @@ pub fn run_with_policy(
         return Ok(());
     }
 
+    // One branch, one checkout: refuse a branch another worktree of this
+    // repository has checked out.
+    if repo.get_current_branch_name()?.as_deref() != Some(name) {
+        super::worktree::ensure_branch_free(repo.as_ref(), root, name)?;
+    }
+
     // Try to find as a branch. A row whose head was never materialized
     // (clone stores every open branch's metadata, but only the landing
     // branch's commits) is resolved from the remote first — switching onto
@@ -523,6 +529,9 @@ fn create_from_main_inner(
     let discard = policy == WorktreePolicy::Discard;
 
     let repo_probe = ctx.open()?;
+    if let Some(name) = name {
+        super::worktree::ensure_branch_free(repo_probe.as_ref(), &root, name)?;
+    }
     let current_branch_name = repo_probe.get_current_branch_name()?;
     let current_branch_head = match current_branch_name.as_deref() {
         Some(branch) => repo_probe.get_branch_head(branch)?,

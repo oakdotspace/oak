@@ -40,9 +40,10 @@ Check with `ls .oak` or `oak status`.
 6. **No stash.** `oak switch -c` carries dirty files that main didn't change
    onto the new branch, and refuses (exit 4) when main changed one. `--clean`
    discards them and starts from fresh main.
-7. **Parallel tasks use shallow clones**, one per task:
-   `oak clone ORG/REPO --shallow ./<slug>` (add `--path DIR` to take only some
-   directories).
+7. **Parallel tasks use worktrees**, one per task:
+   `oak start "<summary>" --worktree` makes a checkout beside this one and
+   starts the task there (the receipt's `worktree` is the folder). A branch is
+   checked out in one worktree at a time.
 
 ## Start, work, finish
 
@@ -118,7 +119,7 @@ commit around it. Details:
 | `git restore p` / `git reset --hard` | `oak restore p -f` / `oak reset -f` |
 | `git stash` | not needed: `oak switch -c` carries dirty files |
 | `git rebase -i` | `oak split --plan FILE` |
-| `git worktree add` | `oak clone ORG/REPO --shallow ./dir` |
+| `git worktree add` | `oak worktree add ../dir` (or `oak start "…" --worktree`) |
 | `git branch --show-current` | `oak branch --show-current` |
 | look at a branch without checking it out | `oak diff BRANCH`, `oak branch review BRANCH --json` |
 | escape hatch | `oak export DEST` replays history into a git repo |

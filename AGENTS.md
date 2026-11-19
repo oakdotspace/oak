@@ -42,13 +42,16 @@ oak log --remote --json -n 20    # remote main's history
 
 ## Parallel tasks
 
-Give each task its own fresh checkout, the way you'd use a git worktree, and
-never work in a shared or long-lived one:
+Give each task its own worktree, and never work in a shared or long-lived
+checkout:
 
 ```bash
-oak clone oak/oak --shallow ./oak-<slug>   # newest commit only, full working tree
-cd ./oak-<slug> && oak start "<summary>"
+oak start "<summary>" --worktree --json   # new checkout beside this one; `worktree` names it
+cd <worktree>                             # work and `oak finish` there
+oak worktree remove <worktree>            # once the branch is pushed or merged
 ```
+
+With no checkout yet, clone once first: `oak clone oak/oak --shallow`.
 
 One task = one checkout = one branch. Report the checkout path with every
 branch and validation result.

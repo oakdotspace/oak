@@ -28,6 +28,9 @@ const MAX_SLUG_LEN: usize = 48;
 pub struct StartOptions {
     pub no_push: bool,
     pub clean: bool,
+    /// Start in a new worktree: `Some(None)` for the default folder beside
+    /// this checkout, `Some(Some(dir))` for `dir`.
+    pub worktree: Option<Option<std::path::PathBuf>>,
 }
 
 #[derive(Serialize)]
@@ -66,6 +69,9 @@ pub struct StartJson {
     /// Why `base_head` could not be verified, when it could not.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_head_error: Option<String>,
+    /// The new worktree the task started in (`--worktree`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
     pub recommended_next_commands: Vec<String>,
 }
 
@@ -91,7 +97,7 @@ pub fn slugify(summary: &str) -> String {
     }
 }
 
-async fn remote_branch_exists(repo: &dyn Repository, name: &str) -> bool {
+pub(crate) async fn remote_branch_exists(repo: &dyn Repository, name: &str) -> bool {
     let (Some(remote), Some(owner), Some(repo_name)) = (
         repo.get_metadata(MetadataKey::RemoteUrl)
             .ok()
@@ -121,14 +127,19 @@ async fn remote_branch_exists(repo: &dyn Repository, name: &str) -> bool {
 }
 
 /// Pick a free branch name for `base`: itself, then `base-2`, `base-3`, ...
-async fn dedupe(repo: &dyn Repository, base: &str) -> Result<String> {
+/// A name checked out in another worktree of this repository counts as
+/// taken even when it exists only there.
+pub(crate) async fn dedupe(repo: &dyn Repository, here: &Path, base: &str) -> Result<String> {
     for n in 1..100 {
         let candidate = if n == 1 {
             base.to_string()
         } else {
             format!("{base}-{n}")
         };
-        if repo.get_branch(&candidate)?.is_none() && !remote_branch_exists(repo, &candidate).await {
+        if repo.get_branch(&candidate)?.is_none()
+            && super::worktree::checked_out_elsewhere(repo, here, &candidate).is_none()
+            && !remote_branch_exists(repo, &candidate).await
+        {
             return Ok(candidate);
         }
     }
@@ -172,6 +183,7 @@ pub async fn run(
             if repo.get_branch(name)?.is_some() {
                 return Err(OakError::BranchAlreadyExists(name.to_string()));
             }
+            super::worktree::ensure_branch_free(repo.as_ref(), &ctx.work_tree, name)?;
             name.to_string()
         }
         None => {
@@ -180,11 +192,33 @@ pub async fn run(
                 super::merge::next_open_personal_branch_name(repo.as_ref())?
             } else {
                 super::branch::validate_branch_name(&slug)?;
-                dedupe(repo.as_ref(), &slug).await?
+                dedupe(repo.as_ref(), &ctx.work_tree, &slug).await?
             }
         }
     };
     drop(repo);
+
+    // `--worktree`: everything below runs in a new checkout made from this
+    // one, which starts with no files, so there is nothing to carry.
+    let prepared = match &options.worktree {
+        Some(dir) => {
+            let dir = dir
+                .clone()
+                .unwrap_or_else(|| super::worktree::default_dir(&ctx.work_tree, &branch));
+            Some(super::worktree::prepare(&ctx, path, &dir)?)
+        }
+        None => None,
+    };
+    let worktree_root = prepared.as_ref().map(|p| p.root.clone());
+    let path: &Path = worktree_root.as_deref().unwrap_or(path);
+    let ctx = match &worktree_root {
+        Some(root) => crate::resolve::resolve(root)?,
+        None => ctx,
+    };
+    let options = StartOptions {
+        clean: options.clean || prepared.is_some(),
+        ..options
+    };
 
     // `oak switch -c` runs its own runtime for the main refresh, so it must
     // run off this one's worker threads.
@@ -219,6 +253,11 @@ pub async fn run(
         ),
     };
     let base_description = main_observation.describe();
+    // The branch exists in the worktree now: keep it from here on, even if
+    // the push below fails.
+    if let Some(prepared) = prepared {
+        prepared.keep()?;
+    }
     let repo = ctx.open()?;
     repo.edit_branch_description(&branch, summary)?;
 
@@ -240,7 +279,13 @@ pub async fn run(
         base_head_source,
         base_head_observed_at,
         base_head_error,
-        recommended_next_commands: Vec::new(),
+        worktree: worktree_root
+            .as_ref()
+            .map(|root| root.display().to_string()),
+        recommended_next_commands: worktree_root
+            .iter()
+            .map(|root| format!("cd {}", output::shell_quote(&root.display().to_string())))
+            .collect(),
     };
     if is_linked {
         if let (Some(remote), Ok((owner, name))) = (
@@ -311,7 +356,12 @@ pub async fn run(
         }
     }
 
-    if receipt.push_error.is_some() && receipt.recommended_next_commands.is_empty() {
+    if receipt.push_error.is_some()
+        && !receipt
+            .recommended_next_commands
+            .iter()
+            .any(|command| command.starts_with("oak "))
+    {
         receipt
             .recommended_next_commands
             .push("oak push --json".to_string());
@@ -329,6 +379,9 @@ pub async fn run(
         return output::print_json(&receipt);
     }
     output::success(&format!("Started task on branch '{branch}': {summary}"));
+    if let Some(root) = &receipt.worktree {
+        output::item(&format!("In a new worktree: {root}"));
+    }
     match (&created.base, &receipt.base_head) {
         (BranchBase::Main(main), Some(head)) if main.is_verified() => output::item(&format!(
             "Based on main {} (verified against the remote)",

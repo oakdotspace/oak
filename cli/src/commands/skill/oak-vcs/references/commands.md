@@ -288,7 +288,7 @@ fetch arbitrary ancestry or all base blob contents: missing ancestry, denied or
 missing objects, budget exhaustion, and missing merge-content bytes remain
 explicit failures/unavailable evidence, never a clean merge certification.
 
-### oak start "SUMMARY" [--name NAME] [--no-push] [--clean] [--json]
+### oak start "SUMMARY" [--name NAME] [--no-push] [--clean] [--worktree [DIR]] [--json]
 Begin a task in one step: create a branch from main's head (main verified
 against the remote on every start; the receipt's `base_branch`, `base_head`,
 `base_head_source`, `base_head_observed_at` say what it started from —
@@ -310,6 +310,24 @@ After an empty task follows its parent, the same protocol uses an explicit
 remote head. It refuses branch-owned work and never rewinds an advanced target.
 Initial-only `parent_head_v1` and unknown versions are refused before a head
 publication request; they cannot silently ignore the expected-head fence.
+`--worktree [DIR]` starts the task in a new worktree instead (default
+`../<checkout>-<branch>`), leaving this checkout and its dirty files alone;
+the receipt's `worktree` names the folder and the first recommended command
+is `cd` there.
+
+### oak worktree add|list|remove|prune
+Parallel checkouts made from this one. `add DIR [--branch NAME]` copies the
+local store (copy-on-write where the file system can; receipt `copy`:
+`reflink` or `full`) and creates a branch named after DIR's folder from
+latest main, or checks out `--branch` if it exists. Nothing is pushed. One
+branch, one checkout: `add --branch`, `oak switch` and `oak switch -c` refuse
+(exit 2) a branch another worktree of the repo has checked out, naming the
+folder. `list --json` gives `checkouts[]` (`path`, `branch`, `current`,
+`worktree`, `missing`). `remove DIR` refuses (exit 4) on uncommitted changes
+or commits the server doesn't have (or can't be asked about); `--force`
+skips that. It never removes the source checkout or the one you're in.
+`prune` forgets worktrees whose folder is gone. Registry:
+`~/.config/oak/worktrees.json`.
 
 ### oak switch [NAME]
 - `NAME` — switch to a branch (fetched from remote when not local), or with

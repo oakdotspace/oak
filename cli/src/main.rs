@@ -188,7 +188,7 @@ fn removed_command_message(args: &[String]) -> Option<String> {
         "branch" if words.next().map(String::as_str) == Some("close") => {
             "`oak branch close` was removed. Use `oak close`".to_string()
         }
-        "mount" => "`oak mount` was removed. For a parallel task, use a separate shallow clone: `oak clone ORG/REPO --shallow DIR`".to_string(),
+        "mount" => "`oak mount` was removed. For a parallel task, use `oak worktree add DIR` or `oak start \"summary\" --worktree`".to_string(),
         "grep" => "`oak grep --remote` was removed. Search a clone instead: `oak clone ORG/REPO --shallow DIR`, then grep there".to_string(),
         "watch" => "`oak watch` was removed. Commit with `oak commit` and publish with `oak push`".to_string(),
         _ => return None,
@@ -2739,6 +2739,7 @@ fn main() {
             name,
             no_push,
             clean,
+            worktree,
             good: _,
             tip: _,
             json,
@@ -2746,9 +2747,23 @@ fn main() {
             &cwd,
             &summary,
             name.as_deref(),
-            commands::start::StartOptions { no_push, clean },
+            commands::start::StartOptions {
+                no_push,
+                clean,
+                worktree,
+            },
             json,
         )),
+        Commands::Worktree { action } => match action {
+            WorktreeCommands::Add { dir, branch, json } => {
+                rt.block_on(commands::worktree::add(&cwd, &dir, branch.as_deref(), json))
+            }
+            WorktreeCommands::List { json } => commands::worktree::list(&cwd, json),
+            WorktreeCommands::Remove { dir, force, json } => {
+                rt.block_on(commands::worktree::remove(&cwd, &dir, force, json))
+            }
+            WorktreeCommands::Prune { json } => commands::worktree::prune(json),
+        },
     };
 
     // A command that succeeded but answers through its exit code (`oak diff
@@ -3930,7 +3945,7 @@ mod tests {
             (&["branch", "close", "x"], "oak close"),
             (&["branch", "--json", "close"], "oak close"),
             (&["--verbose", "ci"], "oak mark"),
-            (&["mount", "acme/web", "dir"], "oak clone"),
+            (&["mount", "acme/web", "dir"], "oak worktree add"),
             (&["watch"], "oak commit"),
             (&["grep", "--remote", "fn x"], "oak clone"),
         ] {

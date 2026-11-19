@@ -265,6 +265,16 @@ pub(super) enum Commands {
         append: bool,
     },
 
+    /// Make and manage parallel checkouts of this repository
+    ///
+    /// A worktree is a separate checkout on its own branch, made from this
+    /// one without downloading anything already here. Use one per parallel
+    /// task. One branch can be checked out in only one of them.
+    Worktree {
+        #[command(subcommand)]
+        action: WorktreeCommands,
+    },
+
     /// Start a task: a new branch, described and pushed
     ///
     /// Creates a branch named after SUMMARY from latest main (`oak switch -c`
@@ -2069,6 +2079,11 @@ pub(super) struct StartArgs {
     #[arg(long)]
     pub(super) clean: bool,
 
+    /// Start in a new worktree at DIR (default: beside this checkout,
+    /// named after the branch). This checkout is left as it is.
+    #[arg(long, value_name = "DIR", num_args = 0..=1)]
+    pub(super) worktree: Option<Option<std::path::PathBuf>>,
+
     /// Accepted for older scripts and skill copies: a task always starts
     /// from main's head, so the workflows named here are ignored.
     #[arg(
@@ -2088,6 +2103,57 @@ pub(super) struct StartArgs {
     /// Emit a machine-readable receipt.
     #[arg(long)]
     pub(super) json: bool,
+}
+
+#[derive(Subcommand)]
+pub(super) enum WorktreeCommands {
+    /// Make a worktree at DIR on a new branch off latest main
+    ///
+    /// The branch is named after DIR's folder unless --branch names one. An
+    /// existing branch is checked out instead of created.
+    Add {
+        /// Folder for the new checkout. It must not exist, or be empty.
+        dir: std::path::PathBuf,
+
+        /// Branch to check out or create.
+        #[arg(long)]
+        branch: Option<String>,
+
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// List this repository's checkouts and their branches
+    List {
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Delete a worktree made by `oak worktree add`
+    ///
+    /// Refuses when it has uncommitted changes or commits the server
+    /// doesn't have.
+    Remove {
+        /// The worktree's folder.
+        dir: std::path::PathBuf,
+
+        /// Delete it even if work would be lost.
+        #[arg(long)]
+        force: bool,
+
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Forget worktrees whose folder is gone
+    Prune {
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]

@@ -463,3 +463,4 @@ pub mod upgrade;
 pub mod version_check;
 pub mod view;
 pub mod whoami;
+pub mod worktree;
