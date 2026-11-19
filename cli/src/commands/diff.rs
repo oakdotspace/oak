@@ -1964,15 +1964,10 @@ fn mode_octal(mode: FileMode) -> &'static str {
 // that `--print` colorizes, so the two views never disagree about content.
 // ---------------------------------------------------------------------------
 
-use crossterm::{
-    cursor::Show,
-    event::{self, Event, KeyCode, KeyEvent, KeyEventKind},
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
-    ExecutableCommand,
-};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
 use ratatui::{
     prelude::*,
-    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph},
+    widgets::{Block, Borders, List, ListItem, ListState, Paragraph},
 };
 
 use crate::commands::keys::{self, Nav, SpaceKey};
@@ -2312,26 +2307,7 @@ impl App {
     }
 }
 
-/// RAII restore of terminal state — see the twin in `log.rs` for why `Show` is
-/// load-bearing. Raw mode + alternate screen on `enter`, undone on `drop` even
-/// through `?` early-returns and panics.
-struct TerminalGuard;
-
-impl TerminalGuard {
-    fn enter() -> Result<Self> {
-        enable_raw_mode()?;
-        io::stdout().execute(EnterAlternateScreen)?;
-        Ok(Self)
-    }
-}
-
-impl Drop for TerminalGuard {
-    fn drop(&mut self) {
-        let _ = io::stdout().execute(LeaveAlternateScreen);
-        let _ = io::stdout().execute(Show);
-        let _ = disable_raw_mode();
-    }
-}
+use super::tui::TerminalGuard;
 
 /// Run the browser over a prepared set of file entries. Returns immediately with
 /// a "No differences" notice if the set is empty.
@@ -2514,49 +2490,11 @@ fn draw(f: &mut Frame, app: &mut App) {
     }
 }
 
-/// The `?` overlay: every binding the viewer answers to, in one centered box.
-/// Built from [`keys::HELP_ROWS`] so it can't drift from the matcher. The file
-/// tree keeps `Space` as its fold toggle, which the extra row spells out.
+/// The `?` overlay: the shared viewer keys plus the file tree's own `Space`.
 fn draw_help_overlay(f: &mut Frame, area: Rect) {
-    let mut lines: Vec<Line<'static>> = keys::HELP_ROWS
-        .iter()
-        .map(|(k, what)| {
-            Line::from(vec![
-                Span::styled(format!("{k:<42}"), Style::default().fg(Color::Cyan)),
-                Span::styled((*what).to_string(), Style::default().fg(Color::Gray)),
-            ])
-        })
-        .collect();
-    lines.push(Line::from(vec![
-        Span::styled(
-            format!("{:<42}", "Space (file tree)"),
-            Style::default().fg(Color::Cyan),
-        ),
-        Span::styled(
-            "fold / unfold a directory".to_string(),
-            Style::default().fg(Color::Gray),
-        ),
-    ]));
-
-    let width = 62.min(area.width.saturating_sub(2));
-    let height = (lines.len() as u16 + 2).min(area.height);
-    let box_area = Rect {
-        x: area.x + (area.width.saturating_sub(width)) / 2,
-        y: area.y + (area.height.saturating_sub(height)) / 2,
-        width,
-        height,
-    };
-
-    f.render_widget(Clear, box_area);
-    f.render_widget(
-        Paragraph::new(lines).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Cyan))
-                .title(" keys — any key to close "),
-        ),
-        box_area,
-    );
+    let mut rows = keys::HELP_ROWS.to_vec();
+    rows.push(("Space (file tree)", "fold / unfold a directory"));
+    super::tui::draw_help_overlay(f, area, &rows);
 }
 
 fn draw_tree(f: &mut Frame, app: &mut App, area: Rect) {

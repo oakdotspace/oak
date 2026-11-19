@@ -440,7 +440,9 @@ pub mod push;
 pub mod refs;
 pub mod remote_read;
 pub mod repo;
+// Full-screen repository picker for bare `oak clone`.
 pub mod repo_move;
+pub mod repo_picker;
 pub mod repo_visibility;
 pub mod report;
 pub mod reset;
@@ -459,6 +461,8 @@ pub mod switch;
 pub mod sync;
 pub mod tree;
 pub mod triage;
+// Terminal guard and help overlay shared by the full-screen views.
+pub mod tui;
 pub mod upgrade;
 pub mod version_check;
 pub mod view;

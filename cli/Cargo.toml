@@ -87,6 +87,11 @@ libc = "0.2"
 # as oak commits (also `oak init` inside a git checkout).
 gix = { workspace = true, features = ["max-performance"] }
 
+# Restores the terminal when a full-screen view is killed by a signal
+# (`commands::tui`). Already in the tree through crossterm.
+[target.'cfg(unix)'.dependencies]
+signal-hook = "0.3"
+
 # Win32 bindings, Windows only: process liveness for the work-dir lock.
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62", features = [

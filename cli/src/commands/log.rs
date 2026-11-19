@@ -717,15 +717,10 @@ fn resolve_effective_head(repo: &dyn Repository, name: &str) -> Result<Option<Ha
 
 use std::collections::HashMap;
 
-use crossterm::{
-    cursor::Show,
-    event::{self, Event, KeyCode, KeyEvent, KeyEventKind},
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
-    ExecutableCommand,
-};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
 use ratatui::{
     prelude::*,
-    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph},
+    widgets::{Block, Borders, List, ListItem, ListState, Paragraph},
 };
 
 use crate::commands::keys::{self, Nav, SpaceKey};
@@ -1091,36 +1086,7 @@ fn style_diff_line(line: &str) -> Style {
 
 mod layout;
 
-/// RAII guard for the TUI's terminal state. `enter` switches the terminal into
-/// raw mode + the alternate screen; `Drop` restores it. Because `Drop` runs on
-/// the normal return path, on any `?` early-return inside the event loop, *and*
-/// while unwinding from a panic, the terminal is never left wedged in raw mode
-/// or stuck in the alternate screen.
-///
-/// The `Show` is the crucial bit: ratatui's `Terminal::draw` hides the cursor on
-/// every frame that doesn't set a cursor position, and cursor visibility is a
-/// terminal-global setting (DECTCEM) that survives leaving the alternate screen.
-/// Without an explicit re-show, quitting the viewer leaves the user's shell
-/// cursor invisible.
-struct TerminalGuard;
-
-impl TerminalGuard {
-    fn enter() -> Result<Self> {
-        enable_raw_mode()?;
-        io::stdout().execute(EnterAlternateScreen)?;
-        Ok(Self)
-    }
-}
-
-impl Drop for TerminalGuard {
-    fn drop(&mut self) {
-        // Best-effort restore in reverse order; errors are ignored because we
-        // may already be tearing down (e.g. mid-panic) with nowhere to report.
-        let _ = io::stdout().execute(LeaveAlternateScreen);
-        let _ = io::stdout().execute(Show);
-        let _ = disable_raw_mode();
-    }
-}
+use super::tui::TerminalGuard;
 
 fn run_tui(
     commits: Vec<Commit>,
@@ -1153,8 +1119,8 @@ fn run_tui(
     }
 
     Ok(app.action)
-    // `_guard` drops here: leaves the alternate screen, re-shows the cursor,
-    // and disables raw mode — on every exit path, including `?` and panics.
+    // `_guard` drops here and restores the terminal; it also covers `?`,
+    // panics and termination signals (see `commands::tui`).
 }
 
 fn handle_key(app: &mut App, event: KeyEvent) {
@@ -1296,42 +1262,8 @@ fn draw(f: &mut Frame, app: &mut App) {
     );
 
     if app.show_help {
-        draw_help_overlay(f, f.area());
+        super::tui::draw_help_overlay(f, f.area(), keys::HELP_ROWS);
     }
-}
-
-/// The `?` overlay: every binding the viewer answers to, in one centered box.
-/// Built from [`keys::HELP_ROWS`] so it can't drift from the matcher.
-fn draw_help_overlay(f: &mut Frame, area: Rect) {
-    let lines: Vec<Line<'static>> = keys::HELP_ROWS
-        .iter()
-        .map(|(k, what)| {
-            Line::from(vec![
-                Span::styled(format!("{k:<42}"), Style::default().fg(Color::Cyan)),
-                Span::styled((*what).to_string(), Style::default().fg(Color::Gray)),
-            ])
-        })
-        .collect();
-
-    let width = 62.min(area.width.saturating_sub(2));
-    let height = (lines.len() as u16 + 2).min(area.height);
-    let box_area = Rect {
-        x: area.x + (area.width.saturating_sub(width)) / 2,
-        y: area.y + (area.height.saturating_sub(height)) / 2,
-        width,
-        height,
-    };
-
-    f.render_widget(Clear, box_area);
-    f.render_widget(
-        Paragraph::new(lines).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Cyan))
-                .title(" keys — any key to close "),
-        ),
-        box_area,
-    );
 }
 
 fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {

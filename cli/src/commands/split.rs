@@ -655,12 +655,7 @@ pub fn run_reporting(
 mod tui {
     use std::io;
 
-    use crossterm::{
-        cursor::Show,
-        event::{self, Event, KeyCode, KeyEventKind},
-        terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
-        ExecutableCommand,
-    };
+    use crossterm::event::{self, Event, KeyCode, KeyEventKind};
     use oak_core::Result;
     use ratatui::{
         prelude::*,
@@ -769,25 +764,9 @@ mod tui {
         }
     }
 
-    struct Guard;
-    impl Guard {
-        fn enter() -> Result<Self> {
-            enable_raw_mode()?;
-            io::stdout().execute(EnterAlternateScreen)?;
-            Ok(Self)
-        }
-    }
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            let _ = io::stdout().execute(LeaveAlternateScreen);
-            let _ = io::stdout().execute(Show);
-            let _ = disable_raw_mode();
-        }
-    }
-
     /// Run the editor. Returns `Some(plan_text)` on confirm, `None` on cancel.
     pub fn edit_plan(source: &str, history: &BranchHistory) -> Result<Option<String>> {
-        let _guard = Guard::enter()?;
+        let _guard = crate::commands::tui::TerminalGuard::enter()?;
         let backend = CrosstermBackend::new(io::stdout());
         let mut terminal = Terminal::new(backend)?;
         let mut ed = Editor::new(source, history);

@@ -8,8 +8,6 @@ use oak_core::{
 use oak_core::{Repository, SqliteRepository};
 use serde::{Deserialize, Serialize};
 
-use dialoguer::{FuzzySelect, Input, Select};
-
 use crate::output;
 
 #[derive(Deserialize)]
@@ -327,49 +325,27 @@ pub async fn clone_interactive_with_policy(
         return Ok(());
     }
 
-    let labels: Vec<String> = choices
+    // The old prompt-based picker drew on stderr and refused to run when it
+    // wasn't a terminal; keep both, including the error text.
+    if !std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+        return Err(OakError::Server("IO error: not a terminal".to_string()));
+    }
+    let items: Vec<super::repo_picker::PickerItem> = choices
         .iter()
-        .map(|c| {
-            if c.detail.is_empty() {
-                c.label.clone()
-            } else {
-                format!("{}  {}", c.label, c.detail)
-            }
+        .map(|c| super::repo_picker::PickerItem {
+            label: c.label.clone(),
+            detail: c.detail.clone(),
+            default_dest: cwd.join(&c.repo),
         })
         .collect();
-    let idx = FuzzySelect::new()
-        .with_prompt("Search repos")
-        .items(&labels)
-        .default(0)
-        .interact()
-        .map_err(|e| OakError::Server(e.to_string()))?;
-    let choice = &choices[idx];
-
-    let default_dest = cwd.join(&choice.repo);
-    let dest_actions = [
-        format!("Use {}", default_dest.display()),
-        "Enter a different destination".to_string(),
-    ];
-    let dest_idx = Select::new()
-        .with_prompt("Destination")
-        .items(&dest_actions)
-        .default(0)
-        .interact()
-        .map_err(|e| OakError::Server(e.to_string()))?;
-    let dest = if dest_idx == 0 {
-        default_dest
-    } else {
-        let typed: String = Input::new()
-            .with_prompt("Destination path")
-            .with_initial_text(default_dest.display().to_string())
-            .allow_empty(false)
-            .interact_text()
-            .map_err(|e| OakError::Server(e.to_string()))?;
-        let path = Path::new(typed.trim());
-        if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            cwd.join(path)
+    let (choice, dest) = match super::repo_picker::pick(&items, cwd)? {
+        super::repo_picker::Outcome::Picked { index, dest } => (&choices[index], dest),
+        super::repo_picker::Outcome::Quit => return Ok(()),
+        // The terminal is already restored; exit the way an interrupted
+        // shell command does (128 + SIGINT).
+        super::repo_picker::Outcome::Interrupted => {
+            output::set_exit_status(130);
+            return Ok(());
         }
     };
 
