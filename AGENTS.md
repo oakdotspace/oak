@@ -68,7 +68,8 @@ branch and validation result.
   is in the skill's `references/json-and-automation.md`. Debug builds check
   that every recommended command parses, so the test suites catch bad advice.
 - Build with `cargo build -p oakvcs-cli`; the package is `oakvcs-cli`, not
-  `oak-cli`.
+  `oak-cli`. `cargo xtask ci` runs the checks (fmt, clippy, nextest).
+  Repo tasks live in `cli/xtask`; there is no Makefile at the root.
 - `server/` is a separate Cargo workspace (not a member of the root one): run
   `cargo`/`make` from `server/`, and follow [server/CLAUDE.md](server/CLAUDE.md)
   for changes there. A change to `cli/` or `core/` that touches the protocol

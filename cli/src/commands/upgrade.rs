@@ -12,8 +12,8 @@ use crate::output;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Minisign public key that release binaries are signed against. The matching
-/// secret key signs each binary at release time (the root `Makefile`'s
-/// `sign-release`, run by the release Mac's daily release with
+/// secret key signs each binary at release time (the release
+/// tooling's `sign` step, run by the release Mac's daily release with
 /// the `MINISIGN_SECKEY` secret) and is held OFF the distribution
 /// server — it never touches oak.space. So even if a served release is
 /// tampered with, a forged binary cannot pass this check. This signature is the

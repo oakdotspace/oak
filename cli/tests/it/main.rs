@@ -4,7 +4,7 @@
 //! statically linked oak-cli and oak-core: ~80 links of the same code and ~2 GB
 //! of near-identical executables per debug build. One binary links once.
 //!
-//! Isolation is unchanged under nextest (`make ci` and CI): every test still
+//! Isolation is unchanged under nextest (`cargo nextest run`): every test still
 //! runs in its own process. Under plain `cargo test` the files now
 //! share one process, so process-global state (env vars, statics) set by
 //! one file is visible to the others.

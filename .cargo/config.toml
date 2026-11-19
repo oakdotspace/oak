@@ -11,3 +11,7 @@ XDG_CONFIG_HOME = { value = "", force = true }
 # override, or an in-process call) gets a throwaway config dir instead of the
 # real login, and never migrates ~/.oak. See cli/src/config_dir.rs.
 OAK_TEST_ISOLATE_REAL_HOME = { value = "1", force = true }
+
+# Repo tasks (cli/xtask): `cargo xtask ci`, `cargo xtask release <step>`.
+[alias]
+xtask = "run --quiet --package xtask --"

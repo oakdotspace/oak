@@ -39,7 +39,6 @@ Requires a Rust toolchain (see [`rust-toolchain.toml`](../rust-toolchain.toml)).
 
 ```bash
 cargo install --path .             # build and install the `oak` binary to ~/.cargo/bin
-make install                       # same, via the workspace Makefile
 ```
 
 Or just build it without installing:
