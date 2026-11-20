@@ -165,7 +165,7 @@ async fn check_reports_availability_through_the_exit_code() {
     let out = oak(
         home.path(),
         home.path(),
-        &["page", "check", "www", "-r", &server.uri()],
+        &["page", "check", "www", "--server", &server.uri()],
     )
     .await;
     assert_eq!(out.status.code(), Some(1));

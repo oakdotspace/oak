@@ -108,7 +108,10 @@ impl Fixture {
         assert_eq!(self.head(), self.commits[2], "HEAD moved");
         assert_eq!(&branches(self.dir()), before, "branch set changed");
         assert!(self.exists("a.txt") && self.exists("b.txt") && self.exists("c.txt"));
-        assert_eq!(status(self.dir())["changes"], serde_json::json!([]));
+        assert_eq!(
+            status(self.dir())["working_changes"]["changes"],
+            serde_json::json!([])
+        );
     }
 }
 
@@ -158,7 +161,10 @@ fn split_and_drop_rewrite_the_branch_and_working_tree() {
     assert_eq!(&fx.head(), a);
     assert!(fx.exists("a.txt"));
     assert!(!fx.exists("b.txt") && !fx.exists("c.txt"));
-    assert_eq!(status(fx.dir())["changes"], serde_json::json!([]));
+    assert_eq!(
+        status(fx.dir())["working_changes"]["changes"],
+        serde_json::json!([])
+    );
 
     // `side` holds only `b`, rebuilt off the original base.
     ok(fx.dir(), &["switch", "side"]);
@@ -176,7 +182,10 @@ fn reordering_independent_commits_keeps_every_file() {
     assert!(out.status.success(), "{}", stderr(&out));
     assert_ne!(&fx.head(), c);
     assert!(fx.exists("a.txt") && fx.exists("b.txt") && fx.exists("c.txt"));
-    assert_eq!(status(fx.dir())["changes"], serde_json::json!([]));
+    assert_eq!(
+        status(fx.dir())["working_changes"]["changes"],
+        serde_json::json!([])
+    );
 }
 
 #[test]

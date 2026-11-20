@@ -206,7 +206,7 @@ fn git_checkout_hint(root: &std::path::Path) -> String {
 }
 
 /// The one-line refusal for a command that was removed or moved, when that
-/// is what `args` invoke (after the global `--verbose`), else `None`. None
+/// is what `args` invoke (flags skipped), else `None`. None
 /// of these are in the command tree, so they appear in neither help nor
 /// completions; any invocation says where the command went and exits 2.
 fn removed_command_message(args: &[String]) -> Option<String> {
@@ -629,8 +629,8 @@ fn main() {
     // process here that wants always-on logging.
     init_logging(false);
 
-    // Enable verbose timing output if --verbose or OAK_VERBOSE is set
-    if cli.verbose || std::env::var("OAK_VERBOSE").is_ok() {
+    // Phase timings: --timings or OAK_TIMINGS.
+    if cli.timings || std::env::var_os("OAK_TIMINGS").is_some() {
         output::enable_verbose();
         output::vlog("verbose mode enabled");
     }
@@ -1608,14 +1608,14 @@ fn main() {
                 }
             });
             // `oak clone http://host:8080/acme/demo`: the URL carries both the
-            // server and the spec. An explicit `-r` must agree with it.
+            // server and the spec. An explicit `--server` must agree with it.
             let (remote, name) = match name.as_deref().map(split_oak_repo_url).transpose()? {
                 Some(Some((url_remote, spec))) => {
                     if remote.is_some() {
                         let explicit = remote_arg_or_env_or_default(remote.as_deref())?;
                         if explicit != url_remote {
                             return Err(oak_core::OakError::InvalidArgument(format!(
-                                "--remote {explicit} conflicts with the server in the repo URL ({url_remote})"
+                                "--server {explicit} conflicts with the server in the repo URL ({url_remote})"
                             )));
                         }
                     }
@@ -3076,7 +3076,7 @@ fn print_help() {
     help_line(&format!("{BOLD}Oak VCS{RESET}"));
     help_line(&format!("{DIM}v{version}{RESET}\n"));
     help_line(&format!(
-        "{WHITE}{BOLD}Usage:{RESET} oak {DIM}[--verbose]{RESET} <command> {DIM}[args]{RESET}\n"
+        "{WHITE}{BOLD}Usage:{RESET} oak {DIM}[--timings]{RESET} <command> {DIM}[args]{RESET}\n"
     ));
 
     // The baseline flow — what most people want on day one.
@@ -3400,7 +3400,7 @@ mod tests {
             "--spa",
             "--repo",
             "acme/web",
-            "-r",
+            "--server",
             "https://example.test",
             "--json",
         ]);
@@ -3498,7 +3498,7 @@ mod tests {
             "--json",
             "--repo",
             "acme/demo",
-            "-r",
+            "--server",
             "https://oak.example",
         ])
         .is_ok());
@@ -3886,7 +3886,7 @@ mod tests {
             "doctor",
             "--repo",
             "acme/widgets",
-            "--remote",
+            "--server",
             "https://oak.space",
             "--json",
         ])
@@ -4025,7 +4025,7 @@ mod tests {
             (&["maintenance", "compact"], "oak doctor compact"),
             (&["branch", "close", "x"], "oak close"),
             (&["branch", "--json", "close"], "oak close"),
-            (&["--verbose", "ci"], "oak mark"),
+            (&["--timings", "ci"], "oak mark"),
             (&["mount", "acme/web", "dir"], "oak worktree add"),
             (&["watch"], "oak commit"),
             (&["grep", "--remote", "fn x"], "oak clone"),

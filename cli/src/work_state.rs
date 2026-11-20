@@ -647,7 +647,7 @@ fn checkout_next_commands(
         vec!["oak status --json".to_string()]
     } else if remote_configured && !remote_auth_configured {
         let mut commands = vec![format!(
-            "oak login -r {}",
+            "oak login --server {}",
             crate::output::shell_quote(remote_url.unwrap_or("https://oak.space"))
         )];
         if dirty {

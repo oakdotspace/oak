@@ -143,7 +143,7 @@ async fn clone_json_reports_exact_selected_identity_and_observed_empty_counts() 
             "clone",
             "--json",
             "--allow-unverified-integrity",
-            "--remote",
+            "--server",
             &server.uri(),
             "--branch",
             "feature",
@@ -304,7 +304,7 @@ async fn clone_json_counts_verified_download_and_materialization_without_rescann
         .args([
             "clone",
             "--json",
-            "--remote",
+            "--server",
             &server.uri(),
             "--branch",
             "feature",
@@ -512,7 +512,7 @@ async fn legacy_selected_clone_materializes_once_after_both_pulls() {
             "clone",
             "--json",
             "--allow-legacy-scope",
-            "--remote",
+            "--server",
             &server.uri(),
             "--branch",
             "feature",
@@ -751,7 +751,7 @@ async fn legacy_selected_clone_preserves_unresolvable_409_and_cleans_destination
             "clone",
             "--json",
             "--allow-legacy-scope",
-            "--remote",
+            "--server",
             &server.uri(),
             "--branch",
             "feature",
@@ -810,7 +810,7 @@ async fn clone_json_rejects_git_adapter_before_destination_or_network_work() {
 async fn clone_json_rejects_interactive_picker_before_remote_work() {
     let home = tempfile::tempdir().unwrap();
     let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_oak"))
-        .args(["clone", "--json", "--remote", "http://127.0.0.1:9"])
+        .args(["clone", "--json", "--server", "http://127.0.0.1:9"])
         .env("HOME", home.path())
         .env("OAK_NO_UPDATE_CHECK", "1")
         .output()
@@ -851,7 +851,7 @@ async fn clone_json_malformed_pull_is_one_error_document_and_cleans_destination(
             "clone",
             "--json",
             "--allow-legacy-scope",
-            "--remote",
+            "--server",
             &server.uri(),
             "oak/repo",
             destination.to_str().unwrap(),
@@ -899,7 +899,7 @@ async fn clone_json_reports_legacy_headless_repository_without_fabricating_ident
         .args([
             "clone",
             "--json",
-            "--remote",
+            "--server",
             &server.uri(),
             "oak/repo",
             destination.to_str().unwrap(),
@@ -1001,7 +1001,7 @@ async fn clone_json_identifies_explicit_budget_override_without_claiming_complet
             "clone",
             "--json",
             "--allow-unverified-integrity",
-            "--remote",
+            "--server",
             &server.uri(),
             "--branch",
             "feature",
@@ -1116,7 +1116,7 @@ async fn sparse_clone_json_counts_only_observed_manifest_dispositions() {
         .args([
             "clone",
             "--json",
-            "--remote",
+            "--server",
             &server.uri(),
             "--branch",
             "feature",
@@ -1254,7 +1254,7 @@ async fn clone_json_reports_historical_known_loss_without_calling_it_materialize
         .args([
             "clone",
             "--json",
-            "--remote",
+            "--server",
             &server.uri(),
             "oak/repo",
             destination.to_str().unwrap(),
@@ -1352,7 +1352,7 @@ async fn clone_json_reports_current_permission_withholding_separately() {
         .args([
             "clone",
             "--json",
-            "--remote",
+            "--server",
             &server.uri(),
             "oak/repo",
             destination.to_str().unwrap(),
@@ -1437,7 +1437,7 @@ async fn clone_json_reports_explicit_partial_recovery_as_missing_required_path()
         .args([
             "clone",
             "--json",
-            "--remote",
+            "--server",
             &server.uri(),
             "oak/repo",
             destination.to_str().unwrap(),

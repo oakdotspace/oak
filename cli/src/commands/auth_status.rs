@@ -250,7 +250,7 @@ pub async fn status(remote: &str, remote_source: &str, cwd: &Path) -> Result<Aut
     let mut recommended_next_commands = Vec::new();
     if identity.state == "unauthenticated" {
         recommended_next_commands.push(format!(
-            "oak login --remote={}",
+            "oak login --server={}",
             output::shell_quote(&remote)
         ));
     }

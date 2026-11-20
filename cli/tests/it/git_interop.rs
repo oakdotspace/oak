@@ -252,7 +252,7 @@ fn import_leaves_the_working_tree_and_uncommitted_work_alone() {
         "untracked\n"
     );
     let status = sb.oak_json(&dir, &["status", "--json"]);
-    let changed: Vec<&str> = status["changes"]
+    let changed: Vec<&str> = status["working_changes"]["changes"]
         .as_array()
         .unwrap()
         .iter()
@@ -265,7 +265,7 @@ fn import_leaves_the_working_tree_and_uncommitted_work_alone() {
 /// Paths `oak status --json` reports changed, with their status.
 fn status_changes(sb: &Sandbox, dir: &Path) -> Vec<(String, String)> {
     let status = sb.oak_json(dir, &["status", "--json"]);
-    status["changes"]
+    status["working_changes"]["changes"]
         .as_array()
         .unwrap()
         .iter()

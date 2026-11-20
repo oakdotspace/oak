@@ -38,7 +38,7 @@
 //!
 //! The links API is called with **either** an explicit `OAK_API_KEY` **or**
 //! the credential stored for the effective remote — never with the current
-//! checkout's repository key. `--remote https://not-your-server` must not be
+//! checkout's repository key. `--server https://not-your-server` must not be
 //! able to make this command hand that server a token minted by the
 //! checkout's origin, so when neither source yields a credential the command
 //! fails *before* opening a connection. See [`resolve_links_token`].
@@ -958,7 +958,7 @@ fn feedback_command(arguments: &[&str]) -> String {
 /// overrode the checkout remote. Only the already normalized, secret-free
 /// remote is rendered; metacharacters in a configured base path are quoted.
 fn at_remote(command: String, remote: &str) -> String {
-    format!("{command} --remote {}", shell_argument(remote))
+    format!("{command} --server {}", shell_argument(remote))
 }
 
 /// The `oak feedback link` invocation that restores a link `unlink` just
@@ -1133,11 +1133,11 @@ fn find_by_number(items: &[FeedbackItem], number: u64) -> Option<&FeedbackItem> 
 ///
 /// 1. `OAK_API_KEY`, an explicit instruction from the caller.
 /// 2. The credential stored for `remote` itself, i.e. what `oak login
-///    --remote <remote>` saved.
+///    --server <remote>` saved.
 ///
 /// There is deliberately no repository-key fallback. `oak feedback link`
 /// takes a `--remote`, so such a fallback would mean
-/// `--remote https://someone-elses-server` sends that server a token minted
+/// `--server https://someone-elses-server` sends that server a token minted
 /// by *this* checkout's origin. Returning `None` here — and failing before a
 /// connection is opened — is what makes that impossible.
 fn resolve_links_token(remote: &str) -> Option<String> {
@@ -1158,7 +1158,7 @@ fn choose_links_token(env_key: Option<&str>, stored_for_remote: Option<&str>) ->
 /// before any connection is opened, so nothing is disclosed to `remote`.
 fn missing_credential(remote: &str) -> FeedbackLinkError {
     usage(format!(
-        "no credential for {remote} — run `oak login --remote {remote}` first, or set OAK_API_KEY (feedback links are admin-only).\nA credential stored for a different server is never sent to {remote}."
+        "no credential for {remote} — run `oak login --server {remote}` first, or set OAK_API_KEY (feedback links are admin-only).\nA credential stored for a different server is never sent to {remote}."
     ))
 }
 
@@ -1964,7 +1964,7 @@ mod tests {
                 value,
                 "--link-id",
                 value,
-                "--remote",
+                "--server",
                 remote,
             ];
             assert_eq!(
@@ -1979,7 +1979,7 @@ mod tests {
                 shell_argv(&at_remote(relink_hint(value, &link), remote)),
                 [
                     "feedback", "link", value, "--repo", &repo, "--branch", value, "--commit",
-                    value, "--remote", remote
+                    value, "--server", remote
                 ]
             );
             assert_eq!(
@@ -1990,7 +1990,7 @@ mod tests {
                     value,
                     "--link-id",
                     value,
-                    "--remote",
+                    "--server",
                     remote
                 ]
             );
@@ -1998,7 +1998,7 @@ mod tests {
             assert_eq!(
                 shell_argv(&at_remote(unlink_hint(value, &link), remote)),
                 [
-                    "feedback", "unlink", value, "--repo", &repo, "--branch", value, "--remote",
+                    "feedback", "unlink", value, "--repo", &repo, "--branch", value, "--server",
                     remote
                 ]
             );
@@ -2006,7 +2006,7 @@ mod tests {
             assert_eq!(
                 shell_argv(&at_remote(unlink_hint(value, &link), remote)),
                 [
-                    "feedback", "unlink", value, "--repo", &repo, "--commit", value, "--remote",
+                    "feedback", "unlink", value, "--repo", &repo, "--commit", value, "--server",
                     remote
                 ]
             );

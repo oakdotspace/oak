@@ -58,71 +58,6 @@ pub enum TargetRisk {
     Unknown,
 }
 
-/// Required-check evidence for one exact branch head (fb-120/fb-327).
-///
-/// Single-branch review prefers the server's current-publication gate;
-/// older servers and batch triage use a conservative bounded runs listing.
-/// Evidence is bound to the exact head and is never authorization. No-runs
-/// gate acceptance does not claim tests passed.
-#[derive(Debug, Serialize)]
-pub struct ChecksJson {
-    pub required: bool,
-    pub known_passed: bool,
-    /// Acceptance by the exact current-publication gate; no-runs is not a test pass.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub gate_passed: Option<bool>,
-    /// Where the evidence came from; null when not queried (always, since
-    /// Oak CI was removed).
-    pub source: Option<String>,
-    /// `success`, `failure`, `running`, `no_runs`, `unavailable`, or
-    /// `not_queried`.
-    pub state: &'static str,
-    /// The exact commit the evidence is bound to.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub head: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub run_id: Option<u64>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub run_ids: Vec<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub run_url: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub binding: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub scan_limit: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-}
-
-impl ChecksJson {
-    /// Oak CI was removed (marks replaced it), so there are no server checks
-    /// to bind a head to: not required, never passed, reason `ci_removed`.
-    pub fn removed() -> Self {
-        Self {
-            required: false,
-            ..Self::not_queried(CHECKS_REASON_CI_REMOVED)
-        }
-    }
-
-    /// No CI evidence was gathered (the pre-fb-120 shape, with a reason).
-    pub fn not_queried(reason: &str) -> Self {
-        Self {
-            required: true,
-            known_passed: false,
-            gate_passed: None,
-            source: None,
-            state: CHECKS_NOT_QUERIED,
-            head: None,
-            run_id: None,
-            run_ids: Vec::new(),
-            run_url: None,
-            binding: None,
-            scan_limit: None,
-            reason: Some(reason.to_string()),
-        }
-    }
-}
-
 /// Per-branch error for a row that could not be assessed (fb-118). Carries
 /// a stable code and a bounded message; never a raw storage/parser dump.
 #[derive(Debug, Clone, Serialize)]
@@ -152,7 +87,6 @@ pub struct BranchTriageJson {
     pub close_allowed: bool,
     pub vcs_merge_safe: Option<bool>,
     pub merge_allowed: bool,
-    pub checks: ChecksJson,
     pub mergeability: Mergeability,
     pub contribution: ContributionState,
     pub target_risk: TargetRisk,
@@ -307,12 +241,7 @@ fn derive_branch_triage_inner(
         next_detail_command,
         close_allowed,
         vcs_merge_safe,
-        merge_allowed: merge_allowed_from(
-            recommended_action,
-            vcs_merge_safe,
-            &ChecksJson::removed(),
-        ),
-        checks: ChecksJson::removed(),
+        merge_allowed: merge_allowed_from(recommended_action, vcs_merge_safe),
         mergeability,
         contribution,
         target_risk,
@@ -386,10 +315,7 @@ fn recommended_action_detail(
             Kind::Merge,
             format!("oak merge {branch}"),
             None,
-            vec![
-                "updates_parent_branch".to_string(),
-                "requires_checks_before_merge".to_string(),
-            ],
+            vec!["updates_parent_branch".to_string()],
         ),
         RecommendedAction::Resolve => (
             Kind::ResolveConflict,
@@ -857,7 +783,6 @@ pub struct BranchTriageRow {
     close_allowed: bool,
     vcs_merge_safe: Option<bool>,
     merge_allowed: bool,
-    checks: ChecksJson,
     mergeability: Mergeability,
     contribution: ContributionState,
     target_risk: TargetRisk,
@@ -981,7 +906,7 @@ pub fn branch_triage_json(
     let (analyzed, deferred) = count_analyzed_deferred(&rows);
 
     output::print_json(&BatchTriageJson {
-        schema_version: crate::work_state::SCHEMA_VERSION,
+        schema_version: TRIAGE_SCHEMA_VERSION,
         against: against.to_string(),
         remote: false,
         branches_analyzed: analyzed,
@@ -1088,7 +1013,7 @@ pub async fn remote_branch_triage_json(
     let (analyzed, deferred) = count_analyzed_deferred(&rows);
 
     output::print_json(&BatchTriageJson {
-        schema_version: crate::work_state::SCHEMA_VERSION,
+        schema_version: TRIAGE_SCHEMA_VERSION,
         against: against.to_string(),
         remote: true,
         branches_analyzed: analyzed,
@@ -1207,7 +1132,6 @@ fn row_from_triage(
         close_allowed: triage.close_allowed,
         vcs_merge_safe: triage.vcs_merge_safe,
         merge_allowed: triage.merge_allowed,
-        checks: triage.checks,
         mergeability: triage.mergeability,
         contribution: triage.contribution,
         target_risk: triage.target_risk,
@@ -1264,7 +1188,6 @@ fn deferred_row(
         close_allowed: false,
         vcs_merge_safe: None,
         merge_allowed: false,
-        checks: ChecksJson::removed(),
         mergeability: Mergeability::Unknown,
         contribution: ContributionState::Unknown,
         target_risk: TargetRisk::Unknown,
@@ -1483,32 +1406,23 @@ pub fn parse_only_filter(value: &str) -> Result<TriageOnlyFilter> {
     }
 }
 
-// --- Checks evidence ---
+/// `oak branch review` and `oak branch triage`. Version 2 dropped the
+/// always-empty `checks` block (Oak CI was removed).
+pub const TRIAGE_SCHEMA_VERSION: u32 = 2;
+
+// --- Merge gate ---
 //
-// Oak CI was removed (marks replaced it). Rows keep their `checks` object for
-// the JSON contract, now always `ChecksJson::removed()`, and `merge_allowed`
-// rests on the VCS gates alone.
+// Oak CI was removed (marks replaced it), so `merge_allowed` rests on the VCS
+// gates alone.
 
-pub const CHECKS_NOT_QUERIED: &str = "not_queried";
-pub const CHECKS_REASON_CI_REMOVED: &str = "ci_removed";
-
-/// Feed checks evidence into an assessment. `merge_allowed` is the
-/// conjunction of the existing gates — a certified-safe merge prediction
-/// that recommends merging — and, where checks are required, passed checks.
-pub(crate) fn apply_checks(triage: &mut BranchTriageJson, checks: ChecksJson) {
-    triage.merge_allowed =
-        merge_allowed_from(triage.recommended_action, triage.vcs_merge_safe, &checks);
-    triage.checks = checks;
+/// Recompute `merge_allowed` after the recommendation changed: a
+/// certified-safe merge prediction that recommends merging.
+pub(crate) fn refresh_merge_allowed(triage: &mut BranchTriageJson) {
+    triage.merge_allowed = merge_allowed_from(triage.recommended_action, triage.vcs_merge_safe);
 }
 
-fn merge_allowed_from(
-    action: RecommendedAction,
-    vcs_merge_safe: Option<bool>,
-    checks: &ChecksJson,
-) -> bool {
-    action == RecommendedAction::ValidateThenMerge
-        && vcs_merge_safe == Some(true)
-        && (!checks.required || checks.gate_passed.unwrap_or(checks.known_passed))
+fn merge_allowed_from(action: RecommendedAction, vcs_merge_safe: Option<bool>) -> bool {
+    action == RecommendedAction::ValidateThenMerge && vcs_merge_safe == Some(true)
 }
 
 /// Classify an assessment failure into a stable code and a bounded message.
@@ -1588,18 +1502,11 @@ mod tests {
 
     #[test]
     fn merge_allowed_rests_on_the_vcs_gates_now_that_ci_is_gone() {
-        let passed = ChecksJson::removed();
-        let required_not_passed = ChecksJson::not_queried("not_passed");
         let merge = RecommendedAction::ValidateThenMerge;
-        assert!(merge_allowed_from(merge, Some(true), &passed));
-        assert!(!merge_allowed_from(merge, Some(true), &required_not_passed));
-        assert!(!merge_allowed_from(merge, None, &passed));
-        assert!(!merge_allowed_from(merge, Some(false), &passed));
-        assert!(!merge_allowed_from(
-            RecommendedAction::Review,
-            Some(true),
-            &passed
-        ));
+        assert!(merge_allowed_from(merge, Some(true)));
+        assert!(!merge_allowed_from(merge, None));
+        assert!(!merge_allowed_from(merge, Some(false)));
+        assert!(!merge_allowed_from(RecommendedAction::Review, Some(true)));
     }
 
     #[test]

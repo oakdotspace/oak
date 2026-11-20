@@ -143,13 +143,13 @@ pub fn json_payload_emitted() -> bool {
     JSON_PAYLOAD_EMITTED.load(Ordering::Relaxed)
 }
 
-/// Enable verbose timing output. Picks up the `OAK_VERBOSE=1` env var as well.
+/// Enable phase timing output (`--timings`, `OAK_TIMINGS`).
 pub fn enable_verbose() {
     VERBOSE.store(true, Ordering::Relaxed);
     START.get_or_init(Instant::now);
 }
 
-/// Returns true if verbose output is enabled (via flag or `OAK_VERBOSE`).
+/// Returns true if phase timing output is enabled.
 pub fn is_verbose() -> bool {
     VERBOSE.load(Ordering::Relaxed)
 }
@@ -1081,10 +1081,10 @@ pub(crate) fn invoked_clone_shallow_retry() -> Option<String> {
 }
 
 fn clone_shallow_retry_for(arguments: &[String]) -> Option<String> {
-    // `--verbose` is the only global flag and must precede the subcommand.
+    // `--timings` is the only global flag and must precede the subcommand.
     let clone_at = arguments
         .iter()
-        .position(|argument| argument != "--verbose")?;
+        .position(|argument| argument != "--timings")?;
     if arguments[clone_at] != "clone" {
         return None;
     }
@@ -1189,6 +1189,10 @@ fn redact_argument_userinfo(argument: &str) -> String {
     argument.to_string()
 }
 
+/// `oak status --json` (not `--compact`). Version 2 dropped the top-level
+/// `changes` copy of `working_changes.changes`.
+pub const STATUS_SCHEMA_VERSION: u32 = 2;
+
 #[derive(Debug, Serialize)]
 pub struct StatusJson {
     pub schema_version: u32,
@@ -1198,8 +1202,6 @@ pub struct StatusJson {
     pub head: Option<String>,
     pub branch_status: Option<String>,
     pub unmerged_commit_count: usize,
-    /// Backward-compatible alias for `working_changes.changes`.
-    pub changes: Vec<StatusChangeJson>,
     /// Uncommitted working-tree changes relative to the current commit.
     pub working_changes: StatusChangeSetJson,
     /// Committed contribution relative to the branch's exact fork point.
@@ -1576,12 +1578,23 @@ pub struct StatusChangeJson {
     pub old_path: Option<String>,
 }
 
+/// `oak log --json`. Version 2 wrapped the rows (a bare array before) and
+/// renamed `description_or_subject` to `description`.
+pub const LOG_SCHEMA_VERSION: u32 = 2;
+
+#[derive(Debug, Serialize)]
+pub struct LogJson {
+    pub schema_version: u32,
+    pub kind: &'static str,
+    pub commits: Vec<LogCommitJson>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct LogCommitJson {
     pub hash: String,
     pub timestamp: String,
     pub branch: String,
-    pub description_or_subject: String,
+    pub description: String,
     pub files_changed: usize,
     /// With `-S`/`-G`: the changed paths whose diff matched the pickaxe, so
     /// the reader doesn't pay a follow-up diff per commit to find them.
@@ -1590,9 +1603,23 @@ pub struct LogCommitJson {
     pub pickaxe_matched_paths: Vec<String>,
 }
 
+/// `oak branch list --json` (local and `--remote`). Version 2 wrapped the
+/// rows (a bare array before), and rows no longer repeat `schema_version`.
+pub const BRANCH_LIST_SCHEMA_VERSION: u32 = 2;
+
+#[derive(Debug, Serialize)]
+pub struct BranchListJson<T: Serialize> {
+    pub schema_version: u32,
+    pub kind: &'static str,
+    pub remote: bool,
+    pub branches: Vec<T>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct BranchJson {
-    pub schema_version: u32,
+    /// Set on `branch show`; list rows leave it to the list document.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<u32>,
     pub name: String,
     pub head: Option<String>,
     pub description: Option<String>,
@@ -2602,19 +2629,19 @@ mod tests {
         );
         assert_eq!(
             retry(&[
-                "--verbose",
+                "--timings",
                 "clone",
                 "--branch",
                 "topic",
                 "--expected-head",
                 "abc",
-                "-r",
+                "--server",
                 "https://agent:s3cret@oak.example",
                 "oak/repo"
             ])
             .as_deref(),
             Some(
-                "oak --verbose clone --shallow --branch topic --expected-head abc -r https://oak.example oak/repo"
+                "oak --timings clone --shallow --branch topic --expected-head abc --server https://oak.example oak/repo"
             )
         );
         // `--full` conflicts with `--shallow`; positionals after `--` stay put.

@@ -367,7 +367,10 @@ fn fingerprint_works_unlinked_and_writes_nothing() {
         "status --json --fingerprint",
     );
     assert_eq!(status["fingerprint"]["change_id"], fp["change_id"]);
-    assert!(status["changes"].is_array(), "status document intact");
+    assert!(
+        status["working_changes"]["changes"].is_array(),
+        "status document intact"
+    );
 }
 
 #[test]

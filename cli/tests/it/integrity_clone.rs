@@ -76,7 +76,7 @@ async fn clone_exact_branch_head_is_bound_before_destination_creation() {
     let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_oak"))
         .args([
             "clone",
-            "--remote",
+            "--server",
             &server.uri(),
             "--branch",
             "feature",
@@ -221,7 +221,7 @@ async fn pinned_full_clone_selects_exact_branch_without_narrowing_history() {
     let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_oak"))
         .args([
             "clone",
-            "--remote",
+            "--server",
             &server.uri(),
             "--branch",
             "feature",
@@ -297,7 +297,7 @@ async fn pinned_clone_never_uses_legacy_scope_override() {
     let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_oak"))
         .args([
             "clone",
-            "--remote",
+            "--server",
             &server.uri(),
             "--branch",
             "feature",
@@ -370,7 +370,7 @@ async fn pinned_clone_drift_is_not_retried_and_leaves_no_destination() {
     let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_oak"))
         .args([
             "clone",
-            "--remote",
+            "--server",
             &server.uri(),
             "--branch",
             "feature",
@@ -876,7 +876,7 @@ async fn api_key_environment_selects_and_sends_the_authenticated_clone_proof() {
     let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_oak"))
         .args([
             "clone",
-            "--remote",
+            "--server",
             &server.uri(),
             "oak/repo",
             destination.to_str().unwrap(),
@@ -963,7 +963,7 @@ async fn blank_api_key_environment_falls_back_to_the_stored_remote_credential() 
     let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_oak"))
         .args([
             "clone",
-            "--remote",
+            "--server",
             &server.uri(),
             "oak/repo",
             destination.to_str().unwrap(),
@@ -1046,7 +1046,7 @@ async fn clone_does_not_persist_a_credential_the_server_rejected() {
     let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_oak"))
         .args([
             "clone",
-            "--remote",
+            "--server",
             &server.uri(),
             "oak/repo",
             destination.to_str().unwrap(),
@@ -1186,7 +1186,7 @@ async fn clone_repreflights_once_on_snapshot_race_and_binds_nondefault_branch() 
     let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_oak"))
         .args([
             "clone",
-            "--remote",
+            "--server",
             &server.uri(),
             "--shallow",
             "--branch",
@@ -1262,7 +1262,7 @@ async fn supported_unpinned_clone_stops_after_second_selected_branch_race() {
     let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_oak"))
         .args([
             "clone",
-            "--remote",
+            "--server",
             &server.uri(),
             "--branch",
             "feature",
@@ -1328,7 +1328,7 @@ async fn malformed_pinned_pull_removes_new_destination() {
     let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_oak"))
         .args([
             "clone",
-            "--remote",
+            "--server",
             &server.uri(),
             "--branch",
             "feature",
@@ -1388,7 +1388,7 @@ async fn nonempty_destination_is_refused_without_touching_user_files() {
     let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_oak"))
         .args([
             "clone",
-            "--remote",
+            "--server",
             &server.uri(),
             "--branch",
             "feature",

@@ -1,6 +1,6 @@
 # Oak command reference
 
-First compiled from `oak <command> --help` at v0.101 and updated incrementally since; `oak <command> --help` on your installed version is authoritative. Global: `oak [--verbose] <command>`.
+First compiled from `oak <command> --help` at v0.101 and updated incrementally since; `oak <command> --help` on your installed version is authoritative. Global: `oak [--timings] <command>`.
 
 ## Contents
 
@@ -90,7 +90,7 @@ the repo opens an interactive picker — always pass it when unattended.
   the receipt reports `request.selected_branch: "main"` with
   `selected_branch_snapshot_bound: true`. `--detached` still cannot be
   combined with `--branch`, and `--branch main` stays refused.
-- `-r, --remote URL` — server URL
+- `--server URL` — server URL
 - A git URL instead of `ORG/REPO` imports that repository's history into Oak
 
 ## Working tree
@@ -101,9 +101,9 @@ the repo opens an interactive picker — always pass it when unattended.
   `git status --short`)
 - `--reconcile` — apply pending remote-merge branch reconciliation first
 
-Full JSON retains `changes` for compatibility and also separates
-`working_changes` (uncommitted, relative to current HEAD) from
-`branch_changes` (committed contribution, exact fork base to branch head).
+Full JSON separates `working_changes` (uncommitted, relative to current
+HEAD) from `branch_changes` (committed contribution, exact fork base to
+branch head).
 
 ### oak diff [REVS] [PATHS]
 Up to two leading args naming a branch/commit (unique hash prefix ≥ 4 hex
@@ -449,7 +449,7 @@ the server before or after the merge. See
   fetching it (hash-verified; `merge_source_branch`, `feedback_refs`; `-n`
   defaults to 20, max 200). `--branch NAME` walks another branch (default
   `main`); `--from FULL_HASH` continues from a commit (the page's
-  `next_command`). Output is JSON; no paths, `-v`, `--oneline`, `-S`/`-G`
+  `recommended_next_commands`). Output is JSON; no paths, `-v`, `--oneline`, `-S`/`-G`
 
 ### oak hash
 Print the current HEAD commit hash.
@@ -710,8 +710,8 @@ boundary above it lets you. These commands always ask the server, with your
 credentials, and a boundary over a path you can't read isn't listed:
 
 ```bash
-oak access --json                         # every boundary you can see (--repo OWNER/NAME: no checkout)
-oak owners apps/web/src/app.ts --json     # the deepest boundary covering a path
+oak access --json                         # `path_rules`: every rule you can see (--repo OWNER/NAME: no checkout)
+oak owners apps/web/src/app.ts --json     # `path_rule`: the deepest rule covering a path
 oak owners --branch --json                # what the current branch touches, with approval state
 ```
 
@@ -1192,7 +1192,7 @@ oak feedback unlink fb-165 --branch NAME
   With no selector it uses the current branch. `--link-id` needs no repo;
   commit matching includes branch-plus-commit links. Ambiguity deletes
   nothing and lists exact link IDs to choose from.
-- `--remote URL` and `--json` work before or after `link`/`unlink`.
+- `--server URL` and `--json` work before or after `link`/`unlink`.
   Child `--remote` takes precedence if both positions are supplied.
 - JSON schema v1 includes `status`, `feedback_id`, optional `feedback_ref`,
   `link` (or `removed` and `removed_link_id`), and

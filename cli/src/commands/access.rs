@@ -22,7 +22,9 @@ use serde_json::Value;
 use super::branch_target::bounded_body;
 use crate::output;
 
-pub const SCHEMA_VERSION: u32 = 1;
+/// 2: `path_rules` / `path_rule` and `owner_group` (were `boundaries` /
+/// `boundary` and `owner_team`).
+pub const SCHEMA_VERSION: u32 = 2;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// Most boundaries read from one response.
 const MAX_BOUNDARIES: usize = 10_000;
@@ -33,6 +35,8 @@ pub struct Boundary {
     pub id: i64,
     /// The directory or file it covers (`""` is the whole repo).
     pub path: String,
+    /// The owning group. Older servers send `owner_team`.
+    #[serde(rename = "owner_group", alias = "owner_team")]
     pub owner_team: String,
     /// `required`, `advisory` or `off`.
     pub approval: String,
@@ -186,8 +190,8 @@ fn server_error(target: &RepoTarget, status: reqwest::StatusCode, body: &[u8]) -
     }
     if status == reqwest::StatusCode::NOT_FOUND {
         return OakError::Server(format!(
-            "{} has no ownership boundaries you can see: path rules aren't on for it, or it isn't \
-             visible to you (HTTP 404)",
+            "{} has no path rules you can see: path rules aren't on for it, or it isn't visible \
+             to you (HTTP 404)",
             target.slug()
         ));
     }
@@ -208,7 +212,7 @@ pub async fn fetch_boundaries(
         .get(target.url("boundaries"), timeout)
         .send()
         .await
-        .map_err(|e| OakError::Http(format!("reading boundaries: {e}")))?;
+        .map_err(|e| OakError::Http(format!("reading path rules: {e}")))?;
     let status = response.status();
     let body = bounded_body(response).await?;
     if status == reqwest::StatusCode::NOT_FOUND {
@@ -222,7 +226,7 @@ pub async fn fetch_boundaries(
         boundaries: Vec<Boundary>,
     }
     let mut list: List = serde_json::from_slice(&body)
-        .map_err(|_| OakError::Server("invalid boundaries response".to_string()))?;
+        .map_err(|_| OakError::Server("invalid path rules response".to_string()))?;
     list.boundaries.truncate(MAX_BOUNDARIES);
     Ok(Some(list.boundaries))
 }
@@ -234,7 +238,7 @@ pub async fn hidden_directories(target: &RepoTarget) -> Result<Option<u64>> {
         .get(target.url("boundaries"), REQUEST_TIMEOUT)
         .send()
         .await
-        .map_err(|e| OakError::Http(format!("reading boundaries: {e}")))?;
+        .map_err(|e| OakError::Http(format!("reading path rules: {e}")))?;
     let status = response.status();
     let body = bounded_body(response).await?;
     if status == reqwest::StatusCode::NOT_FOUND {
@@ -244,7 +248,7 @@ pub async fn hidden_directories(target: &RepoTarget) -> Result<Option<u64>> {
         return Err(server_error(target, status, &body));
     }
     let value: Value = serde_json::from_slice(&body)
-        .map_err(|_| OakError::Server("invalid boundaries response".to_string()))?;
+        .map_err(|_| OakError::Server("invalid path rules response".to_string()))?;
     Ok(Some(value["hidden_directories"].as_u64().unwrap_or(0)))
 }
 
@@ -326,6 +330,7 @@ fn access_label(list: &Option<Vec<String>>, default: &str) -> String {
 struct AccessJson<'a> {
     schema_version: u32,
     repo: String,
+    #[serde(rename = "path_rules")]
     boundaries: &'a [Boundary],
     recommended_next_commands: Vec<String>,
 }
@@ -345,8 +350,8 @@ pub async fn access(target: RepoTarget, json: bool) -> Result<()> {
     }
     if boundaries.is_empty() {
         output::print_line(&format!(
-            "{} has no ownership boundaries: repo access applies everywhere, and no approvals \
-             are needed.",
+            "{} has no path rules: repo access applies everywhere, and no approvals are \
+             needed.",
             target.slug()
         ));
         return Ok(());
@@ -380,7 +385,8 @@ struct OwnersJson {
     schema_version: u32,
     repo: String,
     path: String,
-    /// The deepest boundary covering the path; `null` when none does.
+    /// The deepest path rule covering the path; `null` when none does.
+    #[serde(rename = "path_rule")]
     boundary: Option<Boundary>,
 }
 
@@ -401,14 +407,14 @@ pub async fn owners(target: RepoTarget, path: &str, json: bool) -> Result<()> {
     }
     match boundary {
         Some(b) => output::print_line(&format!(
-            "{} is covered by the boundary on {}, owned by @group/{} (approval: {})",
+            "{} is covered by the path rule on {}, owned by @group/{} (approval: {})",
             display_path(&path),
             display_path(&b.path),
             b.owner_team,
             b.approval
         )),
         None => output::print_line(&format!(
-            "No boundary covers {}: repo access applies, and no approval is needed.",
+            "No path rule covers {}: repo access applies, and no approval is needed.",
             display_path(&path)
         )),
     }
@@ -635,11 +641,11 @@ pub async fn branch_impact(cwd: &Path, json: bool) -> Result<()> {
         });
     }
     let Some(impact) = impact else {
-        output::print_line("This repo has no ownership boundaries: no approvals are needed.");
+        output::print_line("This repo has no path rules: no approvals are needed.");
         return Ok(());
     };
     if impact.touched_boundaries.is_empty() {
-        output::print_line("The branch touches no boundary.");
+        output::print_line("The branch touches no path rule.");
     }
     for t in &impact.touched_boundaries {
         let state = match (t.approval.as_str(), t.approved) {
@@ -658,7 +664,7 @@ pub async fn branch_impact(cwd: &Path, json: bool) -> Result<()> {
     }
     if impact.hidden_missing_approvals > 0 {
         output::print_line(&format!(
-            "still needs approval: {} boundary(ies) you can't see",
+            "still needs approval: {} path rule(s) you can't see",
             impact.hidden_missing_approvals
         ));
     }

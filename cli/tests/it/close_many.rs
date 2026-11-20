@@ -326,7 +326,7 @@ fn status_change_count(dir: &Path) -> usize {
     let out = oak(dir, &["status", "--json"]);
     assert!(out.status.success());
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-    v["changes"].as_array().unwrap().len()
+    v["working_changes"]["changes"].as_array().unwrap().len()
 }
 
 /// QA W4b (pre-existing High): a remote close must never move a local head

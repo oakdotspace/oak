@@ -144,7 +144,7 @@ pub fn rebind_repository_key_for_trusted_move(
 
 /// `ApiKeyOrigin` value for a legacy key whose stored remote is missing or
 /// unparseable. It is not an origin, so the key it guards is never presented
-/// to any server. Recovery: `oak login -r <remote>` (the account login is
+/// to any server. Recovery: `oak login --server <remote>` (the account login is
 /// used instead) or a fresh `oak clone`, which stores a correctly bound key.
 pub const UNBOUND_REPOSITORY_KEY_ORIGIN: &str = "unbound:";
 

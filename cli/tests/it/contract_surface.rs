@@ -335,14 +335,14 @@ fn commands_that_gained_json_fail_with_one_specific_document() {
     // a remote error (nothing was sent anywhere).
     let output = oak(
         repo.path(),
-        &["whoami", "--remote", "http://127.0.0.1:9", "--json"],
+        &["whoami", "--server", "http://127.0.0.1:9", "--json"],
     );
     assert_eq!(output.status.code(), Some(6));
     let error = assert_one_error_document(&output, "oak whoami --json");
     assert_eq!(error["code"], "auth_required");
     assert_eq!(
         error["recommended_next_commands"],
-        serde_json::json!(["oak login --remote=http://127.0.0.1:9"])
+        serde_json::json!(["oak login --server=http://127.0.0.1:9"])
     );
 
     // `oak close` with no name outside a repository is "not a repository".

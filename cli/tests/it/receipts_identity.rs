@@ -163,8 +163,8 @@ fn linked_checkout_reports_identity_and_web_urls() {
     assert_eq!(value["repository_root"], fixture.root());
     assert_eq!(value["web_url"], "https://oak.example/acme/web");
     assert_eq!(value["review_url"], review.as_str());
-    // Existing fields are untouched (append-only schema).
-    assert_eq!(value["schema_version"], 1);
+    // Existing fields are untouched.
+    assert_eq!(value["schema_version"], 2);
     assert_eq!(value["branch"], branch.as_str());
 
     // A subdirectory still reports the working-tree root.
@@ -403,9 +403,9 @@ async fn repo_list_json_shape_filter_and_bound() {
     let fixture = Fixture::new();
     let uri = server.uri();
     let output = tokio::task::spawn_blocking(move || {
-        let all = fixture.run_with_key(&["repo", "list", "--json", "--remote", &uri]);
+        let all = fixture.run_with_key(&["repo", "list", "--json", "--server", &uri]);
         let org = fixture.run_with_key(&[
-            "repo", "list", "--json", "--remote", &uri, "--org", "acme", "--limit", "1",
+            "repo", "list", "--json", "--server", &uri, "--org", "acme", "--limit", "1",
         ]);
         (all, org)
     })
@@ -452,7 +452,7 @@ async fn repo_list_auth_failures_are_typed() {
     let fixture = Fixture::new();
     let uri = server.uri();
     let output = tokio::task::spawn_blocking(move || {
-        fixture.run_with_key(&["repo", "list", "--json", "--remote", &uri])
+        fixture.run_with_key(&["repo", "list", "--json", "--server", &uri])
     })
     .await
     .unwrap();
@@ -462,7 +462,7 @@ async fn repo_list_auth_failures_are_typed() {
     assert!(value["error"]["recommended_next_commands"][0]
         .as_str()
         .unwrap()
-        .starts_with("oak login --remote="));
+        .starts_with("oak login --server="));
     let all = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
@@ -494,7 +494,7 @@ async fn auth_status_reports_source_identity_and_quiet_admin_404() {
     let fixture = Fixture::new();
     let uri = server.uri();
     let output = tokio::task::spawn_blocking(move || {
-        fixture.run_with_key(&["auth", "status", "--json", "--remote", &uri])
+        fixture.run_with_key(&["auth", "status", "--json", "--server", &uri])
     })
     .await
     .unwrap();
@@ -532,7 +532,7 @@ async fn auth_status_without_credential_is_unauthenticated_not_an_error() {
     let fixture = Fixture::new();
     let uri = server.uri();
     let output = tokio::task::spawn_blocking(move || {
-        fixture.run(&["auth", "status", "--json", "--remote", &uri])
+        fixture.run(&["auth", "status", "--json", "--server", &uri])
     })
     .await
     .unwrap();
@@ -544,7 +544,7 @@ async fn auth_status_without_credential_is_unauthenticated_not_an_error() {
     assert!(value["recommended_next_commands"][0]
         .as_str()
         .unwrap()
-        .starts_with("oak login --remote="));
+        .starts_with("oak login --server="));
 }
 
 // ---------------------------------------------------------------------------
@@ -582,13 +582,13 @@ async fn desc_json_auth_rejection_recommends_login_before_retry() {
         let value = json(&output);
         assert_eq!(value["remote_synced"], false);
         let next = value["recommended_next_commands"].as_array().unwrap();
-        assert_eq!(next[0], format!("oak login --remote={uri}"), "{value}");
+        assert_eq!(next[0], format!("oak login --server={uri}"), "{value}");
         assert_eq!(next[1], "oak desc --json -- 'needs login'", "{value}");
         let guidance = value["retry_guidance"].as_str().unwrap();
-        assert!(guidance.contains("oak login --remote"), "{guidance}");
+        assert!(guidance.contains("oak login --server"), "{guidance}");
         assert!(!guidance.contains("oak push"), "{guidance}");
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains("oak login --remote"), "{stderr}");
+        assert!(stderr.contains("oak login --server"), "{stderr}");
         assert!(!stderr.contains("oak push"), "{stderr}");
     }
 }
@@ -644,14 +644,14 @@ async fn auth_status_and_repo_list_are_time_bounded() {
             oak_env_with(
                 dir,
                 home,
-                &["auth", "status", "--json", "--remote", &uri],
+                &["auth", "status", "--json", "--server", &uri],
                 Some(SECRET),
                 &env,
             ),
             oak_env_with(
                 dir,
                 home,
-                &["repo", "list", "--json", "--remote", &uri],
+                &["repo", "list", "--json", "--server", &uri],
                 Some(SECRET),
                 &env,
             ),
@@ -702,7 +702,7 @@ async fn repo_list_commands_keep_user_text_out_of_flag_position() {
             "repo",
             "list",
             "--json",
-            "--remote",
+            "--server",
             &uri,
             "--org=-dash",
             "--limit",
@@ -722,14 +722,14 @@ async fn repo_list_commands_keep_user_text_out_of_flag_position() {
     assert_eq!(
         next[0],
         format!(
-            "oak repo list --json --remote={} --limit 2 --org=-dash",
+            "oak repo list --json --server={} --limit 2 --org=-dash",
             server.uri()
         )
     );
     assert_eq!(
         next[1],
         format!(
-            "oak clone --shallow --remote={} -- -dash/--help",
+            "oak clone --shallow --server={} -- -dash/--help",
             server.uri()
         )
     );
@@ -743,7 +743,7 @@ async fn repo_list_transport_error_redacts_remote_userinfo() {
     let remote = format!("http://agent:s3cret-userinfo@127.0.0.1:{port}");
     let fixture = Fixture::new();
     let output = tokio::task::spawn_blocking(move || {
-        fixture.run(&["repo", "list", "--json", "--remote", &remote])
+        fixture.run(&["repo", "list", "--json", "--server", &remote])
     })
     .await
     .unwrap();

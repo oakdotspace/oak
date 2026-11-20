@@ -90,6 +90,6 @@ async fn desc_explicit_rejection_preserves_existing_local_save_and_retry_guidanc
     // retries it, after logging in for an auth rejection.
     assert!(!stderr.contains("oak push"), "{stderr}");
     assert!(stderr.contains("Re-run `oak desc` to retry"), "{stderr}");
-    assert!(stderr.contains("oak login --remote"), "{stderr}");
+    assert!(stderr.contains("oak login --server"), "{stderr}");
     assert!(!stderr.contains("outcome is unconfirmed"));
 }

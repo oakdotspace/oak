@@ -226,7 +226,7 @@ pub(crate) fn clone_retry_command(
         arguments.push("--allow-unverified-integrity".to_string());
     }
     arguments.extend([
-        "--remote".to_string(),
+        "--server".to_string(),
         crate::http::redact_url_userinfo(remote),
     ]);
     arguments
@@ -518,8 +518,8 @@ async fn fetch_report(
     for command in &mut report.recommended_next_commands {
         let quoted = crate::output::shell_quote(remote);
         *command = command.replace("<url>", &quoted);
-        if command.starts_with("oak clone ") && !command.contains(" --remote ") {
-            command.push_str(&format!(" --remote {quoted}"));
+        if command.starts_with("oak clone ") && !command.contains(" --server ") {
+            command.push_str(&format!(" --server {quoted}"));
         }
     }
     Ok(FetchResult::Report(Box::new(report)))
@@ -1163,7 +1163,7 @@ async fn probe_clone_preflight_capability(
     }
     if repo_info.status().as_u16() == 404 {
         return Err(OakError::Server(format!(
-            "repository '{repo}' {CLONE_REPO_NOT_FOUND}; verify the remote and run `oak login --remote {remote}` before retrying"
+            "repository '{repo}' {CLONE_REPO_NOT_FOUND}; verify the remote and run `oak login --server {remote}` before retrying"
         )));
     }
     Err(crate::http::server_error(repo_info).await)
@@ -1219,7 +1219,7 @@ async fn preflight_clone_with_policy_and_verification(
         FetchResult::Report(report) => *report,
         FetchResult::UnsupportedOrHidden => {
             return Err(OakError::Server(
-                format!("repository access changed after bounded integrity capability was confirmed; verify the remote and run `oak login --remote {remote}` before retrying"),
+                format!("repository access changed after bounded integrity capability was confirmed; verify the remote and run `oak login --server {remote}` before retrying"),
             ));
         }
     };
@@ -1702,7 +1702,7 @@ mod tests {
             .contains("not found or the presented credential was rejected"));
         assert!(error
             .to_string()
-            .contains(&format!("oak login --remote {}", server.uri())));
+            .contains(&format!("oak login --server {}", server.uri())));
     }
 
     #[tokio::test]
@@ -1734,7 +1734,7 @@ mod tests {
         assert!(error.to_string().contains("access changed"));
         assert!(error
             .to_string()
-            .contains(&format!("oak login --remote {}", server.uri())));
+            .contains(&format!("oak login --server {}", server.uri())));
     }
 
     #[tokio::test]
@@ -1992,7 +1992,7 @@ mod tests {
         .expect_err("budget exhaustion remains fail closed by default");
         assert!(
             error.to_string().contains(&format!(
-                "oak clone oak/repo --allow-unverified-integrity --remote {}",
+                "oak clone oak/repo --allow-unverified-integrity --server {}",
                 server.uri()
             )),
             "{error}"
@@ -2054,10 +2054,10 @@ mod tests {
         // narrowing is offered only as its own, separately proved command.
         let remote = server.uri();
         let waiver = format!(
-            "oak clone oak/repo --branch feature --expected-head {expected} --allow-unverified-integrity --remote {remote}"
+            "oak clone oak/repo --branch feature --expected-head {expected} --allow-unverified-integrity --server {remote}"
         );
         let narrower = format!(
-            "oak clone oak/repo --shallow --branch feature --expected-head {expected} --remote {remote}"
+            "oak clone oak/repo --shallow --branch feature --expected-head {expected} --server {remote}"
         );
         assert!(message.contains(&waiver), "{message}");
         assert!(message.contains(&narrower), "{message}");
@@ -2686,7 +2686,7 @@ mod tests {
         assert!(message.contains("snapshot token"), "{message}");
         assert!(message.contains("upgrade the server"), "{message}");
         assert!(
-            message.contains("oak clone oak/repo --shallow --remote"),
+            message.contains("oak clone oak/repo --shallow --server"),
             "{message}"
         );
         assert!(!message.contains("invalid integrity response"), "{message}");
@@ -2738,7 +2738,7 @@ mod tests {
         let mut report = wall_budget_clone_report(false);
         report["scope"]["depth"] = serde_json::json!(1);
         report["recommended_next_commands"] =
-            serde_json::json!(["oak clone oak/repo --shallow --remote https://oak.space"]);
+            serde_json::json!(["oak clone oak/repo --shallow --server https://oak.space"]);
         Mock::given(method("GET"))
             .and(path("/api/oak/repo/integrity"))
             .respond_with(ResponseTemplate::new(200).set_body_json(report))
@@ -2770,7 +2770,7 @@ mod tests {
         let server = MockServer::builder().start().await;
         let mut report = wall_budget_clone_report(true);
         report["recommended_next_commands"] =
-            serde_json::json!(["oak clone oak/repo --shallow --remote https://oak.space"]);
+            serde_json::json!(["oak clone oak/repo --shallow --server https://oak.space"]);
         Mock::given(method("GET"))
             .and(path("/api/oak/repo/integrity"))
             .respond_with(ResponseTemplate::new(200).set_body_json(report))
@@ -3061,7 +3061,7 @@ mod tests {
         assert_eq!(
             pinned,
             format!(
-                "oak clone oak/repo --shallow --detached --expected-head {pin} --remote https://oak.example"
+                "oak clone oak/repo --shallow --detached --expected-head {pin} --server https://oak.example"
             )
         );
         assert!(!pinned.contains("--branch"));
@@ -3096,7 +3096,7 @@ mod tests {
         );
         assert_eq!(
             command,
-            "oak clone oak/repo --shallow --remote https://oak.example"
+            "oak clone oak/repo --shallow --server https://oak.example"
         );
     }
 }

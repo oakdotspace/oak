@@ -4,8 +4,8 @@
 //!   abort `oak branch triage` or unrelated `oak branch review`; the bad row
 //!   becomes a typed per-branch error and every other branch is assessed.
 //! - fb-120/fb-327, after Oak CI was removed: `oak branch review --json` and
-//!   `oak branch triage --json` keep their `checks` object (not required,
-//!   reason `ci_removed`), and `merge_allowed` rests on the VCS gates alone.
+//!   `oak branch triage --json` carry no `checks` object, and `merge_allowed`
+//!   rests on the VCS gates alone.
 
 use std::path::Path;
 use std::process::{Command, Output};
@@ -143,7 +143,7 @@ fn legacy_sqlite_default_created_at_is_read_normally() {
     let triage = json_stdout(&oak(dir, &["branch", "triage", "--json"]));
     assert!(triage_row(&triage, "other").get("error").is_none());
     let list = json_stdout(&oak(dir, &["branch", "list", "--json"]));
-    let other = list
+    let other = list["branches"]
         .as_array()
         .unwrap()
         .iter()
@@ -156,21 +156,16 @@ fn legacy_sqlite_default_created_at_is_read_normally() {
 // --- fb-120 / fb-327, after Oak CI ----------------------------------------
 
 #[test]
-fn checks_say_ci_was_removed_and_merge_rests_on_the_vcs_gates() {
+fn merge_rests_on_the_vcs_gates_without_a_checks_block() {
     let (temp, _head) = fixture();
     let dir = temp.path();
     let json = review(dir, "feature-clean");
-    let checks = &json["checks"];
-    assert_eq!(checks["state"], "not_queried", "{json}");
-    assert_eq!(checks["reason"], "ci_removed");
-    assert_eq!(checks["required"], false);
-    assert_eq!(checks["known_passed"], false);
-    assert!(checks["source"].is_null());
+    assert!(json.get("checks").is_none(), "{json}");
     assert_eq!(json["merge_allowed"], json["vcs_merge_safe"], "{json}");
 
     let triage = json_stdout(&oak(dir, &["branch", "triage", "--json"]));
     let row = triage_row(&triage, "feature-clean");
-    assert_eq!(row["checks"]["reason"], "ci_removed", "{row}");
+    assert!(row.get("checks").is_none(), "{row}");
 }
 
 #[test]

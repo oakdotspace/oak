@@ -10,7 +10,7 @@
 //! redirect target is a trusted Oak host (see [`is_trusted_origin`]),
 //! `oak push` / `oak pull` catch that error, retarget the repo's stored
 //! remote, and retry once; for any other target the error's message tells
-//! the user to re-run with `-r <origin>`.
+//! the user to re-run with `--server <origin>`.
 
 use oak_core::OakError;
 
@@ -651,7 +651,7 @@ pub async fn send_idempotent_with_retry_until(
 
 /// Built-in origins the CLI may retarget a repo's remote to automatically
 /// when the old host redirects there. Anything else requires an explicit
-/// `oak push -r <origin>` from the user.
+/// `oak push --server <origin>` from the user.
 const TRUSTED_ORIGINS: &[&str] = &["https://oak.space"];
 
 /// Whether `origin` (`scheme://host[:port]`) is a known Oak host that a

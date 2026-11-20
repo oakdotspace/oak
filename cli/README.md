@@ -50,7 +50,7 @@ cargo test                         # run the test suite
 ## Default server
 
 `oak` talks to [oak.space](https://oak.space) by default. Point it at a
-different server with `oak login -r <url>` or the `-r/--remote` flag on the
+different server with `oak login --server <url>` or the `--server` flag on the
 sync commands.
 
 ## Getting started

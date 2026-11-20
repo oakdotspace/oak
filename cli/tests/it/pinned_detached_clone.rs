@@ -163,7 +163,7 @@ async fn clone_pinned(
         "--detached",
         "--expected-head",
         pin,
-        "--remote",
+        "--server",
         &uri,
     ];
     args.extend_from_slice(extra);
@@ -551,7 +551,7 @@ fn parse_args(args: &[&str]) -> std::process::Output {
     let dir = tempfile::tempdir().unwrap();
     std::process::Command::new(env!("CARGO_BIN_EXE_oak"))
         .args(args)
-        .args(["--remote", "http://127.0.0.1:9", "o/r", "d"])
+        .args(["--server", "http://127.0.0.1:9", "o/r", "d"])
         .current_dir(dir.path())
         .env("HOME", dir.path())
         .env("OAK_NO_UPDATE_CHECK", "1")

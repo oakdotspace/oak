@@ -35,7 +35,7 @@ async fn diagnostic_for_repo(
         std::time::Duration::from_secs(15),
         tokio::process::Command::new(env!("CARGO_BIN_EXE_oak"))
             .args(arguments)
-            .args(["--remote", &server.uri(), "--repo", repo, "--json"])
+            .args(["--server", &server.uri(), "--repo", repo, "--json"])
             .current_dir(home.path())
             .env("HOME", home.path())
             .env_remove("OAK_API_KEY")
@@ -126,7 +126,7 @@ async fn clone_preflight(report: Value, arguments: &[&str]) -> std::process::Out
                 "clone",
                 "oak/repo",
                 destination.to_str().unwrap(),
-                "--remote",
+                "--server",
                 &server.uri(),
             ])
             .args(arguments)
@@ -427,7 +427,7 @@ async fn plain_clone_refuses_a_pinned_inconclusive_proof_with_exit_8() {
     assert_eq!(output.status.code(), Some(8), "{output:?}");
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(
-        error.contains("oak clone oak/repo --shallow --remote"),
+        error.contains("oak clone oak/repo --shallow --server"),
         "{error}"
     );
     assert!(error.contains("--allow-unverified-integrity"), "{error}");
@@ -473,7 +473,7 @@ async fn waived_clone_on_adjudicated_loss_repo_exits_inconclusive_without_reproo
             "clone",
             "oak/repo",
             destination.to_str().unwrap(),
-            "--remote",
+            "--server",
             &server.uri(),
             "--allow-unverified-integrity",
         ])
@@ -515,7 +515,7 @@ async fn clone_json_envelope(report: Value) -> (std::process::Output, String) {
             "--json",
             "oak/repo",
             destination.to_str().unwrap(),
-            "--remote",
+            "--server",
             &server.uri(),
         ])
         .current_dir(home.path())
@@ -540,8 +540,8 @@ async fn inconclusive_clone_json_envelope_is_typed_with_exact_next_commands() {
     assert_eq!(
         body["error"]["recommended_next_commands"],
         json!([
-            format!("oak clone oak/repo --shallow --remote {remote}"),
-            format!("oak clone oak/repo --allow-unverified-integrity --remote {remote}"),
+            format!("oak clone oak/repo --shallow --server {remote}"),
+            format!("oak clone oak/repo --allow-unverified-integrity --server {remote}"),
         ])
     );
 
@@ -551,7 +551,7 @@ async fn inconclusive_clone_json_envelope_is_typed_with_exact_next_commands() {
     assert_eq!(body["error"]["code"], json!("integrity_inconclusive"));
     assert_eq!(
         body["error"]["recommended_next_commands"],
-        json!([format!("oak clone oak/repo --shallow --remote {remote}")]),
+        json!([format!("oak clone oak/repo --shallow --server {remote}")]),
         "no waiver advice without a pin"
     );
 }
@@ -578,7 +578,7 @@ async fn admission_exhaustion_json_envelope_is_typed_with_a_retry() {
             "doctor",
             "--verify",
             "metadata",
-            "--remote",
+            "--server",
             &server.uri(),
             "--repo",
             "oak/repo",
@@ -619,7 +619,7 @@ async fn recommended_commands_never_echo_remote_credentials() {
     let home = tempfile::tempdir().unwrap();
     for remote_args in [
         vec!["--remote".to_string(), secret_remote.clone()],
-        vec![format!("--remote={secret_remote}")],
+        vec![format!("--server={secret_remote}")],
     ] {
         let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_oak"))
             .args([

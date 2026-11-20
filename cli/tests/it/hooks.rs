@@ -59,7 +59,7 @@ fn head(dir: &Path) -> String {
 fn changed_paths(dir: &Path) -> Vec<String> {
     let out = oak(dir, &["status", "--json"]);
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    json["changes"]
+    json["working_changes"]["changes"]
         .as_array()
         .unwrap()
         .iter()

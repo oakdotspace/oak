@@ -65,7 +65,7 @@ async fn site_request_prefers_repo_token_when_environment_is_blank() {
     write_account_credential(home.path(), &server.uri());
 
     let output = oak_command(home.path(), &checkout)
-        .args(["page", "list", "--remote", &server.uri()])
+        .args(["page", "list", "--server", &server.uri()])
         .output()
         .await
         .unwrap();

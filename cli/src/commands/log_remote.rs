@@ -64,12 +64,16 @@ struct RemoteLogCommitJson {
     branch: String,
     timestamp: String,
     author: String,
-    description_or_subject: String,
+    description: String,
     /// `fb-N` references parsed from the commit message, in first-seen order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     feedback_refs: Vec<String>,
     files_changed: usize,
 }
+
+/// 2: rows carry `description` (was `description_or_subject`), and
+/// `next_command` is gone (use `recommended_next_commands`).
+pub const SCHEMA_VERSION: u32 = 2;
 
 #[derive(Serialize)]
 struct RemoteLogJson {
@@ -93,9 +97,6 @@ struct RemoteLogJson {
     /// `limit` or a byte/time budget; always a commit older than `head`, so
     /// it never repeats the invoking command). Absent when complete or when a
     /// parent was `commit_unavailable`, since a rerun cannot fix that.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    next_command: Option<String>,
-    /// `next_command` as a list, the name every other document uses.
     recommended_next_commands: Vec<String>,
     commits: Vec<RemoteLogCommitJson>,
     acquisition: AcquisitionCounters,
@@ -275,7 +276,7 @@ pub async fn run_json(
     let limit = limit.unwrap_or(DEFAULT_LIMIT);
     if limit == 0 || limit > MAX_LIMIT {
         return Err(OakError::InvalidArgument(format!(
-            "`oak log --remote` needs -n between 1 and {MAX_LIMIT}; continue longer walks with the returned next_command"
+            "`oak log --remote` needs -n between 1 and {MAX_LIMIT}; continue longer walks with the returned recommended_next_commands"
         )));
     }
     let from = from
@@ -406,7 +407,7 @@ pub async fn run_json(
             branch: commit.branch_name.clone(),
             timestamp: commit.timestamp.to_rfc3339(),
             author: commit.author.clone(),
-            description_or_subject: output::commit_description_or_subject(&commit),
+            description: output::commit_description_or_subject(&commit),
             feedback_refs: feedback_refs(commit.message.as_deref()),
             files_changed: commit.files.len(),
         });
@@ -435,7 +436,7 @@ pub async fn run_json(
         .filter(|next| **next != head)
         .map(|next| continuation(branch_label.as_deref(), next, limit));
     output::print_json(&RemoteLogJson {
-        schema_version: crate::work_state::SCHEMA_VERSION,
+        schema_version: SCHEMA_VERSION,
         kind: "remote_log",
         branch: branch_label,
         head: head.to_string(),
@@ -446,8 +447,7 @@ pub async fn run_json(
         complete,
         truncated: truncation.is_some(),
         truncation_reason: truncation,
-        recommended_next_commands: next_command.iter().cloned().collect(),
-        next_command,
+        recommended_next_commands: next_command.into_iter().collect(),
         commits: rows,
         acquisition: walker.budget.acquisition(),
         caveats,

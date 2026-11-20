@@ -250,14 +250,13 @@ fn print_status_json(
         branch_name.as_deref(),
     )?;
     output::print_json(&output::StatusJson {
-        schema_version: crate::work_state::SCHEMA_VERSION,
+        schema_version: output::STATUS_SCHEMA_VERSION,
         branch: branch_name,
         branch_description: branch.as_ref().and_then(|b| b.description.clone()),
         parent: branch.as_ref().and_then(|b| b.parent_branch.clone()),
         head: head.map(|h| h.to_string()),
         branch_status: branch.as_ref().map(|b| b.status.as_str().to_string()),
         unmerged_commit_count,
-        changes,
         working_changes,
         branch_changes,
         restricted,

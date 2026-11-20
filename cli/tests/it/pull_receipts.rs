@@ -108,7 +108,7 @@ fn push_plan_is_json_and_requires_a_linked_repository() {
     let output = oak(
         &home,
         &checkout,
-        &["push", "--plan", "--json", "-r", "http://127.0.0.1:9"],
+        &["push", "--plan", "--json", "--server", "http://127.0.0.1:9"],
     );
     assert_eq!(output.status.code(), Some(2), "stderr={}", stderr(&output));
     let json = one_json_document(&output);

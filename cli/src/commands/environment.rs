@@ -157,10 +157,10 @@ pub(crate) const REGISTRY: &[EnvVar] = &[
     },
     EnvVar {
         read_by: "oak",
-        name: "OAK_VERBOSE",
+        name: "OAK_TIMINGS",
         category: "output",
         policy: ValuePolicy::Shown,
-        description: "Print per-phase timing (same as --verbose).",
+        description: "Print per-phase timing (same as --timings).",
     },
     EnvVar {
         read_by: "oak",

@@ -667,7 +667,7 @@ fn environment_reports_presence_of_secrets_never_values() {
         "OAK_NO_UPDATE_CHECK",
         "OAK_REPO",
         "OAK_ALLOW_PARTIAL_CLONE",
-        "OAK_VERBOSE",
+        "OAK_TIMINGS",
     ] {
         var(name);
     }
@@ -912,7 +912,7 @@ fn clone_detached_rejects_branch_selection_before_network() {
             "--detached",
             "--branch",
             "x",
-            "--remote",
+            "--server",
             "http://127.0.0.1:9",
         ],
     );

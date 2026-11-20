@@ -2246,7 +2246,7 @@ async fn push_json_reports_the_exact_published_head() {
         std::process::Command::new(env!("CARGO_BIN_EXE_oak"))
             .args([
                 "push",
-                "--remote",
+                "--server",
                 &remote,
                 "--repo",
                 "agents/widget",

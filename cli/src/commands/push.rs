@@ -5947,7 +5947,7 @@ async fn setup_remote_identity(
                 .map_err(|e| OakError::Io(std::io::Error::other(e)))?;
             if !login_now {
                 return Err(OakError::Server(format!(
-                    "Authentication required to push a new repo. Run `oak login -r {remote}` and try again."
+                    "Authentication required to push a new repo. Run `oak login --server {remote}` and try again."
                 )));
             }
             super::login::login_and_save(remote).await?;

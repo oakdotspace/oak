@@ -116,7 +116,7 @@ fn json_of(output: &Output) -> serde_json::Value {
 }
 
 #[tokio::test]
-async fn access_lists_the_boundaries_and_owners_picks_the_deepest() {
+async fn access_lists_the_path_rules_and_owners_picks_the_deepest() {
     let server = server().await;
     let uri = server.uri();
 
@@ -124,7 +124,7 @@ async fn access_lists_the_boundaries_and_owners_picks_the_deepest() {
         "access",
         "--repo",
         "acme/mono",
-        "--remote",
+        "--server",
         &uri,
         "--json",
     ]))
@@ -132,15 +132,15 @@ async fn access_lists_the_boundaries_and_owners_picks_the_deepest() {
     assert!(out.status.success(), "{out:?}");
     let body = json_of(&out);
     assert_eq!(body["repo"], "acme/mono");
-    assert_eq!(body["boundaries"].as_array().unwrap().len(), 3);
-    assert_eq!(body["boundaries"][1]["owner_team"], "web");
+    assert_eq!(body["path_rules"].as_array().unwrap().len(), 3);
+    assert_eq!(body["path_rules"][1]["owner_group"], "web");
 
     let out = oak(args(&[
         "owners",
         "apps/web/src/main.ts",
         "--repo",
         "acme/mono",
-        "--remote",
+        "--server",
         &uri,
         "--json",
     ]))
@@ -148,15 +148,15 @@ async fn access_lists_the_boundaries_and_owners_picks_the_deepest() {
     assert!(out.status.success(), "{out:?}");
     let body = json_of(&out);
     assert_eq!(body["path"], "apps/web/src/main.ts");
-    assert_eq!(body["boundary"]["path"], "apps/web");
-    assert_eq!(body["boundary"]["approval"], "required");
+    assert_eq!(body["path_rule"]["path"], "apps/web");
+    assert_eq!(body["path_rule"]["approval"], "required");
 
     let out = oak(args(&[
         "owners",
         "/apps/web/admin/",
         "--repo",
         "acme/mono",
-        "--remote",
+        "--server",
         &uri,
     ]))
     .await;
@@ -169,7 +169,7 @@ async fn access_lists_the_boundaries_and_owners_picks_the_deepest() {
         "access",
         "--repo",
         "acme/plain",
-        "--remote",
+        "--server",
         &uri,
         "--json",
     ]))
@@ -188,7 +188,7 @@ async fn group_commands_work_against_a_server_from_before_groups() {
     let uri = server.uri();
 
     let out = oak(args(&[
-        "team", "list", "--org", "acme", "--remote", &uri, "--json",
+        "team", "list", "--org", "acme", "--server", &uri, "--json",
     ]))
     .await;
     assert!(out.status.success(), "{out:?}");
@@ -196,7 +196,7 @@ async fn group_commands_work_against_a_server_from_before_groups() {
     assert_eq!(body["schema_version"], 2);
     assert_eq!(body["groups"].as_array().unwrap().len(), 3);
 
-    let out = oak(args(&["group", "list", "--org", "acme", "--remote", &uri])).await;
+    let out = oak(args(&["group", "list", "--org", "acme", "--server", &uri])).await;
     let text = String::from_utf8_lossy(&out.stdout);
     let eng = text.find("@group/eng").unwrap();
     let web = text.find("  @group/web").unwrap();
@@ -204,7 +204,7 @@ async fn group_commands_work_against_a_server_from_before_groups() {
     assert!(eng < web && web < frontend, "a tree: {text}");
 
     let out = oak(args(&[
-        "group", "show", "frontend", "--org", "acme", "--remote", &uri, "--json",
+        "group", "show", "frontend", "--org", "acme", "--server", &uri, "--json",
     ]))
     .await;
     assert!(out.status.success(), "{out:?}");
@@ -214,7 +214,7 @@ async fn group_commands_work_against_a_server_from_before_groups() {
     assert_eq!(body["ancestors"], serde_json::json!(["web", "eng"]));
 
     let out = oak(args(&[
-        "group", "create", "design", "--parent", "eng", "--org", "acme", "--remote", &uri, "--json",
+        "group", "create", "design", "--parent", "eng", "--org", "acme", "--server", &uri, "--json",
     ]))
     .await;
     assert!(out.status.success(), "{out:?}");
@@ -228,7 +228,7 @@ async fn group_commands_work_against_a_server_from_before_groups() {
         "--maintainer",
         "--org",
         "acme",
-        "--remote",
+        "--server",
         &uri,
         "--json",
     ]))
@@ -240,7 +240,7 @@ async fn group_commands_work_against_a_server_from_before_groups() {
     );
 
     let out = oak(args(&[
-        "group", "remove", "web", "zed", "--org", "acme", "--remote", &uri,
+        "group", "remove", "web", "zed", "--org", "acme", "--server", &uri,
     ]))
     .await;
     assert!(!out.status.success());
@@ -292,7 +292,7 @@ async fn group_grant_invite_and_my_groups() {
         "write",
         "--org",
         "acme",
-        "--remote",
+        "--server",
         &uri,
         "--json",
     ]))
@@ -306,14 +306,14 @@ async fn group_grant_invite_and_my_groups() {
         "other/mono",
         "--org",
         "acme",
-        "--remote",
+        "--server",
         &uri,
     ]))
     .await;
     assert!(!out.status.success(), "a repo of another org");
 
     let out = oak(args(&[
-        "group", "invite", "web", "erin", "--org", "acme", "--remote", &uri,
+        "group", "invite", "web", "erin", "--org", "acme", "--server", &uri,
     ]))
     .await;
     assert!(out.status.success(), "{out:?}");
@@ -322,10 +322,10 @@ async fn group_grant_invite_and_my_groups() {
             || String::from_utf8_lossy(&out.stdout).contains("joined acme")
     );
 
-    let out = oak(args(&["groups", "--remote", &uri, "--json"])).await;
+    let out = oak(args(&["groups", "--server", &uri, "--json"])).await;
     assert!(out.status.success(), "{out:?}");
     assert_eq!(json_of(&out)["groups"].as_array().unwrap().len(), 3);
-    let out = oak(args(&["groups", "--org", "acme", "--remote", &uri])).await;
+    let out = oak(args(&["groups", "--org", "acme", "--server", &uri])).await;
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("@group/web  (maintainer)"), "{text}");
     assert!(!text.contains("@group/ops"), "{text}");
@@ -377,7 +377,7 @@ async fn group_agent_commands_put_agents_on_groups() {
         .mount(&server)
         .await;
     let uri = server.uri();
-    let org = ["--org", "acme", "--remote", uri.as_str()];
+    let org = ["--org", "acme", "--server", uri.as_str()];
     let cmd = |parts: &[&str]| {
         let mut all: Vec<&str> = parts.to_vec();
         all.extend_from_slice(&org);

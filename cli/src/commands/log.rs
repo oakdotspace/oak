@@ -269,9 +269,7 @@ pub fn run_json(
         }
     };
 
-    // Diagnostics stay off the data channel: the document on stdout keeps
-    // its documented shape (a plain array of commit objects, so a top-level
-    // caveat field is not schema-compatible), and the honesty caveat goes to
+    // Diagnostics stay off the data channel: the honesty caveat goes to
     // stderr like every other warning.
     if let Some(caveat) = pickaxe.as_ref().and_then(Pickaxe::hydration_caveat) {
         output::warning(&caveat);
@@ -286,7 +284,7 @@ pub fn run_json(
             hash: commit.hash.to_string(),
             timestamp: commit.timestamp.to_rfc3339(),
             branch: commit.branch_name.clone(),
-            description_or_subject: output::commit_description_or_subject(commit),
+            description: output::commit_description_or_subject(commit),
             files_changed: commit.files.len(),
             pickaxe_matched_paths: matched_paths
                 .remove(&commit.hash.to_string())
@@ -294,7 +292,11 @@ pub fn run_json(
         })
         .collect();
 
-    output::print_json(&json)
+    output::print_json(&output::LogJson {
+        schema_version: output::LOG_SCHEMA_VERSION,
+        kind: "log",
+        commits: json,
+    })
 }
 
 /// Older Git imports deliberately omitted the per-commit file index. Derive

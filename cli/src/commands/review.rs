@@ -10,8 +10,8 @@ use serde::Serialize;
 
 use crate::commands::merge_safety;
 use crate::commands::triage::{
-    apply_checks, derive_branch_triage, guard_dirty_current_worktree, BranchTriageInput,
-    BranchTriageJson, ChecksJson, ContributionState, Mergeability, RecommendedAction, TargetRisk,
+    derive_branch_triage, guard_dirty_current_worktree, refresh_merge_allowed, BranchTriageInput,
+    BranchTriageJson, ContributionState, Mergeability, RecommendedAction, TargetRisk,
     UniqueContributionJson,
 };
 use crate::output;
@@ -173,7 +173,6 @@ struct ReviewJson {
     close_allowed: bool,
     vcs_merge_safe: Option<bool>,
     merge_allowed: bool,
-    checks: ChecksJson,
     mergeability: Mergeability,
     contribution: ContributionState,
     target_risk: TargetRisk,
@@ -564,7 +563,7 @@ pub fn branch_review_json(
     if cached_main_checked_at.is_some() {
         triage.recommended_action_detail.remote_freshness = "cached".to_string();
     }
-    apply_checks(&mut triage, ChecksJson::removed());
+    refresh_merge_allowed(&mut triage);
     let dirty_merge_withheld = dirty_file_count.is_some_and(|count| count > 0)
         && std::mem::take(&mut triage.merge_allowed);
     let preview = if merge_preview {
@@ -4663,7 +4662,7 @@ fn review_json(
     let mut changed_files = changed_files;
     qualify_snapshot_rows(&mut changed_files, EVIDENCE_SNAPSHOT);
     ReviewJson {
-        schema_version: SCHEMA_VERSION,
+        schema_version: super::triage::TRIAGE_SCHEMA_VERSION,
         branch: branch.to_string(),
         against: against.to_string(),
         branch_head: comparison.branch_head.as_ref().map(ToString::to_string),
@@ -4688,7 +4687,6 @@ fn review_json(
         close_allowed: triage.close_allowed,
         vcs_merge_safe: triage.vcs_merge_safe,
         merge_allowed: triage.merge_allowed,
-        checks: triage.checks,
         mergeability: triage.mergeability,
         contribution: triage.contribution,
         target_risk: triage.target_risk,

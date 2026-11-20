@@ -50,10 +50,10 @@ Partial clones:
 #[command(max_term_width = 100)]
 #[command(after_help = EXIT_CODE_HELP)]
 pub(super) struct Cli {
-    /// Print verbose timing info for each phase (also via `OAK_VERBOSE=1`).
-    /// Note: must come before the subcommand, e.g. `oak --verbose commit`.
+    /// Print timing for each phase to stderr (also via `OAK_TIMINGS=1`).
+    /// Goes before the subcommand: `oak --timings push`.
     #[arg(long)]
-    pub(super) verbose: bool,
+    pub(super) timings: bool,
 
     #[command(subcommand)]
     pub(super) command: Commands,
@@ -398,8 +398,13 @@ pub(super) enum Commands {
 
     /// Push commits to remote server
     Push {
-        /// Remote server URL. If omitted, OAK_REMOTE overrides the stored remote for this invocation.
-        #[arg(short, long)]
+        /// Server URL. If omitted, OAK_REMOTE overrides the stored remote for this invocation.
+        #[arg(
+            long = "server",
+            short_alias = 'r',
+            alias = "remote",
+            value_name = "URL"
+        )]
         remote: Option<String>,
 
         /// Force push: overwrite remote history even when diverged
@@ -442,8 +447,13 @@ pub(super) enum Commands {
     /// `interrupted_worktree_update` until it is recovered): `oak pull
     /// --abort` recovers and stops; `oak pull` recovers and then pulls.
     Pull {
-        /// Remote server URL. If omitted, OAK_REMOTE overrides the stored remote for this invocation.
-        #[arg(short, long)]
+        /// Server URL. If omitted, OAK_REMOTE overrides the stored remote for this invocation.
+        #[arg(
+            long = "server",
+            short_alias = 'r',
+            alias = "remote",
+            value_name = "URL"
+        )]
         remote: Option<String>,
 
         /// Force pull: discard local commits not on remote and sync with remote HEAD
@@ -481,8 +491,13 @@ pub(super) enum Commands {
     /// Doesn't touch the working tree or merge anything. Useful for previewing
     /// what's new on main before deciding to `oak pull` or `oak merge`
     Fetch {
-        /// Remote server URL. If omitted, OAK_REMOTE overrides the stored remote for this invocation.
-        #[arg(short, long)]
+        /// Server URL. If omitted, OAK_REMOTE overrides the stored remote for this invocation.
+        #[arg(
+            long = "server",
+            short_alias = 'r',
+            alias = "remote",
+            value_name = "URL"
+        )]
         remote: Option<String>,
 
         /// Emit one JSON receipt on stdout (progress on stderr): local
@@ -531,8 +546,13 @@ pub(super) enum Commands {
         #[arg(long, value_name = "ORG/REPO", required = true)]
         repo: Option<String>,
 
-        /// Remote server URL
-        #[arg(short, long)]
+        /// Server URL
+        #[arg(
+            long = "server",
+            short_alias = 'r',
+            alias = "remote",
+            value_name = "URL"
+        )]
         remote: Option<String>,
 
         /// Verification strength. Metadata checks graph/mapping structure;
@@ -627,8 +647,14 @@ pub(super) enum Commands {
         #[arg(long, value_name = "OWNER/NAME", global = true)]
         repo: Option<String>,
 
-        /// Remote server URL (with --repo).
-        #[arg(short, long, global = true)]
+        /// Server URL (with --repo).
+        #[arg(
+            long = "server",
+            short_alias = 'r',
+            alias = "remote",
+            global = true,
+            value_name = "URL"
+        )]
         remote: Option<String>,
 
         /// Emit machine-readable JSON.
@@ -668,8 +694,13 @@ pub(super) enum Commands {
         /// The repository as OWNER/NAME, instead of this checkout's.
         #[arg(long, value_name = "OWNER/NAME")]
         repo: Option<String>,
-        /// Remote server URL (with --repo).
-        #[arg(short, long)]
+        /// Server URL (with --repo).
+        #[arg(
+            long = "server",
+            short_alias = 'r',
+            alias = "remote",
+            value_name = "URL"
+        )]
         remote: Option<String>,
         /// Emit machine-readable JSON.
         #[arg(long)]
@@ -690,8 +721,14 @@ pub(super) enum Commands {
         #[arg(long, value_name = "OWNER/NAME", global = true)]
         repo: Option<String>,
 
-        /// Remote server URL (with --repo).
-        #[arg(short, long, global = true)]
+        /// Server URL (with --repo).
+        #[arg(
+            long = "server",
+            short_alias = 'r',
+            alias = "remote",
+            global = true,
+            value_name = "URL"
+        )]
         remote: Option<String>,
 
         /// Emit machine-readable JSON.
@@ -711,8 +748,13 @@ pub(super) enum Commands {
         #[arg(long, value_name = "OWNER/NAME")]
         repo: Option<String>,
 
-        /// Remote server URL (with --repo).
-        #[arg(short, long)]
+        /// Server URL (with --repo).
+        #[arg(
+            long = "server",
+            short_alias = 'r',
+            alias = "remote",
+            value_name = "URL"
+        )]
         remote: Option<String>,
 
         /// Emit machine-readable JSON.
@@ -743,8 +785,13 @@ pub(super) enum Commands {
         #[arg(long, value_name = "OWNER/NAME", conflicts_with = "branch")]
         repo: Option<String>,
 
-        /// Remote server URL (with --repo).
-        #[arg(short, long)]
+        /// Server URL (with --repo).
+        #[arg(
+            long = "server",
+            short_alias = 'r',
+            alias = "remote",
+            value_name = "URL"
+        )]
         remote: Option<String>,
 
         /// Emit machine-readable JSON.
@@ -761,8 +808,13 @@ pub(super) enum Commands {
         #[arg(long, value_name = "ORG")]
         org: Option<String>,
 
-        /// Remote server URL (defaults to OAK_REMOTE, then oak.space).
-        #[arg(long, value_name = "URL")]
+        /// Server URL (defaults to OAK_REMOTE, then oak.space).
+        #[arg(
+            long = "server",
+            short_alias = 'r',
+            alias = "remote",
+            value_name = "URL"
+        )]
         remote: Option<String>,
 
         /// Emit machine-readable JSON.
@@ -787,8 +839,14 @@ pub(super) enum Commands {
         #[arg(long, global = true, value_name = "ORG")]
         org: Option<String>,
 
-        /// Remote server URL (defaults to OAK_REMOTE, then oak.space).
-        #[arg(long, global = true, value_name = "URL")]
+        /// Server URL (defaults to OAK_REMOTE, then oak.space).
+        #[arg(
+            long = "server",
+            short_alias = 'r',
+            alias = "remote",
+            global = true,
+            value_name = "URL"
+        )]
         remote: Option<String>,
 
         /// Emit machine-readable JSON.
@@ -872,8 +930,13 @@ pub(super) enum Commands {
         #[arg(long, value_name = "OWNER/NAME")]
         repo: Option<String>,
 
-        /// Remote server URL (with --repo).
-        #[arg(short, long)]
+        /// Server URL (with --repo).
+        #[arg(
+            long = "server",
+            short_alias = 'r',
+            alias = "remote",
+            value_name = "URL"
+        )]
         remote: Option<String>,
 
         /// Emit machine-readable JSON.
@@ -901,8 +964,13 @@ pub(super) enum Commands {
         #[arg(long, value_name = "ORG/REPO")]
         repo: String,
 
-        /// Remote server URL.
-        #[arg(short, long)]
+        /// Server URL.
+        #[arg(
+            long = "server",
+            short_alias = 'r',
+            alias = "remote",
+            value_name = "URL"
+        )]
         remote: Option<String>,
 
         /// Where to keep the import's scratch store and resume state
@@ -1010,22 +1078,37 @@ pub(super) enum Commands {
 
     /// Log in to an Oak server
     Login {
-        /// Remote server URL
-        #[arg(short, long)]
+        /// Server URL
+        #[arg(
+            long = "server",
+            short_alias = 'r',
+            alias = "remote",
+            value_name = "URL"
+        )]
         remote: Option<String>,
     },
 
     /// Log out of an Oak server
     Logout {
-        /// Remote server URL
-        #[arg(short, long)]
+        /// Server URL
+        #[arg(
+            long = "server",
+            short_alias = 'r',
+            alias = "remote",
+            value_name = "URL"
+        )]
         remote: Option<String>,
     },
 
     /// Print the logged-in username for an Oak server
     Whoami {
-        /// Remote server URL
-        #[arg(short, long)]
+        /// Server URL
+        #[arg(
+            long = "server",
+            short_alias = 'r',
+            alias = "remote",
+            value_name = "URL"
+        )]
         remote: Option<String>,
 
         /// Emit machine-readable JSON (`remote`, `username`).
@@ -1102,7 +1185,12 @@ pub(super) enum Commands {
 
         /// Server base URL (default: OAK_REMOTE, then the current repo's
         /// remote, then https://oak.space)
-        #[arg(long, value_name = "URL")]
+        #[arg(
+            long = "server",
+            short_alias = 'r',
+            alias = "remote",
+            value_name = "URL"
+        )]
         remote: Option<String>,
 
         /// Emit a machine-readable JSON result:
@@ -1274,8 +1362,13 @@ pub(super) enum DoctorCommands {
         #[arg(long, value_name = "ORG/REPO")]
         repo: String,
 
-        /// Remote server URL
-        #[arg(short, long)]
+        /// Server URL
+        #[arg(
+            long = "server",
+            short_alias = 'r',
+            alias = "remote",
+            value_name = "URL"
+        )]
         remote: Option<String>,
 
         /// Inspect at most this many newest commits on the selected branch
@@ -1566,7 +1659,12 @@ pub(super) enum FeedbackCommands {
         #[arg(long)]
         clear_notes: bool,
         /// Server URL; credentials are scoped to this remote and redirects are refused.
-        #[arg(long, value_name = "URL")]
+        #[arg(
+            long = "server",
+            short_alias = 'r',
+            alias = "remote",
+            value_name = "URL"
+        )]
         remote: Option<String>,
         /// Emit the validated minimal receipt, excluding private note content.
         #[arg(long)]
@@ -1583,7 +1681,12 @@ pub(super) enum FeedbackCommands {
         /// Opaque next-page cursor returned by the preceding list response.
         #[arg(long)]
         cursor: Option<String>,
-        #[arg(long, value_name = "URL")]
+        #[arg(
+            long = "server",
+            short_alias = 'r',
+            alias = "remote",
+            value_name = "URL"
+        )]
         remote: Option<String>,
         #[arg(long)]
         json: bool,
@@ -1593,7 +1696,12 @@ pub(super) enum FeedbackCommands {
     /// Read one feedback report, using fb-N, N, or a storage ID (admin-only).
     Show {
         item: String,
-        #[arg(long, value_name = "URL")]
+        #[arg(
+            long = "server",
+            short_alias = 'r',
+            alias = "remote",
+            value_name = "URL"
+        )]
         remote: Option<String>,
         #[arg(long)]
         json: bool,
@@ -1622,7 +1730,12 @@ pub(super) enum FeedbackCommands {
 
         /// Server base URL (default: OAK_REMOTE, then the current repo's
         /// remote, then https://oak.space)
-        #[arg(long, value_name = "URL")]
+        #[arg(
+            long = "server",
+            short_alias = 'r',
+            alias = "remote",
+            value_name = "URL"
+        )]
         remote: Option<String>,
 
         /// Emit a machine-readable JSON result
@@ -1667,7 +1780,12 @@ pub(super) enum FeedbackCommands {
 
         /// Server base URL (default: OAK_REMOTE, then the current repo's
         /// remote, then https://oak.space)
-        #[arg(long, value_name = "URL")]
+        #[arg(
+            long = "server",
+            short_alias = 'r',
+            alias = "remote",
+            value_name = "URL"
+        )]
         remote: Option<String>,
 
         /// Emit a machine-readable JSON result
@@ -1734,8 +1852,13 @@ pub(super) enum RepoCommands {
         #[arg(long)]
         json: bool,
 
-        /// Remote server URL
-        #[arg(short, long)]
+        /// Server URL
+        #[arg(
+            long = "server",
+            short_alias = 'r',
+            alias = "remote",
+            value_name = "URL"
+        )]
         remote: Option<String>,
     },
 
@@ -1757,8 +1880,13 @@ pub(super) enum RepoCommands {
         #[arg(long)]
         json: bool,
 
-        /// Remote server URL
-        #[arg(short, long)]
+        /// Server URL
+        #[arg(
+            long = "server",
+            short_alias = 'r',
+            alias = "remote",
+            value_name = "URL"
+        )]
         remote: Option<String>,
     },
 
@@ -1794,8 +1922,13 @@ pub(super) enum RepoCommands {
         #[arg(long)]
         json: bool,
 
-        /// Remote server URL
-        #[arg(short, long)]
+        /// Server URL
+        #[arg(
+            long = "server",
+            short_alias = 'r',
+            alias = "remote",
+            value_name = "URL"
+        )]
         remote: Option<String>,
     },
 
@@ -1827,9 +1960,14 @@ pub(super) enum AuthCommands {
         #[arg(long)]
         json: bool,
 
-        /// Remote server URL (default: OAK_REMOTE, then this checkout's
+        /// Server URL (default: OAK_REMOTE, then this checkout's
         /// remote, then https://oak.space)
-        #[arg(short, long)]
+        #[arg(
+            long = "server",
+            short_alias = 'r',
+            alias = "remote",
+            value_name = "URL"
+        )]
         remote: Option<String>,
     },
 }
@@ -1971,8 +2109,13 @@ pub(super) struct DiffArgs {
 
 #[derive(clap::Args)]
 pub(super) struct CloneArgs {
-    /// Remote server URL
-    #[arg(short, long)]
+    /// Server URL
+    #[arg(
+        long = "server",
+        short_alias = 'r',
+        alias = "remote",
+        value_name = "URL"
+    )]
     pub(super) remote: Option<String>,
 
     /// Repository spec in `org/repo` form (e.g. `oak/oak`). A bare
@@ -2260,8 +2403,13 @@ pub(super) struct RootTargetArgs {
     #[arg(long, value_name = "OWNER/NAME")]
     pub(super) repo: Option<String>,
 
-    /// Remote server URL
-    #[arg(short, long)]
+    /// Server URL
+    #[arg(
+        long = "server",
+        short_alias = 'r',
+        alias = "remote",
+        value_name = "URL"
+    )]
     pub(super) remote: Option<String>,
 
     /// Machine-readable output (list/show/create/archive print the server's
@@ -2422,8 +2570,13 @@ pub(super) struct SiteTargetArgs {
     #[arg(long, value_name = "OWNER/NAME")]
     pub(super) repo: Option<String>,
 
-    /// Remote server URL
-    #[arg(short, long)]
+    /// Server URL
+    #[arg(
+        long = "server",
+        short_alias = 'r',
+        alias = "remote",
+        value_name = "URL"
+    )]
     pub(super) remote: Option<String>,
 
     /// Print the server's JSON response

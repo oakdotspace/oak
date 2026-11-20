@@ -207,7 +207,7 @@ pub async fn list_json(remote: &str, org: Option<&str>, limit: usize) -> Result<
     let mut recommended_next_commands = Vec::new();
     if truncated {
         let mut command = format!(
-            "oak repo list --json --remote={} --limit {}",
+            "oak repo list --json --server={} --limit {}",
             crate::output::shell_quote(&remote),
             total_count.min(REPO_LIST_MAX_LIMIT)
         );
@@ -220,7 +220,7 @@ pub async fn list_json(remote: &str, org: Option<&str>, limit: usize) -> Result<
         // Name the listed remote: without it the clone would target the
         // default remote (and its credential), not the one listed here.
         recommended_next_commands.push(format!(
-            "oak clone --shallow --remote={} -- {}",
+            "oak clone --shallow --server={} -- {}",
             crate::output::shell_quote(&remote),
             crate::output::shell_quote(first)
         ));

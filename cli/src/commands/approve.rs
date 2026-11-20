@@ -106,10 +106,10 @@ pub fn merge_refusal(branch: &str, body: &[u8]) -> Option<OakError> {
         })
         .collect();
     if hidden > 0 {
-        needs.push(format!("{hidden} boundary(ies) you can't see"));
+        needs.push(format!("{hidden} path rule(s) you can't see"));
     }
     let needs = if needs.is_empty() {
-        "the boundaries it touches".to_string()
+        "the path rules it touches".to_string()
     } else {
         needs.join("; ")
     };

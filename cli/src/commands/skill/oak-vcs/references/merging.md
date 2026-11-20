@@ -131,7 +131,7 @@ The remote branch's `closed` status confirms closure, not why it closed. Look
 for the parent log's `merge_parent` matching the exact published branch head and its
 `merge_source_branch` matching the branch. This is squash provenance even
 though the new commit hash differs. If the record is outside the page, follow
-`next_command` until found or `complete` is true. A truncated page without a
+`recommended_next_commands` until found or `complete` is true. A truncated page without a
 match leaves the answer unconfirmed; a later parent commit does not undo an
 earlier landing.
 
@@ -160,10 +160,8 @@ oak branch triage [--against main] [--only BUCKET] [--json]
 certified against `main`); `oak merge --dry-run --json` verifies `main`'s head
 against the remote and gives the certified prediction for the current branch.
 
-Reviews and triage rows keep a `checks` object for the JSON contract. Oak
-runs no checks on the server any more, so it is always `required: false`,
-`state: "not_queried"`, `reason: "ci_removed"`, and `merge_allowed` rests on
-the VCS gates alone: a clean, certified merge prediction that recommends
+Oak runs no checks on the server, so `merge_allowed` rests on the VCS gates
+alone: a clean, certified merge prediction that recommends
 merging, from a clean worktree. Run the project's tests yourself before you
 merge.
 

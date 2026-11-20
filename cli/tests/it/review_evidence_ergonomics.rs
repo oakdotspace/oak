@@ -657,7 +657,7 @@ async fn fb432_remote_log_walks_verified_first_parents_with_merge_source_and_hon
     );
     assert_eq!(rows[1]["hash"], main[1].hash.to_string());
     assert!(rows[1].get("merge_source_branch").is_none());
-    let next = page["next_command"].as_str().unwrap();
+    let next = page["recommended_next_commands"][0].as_str().unwrap();
     assert_eq!(
         next,
         format!(

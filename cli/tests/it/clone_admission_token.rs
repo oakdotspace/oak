@@ -167,7 +167,7 @@ async fn oversized_admission_token_is_a_compact_typed_error_with_a_working_retry
     let uri = server.uri();
 
     let output = oak_async(&home, &work)
-        .args(["clone", "oak/repo", "my dest", "--remote", &uri, "--json"])
+        .args(["clone", "oak/repo", "my dest", "--server", &uri, "--json"])
         .output()
         .await
         .unwrap();
@@ -200,7 +200,7 @@ async fn oversized_admission_token_is_a_compact_typed_error_with_a_working_retry
         "{message}"
     );
     assert!(!message.contains("fb-"), "{message}");
-    let retry = format!("oak clone --shallow oak/repo 'my dest' --remote {uri} --json");
+    let retry = format!("oak clone --shallow oak/repo 'my dest' --server {uri} --json");
     assert_eq!(
         error["recommended_next_commands"],
         serde_json::json!([retry])
@@ -253,7 +253,7 @@ async fn oversized_admission_token_text_error_is_bounded_and_keeps_every_flag() 
     // Human output, a deprecated `--full`, and a sparse cone.
     let output = oak_async(&root, &root)
         .args([
-            "clone", "--full", "-r", &uri, "oak/repo", "--path", "docs", "--", "dest",
+            "clone", "--full", "--server", &uri, "oak/repo", "--path", "docs", "--", "dest",
         ])
         .output()
         .await
@@ -265,7 +265,7 @@ async fn oversized_admission_token_text_error_is_bounded_and_keeps_every_flag() 
     assert!(!stderr.contains("QUJDQUJD"));
     assert!(
         stderr.contains(&format!(
-            "If a clone without history is acceptable: oak clone --shallow -r {uri} oak/repo --path docs -- dest"
+            "If a clone without history is acceptable: oak clone --shallow --server {uri} oak/repo --path docs -- dest"
         )),
         "{stderr}"
     );

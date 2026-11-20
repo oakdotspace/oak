@@ -112,7 +112,8 @@ async fn fetch_remote_override_other_origin_sends_no_auth_and_fails() {
             .await;
         let home = tempfile::tempdir().unwrap();
         let co = checkout(home.path(), Some(&origin_a.uri()), Some(&origin_a.uri())).await;
-        let output = run(oak_command(home.path(), &co).args(["fetch", "-r", &other.uri()])).await;
+        let output =
+            run(oak_command(home.path(), &co).args(["fetch", "--server", &other.uri()])).await;
         let (count, auth) = auth_headers(&other).await;
         assert!(count > 0, "{mode}: other never contacted");
         assert!(auth.is_empty(), "{mode}: other got {auth:?}");
@@ -210,7 +211,8 @@ async fn legacy_key_without_parseable_binding_is_not_rebound_by_retarget() {
         let home = tempfile::tempdir().unwrap();
         let co = checkout(home.path(), stored, None).await;
         let _ =
-            run(oak_command(home.path(), &co).args(["push", "-r", &other.uri(), "--json"])).await;
+            run(oak_command(home.path(), &co).args(["push", "--server", &other.uri(), "--json"]))
+                .await;
         let _ = run(oak_command(home.path(), &co).args(["pull"])).await;
         let (count, auth) = auth_headers(&other).await;
         assert!(count > 0);

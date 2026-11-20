@@ -228,7 +228,8 @@ fn current_description(dir: &Path) -> String {
     assert!(out.status.success(), "branch list failed: {}", stderr(&out));
     let rows: serde_json::Value =
         serde_json::from_slice(&out.stdout).expect("branch list should emit JSON");
-    rows.as_array()
+    rows["branches"]
+        .as_array()
         .and_then(|branches| {
             branches
                 .iter()
@@ -437,7 +438,7 @@ fn commit_message_flag_explains_branch_descriptions() {
     let commits: serde_json::Value =
         serde_json::from_slice(&log.stdout).expect("log should emit JSON");
     assert_eq!(
-        commits.as_array().unwrap().len(),
+        commits["commits"].as_array().unwrap().len(),
         1,
         "refused commit -m must not create a commit"
     );
@@ -680,7 +681,8 @@ fn log_derives_missing_imported_change_index_without_rewriting_history() {
     drop(repo);
     let filtered = oak(temp.path(), &["log", "a.txt", "--json"]);
     assert!(filtered.status.success(), "{:?}", filtered);
-    let rows: serde_json::Value = serde_json::from_slice(&filtered.stdout).unwrap();
+    let rows: serde_json::Value =
+        serde_json::from_slice::<serde_json::Value>(&filtered.stdout).unwrap()["commits"].take();
     assert_eq!(rows.as_array().unwrap().len(), 3, "{rows}");
     assert!(rows
         .as_array()
@@ -689,7 +691,8 @@ fn log_derives_missing_imported_change_index_without_rewriting_history() {
         .all(|row| row["files_changed"] == 1));
     let picked = oak(temp.path(), &["log", "a.txt", "-S", "second", "--json"]);
     assert!(picked.status.success());
-    let rows: serde_json::Value = serde_json::from_slice(&picked.stdout).unwrap();
+    let rows: serde_json::Value =
+        serde_json::from_slice::<serde_json::Value>(&picked.stdout).unwrap()["commits"].take();
     assert_eq!(rows.as_array().unwrap().len(), 2, "{rows}");
     let verbose = oak(temp.path(), &["log", "-v"]);
     assert!(verbose.status.success());
@@ -733,7 +736,7 @@ fn log_missing_imported_parent_does_not_invent_added_files() {
     let output = oak(temp.path(), &["log", "a.txt", "--json"]);
     assert!(output.status.success(), "{output:?}");
     let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(rows, serde_json::json!([]));
+    assert_eq!(rows["commits"], serde_json::json!([]));
     assert!(String::from_utf8_lossy(&output.stderr).contains("is not local"));
 }
 

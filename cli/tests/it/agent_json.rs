@@ -586,7 +586,7 @@ fn status_json_contains_expected_fields_and_full_description() {
 
     let json = json_stdout(&oak(dir, &["status", "--json"]));
 
-    assert_eq!(json["schema_version"], 1);
+    assert_eq!(json["schema_version"], 2);
     assert_eq!(json["branch_description"], desc);
     assert_eq!(json["branch_status"], "open");
     assert_eq!(json["parent"], "main");
@@ -605,7 +605,7 @@ fn status_json_contains_expected_fields_and_full_description() {
     assert!(json["branch"].as_str().unwrap().starts_with("tester-"));
     assert!(json["head"].as_str().unwrap().len() >= 40);
 
-    let changes = json["changes"].as_array().unwrap();
+    let changes = json["working_changes"]["changes"].as_array().unwrap();
     assert!(changes
         .iter()
         .any(|c| c["path"] == "tracked.txt" && c["status"] == "modified"));
@@ -616,7 +616,6 @@ fn status_json_contains_expected_fields_and_full_description() {
     // The append-only `changes` alias remains, while the authoritative sets
     // distinguish uncommitted work from the committed branch contribution.
     assert_eq!(json["working_changes"]["base"], json["head"]);
-    assert_eq!(json["working_changes"]["changes"], json["changes"]);
     let branch_changes = json["branch_changes"]["changes"].as_array().unwrap();
     assert!(branch_changes
         .iter()
@@ -696,7 +695,10 @@ fn status_json_compact_bounds_changes_but_preserves_recall_metadata() {
     }
 
     let full = json_stdout(&oak(dir, &["status", "--json"]));
-    assert_eq!(full["changes"].as_array().unwrap().len(), 25);
+    assert_eq!(
+        full["working_changes"]["changes"].as_array().unwrap().len(),
+        25
+    );
 
     let compact = json_stdout(&oak(dir, &["status", "--json", "--compact"]));
 
@@ -757,7 +759,7 @@ fn status_json_contains_repo_branch_and_progress_metadata() {
 
     let json = json_stdout(&oak(dir, &["status", "--json"]));
 
-    assert_eq!(json["schema_version"], 1);
+    assert_eq!(json["schema_version"], 2);
     assert!(json["branch"].as_str().unwrap().starts_with("tester-"));
     assert_eq!(json["branch_description"], desc);
     assert_eq!(json["parent"], "main");
@@ -1743,7 +1745,7 @@ async fn agent_state_json_blocks_finish_for_linked_checkout_without_auth() {
     assert_eq!(json["finish_eligible"], false);
     assert_eq!(json["blocking_reason"], "auth_missing");
     let commands = json["recommended_next_commands"].as_array().unwrap();
-    assert_eq!(commands[0], format!("oak login -r {}", server.uri()));
+    assert_eq!(commands[0], format!("oak login --server {}", server.uri()));
     assert!(!commands
         .iter()
         .any(|cmd| cmd.as_str().unwrap().starts_with("oak finish")));
@@ -1957,7 +1959,7 @@ async fn finish_json_without_credentials_refuses_prod_like_server_before_any_mut
         assert_eq!(json["error"]["finish"]["blocker"], "auth_missing");
         assert_eq!(
             json["error"]["finish"]["retry_command"],
-            format!("oak login -r {}", server.uri())
+            format!("oak login --server {}", server.uri())
         );
         assert!(
             server
@@ -2252,9 +2254,9 @@ async fn explicit_blank_remote_is_rejected_before_defaulting_or_env_fallback() {
     let env_url = env_server.uri();
 
     for args in [
-        vec!["whoami", "-r", "   "],
+        vec!["whoami", "--server", "   "],
         vec!["page", "list", "--remote", "   "],
-        vec!["clone", "-r", "   ", "oak/oak", "blank-remote-clone"],
+        vec!["clone", "--server", "   ", "oak/oak", "blank-remote-clone"],
     ] {
         let out = oak_with_env(dir, &args, &[("OAK_REMOTE", env_url.as_str())]);
         assert_eq!(
@@ -3262,13 +3264,15 @@ fn log_json_is_an_array_of_commit_objects() {
     let temp = fixture_repo();
 
     let json = json_stdout(&oak(temp.path(), &["log", "--json"]));
-    let commits = json.as_array().expect("log JSON should be an array");
+    let commits = json["commits"]
+        .as_array()
+        .expect("log JSON should list commits");
     assert_eq!(commits.len(), 1);
     let commit = &commits[0];
     assert!(commit["hash"].as_str().unwrap().len() >= 40);
     assert!(commit["timestamp"].as_str().unwrap().contains('T'));
     assert!(commit["branch"].as_str().unwrap().starts_with("tester-"));
-    assert_eq!(commit["description_or_subject"], "1 file");
+    assert_eq!(commit["description"], "1 file");
     assert_eq!(commit["files_changed"], 1);
 }
 
@@ -3284,7 +3288,9 @@ fn log_json_path_filter_respects_explicit_limit() {
     }
 
     let json = json_stdout(&oak(dir, &["log", "--json", "-n", "2", "tracked.txt"]));
-    let commits = json.as_array().expect("log JSON should be an array");
+    let commits = json["commits"]
+        .as_array()
+        .expect("log JSON should list commits");
 
     assert_eq!(commits.len(), 2);
     assert!(commits
@@ -3306,7 +3312,9 @@ fn log_json_regex_pickaxe_filters_and_reports_matched_paths() {
     assert!(oak(dir, &["commit"]).status.success());
 
     let json = json_stdout(&oak(dir, &["log", "--json", "-G", r"fn handle_\w+_\d+"]));
-    let commits = json.as_array().expect("log JSON should be an array");
+    let commits = json["commits"]
+        .as_array()
+        .expect("log JSON should list commits");
     assert_eq!(commits.len(), 1, "only the matching commit: {json}");
     let commit = &commits[0];
     assert_eq!(commit["files_changed"], 3);
@@ -3324,14 +3332,16 @@ fn log_json_regex_pickaxe_filters_and_reports_matched_paths() {
 
     // Without a pickaxe the field is omitted entirely (append-only schema).
     let json = json_stdout(&oak(dir, &["log", "--json"]));
-    let commits = json.as_array().expect("log JSON should be an array");
+    let commits = json["commits"]
+        .as_array()
+        .expect("log JSON should list commits");
     assert!(commits
         .iter()
         .all(|commit| commit.get("pickaxe_matched_paths").is_none()));
 
     // A pickaxe with no matches is an empty array, not an error.
     let json = json_stdout(&oak(dir, &["log", "--json", "-G", "no_such_pattern"]));
-    assert_eq!(json.as_array().expect("array").len(), 0);
+    assert_eq!(json["commits"].as_array().expect("array").len(), 0);
 }
 
 #[test]
@@ -3363,12 +3373,14 @@ fn branch_list_json_defaults_from_bare_branch_command() {
     let temp = fixture_repo();
 
     let json = json_stdout(&oak(temp.path(), &["branch", "list", "--json"]));
-    let branches = json
+    assert_eq!(json["schema_version"], 2);
+    assert_eq!(json["kind"], "branch_list");
+    let branches = json["branches"]
         .as_array()
-        .expect("branch list JSON should be an array");
+        .expect("branch list JSON should list branches");
     assert_eq!(branches.len(), 1);
     let branch = &branches[0];
-    assert_eq!(branch["schema_version"], 1);
+    assert!(branch.get("schema_version").is_none());
     assert!(branch["name"].as_str().unwrap().starts_with("tester-"));
     assert!(branch["head"].as_str().unwrap().len() >= 40);
     assert_eq!(branch["description"], Value::Null);
@@ -3403,7 +3415,7 @@ fn branch_show_json_matches_list_row_without_requiring_current_branch() {
         .success());
 
     let list = json_stdout(&oak(dir, &["branch", "list", "--json"]));
-    let branches = list.as_array().unwrap();
+    let branches = list["branches"].as_array().unwrap();
     let listed = branches
         .iter()
         .find(|branch| branch["name"] == "feature-show-json")
@@ -3456,7 +3468,7 @@ async fn remote_branch_list_and_show_do_not_switch_checkout() {
         dir,
         &["branch", "list", "--remote", "--status", "open", "--json"],
     ));
-    let branches = list.as_array().unwrap();
+    let branches = list["branches"].as_array().unwrap();
     assert_eq!(branches.len(), 2, "closed branch should be filtered out");
     assert!(branches
         .iter()
@@ -3585,13 +3597,13 @@ fn close_local_branch_json_persists_reason_in_list_and_show() {
     let listed = json_stdout(&oak(
         dir,
         &["branch", "list", "--status", "closed", "--json"],
-    ))
-    .as_array()
-    .unwrap()
-    .iter()
-    .find(|branch| branch["name"] == "feature-close-reason")
-    .expect("closed branch should appear in filtered list")
-    .clone();
+    ))["branches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|branch| branch["name"] == "feature-close-reason")
+        .expect("closed branch should appear in filtered list")
+        .clone();
     assert_eq!(listed["status"], "closed");
     assert_eq!(listed["close_reason"], "stale");
 
@@ -3878,7 +3890,7 @@ fn branch_diff_and_review_json_include_changed_files_and_lineage() {
     );
 
     let review = json_stdout(&oak(dir, &["branch", "review", "feature-json", "--json"]));
-    assert_eq!(review["schema_version"], 1);
+    assert_eq!(review["schema_version"], 2);
     assert_eq!(review["changed_file_count"], 1);
     assert!(review["merge_preview"].is_null());
     assert!(review["files_identical_to_against"]["available"]
@@ -5041,10 +5053,6 @@ fn branch_review_triage_empty_branch_recommends_close() {
     assert_eq!(review["dirty_file_count"], 0);
     assert_eq!(review["contribution"], "empty");
     assert_eq!(review["merge_allowed"], false);
-    assert_eq!(review["checks"]["required"], false);
-    assert_eq!(review["checks"]["reason"], "ci_removed");
-    assert_eq!(review["checks"]["known_passed"], false);
-    assert_eq!(review["checks"]["source"], Value::Null);
     assert_eq!(review["vcs_merge_safe"], Value::Null);
     assert_eq!(
         review["recommended_next_commands"],
@@ -5541,7 +5549,7 @@ fn branch_triage_json_emits_one_row_per_open_branch_without_switching_checkout()
         ],
     ));
 
-    assert_eq!(triage["schema_version"], 1);
+    assert_eq!(triage["schema_version"], 2);
     assert_eq!(triage["against"], "main");
     assert_eq!(triage["remote"], false);
     let rows = triage["rows"].as_array().unwrap();
@@ -5557,7 +5565,7 @@ fn branch_triage_json_emits_one_row_per_open_branch_without_switching_checkout()
     assert!(rows.iter().all(|row| row.get("mergeability").is_some()));
     assert!(rows.iter().all(|row| row.get("contribution").is_some()));
     assert!(rows.iter().all(|row| row.get("target_risk").is_some()));
-    assert!(rows.iter().all(|row| row.get("checks").is_some()));
+    assert!(rows.iter().all(|row| row.get("checks").is_none()));
     assert_eq!(current_branch(dir), original_branch);
 }
 
@@ -5798,7 +5806,7 @@ async fn remote_branch_triage_json_does_not_switch_checkout() {
         ],
     ));
 
-    assert_eq!(triage["schema_version"], 1);
+    assert_eq!(triage["schema_version"], 2);
     assert_eq!(triage["against"], "main");
     assert_eq!(triage["remote"], true);
     let rows = triage["rows"].as_array().unwrap();
@@ -6121,7 +6129,7 @@ fn log_with_hash_like_argument_hints_that_log_takes_paths() {
 
     let out = oak(temp.path(), &["log", "--json", "deadbeef1234"]);
     assert!(out.status.success());
-    assert_eq!(json_stdout(&out), serde_json::json!([]));
+    assert_eq!(json_stdout(&out)["commits"], serde_json::json!([]));
     assert!(stderr(&out).contains("takes path filters, not revisions"));
 
     // A real path that matches nothing is not second-guessed.

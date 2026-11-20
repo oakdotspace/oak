@@ -946,7 +946,7 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
                 "{} of {} chunk(s) could not be downloaded (e.g. {sample}…). The chunk \
                  CDN batch endpoint returned an incomplete response and the per-chunk \
                  fallback also failed — this is usually transient, so retry the command. \
-                 (Run with OAK_VERBOSE=1 to see which chunks failed.)",
+                 (Run with OAK_TIMINGS=1 to see which chunks failed.)",
                 still_missing.len(),
                 all_missing_hashes.len(),
             )));

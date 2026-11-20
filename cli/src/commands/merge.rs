@@ -3510,7 +3510,7 @@ mod tests {
         assert!(message.contains("apps/web (@group/web)"), "{message}");
         assert!(message.contains("only an org admin"), "{message}");
         assert!(
-            message.contains("2 boundary(ies) you can't see"),
+            message.contains("2 path rule(s) you can't see"),
             "{message}"
         );
         assert!(!message.contains("remote text"), "{message}");

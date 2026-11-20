@@ -511,7 +511,7 @@ async fn transition_noop_and_clear_notes_keep_distinct_payloads_and_parent_flags
         let mut args = vec![
             "feedback",
             "--json",
-            "--remote",
+            "--server",
             &remote,
             "transition",
             "fb-165",
@@ -793,7 +793,7 @@ async fn inventory_list_preserves_flag_placement_and_omits_unknown_fields() {
         vec![
             "feedback",
             "--json",
-            "--remote",
+            "--server",
             &server.uri(),
             "list",
             "--status",
@@ -807,7 +807,7 @@ async fn inventory_list_preserves_flag_placement_and_omits_unknown_fields() {
             "feedback",
             "list",
             "--json",
-            "--remote",
+            "--server",
             &server.uri(),
             "--status",
             "planned",
@@ -858,11 +858,11 @@ async fn inventory_show_uses_direct_reference_and_effective_remote() {
         home.path(),
         &[
             "feedback",
-            "--remote",
+            "--server",
             &origin.uri(),
             "show",
             "165",
-            "--remote",
+            "--server",
             &target.uri(),
             "--json",
         ],
@@ -1047,7 +1047,7 @@ fn fixture_repo(dir: &Path, remote: &str) {
         .unwrap();
 }
 
-/// Write `~/.config/oak/credentials` for `server` — what `oak login --remote
+/// Write `~/.config/oak/credentials` for `server` — what `oak login --server
 /// <server>` would have left behind.
 fn login(home: &Path, server: &str, token: &str) {
     let dir = home.join(".config/oak");
@@ -1416,7 +1416,7 @@ async fn link_json_is_self_describing_and_its_undo_command_is_runnable() {
     assert_eq!(
         undo,
         format!(
-            "oak feedback unlink fb-165 --link-id lnk-1 --remote {}",
+            "oak feedback unlink fb-165 --link-id lnk-1 --server {}",
             server.uri()
         )
     );
@@ -1453,7 +1453,7 @@ async fn unlink_json_reports_the_link_it_removed() {
     assert_eq!(
         payload["recommended_next_commands"][0],
         format!(
-            "oak feedback link fb-165 --repo oak/oak --branch tester-fb --remote {}",
+            "oak feedback link fb-165 --repo oak/oak --branch tester-fb --server {}",
             server.uri()
         )
     );
@@ -1489,12 +1489,12 @@ async fn remote_and_json_are_identical_before_or_after_the_subcommand() {
     let before = oak(
         work.path(),
         home.path(),
-        &["feedback", "--json", "--remote", &uri, "link", "fb-165"],
+        &["feedback", "--json", "--server", &uri, "link", "fb-165"],
     );
     let after = oak(
         work.path(),
         home.path(),
-        &["feedback", "link", "fb-165", "--json", "--remote", &uri],
+        &["feedback", "link", "fb-165", "--json", "--server", &uri],
     );
 
     assert_eq!(code(&before), 0, "{}", stderr(&before));
@@ -1525,12 +1525,12 @@ async fn unlink_remote_and_json_are_identical_before_or_after_the_subcommand() {
     let before = oak(
         work.path(),
         home.path(),
-        &["feedback", "--json", "--remote", &uri, "unlink", "fb-165"],
+        &["feedback", "--json", "--server", &uri, "unlink", "fb-165"],
     );
     let after = oak(
         work.path(),
         home.path(),
-        &["feedback", "unlink", "fb-165", "--json", "--remote", &uri],
+        &["feedback", "unlink", "fb-165", "--json", "--server", &uri],
     );
     assert_eq!(code(&before), 0, "{}", stderr(&before));
     assert_eq!(code(&after), 0, "{}", stderr(&after));
@@ -1565,7 +1565,7 @@ async fn bare_feedback_still_submits_unchanged() {
             "feedback",
             "-m",
             "the editor flow is great",
-            "--remote",
+            "--server",
             &server.uri(),
         ],
     );
@@ -1595,7 +1595,7 @@ async fn the_feature_request_alias_and_json_flag_still_work() {
             "-m",
             "dark mode",
             "--json",
-            "--remote",
+            "--server",
             &server.uri(),
         ],
     );
@@ -1615,7 +1615,7 @@ async fn bare_feedback_without_a_message_still_exits_two() {
         home.path(),
         &[
             "feedback",
-            "--remote",
+            "--server",
             &format!("http://127.0.0.1:{}", dead_port()),
         ],
     );
@@ -1985,7 +1985,7 @@ async fn the_effective_remotes_own_credential_is_the_one_sent() {
     let out = oak(
         work.path(),
         home.path(),
-        &["feedback", "link", "fb-165", "--remote", &server.uri()],
+        &["feedback", "link", "fb-165", "--server", &server.uri()],
     );
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     let sent = authorizations(&server).await;
@@ -2032,7 +2032,7 @@ async fn a_checkout_credential_is_never_sent_to_an_overridden_remote() {
         let out = oak(
             work.path(),
             home.path(),
-            &["feedback", verb, "fb-165", "--remote", &hostile.uri()],
+            &["feedback", verb, "fb-165", "--server", &hostile.uri()],
         );
         assert_eq!(
             code(&out),
@@ -2103,7 +2103,7 @@ async fn an_explicit_oak_api_key_is_honored_for_the_named_remote() {
     let out = oak_env(
         work.path(),
         home.path(),
-        &["feedback", "link", "fb-165", "--remote", &server.uri()],
+        &["feedback", "link", "fb-165", "--server", &server.uri()],
         &[("OAK_API_KEY", "explicit-key")],
     );
     assert_eq!(code(&out), 0, "{}", stderr(&out));
@@ -2304,7 +2304,7 @@ async fn undo_and_relink_keep_the_overridden_remote() {
             "feedback",
             "link",
             "fb-165",
-            "--remote",
+            "--server",
             &target.uri(),
             "--json",
         ],
@@ -2442,7 +2442,7 @@ async fn json_recommendations_preserve_server_values_through_a_real_shell() {
                 }
             })
             .collect();
-        expected.extend(["--remote".to_string(), server.uri()]);
+        expected.extend(["--server".to_string(), server.uri()]);
         assert_eq!(actual, expected);
     }
 }

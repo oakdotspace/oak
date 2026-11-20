@@ -2549,7 +2549,7 @@ async fn test_clone_branch_clones_then_switches_to_remote_branch() {
         temp.path(),
         &[
             "clone",
-            "--remote",
+            "--server",
             &remote,
             "--branch",
             "remote-feature",
@@ -2672,7 +2672,7 @@ async fn test_legacy_clone_branch_preserves_a_headless_branch_seeded_at_main() {
         temp.path(),
         &[
             "clone",
-            "--remote",
+            "--server",
             &server.uri(),
             "--branch",
             "remote-feature",

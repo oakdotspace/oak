@@ -70,11 +70,11 @@ pub enum NextCommand {
     SwitchCreatePlaceholder,
     /// `oak push --repo <org>/<repo>` (placeholder).
     PushRepoPlaceholder,
-    /// `oak push --remote=REMOTE`
+    /// `oak push --server=REMOTE`
     PushToRemote { remote: String },
-    /// `oak login --remote=REMOTE`
+    /// `oak login --server=REMOTE`
     Login { remote: String },
-    /// `oak whoami --remote=REMOTE`
+    /// `oak whoami --server=REMOTE`
     Whoami { remote: String },
     /// `oak repo list --json`
     RepoListJson,
@@ -227,11 +227,11 @@ impl NextCommand {
                 crate::commands::push::PUSH_REPO_PLACEHOLDER_COMMAND.to_string()
             }
             NextCommand::PushToRemote { remote } => {
-                format!("oak push --remote={}", shell_quote(remote))
+                format!("oak push --server={}", shell_quote(remote))
             }
-            NextCommand::Login { remote } => format!("oak login --remote={}", shell_quote(remote)),
+            NextCommand::Login { remote } => format!("oak login --server={}", shell_quote(remote)),
             NextCommand::Whoami { remote } => {
-                format!("oak whoami --remote={}", shell_quote(remote))
+                format!("oak whoami --server={}", shell_quote(remote))
             }
             NextCommand::RepoListJson => "oak repo list --json".to_string(),
             NextCommand::BranchListJson => "oak branch list --json".to_string(),

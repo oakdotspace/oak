@@ -420,9 +420,9 @@ fn finish_auth_missing_error(remote: &str) -> OakError {
     finish_preflight_error(
         oak_core::FinishBlocker::AuthMissing,
         format!(
-            "oak finish requires credentials for {remote} before it can finalize. Run `oak login -r {remote}` and retry."
+            "oak finish requires credentials for {remote} before it can finalize. Run `oak login --server {remote}` and retry."
         ),
-        Some(format!("oak login -r {}", output::shell_quote(remote))),
+        Some(format!("oak login --server {}", output::shell_quote(remote))),
         &["oak status --json"],
     )
 }
@@ -518,9 +518,9 @@ fn finish_remote_preflight_error(remote: &str, endpoint: &str, error: OakError) 
         finish_preflight_error(
             oak_core::FinishBlocker::AuthFailed,
             format!(
-                "oak finish could not authenticate to remote repo {endpoint} at {remote} before mutating local state: {error}. Run `oak login -r {remote}` and retry."
+                "oak finish could not authenticate to remote repo {endpoint} at {remote} before mutating local state: {error}. Run `oak login --server {remote}` and retry."
             ),
-            Some(format!("oak login -r {}", output::shell_quote(remote))),
+            Some(format!("oak login --server {}", output::shell_quote(remote))),
             &["oak status --json"],
         )
     } else {

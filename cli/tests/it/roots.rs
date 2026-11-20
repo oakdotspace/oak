@@ -424,7 +424,7 @@ async fn push_then_pull_round_trips_and_sends_only_new_content() {
 
     // The checkout never sees roots/ops/.
     let status = ok_json(&oak(&f.a, &f.home, &["status", "--json"]));
-    let changes = status["changes"].as_array().unwrap();
+    let changes = status["working_changes"]["changes"].as_array().unwrap();
     assert!(
         changes
             .iter()
@@ -523,7 +523,7 @@ async fn a_root_started_from_main_pulls_its_base_and_pushes_only_new_content() {
     // The checkout ignores it, `.oak/` inside it included.
     let status = ok_json(&oak(&f.a, &f.home, &["status", "--json"]));
     assert!(
-        status["changes"]
+        status["working_changes"]["changes"]
             .as_array()
             .unwrap()
             .iter()

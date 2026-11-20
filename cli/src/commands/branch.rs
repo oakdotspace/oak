@@ -222,7 +222,15 @@ pub fn list_branches_json(path: &Path, status: Option<&str>) -> Result<()> {
     if let Some(status) = status.filter(|status| *status != "all") {
         branches.retain(|branch| branch.status == status);
     }
-    output::print_json(&branches)
+    for branch in &mut branches {
+        branch.schema_version = None;
+    }
+    output::print_json(&output::BranchListJson {
+        schema_version: output::BRANCH_LIST_SCHEMA_VERSION,
+        kind: "branch_list",
+        remote: false,
+        branches,
+    })
 }
 
 /// List branch metadata directly from the configured remote without switching
@@ -230,12 +238,18 @@ pub fn list_branches_json(path: &Path, status: Option<&str>) -> Result<()> {
 pub async fn list_remote_branches_json(path: &Path, status: Option<&str>) -> Result<()> {
     let remote = RemoteWorkspace::open(path)?.remote;
     let branches = fetch_remote_branches_with_status(&remote, status.unwrap_or("open")).await?;
-    output::print_json(
-        &branches
+    output::print_json(&output::BranchListJson {
+        schema_version: output::BRANCH_LIST_SCHEMA_VERSION,
+        kind: "branch_list",
+        remote: true,
+        branches: branches
             .into_iter()
-            .map(RemoteBranchJson::from)
-            .collect::<Vec<_>>(),
-    )
+            .map(|branch| RemoteBranchJson {
+                schema_version: None,
+                ..RemoteBranchJson::from(branch)
+            })
+            .collect(),
+    })
 }
 
 /// Close a branch, preventing further commits.
@@ -533,7 +547,7 @@ fn branch_json_row(
 ) -> Result<output::BranchJson> {
     let head = repo.get_branch_head(&branch.name)?.map(|h| h.to_string());
     Ok(output::BranchJson {
-        schema_version: crate::work_state::SCHEMA_VERSION,
+        schema_version: Some(crate::work_state::SCHEMA_VERSION),
         current: current == Some(branch.name.as_str()),
         name: branch.name,
         head,
@@ -656,7 +670,9 @@ struct RemoteBranchList {
 
 #[derive(Debug, Serialize)]
 struct RemoteBranchJson {
-    schema_version: u32,
+    /// Set on `branch show --remote`; list rows leave it to the list document.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    schema_version: Option<u32>,
     name: String,
     head: Option<String>,
     description: Option<String>,
@@ -672,7 +688,7 @@ struct RemoteBranchJson {
 impl From<RemoteBranchData> for RemoteBranchJson {
     fn from(branch: RemoteBranchData) -> Self {
         Self {
-            schema_version: crate::work_state::SCHEMA_VERSION,
+            schema_version: Some(crate::work_state::SCHEMA_VERSION),
             name: branch.name,
             head: branch.head,
             description: branch.description,
@@ -1551,7 +1567,7 @@ pub(crate) fn metadata_sync_failure(
     }
     let login_command = metadata_rejection_is_auth(&error).then(|| {
         format!(
-            "oak login --remote={}",
+            "oak login --server={}",
             crate::output::shell_quote(&crate::http::redact_url_userinfo(
                 remote.trim_end_matches('/')
             ))

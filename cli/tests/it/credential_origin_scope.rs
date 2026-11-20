@@ -224,7 +224,7 @@ async fn refused_explicit_push_preserves_remote_and_never_sends_repository_key()
         let fx = fixture(&origin_a.uri(), binding).await;
         let output = run(oak_command(fx.home.path(), &fx.checkout).args([
             "push",
-            "-r",
+            "--server",
             &other.uri(),
             "--json",
         ]))
@@ -255,7 +255,7 @@ async fn refused_explicit_push_preserves_remote_and_never_sends_repository_key()
 
 #[tokio::test]
 async fn persisted_foreign_remote_never_receives_repository_key_from_any_family() {
-    // The state a legacy `oak push -r <other>` leaves behind: RemoteUrl now
+    // The state a legacy `oak push --server <other>` leaves behind: RemoteUrl now
     // names another server while the key was issued by origin A.
     let origin_a = server_answering(404).await;
     let fx = fixture(&origin_a.uri(), KeyBinding::Bound).await;
@@ -364,8 +364,8 @@ async fn origin_comparison_is_normalized_not_textual() {
 async fn pull_and_fetch_remote_overrides_never_send_repository_key() {
     for binding in [KeyBinding::Bound, KeyBinding::Legacy] {
         let cases: &[(&str, bool, &[&str])] = &[
-            ("pull -r", false, &["pull", "-r"]),
-            ("fetch -r", false, &["fetch", "-r"]),
+            ("pull -r", false, &["pull", "--server"]),
+            ("fetch -r", false, &["fetch", "--server"]),
             ("OAK_REMOTE pull", true, &["pull"]),
             ("OAK_REMOTE fetch", true, &["fetch"]),
         ];
@@ -402,7 +402,7 @@ async fn remote_flag_families_inside_checkout_never_send_repository_key() {
             &["feedback", "-m", "hello", "--remote"],
         ),
         ("page show --remote", &["page", "show", "docs", "--remote"]),
-        ("clone -r", &["clone", "oak/other", "cloned", "-r"]),
+        ("clone -r", &["clone", "oak/other", "cloned", "--server"]),
     ];
     for (label, args) in cases {
         let origin_a = server_answering(404).await;
@@ -476,7 +476,7 @@ async fn auth_status_follows_origin_binding_after_retarget() {
         // A refused override contacts B without A's key and keeps A linked.
         let refused = run(oak_command(fx.home.path(), &fx.checkout).args([
             "push",
-            "-r",
+            "--server",
             &other.uri(),
             "--json",
         ]))
@@ -523,7 +523,7 @@ async fn auth_status_never_sends_an_unbound_legacy_key() {
         // A refused retarget must not mutate even the legacy origin marker.
         let refused = run(oak_command(fx.home.path(), &fx.checkout).args([
             "push",
-            "-r",
+            "--server",
             &other.uri(),
             "--json",
         ]))

@@ -61,6 +61,13 @@ failures are JSON documents too.
 `oak branch list --remote` and `oak branch triage` cover open branches;
 pass `--status closed` or `--status all` for the others.
 
+List commands print one object, never a bare array: `oak log --json` is
+`{"schema_version":2,"kind":"log","commits":[…]}` and `oak branch list
+--json` (local or `--remote`) is `{"schema_version":2,"kind":"branch_list",
+"remote":…,"branches":[…]}`. Commit rows carry `description` (the branch
+description for a merge on main, else the first message line, else a file
+count).
+
 ## Failures under --json
 
 `--json` is a property of the invocation. Whatever goes wrong — including a
@@ -254,7 +261,7 @@ These are interactive without flags and will hang or fail unattended:
   or that remote's own `oak login`, never this checkout's key. Oak API
   requests never follow redirects. A key from an older client whose stored
   remote is missing or unparseable is pinned as unbound on the first retarget
-  and never sent again; recover with `oak login -r <remote>` or a fresh
+  and never sent again; recover with `oak login --server <remote>` or a fresh
   `oak clone`.
 - `OAK_API_KEY` — explicit credential for this invocation. It takes
   precedence over every stored credential and is sent to **whatever server
@@ -285,7 +292,7 @@ These are interactive without flags and will hang or fail unattended:
 - `OAK_ALLOW_PARTIAL_CLONE` — recovery only: skip blobs a broken server failed
   to ship instead of erroring.
 - `OAK_AUTHOR` — commit author override; `OAK_EMAIL` — `oak feedback` contact.
-- `OAK_VERBOSE` (timings), `OAK_LOG` (tracing filter), `OAK_PROGRESS`
+- `OAK_TIMINGS` (timings), `OAK_LOG` (tracing filter), `OAK_PROGRESS`
   (`always`/`never`/auto), `OAK_SPINNER`, `NO_COLOR`, `CLICOLOR_FORCE`, `CI`.
 - `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` / `NO_PROXY` (and lowercase
   forms) are honored by Oak's HTTP client for every remote request.

@@ -47,13 +47,13 @@ async fn qa_repo_list_never_echoes_server_error_bodies() {
                 oak_env(
                     &home_path,
                     &home_path,
-                    &["repo", "list", "--json", "--remote", &uri],
+                    &["repo", "list", "--json", "--server", &uri],
                     None,
                 ),
                 oak_env(
                     &home_path,
                     &home_path,
-                    &["repo", "list", "--remote", &uri],
+                    &["repo", "list", "--server", &uri],
                     None,
                 ),
             )

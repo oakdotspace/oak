@@ -545,7 +545,7 @@ fn kept_spellings_are_reported_and_never_committed_back() {
     fs::rename(dir.join("plain.txt"), dir.join("Plain.txt")).unwrap();
     let (_, status, _) = oak_json(dir, &["status", "--json"]);
     assert_eq!(kept_pairs(&status), None, "{status}");
-    let renamed = status["changes"]
+    let renamed = status["working_changes"]["changes"]
         .as_array()
         .unwrap()
         .iter()

@@ -69,7 +69,7 @@ async fn shows_visibility_without_writing() {
                 "--repo",
                 "acme/widgets",
                 "--json",
-                "-r",
+                "--server",
                 &server.uri(),
             ],
         )
@@ -109,7 +109,7 @@ async fn makes_a_repo_public() {
                 "--repo",
                 "acme/widgets",
                 "--json",
-                "-r",
+                "--server",
                 &server.uri(),
             ],
         )
@@ -140,7 +140,7 @@ async fn setting_the_current_visibility_is_a_no_op() {
                 "--repo",
                 "acme/widgets",
                 "--json",
-                "-r",
+                "--server",
                 &server.uri(),
             ],
         )
@@ -167,7 +167,7 @@ async fn non_admin_gets_a_clear_refusal() {
             "private",
             "--repo",
             "acme/widgets",
-            "-r",
+            "--server",
             &server.uri(),
         ],
     )
@@ -193,7 +193,7 @@ async fn never_echoes_server_error_bodies() {
         ] {
             let mut args = args;
             let uri = server.uri();
-            args.extend(["-r", &uri]);
+            args.extend(["--server", &uri]);
             let out = oak(home.path(), &args).await;
             assert!(!out.status.success());
             let all = format!(

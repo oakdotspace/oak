@@ -1007,7 +1007,7 @@ fn checkout(slug: &str, remote: &str, dir: &Path, commit: &str) -> Result<()> {
         // The whole tree, even for a mark with paths: a sparse clone holds
         // commits rebuilt over its folders, whose hashes aren't main's, so
         // it can't restore the exact commit a move or change names.
-        oak(parent, &["clone", slug, &dest, "-r", remote])?;
+        oak(parent, &["clone", slug, &dest, "--server", remote])?;
     } else {
         oak(dir, &["fetch"])?;
     }

@@ -117,7 +117,7 @@ async fn push_reports_remote_move_instead_of_following_redirect() {
         "expected move message, got: {msg}"
     );
     assert!(
-        msg.contains("oak push -r https://oak.space"),
+        msg.contains("oak push --server https://oak.space"),
         "expected actionable -r hint, got: {msg}"
     );
 }
@@ -404,7 +404,7 @@ async fn push_does_not_follow_move_to_untrusted_origin() {
         "expected move message, got: {msg}"
     );
     assert!(
-        msg.contains("oak push -r https://evil.example"),
+        msg.contains("oak push --server https://evil.example"),
         "expected actionable -r hint, got: {msg}"
     );
     assert_eq!(

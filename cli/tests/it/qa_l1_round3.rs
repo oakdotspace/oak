@@ -23,7 +23,7 @@ async fn qa_repo_list_clone_recommendation_targets_the_listed_remote() {
     let home_path = home.path().to_path_buf();
     let output = tokio::task::spawn_blocking(move || {
         Command::new(env!("CARGO_BIN_EXE_oak"))
-            .args(["repo", "list", "--json", "--remote", &uri])
+            .args(["repo", "list", "--json", "--server", &uri])
             .current_dir(&home_path)
             .env("HOME", &home_path)
             .env("OAK_NO_UPDATE_CHECK", "1")
@@ -43,7 +43,7 @@ async fn qa_repo_list_clone_recommendation_targets_the_listed_remote() {
         .find(|c| c.starts_with("oak clone"))
         .expect("a clone recommendation");
     let separator = clone.find(" -- ").expect("positional separator");
-    let remote_flag = format!("--remote={}", server.uri());
+    let remote_flag = format!("--server={}", server.uri());
     let flag_at = clone.find(&remote_flag);
     assert!(
         matches!(flag_at, Some(at) if at < separator),
