@@ -722,17 +722,15 @@ fn status_json_compact_bounds_changes_but_preserves_recall_metadata() {
 }
 
 #[test]
-fn status_compact_requires_json() {
+fn status_compact_implies_json() {
     let temp = fixture_repo();
 
     let out = oak(temp.path(), &["status", "--compact"]);
 
-    assert_eq!(out.status.code(), Some(2));
-    assert!(
-        stderr(&out).contains("required"),
-        "stderr should explain the missing --json requirement:\n{}",
-        stderr(&out)
-    );
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["schema_version"], 1);
+    assert!(json.get("change_count").is_some(), "{json}");
 }
 
 #[test]
@@ -6236,4 +6234,32 @@ fn home_directory_is_never_a_repository_root() {
     let out = oak_with_env(home_path, &["init", "."], &[("HOME", home_env)]);
     assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
     assert!(!home_path.join(".oak/oak.db").exists());
+}
+
+/// Commands whose only output is JSON print it without `--json`.
+#[test]
+fn json_only_commands_imply_json() {
+    let temp = fixture_repo();
+
+    let out = oak(temp.path(), &["agent", "state", "--compact"]);
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(json.get("recommended_next_commands").is_some(), "{json}");
+
+    // A failure of an implied-JSON invocation is one JSON document too.
+    let out = oak(temp.path(), &["branch", "list", "--remote"]);
+    assert!(!out.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(json["error"]["code"].is_string(), "{json}");
+}
+
+/// Without a terminal, `oak switch` with no name is a usage error that says
+/// what to pass.
+#[test]
+fn switch_without_a_name_is_a_usage_error() {
+    let temp = fixture_repo();
+    let out = oak(temp.path(), &["switch"]);
+    assert_eq!(out.status.code(), Some(2), "stderr={}", stderr(&out));
+    assert!(stderr(&out).contains("oak switch NAME"), "{}", stderr(&out));
+    assert!(!stderr(&out).contains("IO error"), "{}", stderr(&out));
 }

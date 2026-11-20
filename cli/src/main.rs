@@ -59,6 +59,56 @@ fn argv_requests_json(args: &[String]) -> bool {
         })
 }
 
+/// Invocations whose only output is a JSON document. Each used to refuse to
+/// run without `--json`; now `--json` is implied, so the first try works and
+/// a failure is still one JSON document. Sets the command's `json` flag and
+/// says whether it did.
+fn imply_json(command: &mut Commands) -> bool {
+    match command {
+        Commands::Merge {
+            dry_run: true,
+            json,
+            ..
+        }
+        | Commands::Close {
+            remote: true, json, ..
+        }
+        | Commands::Status {
+            compact: true,
+            json,
+            ..
+        }
+        | Commands::Push {
+            plan: true, json, ..
+        }
+        | Commands::Agent {
+            action: AgentCommands::State { json, .. },
+        } => {
+            *json = true;
+            true
+        }
+        Commands::Log(args) if args.remote => {
+            args.json = true;
+            true
+        }
+        Commands::Branch {
+            json,
+            action:
+                Some(
+                    BranchCommands::List { remote: true, .. }
+                    | BranchCommands::Show { remote: true, .. }
+                    | BranchCommands::Review { .. }
+                    | BranchCommands::Triage { .. },
+                ),
+            ..
+        } => {
+            *json = true;
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Commands whose stdout is machine-readable rows or a hook protocol without
 /// `--json` (`oak status --porcelain`). Like JSON mode they must stay free of
 /// progress animation and the daily version notice; unlike JSON mode their
@@ -190,6 +240,7 @@ fn removed_command_message(args: &[String]) -> Option<String> {
         }
         "mount" => "`oak mount` was removed. For a parallel task, use `oak worktree add DIR` or `oak start \"summary\" --worktree`".to_string(),
         "grep" => "`oak grep --remote` was removed. Search a clone instead: `oak clone ORG/REPO --shallow DIR`, then grep there".to_string(),
+        "mcp" => "`oak mcp` was removed. Agents with a shell use the CLI and `oak skill install`; others connect to https://oak.space/mcp".to_string(),
         "watch" => "`oak watch` was removed. Commit with `oak commit` and publish with `oak push`".to_string(),
         _ => return None,
     };
@@ -562,10 +613,11 @@ fn main() {
     output::install_command_validator(recommended_command_parses);
     // JSON mode is a property of the invocation, decided here, once.
     let json_mode = invocation_requests_json(&matches);
-    let cli = match Cli::from_arg_matches(&matches) {
+    let mut cli = match Cli::from_arg_matches(&matches) {
         Ok(cli) => cli,
         Err(err) => exit_with_usage_error(err.format(&mut Cli::command()), json_mode),
     };
+    let json_mode = imply_json(&mut cli.command) || json_mode;
 
     // reqwest uses rustls with no built-in crypto provider (we keep aws-lc-sys
     // out of the build — see Cargo.toml). Install `ring` as the process-default
@@ -731,11 +783,9 @@ fn main() {
             wait,
         } => {
             if dry_run {
-                if !json {
-                    Err(oak_core::OakError::InvalidArgument(
-                        "`oak merge --dry-run` currently requires --json".to_string(),
-                    ))
-                } else if r#continue || abort {
+                // `--dry-run` implies `--json` (see `imply_json`).
+                debug_assert!(json);
+                if r#continue || abort {
                     Err(oak_core::OakError::InvalidArgument(
                         "`oak merge --dry-run` cannot be combined with --continue or --abort"
                             .to_string(),
@@ -916,17 +966,12 @@ fn main() {
                 Err(e) => Err(e),
                 Ok(close_reason) => {
                     if remote {
-                        if json {
-                            rt.block_on(commands::branch::close_remote_branch_json(
-                                &cwd,
-                                &name,
-                                close_reason,
-                            ))
-                        } else {
-                            Err(oak_core::OakError::InvalidArgument(
-                                "`oak close --remote` currently requires --json".to_string(),
-                            ))
-                        }
+                        // `--remote` implies `--json` (see `imply_json`).
+                        rt.block_on(commands::branch::close_remote_branch_json(
+                            &cwd,
+                            &name,
+                            close_reason,
+                        ))
                     } else if json {
                         rt.block_on(commands::branch::close_branch_json(
                             &cwd,
@@ -1009,17 +1054,11 @@ fn main() {
                         status,
                     }) => {
                         if remote {
-                            if json || list_json {
-                                rt.block_on(commands::branch::list_remote_branches_json(
-                                    &cwd,
-                                    status.as_deref(),
-                                ))
-                            } else {
-                                Err(oak_core::OakError::InvalidArgument(
-                                    "`oak branch list --remote` currently requires --json"
-                                        .to_string(),
-                                ))
-                            }
+                            // `--remote` implies `--json` (see `imply_json`).
+                            rt.block_on(commands::branch::list_remote_branches_json(
+                                &cwd,
+                                status.as_deref(),
+                            ))
                         } else if json || list_json {
                             commands::branch::list_branches_json(&cwd, status.as_deref())
                         } else {
@@ -1032,14 +1071,8 @@ fn main() {
                         remote,
                     }) => {
                         if remote {
-                            if json || show_json {
-                                rt.block_on(commands::branch::show_remote_branch_json(&cwd, &name))
-                            } else {
-                                Err(oak_core::OakError::InvalidArgument(
-                                    "`oak branch show --remote` currently requires --json"
-                                        .to_string(),
-                                ))
-                            }
+                            // `--remote` implies `--json` (see `imply_json`).
+                            rt.block_on(commands::branch::show_remote_branch_json(&cwd, &name))
                         } else if json || show_json {
                             commands::branch::show_branch_json(&cwd, &name)
                         } else {
@@ -1099,22 +1132,17 @@ fn main() {
                         merge_preview,
                         changed_files_limit,
                         changed_files_offset,
-                        json: review_json,
+                        json: _,
                     }) => {
-                        if json || review_json {
-                            commands::review::branch_review_json(
-                                &cwd,
-                                &name,
-                                merge_preview,
-                                "main",
-                                changed_files_limit,
-                                changed_files_offset,
-                            )
-                        } else {
-                            Err(oak_core::OakError::InvalidArgument(
-                                "`oak branch review` currently requires --json".to_string(),
-                            ))
-                        }
+                        // Output is JSON (see `imply_json`).
+                        commands::review::branch_review_json(
+                            &cwd,
+                            &name,
+                            merge_preview,
+                            "main",
+                            changed_files_limit,
+                            changed_files_offset,
+                        )
                     }
                     Some(BranchCommands::Rename { old_name, new_name }) => {
                         if json {
@@ -1146,47 +1174,37 @@ fn main() {
                         analysis_depth,
                         only,
                         limit,
-                        json: triage_json,
+                        json: _,
                     }) => {
-                        if !(json || triage_json) {
-                            Err(oak_core::OakError::InvalidArgument(
-                                "`oak branch triage` currently requires --json".to_string(),
-                            ))
-                        } else {
-                            commands::triage::run_branch_triage_command(
-                                &cwd,
-                                &rt,
-                                remote,
-                                &against,
-                                status.as_deref(),
-                                &analysis_depth,
-                                only.as_deref(),
-                                limit,
-                            )
-                        }
+                        // Output is JSON (see `imply_json`).
+                        commands::triage::run_branch_triage_command(
+                            &cwd,
+                            &rt,
+                            remote,
+                            &against,
+                            status.as_deref(),
+                            &analysis_depth,
+                            only.as_deref(),
+                            limit,
+                        )
                     }
                 }
             }
         }
         Commands::Agent { action } => match action {
             AgentCommands::State {
-                json,
+                json: _,
                 refresh,
                 compact,
                 publication_after,
             } => {
-                if !json {
-                    Err(oak_core::OakError::InvalidArgument(
-                        "`oak agent state` currently requires --json".to_string(),
-                    ))
-                } else {
-                    rt.block_on(commands::status::run_agent_state_json(
-                        &cwd,
-                        refresh,
-                        compact,
-                        publication_after.as_deref(),
-                    ))
-                }
+                // Output is JSON (see `imply_json`).
+                rt.block_on(commands::status::run_agent_state_json(
+                    &cwd,
+                    refresh,
+                    compact,
+                    publication_after.as_deref(),
+                ))
             }
             AgentCommands::Publication { action } => match action {
                 AgentPublicationCommands::Forget {
@@ -1636,9 +1654,9 @@ fn main() {
             match name {
                 None => {
                     if branch.is_some() {
-                        Err(oak_core::OakError::Io(std::io::Error::other(
-                            "clone --branch requires ORG/REPO",
-                        )))
+                        Err(oak_core::OakError::InvalidArgument(
+                            "clone --branch requires ORG/REPO".to_string(),
+                        ))
                     } else {
                         if dest.is_some() {
                             output::warning(
@@ -2478,7 +2496,7 @@ fn main() {
 
         Commands::Whoami { remote, json } => (|| {
             let remote = remote_arg_or_env_or_default(remote.as_deref())?;
-            commands::whoami::run(&remote, json)
+            rt.block_on(commands::whoami::run(&remote, json))
         })(),
 
         Commands::Repo {
@@ -2873,7 +2891,7 @@ fn checkout_view(cwd: &std::path::Path) -> Option<oak_cli::http::ActiveView> {
     oak_cli::http::view_of_checkout(&repo)
 }
 
-/// `oak ls|cat|grep` only read the remote for now; say so instead of
+/// `oak ls|cat` only read the remote for now; say so instead of
 /// silently doing a remote read the caller didn't ask for.
 fn require_remote_flag(command: &str, remote: bool) -> oak_core::Result<()> {
     if remote {
@@ -3190,7 +3208,7 @@ fn help_groups() -> Vec<HelpGroup> {
                 ("hash", "Print the current HEAD commit hash"),
                 ("agent state", "The repo's state and next actions, as JSON"),
                 (
-                    "ls|cat|grep",
+                    "ls|cat",
                     "Peek at the remote without widening your checkout",
                 ),
                 ("sparse", "Manage a partial checkout"),
@@ -3254,7 +3272,6 @@ fn help_groups() -> Vec<HelpGroup> {
                 ),
                 ("export", "Export history into a git repository"),
                 ("environment", "List the environment variables Oak reads"),
-                ("mcp", "Run an MCP server over stdio for agents"),
                 ("skill", "Install the agent skill that teaches agents Oak"),
                 ("feedback", "Send feedback to the Oak team"),
                 ("completions", "Print or install shell completions"),
@@ -4012,6 +4029,7 @@ mod tests {
             (&["mount", "acme/web", "dir"], "oak worktree add"),
             (&["watch"], "oak commit"),
             (&["grep", "--remote", "fn x"], "oak clone"),
+            (&["mcp"], "https://oak.space/mcp"),
         ] {
             let text = message(args).unwrap_or_else(|| panic!("{args:?} not refused"));
             assert!(text.contains(replacement), "{args:?}: {text}");

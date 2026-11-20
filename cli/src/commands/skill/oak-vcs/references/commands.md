@@ -263,8 +263,9 @@ not migrate or backfill them.
   patch is missing
 - `review NAME` — checkout-free review evidence; `--merge-preview` adds local
   conflict prediction
-- `triage` — batch analysis over many branches (`--against`, `--status`,
-  `--only BUCKET`, `--limit`, `--analysis-depth`)
+- `triage` — batch analysis over the open branches (`--against`,
+  `--status closed|all`, `--only BUCKET`, `--limit`, `--analysis-depth`);
+  output is always JSON
 - `rename OLD NEW`
 - `close [NAME]` — alias for `oak close` with the same arguments, output and
   exit codes
@@ -448,7 +449,7 @@ the server before or after the merge. See
   fetching it (hash-verified; `merge_source_branch`, `feedback_refs`; `-n`
   defaults to 20, max 200). `--branch NAME` walks another branch (default
   `main`); `--from FULL_HASH` continues from a commit (the page's
-  `next_command`). Requires `--json`; no paths, `-v`, `--oneline`, `-S`/`-G`
+  `next_command`). Output is JSON; no paths, `-v`, `--oneline`, `-S`/`-G`
 
 ### oak hash
 Print the current HEAD commit hash.

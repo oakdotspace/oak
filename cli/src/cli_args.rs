@@ -336,8 +336,8 @@ pub(super) enum Commands {
         #[arg(short, long)]
         source: Option<String>,
 
-        /// Skip confirmation prompt
-        #[arg(short, long)]
+        /// Skip confirmation prompt (also -y/--yes)
+        #[arg(short, long, visible_short_alias = 'y', visible_alias = "yes")]
         force: bool,
 
         /// Emit one JSON receipt on stdout (the discard list goes to
@@ -361,8 +361,9 @@ pub(super) enum Commands {
         #[arg(long)]
         json: bool,
 
-        /// Emit bounded machine-readable JSON with recall metadata
-        #[arg(long, requires = "json", conflicts_with_all = ["porcelain", "short"])]
+        /// Emit bounded machine-readable JSON with recall metadata (implies
+        /// --json)
+        #[arg(long, conflicts_with_all = ["porcelain", "short"])]
         compact: bool,
 
         /// Emit stable compact changed-path rows for scripts
@@ -424,9 +425,9 @@ pub(super) enum Commands {
         /// inline (small operations) or re-upload blobs lacking verified
         /// receipts. `transport` names how push would publish the plan and
         /// `publication_blocked` is set when push would refuse it. Sends no
-        /// mutating request. Requires --json. Before a first push, pass
+        /// mutating request. Output is JSON. Before a first push, pass
         /// --repo ORG/REPO for the destination; nothing is linked or created.
-        #[arg(long, requires = "json")]
+        #[arg(long)]
         plan: bool,
     },
 
@@ -495,8 +496,8 @@ pub(super) enum Commands {
         /// Specific path to reset (file or directory). If omitted, resets entire working directory.
         path: Option<PathBuf>,
 
-        /// Skip confirmation prompt
-        #[arg(short, long)]
+        /// Skip confirmation prompt (also -y/--yes)
+        #[arg(short, long, visible_short_alias = 'y', visible_alias = "yes")]
         force: bool,
 
         /// Emit one JSON receipt on stdout (the discard list goes to
@@ -995,8 +996,8 @@ pub(super) enum Commands {
     /// before replacing this binary. There is one release line, published
     /// daily.
     Upgrade {
-        /// Skip confirmation prompt
-        #[arg(short, long)]
+        /// Skip confirmation prompt (also -y/--yes)
+        #[arg(short, long, visible_short_alias = 'y', visible_alias = "yes")]
         force: bool,
         /// Ignored: there is one release line now. Accepted so scripts that
         /// still pass it keep working.
@@ -1331,11 +1332,12 @@ pub(super) enum BranchCommands {
         #[arg(long)]
         json: bool,
 
-        /// Read branch metadata from the configured remote
+        /// Read branch metadata from the configured remote (output is JSON)
         #[arg(long)]
         remote: bool,
 
-        /// Filter by branch status, e.g. open or closed
+        /// Filter by branch status: open, closed or all. With --remote the
+        /// default is open
         #[arg(long)]
         status: Option<String>,
     },
@@ -1349,7 +1351,7 @@ pub(super) enum BranchCommands {
         #[arg(long)]
         json: bool,
 
-        /// Read branch metadata from the configured remote
+        /// Read branch metadata from the configured remote (output is JSON)
         #[arg(long)]
         remote: bool,
     },
@@ -1421,7 +1423,7 @@ pub(super) enum BranchCommands {
         #[arg(long = "changed-files-offset", default_value_t = 0)]
         changed_files_offset: usize,
 
-        /// Emit machine-readable JSON
+        /// Accepted for scripts; output is always JSON
         #[arg(long)]
         json: bool,
     },
@@ -1461,7 +1463,7 @@ pub(super) enum BranchCommands {
         #[arg(long, default_value = "main")]
         against: String,
 
-        /// Filter by branch status, e.g. open or closed
+        /// Filter by branch status: open (the default), closed or all
         #[arg(long)]
         status: Option<String>,
 
@@ -1474,10 +1476,10 @@ pub(super) enum BranchCommands {
         only: Option<String>,
 
         /// Maximum number of branches to analyze in depth
-        #[arg(long)]
+        #[arg(short = 'n', long)]
         limit: Option<usize>,
 
-        /// Emit machine-readable JSON
+        /// Accepted for scripts; output is always JSON
         #[arg(long)]
         json: bool,
     },
@@ -1498,7 +1500,7 @@ pub(super) enum AgentCommands {
     ///
     /// Print one compact JSON document with the next useful agent actions.
     State {
-        /// Emit machine-readable JSON
+        /// Accepted for scripts; output is always JSON
         #[arg(long)]
         json: bool,
 
@@ -1576,7 +1578,7 @@ pub(super) enum FeedbackCommands {
     List {
         #[arg(long, default_value = "nonterminal")]
         status: String,
-        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u16).range(1..=100))]
+        #[arg(short = 'n', long, default_value_t = 50, value_parser = clap::value_parser!(u16).range(1..=100))]
         limit: u16,
         /// Opaque next-page cursor returned by the preceding list response.
         #[arg(long)]
@@ -1725,7 +1727,7 @@ pub(super) enum RepoCommands {
         org: Option<String>,
 
         /// Maximum rows to emit (the payload reports `truncated`)
-        #[arg(long, default_value_t = 200, value_parser = clap::value_parser!(u32).range(1..=5000))]
+        #[arg(short = 'n', long, default_value_t = 200, value_parser = clap::value_parser!(u32).range(1..=5000))]
         limit: u32,
 
         /// Emit machine-readable JSON
@@ -2098,10 +2100,9 @@ pub(super) struct LogArgs {
     /// branch listing. Each row is hash-verified and carries
     /// merge_source_branch (the merge parent's branch) and the fb-N
     /// feedback_refs parsed from its message; truncation is explicit, with
-    /// a --from continuation. Requires --json; -n defaults to 20 (max 200)
+    /// a --from continuation. Output is JSON; -n defaults to 20 (max 200)
     #[arg(
         long,
-        requires = "json",
         conflicts_with_all = ["verbose", "oneline", "paths", "search", "search_regex"]
     )]
     pub(super) remote: bool,
@@ -2904,7 +2905,7 @@ pub(super) enum MarkCommands {
         /// The mark's name.
         mark: String,
         /// Don't ask.
-        #[arg(long)]
+        #[arg(short = 'y', long)]
         yes: bool,
     },
     /// File a report on a commit (an alias of `oak report`)

@@ -860,6 +860,9 @@ pub struct CommitJson {
     /// Whether the pushed branch still merges into its parent (`--push`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub merge_check: Option<super::merge_check::MergeCheckJson>,
+    /// The same list under the name every other document uses.
+    pub recommended_next_commands: Vec<String>,
+    /// Older name for `recommended_next_commands`, kept for existing parsers.
     pub next_commands: Vec<String>,
 }
 
@@ -886,6 +889,18 @@ impl CommitOutcome {
             .take(output::COMPACT_CHANGE_LIMIT)
             .map(|change| change.path.clone())
             .collect();
+        let next_commands = self
+            .merge_check
+            .as_ref()
+            .filter(|check| check.has_conflicts())
+            .map(|check| check.recommended_next_commands.clone())
+            .unwrap_or_else(|| {
+                commit_next_commands(
+                    self.unpushed_commit_count,
+                    self.pushed,
+                    self.remote_configured,
+                )
+            });
         CommitJson {
             schema_version: crate::work_state::SCHEMA_VERSION,
             committed: self.committed,
@@ -903,18 +918,8 @@ impl CommitOutcome {
                 .saturating_sub(output::COMPACT_CHANGE_LIMIT),
             unpushed_commit_count: self.unpushed_commit_count,
             merge_check: self.merge_check.clone(),
-            next_commands: self
-                .merge_check
-                .as_ref()
-                .filter(|check| check.has_conflicts())
-                .map(|check| check.recommended_next_commands.clone())
-                .unwrap_or_else(|| {
-                    commit_next_commands(
-                        self.unpushed_commit_count,
-                        self.pushed,
-                        self.remote_configured,
-                    )
-                }),
+            recommended_next_commands: next_commands.clone(),
+            next_commands,
         }
     }
 }

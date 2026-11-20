@@ -291,7 +291,9 @@ pub enum OakError {
     TrunkIsServerOnly(String),
 
     /// No stored credential for `remote`. Nothing was sent.
-    #[error("Not logged in to {remote}. Run `oak login` first.")]
+    #[error(
+        "Not logged in to {remote}. Run `oak login`, or set OAK_API_KEY where there is no browser."
+    )]
     NotLoggedIn { remote: String },
 
     /// The checkout is not linked to a remote repository yet; linking it

@@ -85,7 +85,10 @@ async fn create_posts_the_contract_body_and_prints_the_url() {
     )
     .await;
     assert!(out.status.success());
-    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let mut doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    // The CLI stamps the server's document with a schema_version.
+    assert_eq!(doc["schema_version"], 1);
+    doc.as_object_mut().unwrap().remove("schema_version");
     assert_eq!(doc, site_json("docs"));
 }
 

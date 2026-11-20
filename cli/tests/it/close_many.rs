@@ -292,7 +292,6 @@ async fn close_many_argument_errors_are_refused_before_any_request() {
     for args in [
         // several branches require --remote --json
         vec!["close", "a", "b", "--json"],
-        vec!["close", "--remote", fenced.as_str()],
         // mixing fenced and unfenced targets defeats the fence
         vec!["close", "--remote", fenced.as_str(), "b", "--json"],
         vec!["close", "--remote", "a@abc", "b", "--json"],

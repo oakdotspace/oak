@@ -509,7 +509,7 @@ pub async fn run(
 
     let emit = |value: &Value| -> Result<()> {
         if json {
-            output::print_json(value)?;
+            output::print_server_json(value)?;
         }
         Ok(())
     };

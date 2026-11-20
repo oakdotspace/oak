@@ -219,7 +219,7 @@ pub fn list_branches_json(path: &Path, status: Option<&str>) -> Result<()> {
     let ctx = crate::resolve::resolve(path)?;
     let repo = ctx.open()?;
     let mut branches = branch_json_rows(repo.as_ref())?;
-    if let Some(status) = status {
+    if let Some(status) = status.filter(|status| *status != "all") {
         branches.retain(|branch| branch.status == status);
     }
     output::print_json(&branches)
@@ -229,7 +229,7 @@ pub fn list_branches_json(path: &Path, status: Option<&str>) -> Result<()> {
 /// or materializing any worktree files.
 pub async fn list_remote_branches_json(path: &Path, status: Option<&str>) -> Result<()> {
     let remote = RemoteWorkspace::open(path)?.remote;
-    let branches = fetch_remote_branches_with_status(&remote, status.unwrap_or("all")).await?;
+    let branches = fetch_remote_branches_with_status(&remote, status.unwrap_or("open")).await?;
     output::print_json(
         &branches
             .into_iter()

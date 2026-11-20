@@ -309,6 +309,13 @@ pub async fn clone_interactive_with_policy(
     shallow: bool,
     integrity_policy: super::integrity::CloneIntegrityPolicy,
 ) -> Result<()> {
+    // The picker draws on stderr. Without a terminal, say what to pass
+    // before asking the server for anything.
+    if !std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+        return Err(OakError::InvalidArgument(
+            "oak clone needs ORG/REPO without a terminal: `oak clone ORG/REPO [DIR]`. `oak repo list --json` lists the repositories you can read".to_string(),
+        ));
+    }
     // Follow a trusted host move before the picker, so both the repo list
     // and the clone below run against the new origin.
     let (remote, choices) = match fetch_clone_choices(remote).await {
@@ -325,11 +332,6 @@ pub async fn clone_interactive_with_policy(
         return Ok(());
     }
 
-    // The old prompt-based picker drew on stderr and refused to run when it
-    // wasn't a terminal; keep both, including the error text.
-    if !std::io::IsTerminal::is_terminal(&std::io::stderr()) {
-        return Err(OakError::Server("IO error: not a terminal".to_string()));
-    }
     let items: Vec<super::repo_picker::PickerItem> = choices
         .iter()
         .map(|c| super::repo_picker::PickerItem {

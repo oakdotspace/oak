@@ -95,6 +95,8 @@ struct RemoteLogJson {
     /// parent was `commit_unavailable`, since a rerun cannot fix that.
     #[serde(skip_serializing_if = "Option::is_none")]
     next_command: Option<String>,
+    /// `next_command` as a list, the name every other document uses.
+    recommended_next_commands: Vec<String>,
     commits: Vec<RemoteLogCommitJson>,
     acquisition: AcquisitionCounters,
     caveats: Vec<String>,
@@ -444,6 +446,7 @@ pub async fn run_json(
         complete,
         truncated: truncation.is_some(),
         truncation_reason: truncation,
+        recommended_next_commands: next_command.iter().cloned().collect(),
         next_command,
         commits: rows,
         acquisition: walker.budget.acquisition(),

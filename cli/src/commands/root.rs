@@ -3,7 +3,7 @@
 //! apart from `main` is made).
 //!
 //! - `list | show | create | archive` wrap `/api/{owner}/{repo}/roots`.
-//!   `--json` prints the server's document unchanged.
+//!   `--json` prints the server's document (with a `schema_version`).
 //! - `pull` materializes a root into a local directory (`roots/<name>/` at the
 //!   checkout root by default), and `push` snapshots that directory into one
 //!   commit on the root.
@@ -860,7 +860,7 @@ pub async fn run(
             };
             let value = api.get_json(&path).await?;
             if json_out {
-                output::print_json(&value)?;
+                output::print_server_json(&value)?;
             } else {
                 print_list(&decode(&value)?);
             }
@@ -872,7 +872,7 @@ pub async fn run(
             let api = Api::new(&target.remote, target.token, &target.owner, &target.repo);
             let value = api.get_json(&api.root_path(&root)).await?;
             if json_out {
-                output::print_json(&value)?;
+                output::print_server_json(&value)?;
             } else {
                 print_root(&decode(&value)?);
             }
@@ -904,7 +904,7 @@ pub async fn run(
                 .await
                 .map_err(Failure::into_oak)?;
             if json_out {
-                output::print_json(&value)?;
+                output::print_server_json(&value)?;
             } else {
                 let created: CreateWire = decode(&value)?;
                 let name = display_name(&created.root.name);
@@ -927,7 +927,7 @@ pub async fn run(
                 .await
                 .map_err(Failure::into_oak)?;
             if json_out {
-                output::print_json(&value)?;
+                output::print_server_json(&value)?;
             } else {
                 output::success(&format!(
                     "Archived {} (its history stays readable; it no longer takes pushes)",

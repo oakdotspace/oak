@@ -1005,7 +1005,7 @@ pub async fn remote_branch_triage_json(
     let repo = workspace.repo;
     let remote = workspace.remote;
     let remote_branches =
-        fetch_remote_branches_with_status(&remote, status.unwrap_or("all")).await?;
+        fetch_remote_branches_with_status(&remote, status.unwrap_or("open")).await?;
     let mut branches: Vec<(String, Option<String>)> = remote_branches
         .iter()
         .filter(|branch| branch.name != against)
@@ -1303,10 +1303,11 @@ fn count_analyzed_deferred(rows: &[BranchTriageRow]) -> (usize, usize) {
     (rows.len().saturating_sub(deferred), deferred)
 }
 
+/// `--status`: open by default, `all` for every branch.
 fn status_filter(status: Option<&str>, branch_status: BranchStatus) -> bool {
-    match status {
-        Some(value) => branch_status.as_str() == value,
-        None => true,
+    match status.unwrap_or("open") {
+        "all" => true,
+        value => branch_status.as_str() == value,
     }
 }
 

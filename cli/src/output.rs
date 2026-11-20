@@ -577,6 +577,21 @@ pub fn print_raw(msg: &str) {
 /// object) gains that appendix as one extra trailing top-level field. The
 /// document stays a single object with its existing fields in their
 /// original order.
+/// Print a document the server answered, as the command's own JSON. An
+/// object without a `schema_version` gets version 1, so every document
+/// the CLI prints carries one.
+pub fn print_server_json(value: &serde_json::Value) -> oak_core::Result<()> {
+    match value {
+        serde_json::Value::Object(map) if !map.contains_key("schema_version") => {
+            let mut doc = serde_json::Map::with_capacity(map.len() + 1);
+            doc.insert("schema_version".to_string(), serde_json::json!(1));
+            doc.extend(map.clone());
+            print_json(&serde_json::Value::Object(doc))
+        }
+        _ => print_json(value),
+    }
+}
+
 pub fn print_json<T: Serialize>(value: &T) -> oak_core::Result<()> {
     let mut doc = serde_json::to_string(value)?;
     append_kept_spellings(&mut doc)?;

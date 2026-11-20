@@ -1,8 +1,10 @@
-//! `oak whoami` — print the logged-in username for a server.
+//! `oak whoami` — print the username for a server.
 //!
-//! Reads the stored credential for `--remote` from `~/.config/oak/credentials`
-//! and prints just the username on stdout (so it's scriptable). Exits
-//! non-zero when there's no credential for that server.
+//! With `OAK_API_KEY` set, that key is the credential every command sends,
+//! so the server is asked whose it is (`GET /api/whoami`). Otherwise the
+//! stored login for `--remote` in `~/.config/oak/credentials` answers,
+//! without a request. Prints just the username on stdout (so it's
+//! scriptable). Exits non-zero when there's no credential for that server.
 
 use oak_core::{OakError, Result};
 
@@ -10,14 +12,21 @@ use crate::output;
 
 use super::credentials::get_username_for_server;
 
-pub fn run(remote: &str, json: bool) -> Result<()> {
+pub async fn run(remote: &str, json: bool) -> Result<()> {
     let remote = remote.trim_end_matches('/').to_string();
-
-    match get_username_for_server(&remote) {
+    let env_key = std::env::var("OAK_API_KEY")
+        .ok()
+        .map(|key| key.trim().to_string())
+        .filter(|key| !key.is_empty());
+    let username = match env_key {
+        Some(key) => Some(server_username(&remote, &key).await?),
+        None => get_username_for_server(&remote),
+    };
+    match username {
         Some(username) if json => output::print_json(&serde_json::json!({
             "schema_version": 1,
             "kind": "whoami",
-            "remote": remote,
+            "remote": crate::http::redact_url_userinfo(&remote),
             "username": username,
         })),
         Some(username) => {
@@ -25,5 +34,42 @@ pub fn run(remote: &str, json: bool) -> Result<()> {
             Ok(())
         }
         None => Err(OakError::NotLoggedIn { remote }),
+    }
+}
+
+/// The username the server resolves `key` to.
+async fn server_username(remote: &str, key: &str) -> Result<String> {
+    #[derive(serde::Deserialize)]
+    struct Whoami {
+        username: String,
+    }
+    let timeout = crate::http::read_only_probe_timeout();
+    let response = crate::http::api_client()
+        .get(format!("{remote}/api/whoami"))
+        .timeout(timeout)
+        .header("authorization", format!("Bearer {key}"))
+        .send()
+        .await
+        .map_err(|error| {
+            OakError::Http(format!(
+                "could not reach {}: {}",
+                crate::http::redact_url_userinfo(remote),
+                crate::http::transport_failure_reason(&error, timeout)
+            ))
+        })?;
+    let status = response.status().as_u16();
+    match status {
+        200 => response
+            .json::<Whoami>()
+            .await
+            .map(|who| who.username)
+            .map_err(|_| OakError::Server("the server's identity reply was unreadable".into())),
+        401 | 403 => Err(OakError::AuthRequired {
+            remote: remote.to_string(),
+            status,
+        }),
+        _ => Err(OakError::Server(format!(
+            "unexpected HTTP {status} from the identity endpoint"
+        ))),
     }
 }

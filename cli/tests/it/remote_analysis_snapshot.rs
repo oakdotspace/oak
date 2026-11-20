@@ -109,7 +109,9 @@ async fn remote_triage_preserves_local_metadata_and_uses_remote_head() {
     oak_cli::commands::triage::remote_branch_triage_json(
         temp.path(),
         "main",
-        None,
+        // The fixture's remote branch is closed; triage covers open
+        // branches unless asked for all.
+        Some("all"),
         oak_cli::commands::triage::AnalysisDepth::Summary,
         None,
         None,

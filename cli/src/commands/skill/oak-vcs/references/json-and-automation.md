@@ -50,6 +50,17 @@ Oak's `--json` output is a stable surface agents may build durable habits on.
   without a contribution claim. A complete initial local history against
   unborn main can legitimately use an empty baseline.
 
+## JSON-only commands
+
+These print one JSON document whether or not you pass `--json` (passing it
+is fine): `oak agent state`, `oak status --compact`, `oak log --remote`,
+`oak branch list|show --remote`, `oak branch review`, `oak branch triage`,
+`oak merge --dry-run`, `oak close --remote` and `oak push --plan`. Their
+failures are JSON documents too.
+
+`oak branch list --remote` and `oak branch triage` cover open branches;
+pass `--status closed` or `--status all` for the others.
+
 ## Failures under --json
 
 `--json` is a property of the invocation. Whatever goes wrong — including a
@@ -89,10 +100,7 @@ still appear there.)
     `error.recommended_next_commands` are the same list.
   - `oak pull --json` exit 5 (`conflict_detected`, with
     the receipt's `conflict_paths`) or any other parent-sync failure: the
-    receipt plus `error`. This is new: these receipts used to have no
-    `error` key. A parser that branches on the presence of `error` now gets
-    a complete error body there (code, message, `conflict_paths`), next to
-    the receipt's own fields.
+    receipt plus `error`.
   In both cases the document has one advice list: `error.
   recommended_next_commands` repeats the document's top-level list.
 - So for the commands above and every envelope, a non-zero exit has
@@ -106,7 +114,7 @@ still appear there.)
 - `oak feedback` keeps its own exit codes (usage 2, failed request 1).
   `oak feedback transition` failures add `error.feedback_transition`.
 
-Codes that replaced the old catch-all `error` (exit codes unchanged):
+Other codes:
 `branch_not_found`, `branch_already_exists`, `branch_closed`,
 `branch_is_server_only` (`oak switch main`), `commit_not_found`,
 `blob_not_found`, `manifest_not_found`, `group_not_found`, `no_commits`,
@@ -116,9 +124,9 @@ with nothing paused), `merge_invariant_violation` (5),
 `merge_prediction_uncertified` (7), `local_commits_not_in_remote_history`
 (5), `remote_commits_not_in_local_history` (5), `remote_moved`,
 `restricted_content`, `io_error`, `database_error`, `serialization_error`,
-`git_error`. `remote_repo_not_found` and `remote_repo_already_exists`
-(exit 6) were previously reported as `remote_error`. `oak whoami` with no
-stored credential is `auth_required` (exit 6) with the `oak login` command.
+`git_error`, `remote_repo_not_found` and `remote_repo_already_exists`
+(exit 6). `oak whoami` with no credential is `auth_required` (exit 6); with
+`OAK_API_KEY` set it asks the server whose key it is.
 
 Approval refusals (`oak approve`, `oak merge`) keep the server's reason as
 the code: `approvals_required`, `review_key_required`, `branch_moved`,
@@ -149,14 +157,6 @@ Small receipts (`schema_version`, `kind`, the operation's own result,
 document. `oak reset`/`oak restore` cannot prompt under `--json` and refuse
 without `--force`; a reset or restore with nothing to do reports
 `changed: false` and empty lists. `oak switch --json` needs a name or `-c`.
-
-Human-readable text that changed with this contract (exit codes did not):
-`oak close` with no branch name outside a repository now reports
-"Repository not found…" instead of "No branch name provided and no current
-branch set"; an unreadable current directory is reported as "IO error: …";
-`oak feedback` with no message on a non-terminal prints `error: No message
-provided…`; `oak whoami` with no credential prints "Not logged in to …"
-without the "Server error:" prefix.
 
 ## oak agent state
 

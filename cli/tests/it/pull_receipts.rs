@@ -90,14 +90,17 @@ fn pull_branch_only_rejects_abort_and_json_continue_reports_one_document() {
 }
 
 #[test]
-fn push_plan_requires_json_and_a_linked_repository() {
+fn push_plan_is_json_and_requires_a_linked_repository() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
     let checkout = temp.path().join("c");
     std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(&checkout).unwrap();
-    let usage = oak(&home, &checkout, &["push", "--plan"]);
-    assert_eq!(usage.status.code(), Some(2));
+    // `--plan` implies `--json`: outside a repository the refusal is one
+    // JSON document.
+    let outside = oak(&home, &checkout, &["push", "--plan"]);
+    assert!(!outside.status.success());
+    assert!(one_json_document(&outside)["error"]["code"].is_string());
 
     ok(oak(&home, &checkout, &["init", "."]), "init");
     std::fs::write(checkout.join("f.txt"), "x\n").unwrap();

@@ -49,15 +49,15 @@ pub fn run_with_policy(
     let repo = ctx.open_for_switch()?;
 
     if name.is_none() && detach {
-        return Err(OakError::Io(std::io::Error::other(
-            "--detach requires a commit hash",
-        )));
+        return Err(OakError::InvalidArgument(
+            "--detach requires a commit hash".to_string(),
+        ));
     }
 
     if name.is_none() && !is_interactive() {
-        return Err(OakError::Io(std::io::Error::other(
-            "oak switch needs a branch name in non-interactive mode. Use `oak switch -c` to create a generated branch from latest available main, `oak switch -c --clean` to start clean, or `oak switch NAME --clean` to switch to an existing branch with a clean working tree.",
-        )));
+        return Err(OakError::InvalidArgument(
+            "oak switch needs a branch name without a terminal. Use `oak switch NAME`, `oak switch -c [NAME]` to create a branch from latest main, or `oak switch -c --clean` to start clean.".to_string(),
+        ));
     }
 
     // Every path below that touches the working tree materializes a
