@@ -292,6 +292,10 @@ pub struct ImportReport {
     /// The git repository was a shallow clone, so the oldest imported
     /// commits have no parents.
     pub shallow: bool,
+    /// Files of the imported tip that git never checked out (a
+    /// `--no-checkout` clone, or paths a sparse checkout skipped), written
+    /// into the working tree so `oak status` doesn't report them deleted.
+    pub checked_out_files: usize,
 }
 
 impl ImportReport {
@@ -328,6 +332,12 @@ impl ImportReport {
                 self.octopus_merges
             ));
         }
+        if self.checked_out_files > 0 {
+            output::info(&format!(
+                "Wrote {} file(s) git had never checked out into the working tree.",
+                self.checked_out_files
+            ));
+        }
         if self.shallow {
             output::warning(
                 "The git repository is a shallow clone: history starts at its oldest fetched commits.",
@@ -347,8 +357,83 @@ impl ImportReport {
             "skipped_submodules": self.skipped_submodules.iter().collect::<Vec<_>>(),
             "octopus_merge_count": self.octopus_merges,
             "shallow_git_history": self.shallow,
+            "checked_out_file_count": self.checked_out_files,
         })
     }
+}
+
+/// Write the files of the imported tip that git never put in the working
+/// tree, and return their paths, sorted.
+///
+/// `oak init --import-git` leaves the user's checkout as it is, so
+/// uncommitted git work shows up in `oak status`. A file of the tip that's
+/// missing from disk would show as deleted, and the next `oak commit` would
+/// delete it, so a missing file is written back when git itself never
+/// checked it out:
+///
+/// - with no git index at all (`git clone --no-checkout`), every missing file;
+/// - otherwise only entries the index marks skip-worktree (sparse checkout).
+///
+/// A file the user deleted (`rm`, still in the index) or removed with
+/// `git rm` (gone from the index) stays deleted, and a path that exists on
+/// disk is never touched.
+pub(crate) fn write_files_git_never_checked_out(
+    work_tree: &Path,
+    oak_dir: &Path,
+    repo: &SqliteRepository,
+    tip: &Hash,
+) -> Result<Vec<String>> {
+    let Some(commit) = repo.get_commit(tip)? else {
+        return Ok(Vec::new());
+    };
+    let Some(manifest) = repo.get_manifest(&commit.manifest_hash)? else {
+        return Ok(Vec::new());
+    };
+    let git = open_git(work_tree)?;
+    let index = git
+        .try_index()
+        .map_err(|e| OakError::Git(format!("can't read the git index: {e}")))?;
+    let never_checked_out = |path: &str| match &index {
+        None => true,
+        Some(index) => index.entry_by_path(path.into()).is_some_and(|entry| {
+            entry
+                .flags
+                .contains(gix::index::entry::Flags::SKIP_WORKTREE)
+        }),
+    };
+    let mut candidates: HashSet<String> = HashSet::new();
+    for entry in &manifest.entries {
+        match fs::symlink_metadata(work_tree.join(&entry.path)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if never_checked_out(&entry.path) {
+                    candidates.insert(entry.path.clone());
+                }
+            }
+            Err(error) => return Err(error.into()),
+            Ok(_) => {}
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let lock = crate::workdir_lock::WorkdirLock::acquire(oak_dir)?;
+    let filter = |path: &str| candidates.contains(path);
+    crate::materialize::apply_manifest(
+        &lock,
+        work_tree,
+        repo,
+        &manifest,
+        crate::materialize::ApplyOpts {
+            delete: crate::materialize::DeleteScope::Nothing,
+            filter: Some(&filter),
+            missing_blobs: crate::materialize::MissingBlobs::Skip,
+            remove_missing_paths: None,
+            clean_empty_dirs: false,
+        },
+    )?;
+    let mut written: Vec<String> = candidates.into_iter().collect();
+    written.sort();
+    Ok(written)
 }
 
 /// Open the git repository at `work_tree` and resolve its HEAD, so an import
@@ -360,7 +445,7 @@ pub(crate) fn check_importable(work_tree: &Path) -> Result<()> {
     Ok(())
 }
 
-fn open_git(work_tree: &Path) -> Result<gix::Repository> {
+pub(crate) fn open_git(work_tree: &Path) -> Result<gix::Repository> {
     gix::open(work_tree).map_err(|e| {
         OakError::Git(format!(
             "can't open the git repository at {}: {e}",
@@ -383,7 +468,8 @@ pub(crate) fn convert_history(
     work_tree: &Path,
     oak_repo: &SqliteRepository,
 ) -> Result<ImportReport> {
-    let git = open_git(work_tree)?;
+    let mut git = open_git(work_tree)?;
+    git.object_cache_size_if_unset(OBJECT_CACHE_BYTES);
     let mut report = ImportReport::default();
 
     let head = git.head().map_err(|e| OakError::Git(e.to_string()))?;
@@ -415,12 +501,8 @@ pub(crate) fn convert_history(
 
     // git_oid -> oak_hash, so subsequent commits can wire up parent links.
     let mut commit_map: HashMap<ObjectId, Hash> = HashMap::new();
-    let mut ctx = TreeConversion {
-        git: &git,
-        blob_map: HashMap::new(),
-        tree_map: HashMap::new(),
-        report: &mut report,
-    };
+    let sync = git.clone().into_sync();
+    let mut ctx = TreeConversion::new(&git, &mut report, false);
     let mut tip: Option<Hash> = None;
 
     // Bulk-write through a dedicated importer: amortizes WAL fsyncs over a
@@ -428,78 +510,29 @@ pub(crate) fn convert_history(
     // repetitive subtrees skip the `SELECT EXISTS` roundtrip on every commit.
     let mut importer = oak_repo.bulk_importer(1000)?;
 
-    for git_oid in &ordered {
-        let commit = git
-            .find_object(*git_oid)
-            .map_err(|e| OakError::Git(e.to_string()))?
-            .try_into_commit()
-            .map_err(|e| OakError::Git(e.to_string()))?;
-
-        let tree_id = commit
-            .tree_id()
-            .map_err(|e| OakError::Git(e.to_string()))?
-            .detach();
-
-        // A `None` root means the tree had no entries Oak keeps (empty, or
-        // only submodules); the commit still needs a tree, so store the
-        // canonical empty one.
-        let manifest_hash = match ctx.convert_tree(tree_id, "", &mut importer)? {
-            Some(hash) => hash,
-            None => importer.put_tree(Vec::new())?,
-        };
-
-        // Oak's commit carries up to two parents (parent + merge_parent).
-        // Parents beyond a shallow boundary were never fetched, so they
-        // aren't in the map and drop out here.
-        let parent_oids: Vec<ObjectId> = if shallow.contains(git_oid) {
-            Vec::new()
-        } else {
-            commit.parent_ids().map(|p| p.detach()).collect()
-        };
-        if parent_oids.len() > 2 {
-            ctx.report.octopus_merges += 1;
+    // Batches of commits: the blobs of a batch are read, hashed and
+    // compressed on every core first, then its trees and commits are built.
+    // Without a terminal the bar doesn't draw: report a line now and then
+    // instead, so a long import doesn't look hung.
+    let plain_progress = !std::io::IsTerminal::is_terminal(&std::io::stderr());
+    let mut last_report = std::time::Instant::now();
+    let mut converted = 0usize;
+    for batch in ordered.chunks(IMPORT_PREFETCH_COMMITS) {
+        if plain_progress && last_report.elapsed() >= PLAIN_PROGRESS_EVERY {
+            output::info(&format!("Converted {converted}/{} commits", ordered.len()));
+            last_report = std::time::Instant::now();
         }
-        let parent_hash = parent_oids.first().and_then(|p| commit_map.get(p).cloned());
-        let merge_parent_hash = parent_oids.get(1).and_then(|p| commit_map.get(p).cloned());
-
-        let sig = commit.author().map_err(|e| OakError::Git(e.to_string()))?;
-        let author = sanitize_commit_field(format!("{} <{}>", sig.name, sig.email));
-        let message = commit
-            .message_raw()
-            .ok()
-            .map(|m| m.to_string())
-            .filter(|s| !s.trim().is_empty());
-        let timestamp = commit
-            .time()
-            .ok()
-            .and_then(|t| chrono::DateTime::from_timestamp(t.seconds, 0))
-            .unwrap_or_else(chrono::Utc::now);
-
-        // Build the Commit explicitly (rather than `put_commit`) so the original
-        // git timestamp is preserved in the commit hash. The default sqlite
-        // `put_commit` re-stamps `Utc::now()`, which would make every imported
-        // commit show today's date.
-        //
-        // `files` is left empty: the manifest already captures the full state
-        // and oak's diff tooling derives per-file changes from manifest pairs
-        // when needed; log also derives its display/filter index lazily. This
-        // keeps import bounded and repairs display for existing imports.
-        let commit_obj = Commit::with_timestamp(
-            "main".to_string(),
-            parent_hash,
-            merge_parent_hash,
-            manifest_hash,
-            author,
-            message,
-            Vec::new(),
-            timestamp,
-        )?;
-        let oak_hash = commit_obj.hash.clone();
-        importer.store_commit(&commit_obj)?;
-
-        commit_map.insert(*git_oid, oak_hash.clone());
-        tip = Some(oak_hash);
-        pb.inc(1);
+        converted += batch.len();
+        let roots = commit_tree_ids(&git, batch)?;
+        ctx.prefetch_blobs(&sync, &roots, &mut importer)?;
+        for git_oid in batch {
+            let commit_obj =
+                convert_commit(&mut ctx, *git_oid, &shallow, &commit_map, &mut importer)?;
+            let oak_hash = commit_obj.hash.clone();
+            commit_map.insert(*git_oid, oak_hash.clone());
+            tip = Some(oak_hash);
+            pb.inc(1);
+        }
     }
     importer.finish()?;
     pb.finish_and_clear();
@@ -511,6 +544,85 @@ pub(crate) fn convert_history(
 
     report.commits = ordered.len();
     Ok(report)
+}
+
+/// Convert one git commit, whose parents were already converted (their oak
+/// hashes are in `commit_map`), and store it with its trees and blobs.
+pub(crate) fn convert_commit(
+    ctx: &mut TreeConversion<'_>,
+    git_oid: ObjectId,
+    shallow: &HashSet<ObjectId>,
+    commit_map: &HashMap<ObjectId, Hash>,
+    importer: &mut BulkImporter,
+) -> Result<Commit> {
+    let git = ctx.git;
+    let commit = git
+        .find_object(git_oid)
+        .map_err(|e| OakError::Git(e.to_string()))?
+        .try_into_commit()
+        .map_err(|e| OakError::Git(e.to_string()))?;
+
+    let tree_id = commit
+        .tree_id()
+        .map_err(|e| OakError::Git(e.to_string()))?
+        .detach();
+
+    // A `None` root means the tree had no entries Oak keeps (empty, or
+    // only submodules); the commit still needs a tree, so store the
+    // canonical empty one.
+    let manifest_hash = match ctx.convert_tree(tree_id, "", importer)? {
+        Some(hash) => hash,
+        None => importer.put_tree(Vec::new())?,
+    };
+
+    // Oak's commit carries up to two parents (parent + merge_parent).
+    // Parents beyond a shallow boundary were never fetched, so they
+    // aren't in the map and drop out here.
+    let parent_oids: Vec<ObjectId> = if shallow.contains(&git_oid) {
+        Vec::new()
+    } else {
+        commit.parent_ids().map(|p| p.detach()).collect()
+    };
+    if parent_oids.len() > 2 {
+        ctx.report.octopus_merges += 1;
+    }
+    let parent_hash = parent_oids.first().and_then(|p| commit_map.get(p).cloned());
+    let merge_parent_hash = parent_oids.get(1).and_then(|p| commit_map.get(p).cloned());
+
+    let sig = commit.author().map_err(|e| OakError::Git(e.to_string()))?;
+    let author = sanitize_commit_field(format!("{} <{}>", sig.name, sig.email));
+    let message = commit
+        .message_raw()
+        .ok()
+        .map(|m| m.to_string())
+        .filter(|s| !s.trim().is_empty());
+    let timestamp = commit
+        .time()
+        .ok()
+        .and_then(|t| chrono::DateTime::from_timestamp(t.seconds, 0))
+        .unwrap_or_else(chrono::Utc::now);
+
+    // Build the Commit explicitly (rather than `put_commit`) so the original
+    // git timestamp is preserved in the commit hash. The default sqlite
+    // `put_commit` re-stamps `Utc::now()`, which would make every imported
+    // commit show today's date.
+    //
+    // `files` is left empty: the manifest already captures the full state
+    // and oak's diff tooling derives per-file changes from manifest pairs
+    // when needed; log also derives its display/filter index lazily. This
+    // keeps import bounded and repairs display for existing imports.
+    let commit_obj = Commit::with_timestamp(
+        "main".to_string(),
+        parent_hash,
+        merge_parent_hash,
+        manifest_hash,
+        author,
+        message,
+        Vec::new(),
+        timestamp,
+    )?;
+    importer.store_commit(&commit_obj)?;
+    Ok(commit_obj)
 }
 
 /// Iterative post-order DFS over the commit graph: yields each commit only
@@ -596,8 +708,8 @@ enum TreePlace {
 }
 
 /// State shared across every tree of one import.
-struct TreeConversion<'a> {
-    git: &'a gix::Repository,
+pub(crate) struct TreeConversion<'a> {
+    pub(crate) git: &'a gix::Repository,
     /// git blob oid -> oak blob hash. The same git blob is the same content
     /// in every commit, so it's stored once.
     blob_map: HashMap<ObjectId, Hash>,
@@ -609,6 +721,277 @@ struct TreeConversion<'a> {
     /// sits only at the root and the root `.oak`, hence the place in the key.
     tree_map: HashMap<(ObjectId, TreePlace), Option<Hash>>,
     report: &'a mut ImportReport,
+    /// When set, every blob and tree stored for the first time this import
+    /// is recorded here, so a windowed import knows exactly what one window
+    /// adds without walking its trees again.
+    fresh: Option<FreshObjects>,
+    /// Blobs [`TreeConversion::prefetch_blobs`] already stored that no tree
+    /// has used yet: git blob oid -> (oak hash, size).
+    prefetched: HashMap<ObjectId, (Hash, u64)>,
+    /// Git trees whose blobs a prefetch has already collected.
+    walked: HashSet<ObjectId>,
+}
+
+/// The blobs (with their sizes) and trees one window of an import stored for
+/// the first time.
+#[derive(Debug, Default)]
+pub(crate) struct FreshObjects {
+    pub blobs: Vec<(Hash, u64)>,
+    pub trees: Vec<Hash>,
+}
+
+impl<'a> TreeConversion<'a> {
+    /// A conversion that, with `record_fresh`, records every blob and tree it
+    /// stores for the first time (see [`TreeConversion::take_fresh`]).
+    pub(crate) fn new(
+        git: &'a gix::Repository,
+        report: &'a mut ImportReport,
+        record_fresh: bool,
+    ) -> Self {
+        TreeConversion {
+            git,
+            blob_map: HashMap::new(),
+            tree_map: HashMap::new(),
+            report,
+            fresh: record_fresh.then(FreshObjects::default),
+            prefetched: HashMap::new(),
+            walked: HashSet::new(),
+        }
+    }
+
+    /// Read, hash and encode, on every core, the blobs under the git trees
+    /// `roots` that this import hasn't stored yet, and store them. Building
+    /// the Oak trees afterwards ([`TreeConversion::convert_tree`]) then finds
+    /// every blob already stored, so the single-threaded part of the import
+    /// is just the tree walk.
+    ///
+    /// Blobs are read in batches of about [`PREFETCH_BATCH_BYTES`] (one
+    /// larger blob is read on its own), so memory stays bounded whatever the
+    /// file sizes.
+    pub(crate) fn prefetch_blobs(
+        &mut self,
+        sync: &gix::ThreadSafeRepository,
+        roots: &[ObjectId],
+        importer: &mut BulkImporter,
+    ) -> Result<usize> {
+        use rayon::prelude::*;
+
+        // Collect blob ids under trees not walked before.
+        let mut wanted: Vec<ObjectId> = Vec::new();
+        let mut queued: HashSet<ObjectId> = HashSet::new();
+        let mut stack: Vec<ObjectId> = roots
+            .iter()
+            .copied()
+            .filter(|root| self.walked.insert(*root))
+            .collect();
+        while let Some(tree_id) = stack.pop() {
+            let tree = self
+                .git
+                .find_object(tree_id)
+                .map_err(|e| OakError::Git(e.to_string()))?
+                .try_into_tree()
+                .map_err(|e| OakError::Git(e.to_string()))?;
+            for entry in tree.iter() {
+                let entry = entry.map_err(|e| OakError::Git(e.to_string()))?;
+                let mode = entry.mode();
+                let oid = entry.id().detach();
+                if mode.is_tree() {
+                    if self.walked.insert(oid) {
+                        stack.push(oid);
+                    }
+                } else if git_file_mode_to_oak(mode).is_some()
+                    && !self.blob_map.contains_key(&oid)
+                    && !self.prefetched.contains_key(&oid)
+                    && queued.insert(oid)
+                {
+                    wanted.push(oid);
+                }
+            }
+        }
+        if wanted.is_empty() {
+            return Ok(0);
+        }
+
+        let thread_repo = || {
+            let mut repo = sync.to_thread_local();
+            repo.object_cache_size_if_unset(32 * 1024 * 1024);
+            repo
+        };
+        // Sizes first (a header read, no inflating), to batch by bytes.
+        let sized: Vec<(ObjectId, u64)> = wanted
+            .par_iter()
+            .map_init(thread_repo, |repo, oid| {
+                repo.find_header(*oid)
+                    .map(|header| (*oid, header.size()))
+                    .map_err(|e| OakError::Git(e.to_string()))
+            })
+            .collect::<Result<_>>()?;
+        let mut batches: Vec<Vec<ObjectId>> = Vec::new();
+        let mut current: Vec<ObjectId> = Vec::new();
+        let mut current_bytes = 0u64;
+        for (oid, size) in sized {
+            if !current.is_empty() && current_bytes.saturating_add(size) > PREFETCH_BATCH_BYTES {
+                batches.push(std::mem::take(&mut current));
+                current_bytes = 0;
+            }
+            current_bytes = current_bytes.saturating_add(size);
+            current.push(oid);
+        }
+        if !current.is_empty() {
+            batches.push(current);
+        }
+
+        let mut stored = 0usize;
+        for batch in batches {
+            let prepared: Vec<(ObjectId, oak_core::PreparedBlob)> = batch
+                .par_iter()
+                .map_init(thread_repo, |repo, oid| {
+                    let data = repo
+                        .find_object(*oid)
+                        .map_err(|e| OakError::Git(e.to_string()))?
+                        .detach()
+                        .data;
+                    Ok((*oid, oak_core::PreparedBlob::new(data, true)?))
+                })
+                .collect::<Result<_>>()?;
+            for (oid, blob) in prepared {
+                importer.put_prepared_blob(&blob)?;
+                self.prefetched.insert(oid, (blob.hash, blob.size));
+                stored += 1;
+            }
+            importer.flush()?;
+        }
+        Ok(stored)
+    }
+
+    /// The objects stored for the first time since the last call.
+    pub(crate) fn take_fresh(&mut self) -> FreshObjects {
+        self.fresh.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    /// Bytes of blob content and number of trees recorded fresh since the
+    /// last [`TreeConversion::take_fresh`].
+    pub(crate) fn fresh_size(&self) -> (u64, usize) {
+        self.fresh.as_ref().map_or((0, 0), |fresh| {
+            (
+                fresh.blobs.iter().map(|(_, size)| size).sum(),
+                fresh.trees.len(),
+            )
+        })
+    }
+}
+
+/// How often a conversion without a terminal prints a progress line.
+const PLAIN_PROGRESS_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Commits whose blobs are prefetched together during a conversion.
+pub(crate) const IMPORT_PREFETCH_COMMITS: usize = 1000;
+
+/// Object cache for the converting thread's git handle. Trees are read more
+/// than once (to prefetch their blobs, then to build Oak trees), and deep
+/// delta chains share bases, so a cache saves re-inflating them.
+pub(crate) const OBJECT_CACHE_BYTES: usize = 256 * 1024 * 1024;
+
+/// The root tree of each commit in `commits`.
+pub(crate) fn commit_tree_ids(
+    git: &gix::Repository,
+    commits: &[ObjectId],
+) -> Result<Vec<ObjectId>> {
+    commits
+        .iter()
+        .map(|oid| {
+            git.find_object(*oid)
+                .map_err(|e| OakError::Git(e.to_string()))?
+                .try_into_commit()
+                .map_err(|e| OakError::Git(e.to_string()))?
+                .tree_id()
+                .map(|id| id.detach())
+                .map_err(|e| OakError::Git(e.to_string()))
+        })
+        .collect()
+}
+
+/// How much blob content [`TreeConversion::prefetch_blobs`] holds in memory
+/// at once.
+const PREFETCH_BATCH_BYTES: u64 = 256 * 1024 * 1024;
+
+/// The commits reachable from `head`, in an order that publishes in windows.
+///
+/// Returns every commit with parents before children, plus the end index of
+/// each group. Group `i` is the commits that first become reachable at the
+/// `i`-th commit of `head`'s first-parent line (oldest first): that commit's
+/// side history (what a merge brings in), then the commit itself, last. So
+/// any prefix of the order that ends at a group boundary is exactly the
+/// ancestry of that first-parent commit, and its last commit descends from
+/// every other commit in it: each such prefix is a valid `main` head, which
+/// is what lets the server take the history as a series of pushes that
+/// each extend `main`.
+pub(crate) fn mainline_groups(
+    git: &gix::Repository,
+    head: ObjectId,
+    shallow: &HashSet<ObjectId>,
+) -> Result<(Vec<ObjectId>, Vec<usize>)> {
+    // git's commit-graph file, when there is one, has every commit's
+    // parents without inflating the commit objects.
+    let graph = git.commit_graph_if_enabled().ok().flatten();
+    let parents_of = |oid: ObjectId| -> Result<Vec<ObjectId>> {
+        if shallow.contains(&oid) {
+            return Ok(Vec::new());
+        }
+        if let Some(commit) = graph.as_ref().and_then(|graph| graph.commit_by_id(oid)) {
+            let graph = graph.as_ref().expect("graph");
+            return commit
+                .iter_parents()
+                .map(|parent| {
+                    parent
+                        .map(|position| graph.commit_at(position).id().to_owned())
+                        .map_err(|e| OakError::Git(e.to_string()))
+                })
+                .collect();
+        }
+        let commit = git
+            .find_object(oid)
+            .map_err(|e| OakError::Git(format!("commit {oid} is missing: {e}")))?
+            .try_into_commit()
+            .map_err(|e| OakError::Git(e.to_string()))?;
+        Ok(commit.parent_ids().map(|p| p.detach()).collect())
+    };
+
+    // First-parent line, oldest first.
+    let mut mainline = vec![head];
+    let mut current = head;
+    while let Some(first) = parents_of(current)?.into_iter().next() {
+        mainline.push(first);
+        current = first;
+    }
+    mainline.reverse();
+
+    let mut visited: HashSet<ObjectId> = HashSet::new();
+    let mut order: Vec<ObjectId> = Vec::new();
+    let mut ends: Vec<usize> = Vec::with_capacity(mainline.len());
+    for tip in mainline {
+        // Post-order DFS from this first-parent commit over commits no
+        // earlier group holds: parents are emitted before children and the
+        // commit itself last.
+        let mut stack: Vec<(ObjectId, bool)> = vec![(tip, false)];
+        while let Some((oid, processed)) = stack.pop() {
+            if processed {
+                order.push(oid);
+                continue;
+            }
+            if !visited.insert(oid) {
+                continue;
+            }
+            stack.push((oid, true));
+            for parent in parents_of(oid)?.into_iter().rev() {
+                if !visited.contains(&parent) {
+                    stack.push((parent, false));
+                }
+            }
+        }
+        ends.push(order.len());
+    }
+    Ok((order, ends))
 }
 
 impl TreeConversion<'_> {
@@ -693,12 +1076,22 @@ impl TreeConversion<'_> {
                 let blob_hash = if let Some(cached) = self.blob_map.get(&blob_oid) {
                     cached.clone()
                 } else {
-                    let blob = self
-                        .git
-                        .find_object(blob_oid)
-                        .map_err(|e| OakError::Git(e.to_string()))?;
-                    let h = importer.put_blob(blob.data.to_vec())?;
+                    let (h, size) = match self.prefetched.remove(&blob_oid) {
+                        Some(stored) => stored,
+                        None => {
+                            let blob = self
+                                .git
+                                .find_object(blob_oid)
+                                .map_err(|e| OakError::Git(e.to_string()))?;
+                            let prepared = oak_core::PreparedBlob::new(blob.data.to_vec(), true)?;
+                            importer.put_prepared_blob(&prepared)?;
+                            (prepared.hash, prepared.size)
+                        }
+                    };
                     self.blob_map.insert(blob_oid, h.clone());
+                    if let Some(fresh) = &mut self.fresh {
+                        fresh.blobs.push((h.clone(), size));
+                    }
                     h
                 };
                 tree_entries.push(TreeEntry {
@@ -717,6 +1110,9 @@ impl TreeConversion<'_> {
             let oak_tree = Tree::new(tree_entries)?;
             let hash = oak_tree.hash.clone();
             importer.put_tree_node(&oak_tree)?;
+            if let Some(fresh) = &mut self.fresh {
+                fresh.trees.push(hash.clone());
+            }
             Some(hash)
         };
         self.tree_map.insert(key, result.clone());

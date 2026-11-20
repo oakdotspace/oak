@@ -424,7 +424,8 @@ pub(super) enum Commands {
         /// inline (small operations) or re-upload blobs lacking verified
         /// receipts. `transport` names how push would publish the plan and
         /// `publication_blocked` is set when push would refuse it. Sends no
-        /// mutating request. Requires --json.
+        /// mutating request. Requires --json. Before a first push, pass
+        /// --repo ORG/REPO for the destination; nothing is linked or created.
         #[arg(long, requires = "json")]
         plan: bool,
     },
@@ -875,6 +876,60 @@ pub(super) enum Commands {
         remote: Option<String>,
 
         /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Publish a git history to a new repo on the server
+    ///
+    /// Reads the history straight from git and publishes it to ORG/REPO one
+    /// window at a time, so even a very large repository never needs a full
+    /// local Oak copy: disk use stays at about one window, and file content
+    /// is dropped locally once the server has it. Each window moves the new
+    /// repository's main forward, and running the same command again after
+    /// an interruption resumes where main stopped.
+    ///
+    /// When it finishes, `oak clone ORG/REPO --shallow` gives you a checkout.
+    /// To convert a git checkout in place instead, use `oak init --import-git`.
+    Import {
+        /// The git repository to import (a working tree or a bare repository).
+        path: PathBuf,
+
+        /// The new repository on the server, as ORG/REPO. It's created if it
+        /// doesn't exist, and must not already have history.
+        #[arg(long, value_name = "ORG/REPO")]
+        repo: String,
+
+        /// Remote server URL.
+        #[arg(short, long)]
+        remote: Option<String>,
+
+        /// Where to keep the import's scratch store and resume state
+        /// (default: a directory under your cache directory). Removed when
+        /// the import finishes.
+        #[arg(long, value_name = "DIR")]
+        scratch: Option<PathBuf>,
+
+        /// Close a window once it holds this many commits.
+        #[arg(long, default_value_t = crate::commands::import::DEFAULT_WINDOW_COMMITS,
+              value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=100_000))]
+        window_commits: usize,
+
+        /// Close a window once it holds this many megabytes of new file content.
+        #[arg(long, default_value_t = 1024,
+              value_parser = clap::value_parser!(u64).range(1..=25_600))]
+        window_mb: u64,
+
+        /// Convert the history and report what would be uploaded, with the
+        /// time each phase took, without contacting the server.
+        #[arg(long)]
+        dry_run: bool,
+
+        /// With --dry-run, stop after this many commits (for measuring).
+        #[arg(long, hide = true, requires = "dry_run")]
+        max_commits: Option<usize>,
+
+        /// Emit one JSON receipt on stdout; progress goes to stderr.
         #[arg(long)]
         json: bool,
     },

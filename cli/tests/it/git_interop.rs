@@ -262,6 +262,156 @@ fn import_leaves_the_working_tree_and_uncommitted_work_alone() {
     assert!(changed.contains(&"new.txt"), "{status}");
 }
 
+/// Paths `oak status --json` reports changed, with their status.
+fn status_changes(sb: &Sandbox, dir: &Path) -> Vec<(String, String)> {
+    let status = sb.oak_json(dir, &["status", "--json"]);
+    status["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            (
+                c["path"].as_str().unwrap().to_string(),
+                c["status"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+/// A `git clone --no-checkout` has history but no files on disk. Importing it
+/// must not leave every file reading as deleted, or the next `oak commit`
+/// would delete the whole tree.
+#[cfg(unix)]
+#[test]
+fn import_of_a_no_checkout_clone_writes_the_tip_and_status_is_clean() {
+    let sb = Sandbox::new();
+    let src = sb.path("src");
+    fs::create_dir_all(&src).unwrap();
+    sb.git(&src, &["init", "-q"]);
+    write(&src, "a.txt", "a\n");
+    write(&src, "dir/nested/b.txt", "b\n");
+    write(&src, "run.sh", "#!/bin/sh\n");
+    make_executable(&src, "run.sh");
+    std::os::unix::fs::symlink("a.txt", src.join("link")).unwrap();
+    sb.git(&src, &["add", "-A"]);
+    sb.git(&src, &["commit", "-q", "-m", "one"]);
+
+    let dir = sb.path("copy");
+    sb.git(
+        sb.temp.path(),
+        &[
+            "clone",
+            "-q",
+            "--no-checkout",
+            src.to_str().unwrap(),
+            "copy",
+        ],
+    );
+    assert!(!dir.join("a.txt").exists());
+
+    let receipt = sb.oak_json(&dir, &["init", "--import-git", "--json"]);
+    assert_eq!(
+        receipt["git_import"]["checked_out_file_count"], 4,
+        "{receipt}"
+    );
+    assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "a\n");
+    assert_eq!(
+        fs::read_to_string(dir.join("dir/nested/b.txt")).unwrap(),
+        "b\n"
+    );
+    use std::os::unix::fs::PermissionsExt;
+    let mode = fs::metadata(dir.join("run.sh"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o111, 0o111, "run.sh stays executable");
+    assert_eq!(
+        fs::read_link(dir.join("link")).unwrap(),
+        PathBuf::from("a.txt")
+    );
+    assert_eq!(status_changes(&sb, &dir), Vec::<(String, String)>::new());
+}
+
+/// In a sparse checkout, the files git skipped are written, while a file the
+/// user deleted (`rm`) or removed with `git rm` stays deleted, and edits stay.
+#[cfg(unix)]
+#[test]
+fn import_of_a_sparse_checkout_writes_skipped_files_and_keeps_user_deletions() {
+    let sb = Sandbox::new();
+    let src = sb.path("src");
+    fs::create_dir_all(&src).unwrap();
+    sb.git(&src, &["init", "-q"]);
+    write(&src, "keep/a.txt", "a\n");
+    write(&src, "keep/gone.txt", "gone\n");
+    write(&src, "keep/unstaged-rm.txt", "rm\n");
+    write(&src, "keep/edited.txt", "original\n");
+    write(&src, "skipped/b.txt", "b\n");
+    sb.git(&src, &["add", "-A"]);
+    sb.git(&src, &["commit", "-q", "-m", "one"]);
+
+    let dir = sb.path("copy");
+    sb.git(
+        sb.temp.path(),
+        &[
+            "clone",
+            "-q",
+            "--no-checkout",
+            src.to_str().unwrap(),
+            "copy",
+        ],
+    );
+    sb.git(&dir, &["sparse-checkout", "set", "--cone", "keep"]);
+    sb.git(&dir, &["checkout", "-q", "main"]);
+    assert!(dir.join("keep/a.txt").exists());
+    assert!(!dir.join("skipped/b.txt").exists(), "git skipped it");
+    sb.git(&dir, &["rm", "-q", "keep/gone.txt"]);
+    fs::remove_file(dir.join("keep/unstaged-rm.txt")).unwrap();
+    write(&dir, "keep/edited.txt", "edited\n");
+
+    let receipt = sb.oak_json(&dir, &["init", "--import-git", "--json"]);
+    assert_eq!(
+        receipt["git_import"]["checked_out_file_count"], 1,
+        "{receipt}"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("skipped/b.txt")).unwrap(),
+        "b\n"
+    );
+    assert!(!dir.join("keep/gone.txt").exists());
+    assert!(!dir.join("keep/unstaged-rm.txt").exists());
+    assert_eq!(
+        fs::read_to_string(dir.join("keep/edited.txt")).unwrap(),
+        "edited\n"
+    );
+    let mut changes = status_changes(&sb, &dir);
+    changes.sort();
+    assert_eq!(
+        changes,
+        vec![
+            ("keep/edited.txt".to_string(), "modified".to_string()),
+            ("keep/gone.txt".to_string(), "deleted".to_string()),
+            ("keep/unstaged-rm.txt".to_string(), "deleted".to_string()),
+        ]
+    );
+}
+
+/// A normal checkout has nothing git never checked out: nothing is written.
+#[test]
+fn import_of_a_full_checkout_writes_nothing() {
+    let sb = Sandbox::new();
+    let dir = sb.path("repo");
+    fs::create_dir_all(&dir).unwrap();
+    sb.git(&dir, &["init", "-q"]);
+    write(&dir, "a.txt", "a\n");
+    sb.git(&dir, &["add", "-A"]);
+    sb.git(&dir, &["commit", "-q", "-m", "one"]);
+    let receipt = sb.oak_json(&dir, &["init", "--import-git", "--json"]);
+    assert_eq!(
+        receipt["git_import"]["checked_out_file_count"], 0,
+        "{receipt}"
+    );
+}
+
 #[test]
 fn init_without_a_terminal_asks_for_a_decision_about_git_history() {
     let sb = Sandbox::new();

@@ -1456,7 +1456,12 @@ fn main() {
             plan,
         } => {
             if plan {
-                rt.block_on(commands::push::plan_json(&cwd, remote.as_deref(), force))
+                rt.block_on(commands::push::plan_json(
+                    &cwd,
+                    remote.as_deref(),
+                    force,
+                    repo.as_deref(),
+                ))
             } else if json {
                 rt.block_on(commands::push::run_json(
                     &cwd,
@@ -2385,6 +2390,61 @@ fn main() {
             },
             json,
         ),
+        Commands::Import {
+            path,
+            repo,
+            remote,
+            scratch,
+            window_commits,
+            window_mb,
+            dry_run,
+            max_commits,
+            json,
+        } => (|| {
+            if json {
+                output::route_narration_to_stderr();
+            }
+            let remote = remote_arg_or_env_or_default(remote.as_deref())?;
+            let options = commands::import::ImportOptions {
+                git_path: if path.is_absolute() {
+                    path
+                } else {
+                    cwd.join(path)
+                },
+                repo,
+                remote,
+                scratch,
+                window_commits,
+                window_bytes: window_mb * 1024 * 1024,
+                window_trees: commands::import::DEFAULT_WINDOW_TREES,
+                dry_run,
+                max_commits,
+            };
+            let outcome = rt.block_on(commands::import::run(&options))?;
+            if json {
+                print_receipt("import", outcome.to_json())
+            } else {
+                outcome.report.warn_about_skips();
+                if outcome.dry_run {
+                    output::success(&format!(
+                        "Dry run: converted {} commit(s) in {:.0}s; {} blob(s) ({} bytes) and {} tree(s) would be uploaded",
+                        outcome.published_commits,
+                        outcome.elapsed_secs,
+                        outcome.blobs,
+                        outcome.blob_bytes,
+                        outcome.trees
+                    ));
+                } else {
+                    output::success(&format!(
+                        "Imported {} commit(s) into {} in {:.0}s",
+                        outcome.total_commits, outcome.repo, outcome.elapsed_secs
+                    ));
+                    output::item(&format!("Next: oak clone {} --shallow", outcome.repo));
+                }
+                Ok(())
+            }
+        })(),
+
         Commands::Export {
             dest,
             branch,
@@ -3188,6 +3248,10 @@ fn help_groups() -> Vec<HelpGroup> {
             "More",
             WHITE,
             vec![
+                (
+                    "import",
+                    "Publish a git history to a new repo on the server",
+                ),
                 ("export", "Export history into a git repository"),
                 ("environment", "List the environment variables Oak reads"),
                 ("mcp", "Run an MCP server over stdio for agents"),

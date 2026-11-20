@@ -446,6 +446,12 @@ pub(crate) const TEST_ONLY: &[&str] = &[
     // Debug builds only: forces the sibling-temp fallback of a working-tree
     // write (`worktree_update::Staging`).
     "OAK_TEST_NO_STAGING",
+    // Stops `oak import` after N published windows, as an interruption
+    // would, for the resume tests.
+    "OAK_TEST_IMPORT_STOP_AFTER_WINDOWS",
+    // `oak import` converts on one core with compressed rows, as a
+    // baseline when measuring the parallel conversion.
+    "OAK_IMPORT_SERIAL",
 ];
 
 #[derive(Serialize)]

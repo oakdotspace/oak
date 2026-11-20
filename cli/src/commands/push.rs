@@ -3190,6 +3190,188 @@ async fn publish_phase_one_ordinary_bootstrap(
     Ok(())
 }
 
+/// Refuse a bootstrap of `main_commits` imported commits that one push
+/// operation can't carry, pointing at `oak import`.
+fn refuse_oversized_bootstrap(main_commits: usize) -> Result<()> {
+    let limit = oak_core::protocol::STAGED_OPERATION_MAX_COMMITS;
+    if main_commits > limit {
+        return Err(OakError::InvalidArgument(format!(
+            "`main` holds {main_commits} imported commits, more than one push can publish ({limit}). Publish a large git history with `oak import <git-repo> --repo ORG/REPO`, which sends it in windows without a local Oak copy. No remote state was mutated"
+        )));
+    }
+    Ok(())
+}
+
+/// One window of a direct git import (`oak import`): commits that extend the
+/// server's `main` from `expected_head`, and exactly the blobs and trees this
+/// window stored for the first time.
+pub(crate) struct ImportWindow {
+    pub commits: Vec<oak_core::Commit>,
+    pub blobs: Vec<(Hash, u64)>,
+    pub trees: Vec<Hash>,
+    /// Ask the server which of `blobs` it lacks before sending. Needed after
+    /// a resume, when blobs a crashed run already uploaded are recorded as
+    /// fresh again; skipped otherwise, since a fresh blob is new by definition.
+    pub check_remote_blobs: bool,
+}
+
+/// What one import window sent.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct ImportWindowSent {
+    pub blobs: usize,
+    pub blob_bytes: u64,
+    pub trees: usize,
+}
+
+/// Publish one window of a direct git import onto the server's `main`.
+///
+/// The server lets `main` take further pushes while a repository is still
+/// being bootstrapped, as long as each one extends `main` and no other branch
+/// has a head yet. Each window goes up the way the ordinary bootstrap sends
+/// one operation, minus the requirement that it be the whole history: blobs
+/// first (concurrent, idempotent, no head moves), then trees (object-only
+/// requests), then one publication of the window's commits, guarded by the
+/// head it extends. A window that fails leaves `main` where it was.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn publish_import_window(
+    repo: &SqliteRepository,
+    work_tree: &Path,
+    remote: &str,
+    endpoint_path: &str,
+    api_key: Option<&str>,
+    expected_head: Option<Hash>,
+    window: ImportWindow,
+    transfer: &Arc<TransferSession>,
+) -> Result<ImportWindowSent> {
+    let client = crate::http::api_client();
+    let ImportWindow {
+        commits,
+        blobs,
+        trees,
+        check_remote_blobs,
+    } = window;
+    let Some(tip) = commits.last().map(|commit| commit.hash.clone()) else {
+        return Ok(ImportWindowSent::default());
+    };
+    let mut sent = ImportWindowSent::default();
+
+    // Blobs.
+    let mut unique = std::collections::HashSet::new();
+    let hashes: Vec<Hash> = blobs
+        .into_iter()
+        .filter(|(hash, _)| unique.insert(hash.clone()))
+        .map(|(hash, _)| hash)
+        .collect();
+    let refs: Vec<&Hash> = hashes.iter().collect();
+    let mut planned = Vec::with_capacity(hashes.len());
+    for (hash, descriptor) in hashes.iter().zip(repo.blob_descriptors(&refs)?) {
+        let (size, chunk_refs) = descriptor.ok_or_else(|| {
+            OakError::InvalidArgument(format!(
+                "import window lost local blob {hash} before upload; no remote state was mutated by this window"
+            ))
+        })?;
+        planned.push(PlannedBlob {
+            hash: hash.clone(),
+            size,
+            chunk_refs,
+        });
+    }
+    if check_remote_blobs && !planned.is_empty() {
+        let missing =
+            remote_missing_staged_blobs(&client, remote, endpoint_path, api_key, &planned, false)
+                .await?;
+        planned.retain(|blob| missing.contains(&blob.hash));
+    }
+    if !planned.is_empty() {
+        sent.blobs = planned.len();
+        sent.blob_bytes = planned
+            .iter()
+            .fold(0u64, |total, blob| total.saturating_add(blob.size));
+        let batches = split_ordinary_preload_batches(planned).map_err(|reason| {
+            OakError::InvalidArgument(format!("import window can't upload its blobs: {reason}"))
+        })?;
+        preload_blobs_headless(
+            &client,
+            repo,
+            remote,
+            endpoint_path,
+            api_key,
+            expected_head.clone(),
+            batches,
+            transfer,
+        )
+        .await?;
+    }
+
+    // Trees, as object-only requests that move no head. They name no
+    // branch: the server treats any request naming `main` as a push to it,
+    // and a continuation push to `main` must carry commits that extend it.
+    let mut unique = std::collections::HashSet::new();
+    let mut pending: std::collections::VecDeque<Hash> = trees
+        .into_iter()
+        .filter(|hash| *hash != oak_core::Tree::empty_hash() && unique.insert(hash.clone()))
+        .collect();
+    sent.trees = pending.len();
+    while let Some(objects) = materialize_next_staged_tree_batch(repo, &mut pending)? {
+        Box::pin(push_async_with_endpoint(
+            repo,
+            work_tree,
+            remote,
+            endpoint_path,
+            None,
+            false,
+            api_key,
+            Some(PreplannedBatch {
+                window_budget: false,
+                stage_id: None,
+                expected_head: expected_head.clone(),
+                commits: Vec::new(),
+                staged_protocol: false,
+                finalize: false,
+                target_head: None,
+                objects: Some(objects),
+                final_handoff: None,
+                transfer: transfer.clone(),
+            }),
+            None,
+            false,
+        ))
+        .await?;
+    }
+
+    // The commits, in one publication that extends `expected_head`.
+    repo.set_branch_head(oak_core::DEFAULT_BRANCH, &tip)?;
+    Box::pin(push_async_with_endpoint(
+        repo,
+        work_tree,
+        remote,
+        endpoint_path,
+        Some(oak_core::DEFAULT_BRANCH),
+        false,
+        api_key,
+        Some(PreplannedBatch {
+            window_budget: false,
+            stage_id: None,
+            expected_head,
+            commits,
+            staged_protocol: false,
+            finalize: false,
+            target_head: None,
+            objects: Some(PreplannedObjects {
+                trees: Vec::new(),
+                blobs: Vec::new(),
+                chunks: Vec::new(),
+            }),
+            final_handoff: None,
+            transfer: transfer.clone(),
+        }),
+        None,
+        false,
+    ))
+    .await?;
+    Ok(sent)
+}
+
 /// Upload the chunks of `blobs` through the one uploader and record the
 /// mapping each content-defined blob was sent with. A
 /// [`PreparedChunk::Blob`] source is cut from the local store one
@@ -3912,7 +4094,7 @@ fn expanded_path_bytes_for_roots<'a>(
     Ok(totals)
 }
 
-async fn create_remote_repo(
+pub(crate) async fn create_remote_repo(
     client: &reqwest::Client,
     remote: &str,
     endpoint_path: &str,
@@ -4742,7 +4924,12 @@ pub struct PushPlanBlockedJson {
 /// planner, plus read-only presence probes, and stop before the first
 /// mutating request. Never persists a remote, links a repository, creates
 /// one, re-parents, or writes local state.
-pub async fn plan_json(path: &Path, remote_url: Option<&str>, force: bool) -> Result<()> {
+pub async fn plan_json(
+    path: &Path,
+    remote_url: Option<&str>,
+    force: bool,
+    repo_spec: Option<&str>,
+) -> Result<()> {
     output::route_narration_to_stderr();
     let remote = resolve_push_remote(path, remote_url)?;
     let remote_url = remote.url;
@@ -4754,11 +4941,17 @@ pub async fn plan_json(path: &Path, remote_url: Option<&str>, force: bool) -> Re
         .ok_or_else(|| OakError::BranchNotFound("no current branch set".to_string()))?;
     let owner = repo.get_metadata(MetadataKey::RepoOwner)?;
     let repo_name = repo.get_metadata(MetadataKey::RepoName)?;
-    let (Some(owner), Some(repo_name)) = (owner, repo_name) else {
-        return Err(OakError::InvalidArgument(
-            "`oak push --plan` needs a linked repository (clone one, or publish once with `oak push --repo <org>/<repo>`); it never links or creates one"
-                .to_string(),
-        ));
+    // A repository not linked yet is planned against `--repo ORG/REPO`, the
+    // destination its first push would name; nothing is linked or created.
+    let (owner, repo_name) = match (owner, repo_name, repo_spec) {
+        (Some(owner), Some(repo_name), _) => (owner, repo_name),
+        (None, _, Some(spec)) => parse_remote_identity(spec)?,
+        _ => {
+            return Err(OakError::InvalidArgument(
+                "`oak push --plan` needs a destination: pass `--repo ORG/REPO` for a repository's first push (it never links or creates one)"
+                    .to_string(),
+            ))
+        }
     };
     let api_key = super::credentials::effective_token_for_repository(&remote_url, &repo);
     plan_json_for_repo(
@@ -4831,9 +5024,20 @@ pub(crate) async fn plan_json_for_repo(
     let bootstraps_main =
         boundaries.repo_head.is_none() && push_needs_main_bootstrap(repo, &branch)?;
     if bootstraps_main {
+        // The bootstrap sends every local `main` commit; its count alone
+        // decides whether one operation can carry it.
+        let main_commits = repo.count_commits_for_branch(oak_core::DEFAULT_BRANCH)?;
+        plan.commit_count = Some(main_commits);
+        if let Err(error) = refuse_oversized_bootstrap(main_commits) {
+            plan.publication_blocked = Some(PushPlanBlockedJson {
+                code: "bootstrap_too_large",
+                message: error.to_string(),
+            });
+            plan.recommended_next_commands = Vec::new();
+        }
         plan.incomplete.push(PushPlanIncompleteJson {
             reason: "bootstrap_main",
-            detail: "the server repository has no main; push first bootstraps main from local history as a separate operation".to_string(),
+            detail: "the server repository has no main; push first bootstraps main from local history as a separate operation, so only its commit count is planned here".to_string(),
         });
         return output::print_json(&plan);
     }
@@ -5726,6 +5930,13 @@ async fn push_async_with_endpoint_outcome(
                 let server_main =
                     fetch_remote_branch_head(&client, remote, endpoint_path, "main", api_key)
                         .await?;
+                // Every local `main` commit goes up when the server's is
+                // empty. Past the one-operation commit cap that is refused at
+                // admission anyway, so say so before planning (which walks
+                // every commit and tree) rather than after.
+                if server_main.is_none() {
+                    refuse_oversized_bootstrap(repo.count_commits_for_branch("main")?)?;
+                }
                 let required_main = (!force).then_some(server_main.as_ref()).flatten();
                 let main_external: std::collections::HashSet<String> =
                     server_main.iter().map(ToString::to_string).collect();
@@ -7517,6 +7728,17 @@ mod tests {
         PreparedChunk, PreparedMappingProof, PushOperationTotals, ServerPushCapability,
         BOOTSTRAP_BATCH_SIZE, STAGED_PUBLICATION_RESPONSE_MAX_BYTES,
     };
+
+    #[test]
+    fn a_bootstrap_over_the_commit_cap_is_refused_with_oak_import() {
+        let limit = oak_core::protocol::STAGED_OPERATION_MAX_COMMITS;
+        assert!(super::refuse_oversized_bootstrap(limit).is_ok());
+        let error = super::refuse_oversized_bootstrap(limit + 1)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("oak import"), "{error}");
+        assert!(error.contains("No remote state was mutated"), "{error}");
+    }
     use oak_core::OakError;
     use oak_core::{
         hash_bytes,

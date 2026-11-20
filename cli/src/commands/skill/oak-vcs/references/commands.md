@@ -18,7 +18,7 @@ First compiled from `oak <command> --help` at v0.101 and updated incrementally s
 - [Sites](#sites): Oak Pages
 - [Retention](#retention): retention list, set, remove; expired history versions
 - [Repo health](#repo-health): doctor, doctor blob, doctor compact
-- [More](#more): export, environment, open, feedback, completions, upgrade, skill
+- [More](#more): import, export, environment, open, feedback, completions, upgrade, skill
 - Elsewhere: merging, marks and branch review in [merging.md](merging.md)
 
 ## Create or get a repo
@@ -1043,6 +1043,13 @@ Compact the local database: convert a database made by an older CLI to the
 compact storage format and reclaim space.
 
 ## More
+
+### oak import PATH --repo ORG/REPO [-r REMOTE] [--scratch DIR] [--window-commits N] [--window-mb N] [--dry-run] [--json]
+Publish a git repository's history to a new server repository one window at
+a time, with no local Oak copy (disk stays around one window). Re-run the same
+command to resume after an interruption. The repo must have no history of its
+own. Then `oak clone ORG/REPO --shallow`. `--dry-run` converts and reports
+what would be sent, with per-phase timings, without contacting the server.
 
 ### oak export DEST [-b BRANCH] [--git-branch NAME] [-f]
 Write the branch's history into a new **git** repo (via `git fast-import`)

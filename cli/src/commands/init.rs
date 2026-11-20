@@ -160,17 +160,26 @@ pub fn run_reporting(path: &Path, interactive: bool, git: GitHistory) -> Result<
         // replay every git commit onto it, and point the personal branch at
         // the same tip so work starts where git left off.
         //
-        // The working tree is left exactly as it is: this is the user's own
+        // The working tree is left as it is: this is the user's own
         // checkout, and rewriting it from the imported tip would discard
         // uncommitted git changes and delete untracked files. Anything that
         // differs from the last git commit shows up in `oak status` instead.
+        // The one exception is files git never checked out at all (see
+        // `write_files_git_never_checked_out`), which are written.
         let imported = (|| -> Result<crate::commands::git_clone::ImportReport> {
             let main_branch = Branch::new("main".to_string(), None, None);
             repo.store_branch(&main_branch)?;
-            let report = crate::commands::git_clone::convert_history(path, &repo)?;
+            let mut report = crate::commands::git_clone::convert_history(path, &repo)?;
             if let Some(tip) = repo.get_branch_head("main")? {
                 repo.set_branch_head(&branch_name, &tip)?;
                 repo.set_head(&tip)?;
+                // Files git never checked out would otherwise read as
+                // deleted, and the next `oak commit` would delete them.
+                report.checked_out_files =
+                    crate::commands::git_clone::write_files_git_never_checked_out(
+                        path, &oak_dir, &repo, &tip,
+                    )?
+                    .len();
             }
             Ok(report)
         })();

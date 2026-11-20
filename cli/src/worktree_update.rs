@@ -2411,6 +2411,7 @@ mod tests {
             // Only where nothing is on disk.
             ("commands/hydrate.rs", "apply_manifest(", 1, "hydration writes files that are absent"),
             ("commands/hydrate.rs", "write_unwritten_files(", 1, "definition"),
+            ("commands/git_clone.rs", "apply_manifest(", 1, "oak init --import-git: tip files git never checked out, only where nothing is on disk"),
             ("commands/pull.rs", "write_unwritten_files(", 2, "newly granted files, only where nothing is on disk"),
             // A tree that is new or not a checkout of this repository.
             ("commands/git_clone.rs", "update_working_dir(", 1, "fresh clone"),

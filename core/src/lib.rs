@@ -71,8 +71,8 @@ pub use view::{
 // feature.
 #[cfg(feature = "local-repo")]
 pub use sqlite::{
-    BulkImporter, ChangeCaptureProvenance, CompactStats, SqliteRepository, StoredBlobReader,
-    StoredChangeCapture,
+    BulkImporter, ChangeCaptureProvenance, CompactStats, PreparedBlob, SqliteRepository,
+    StoredBlobReader, StoredChangeCapture,
 };
 #[cfg(feature = "local-repo")]
 pub use traits::{BlobSource, Repository, StatCacheEntry};

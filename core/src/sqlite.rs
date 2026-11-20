@@ -907,6 +907,30 @@ impl SqliteRepository {
     /// `(size, chunk reference count)` of each stored blob, in order, without
     /// reading blob bytes; `None` for a blob not stored locally. One read
     /// transaction and two cached statements for the whole batch.
+    /// Delete the stored content rows of `hashes` (whole-content `blobs`
+    /// rows only). For a scratch store whose content the server already
+    /// holds, such as a direct git import between windows; never for a
+    /// working repository, where trees still name these blobs.
+    pub fn delete_blob_rows(&self, hashes: &[Hash]) -> Result<usize> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .transaction()
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        let mut deleted = 0usize;
+        {
+            let mut stmt = tx
+                .prepare_cached("DELETE FROM blobs WHERE hash = ?1")
+                .map_err(|e| OakError::Database(e.to_string()))?;
+            for hash in hashes {
+                deleted += stmt
+                    .execute(params![hash.as_str()])
+                    .map_err(|e| OakError::Database(e.to_string()))?;
+            }
+        }
+        tx.commit().map_err(|e| OakError::Database(e.to_string()))?;
+        Ok(deleted)
+    }
+
     pub fn blob_descriptors(&self, hashes: &[&Hash]) -> Result<Vec<Option<(u64, usize)>>> {
         let conn = self.conn.lock().unwrap();
         Self::with_read_txn(&conn, |conn| {
@@ -1945,6 +1969,39 @@ pub struct CompactStats {
 /// `finish()` flushes the final batch and must be called for the import to
 /// be durable. If the importer is dropped without finishing, the open
 /// transaction is rolled back.
+/// A blob hashed, and optionally zstd-compressed, for
+/// [`BulkImporter::put_prepared_blob`]. Building one is the expensive part of
+/// storing a blob and needs no database, so many can be built in parallel.
+pub struct PreparedBlob {
+    pub hash: Hash,
+    pub size: u64,
+    stored: Vec<u8>,
+    codec: i64,
+}
+
+impl PreparedBlob {
+    /// Hash `content`; with `compress`, store it zstd-compressed when that
+    /// is smaller, as every other write path does. Without, store it as is
+    /// (for a short-lived store, where compression is wasted work).
+    pub fn new(content: Vec<u8>, compress: bool) -> Result<Self> {
+        let blob = Blob::new(content);
+        let (stored, codec) = if compress {
+            match encode_blob(&blob.content)? {
+                (std::borrow::Cow::Owned(stored), codec) => (stored, codec),
+                (std::borrow::Cow::Borrowed(_), codec) => (blob.content, codec),
+            }
+        } else {
+            (blob.content, CODEC_RAW)
+        };
+        Ok(PreparedBlob {
+            hash: blob.hash,
+            size: blob.size,
+            stored,
+            codec,
+        })
+    }
+}
+
 pub struct BulkImporter {
     conn: Connection,
     tree_cache: HashSet<Hash>,
@@ -1971,6 +2028,38 @@ impl BulkImporter {
             batch_size: batch_size.max(1),
             in_tx: true,
         })
+    }
+
+    /// Insert a blob already hashed and encoded by [`PreparedBlob::new`],
+    /// typically on another thread, into the open batch.
+    pub fn put_prepared_blob(&mut self, blob: &PreparedBlob) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO blobs (hash, content, size, codec) VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    blob.hash.as_str(),
+                    blob.stored,
+                    blob.size as i64,
+                    blob.codec
+                ],
+            )
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Skip fsync on this connection's commits, for a scratch store whose
+    /// contents can be rebuilt (a crash may lose recent batches, never
+    /// corrupt earlier ones in WAL mode).
+    pub fn skip_fsync(&mut self) -> Result<()> {
+        self.conn
+            .execute_batch("COMMIT; PRAGMA synchronous=OFF; BEGIN;")
+            .map_err(|e| OakError::Database(e.to_string()))
+    }
+
+    /// Commit the open batch now and start a new one, so other connections
+    /// writing to the same database aren't kept waiting.
+    pub fn flush(&mut self) -> Result<()> {
+        self.flush_batch()
     }
 
     /// Hash and insert a blob's content into the open batch.

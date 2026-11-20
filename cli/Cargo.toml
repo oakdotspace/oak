@@ -85,7 +85,7 @@ libc = "0.2"
 
 # Used by `oak clone <git-url>` to walk the cloned git history and replay it
 # as oak commits (also `oak init` inside a git checkout).
-gix = { workspace = true, features = ["max-performance"] }
+gix = { workspace = true, features = ["max-performance", "index"] }
 
 # Restores the terminal when a full-screen view is killed by a signal
 # (`commands::tui`). Already in the tree through crossterm.

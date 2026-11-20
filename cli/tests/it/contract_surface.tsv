@@ -57,6 +57,7 @@ group show	json
 group switch	json	
 groups	json	
 hash	exempt	prints one bare commit hash, already machine-readable
+import	json	
 init	json	
 log	json	
 login	exempt	interactive browser/device flow
