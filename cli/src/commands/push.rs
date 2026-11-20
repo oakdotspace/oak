@@ -61,11 +61,9 @@ pub fn env_remote_override() -> Option<String> {
 // unchanged. `BranchPushData`'s wire shape is identical to the old local
 // `BranchData`, and `ChunkCheckServerResponse` to the old `ChunkCheckResponse`.
 use oak_core::protocol::{
-    BlobCheckRequest, BlobCheckResponse, BlobData, BlobProofChunk, BlobProofDescriptor,
-    BlobProofFinalizeRequest, BlobProofMappingPage, BlobProofPagesRequest, BlobProofPagesResponse,
-    BlobProofRequest, BlobProofResponse, BranchPushData as BranchData, ChunkRefData as ChunkRef,
-    CommitData, CommitInfoRequest, CommitInfoResponse, ErrorResponse, FileChangeData,
-    MappingProofJob, PushRequest, PushResponse, StagedAbortRequest, StagedPushRequest, TreeData,
+    BlobCheckRequest, BlobCheckResponse, BlobData, BranchPushData as BranchData,
+    ChunkRefData as ChunkRef, CommitData, CommitInfoRequest, CommitInfoResponse, FileChangeData,
+    PushRequest, PushResponse, TreeData,
 };
 
 /// Minimal client-side view of `GET /api/{owner}/{name}` — the push flow only
@@ -708,8 +706,6 @@ struct PlannedObjects {
     blobs: Vec<PlannedBlob>,
     missing_blobs: std::collections::HashSet<Hash>,
     manifest_entries: std::collections::HashMap<Hash, usize>,
-    validation_entries: std::collections::HashMap<Hash, usize>,
-    manifest_path_bytes: std::collections::HashMap<Hash, usize>,
     direct_tree_entries: usize,
     tree_metadata_bytes: usize,
     expanded_path_bytes: usize,
@@ -740,7 +736,6 @@ struct PushOperationTotals {
     trees: usize,
     direct_tree_entries: usize,
     resolved_manifest_entries: usize,
-    window_resolved_entries: usize,
     file_changes: usize,
     canonical_metadata_bytes: usize,
     expanded_path_bytes: usize,
@@ -772,15 +767,6 @@ fn push_operation_totals(
         trees: objects.tree_hashes.len(),
         direct_tree_entries: objects.direct_tree_entries,
         resolved_manifest_entries,
-        window_resolved_entries: distinct_roots.iter().fold(0usize, |total, root| {
-            total.saturating_add(
-                objects
-                    .validation_entries
-                    .get(*root)
-                    .copied()
-                    .unwrap_or(usize::MAX),
-            )
-        }),
         file_changes: commits.iter().fold(0usize, |total, commit| {
             total.saturating_add(commit.files.len())
         }),
@@ -840,19 +826,7 @@ fn totals_for_remote_missing_blobs(
     totals
 }
 
-use oak_core::protocol::{
-    STAGED_WINDOW_BUDGET_PROTOCOL, STAGED_WINDOW_MAX_BLOBS,
-    STAGED_WINDOW_MAX_RESOLVED_MANIFEST_ENTRIES,
-};
-
 fn validate_push_operation_caps(totals: PushOperationTotals) -> Result<()> {
-    validate_push_operation_caps_for_budget(totals, false)
-}
-
-fn validate_push_operation_caps_for_budget(
-    totals: PushOperationTotals,
-    window_budget: bool,
-) -> Result<()> {
     let checks = [
         (
             "commits",
@@ -871,16 +845,8 @@ fn validate_push_operation_caps_for_budget(
         ),
         (
             "resolved manifest entries",
-            if window_budget {
-                totals.window_resolved_entries
-            } else {
-                totals.resolved_manifest_entries
-            },
-            if window_budget {
-                STAGED_WINDOW_MAX_RESOLVED_MANIFEST_ENTRIES
-            } else {
-                oak_core::protocol::STAGED_MAX_RESOLVED_MANIFEST_ENTRIES
-            },
+            totals.resolved_manifest_entries,
+            oak_core::protocol::STAGED_MAX_RESOLVED_MANIFEST_ENTRIES,
         ),
         (
             "file changes",
@@ -902,20 +868,12 @@ fn validate_push_operation_caps_for_budget(
             totals.chunk_refs,
             oak_core::protocol::STAGED_MAX_CHUNK_REFS,
         ),
-        (
-            "blobs",
-            totals.blobs,
-            if window_budget {
-                STAGED_WINDOW_MAX_BLOBS
-            } else {
-                oak_core::protocol::STAGED_MAX_BLOBS
-            },
-        ),
+        ("blobs", totals.blobs, oak_core::protocol::STAGED_MAX_BLOBS),
     ];
     for (dimension, actual, limit) in checks {
         if actual > limit {
             return Err(OakError::InvalidArgument(format!(
-                "push admission phase rejected the whole operation: {dimension} total {actual} exceeds limit {limit}; use a server advertising staged_budget_protocol=window_v1 for larger staged operations, or reduce the outgoing history/content to fit the supported cumulative limits. No remote state was mutated"
+                "push admission phase rejected the whole operation: {dimension} total {actual} exceeds limit {limit}; split the work into smaller commits or pushes so each fits. No remote state was mutated"
             )));
         }
     }
@@ -954,8 +912,6 @@ enum PushTransport {
     /// requests, then publish through the unchanged ordinary path.
     OrdinaryBlobPreload,
     PhaseOneOrdinaryBootstrap,
-    StagedReady,
-    StagedWindowReady,
     StagedRequiredUnavailable,
 }
 
@@ -963,13 +919,11 @@ enum PushTransport {
 enum ServerPushCapability {
     Legacy,
     PhaseOneOrdinaryBootstrap,
-    StagedReady,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct NegotiatedServerPushCapability {
     transport: ServerPushCapability,
-    window_budget: bool,
     content_receipt_enforcement_required: bool,
 }
 
@@ -1020,8 +974,6 @@ impl PushTransportDecision {
             PushTransport::LegacyOrdinary => "ordinary",
             PushTransport::OrdinaryBlobPreload => "ordinary_blob_preload",
             PushTransport::PhaseOneOrdinaryBootstrap => "phase_one_bootstrap",
-            PushTransport::StagedReady => "staged_v1",
-            PushTransport::StagedWindowReady => "staged_window_v1",
             PushTransport::StagedRequiredUnavailable => "unavailable",
         }
     }
@@ -1055,22 +1007,9 @@ async fn select_push_transport(
     if !staged_protocol_required(totals) {
         return Ok((PushTransport::LegacyOrdinary, None));
     }
-    // Refuse even the expanded cumulative budget before any staging. Only
-    // an explicit complete capability set may lift the legacy operation caps.
-    validate_push_operation_caps_for_budget(totals, true)?;
+    validate_push_operation_caps(totals)?;
     let capability = server_push_capability(client, remote, api_key).await?;
-    output::vlog(&format!(
-        "push: admitted operation budget candidate {totals:?}; window_budget={}",
-        capability.window_budget
-    ));
-    if !capability.window_budget {
-        validate_push_operation_caps(totals)?;
-    }
     let transport = match capability.transport {
-        ServerPushCapability::StagedReady if capability.window_budget => {
-            PushTransport::StagedWindowReady
-        }
-        ServerPushCapability::StagedReady => PushTransport::StagedReady,
         ServerPushCapability::PhaseOneOrdinaryBootstrap if allow_phase_one_ordinary_bootstrap => {
             PushTransport::PhaseOneOrdinaryBootstrap
         }
@@ -1345,64 +1284,6 @@ fn validate_receipt_predicate_ack(
     Ok(())
 }
 
-async fn confirm_staged_missing_blobs_available(
-    client: &reqwest::Client,
-    remote: &str,
-    endpoint_path: &str,
-    api_key: Option<&str>,
-    missing: &std::collections::HashSet<Hash>,
-) -> Result<()> {
-    let mut hashes: Vec<String> = missing.iter().map(ToString::to_string).collect();
-    hashes.sort();
-    for page in hashes.chunks(BLOB_CHECK_PAGE_HASHES) {
-        let request = with_auth(
-            client
-                .post(format!("{remote}/api/{endpoint_path}/blobs/check"))
-                .json(&BlobCheckRequest {
-                    hashes: page.to_vec(),
-                    require_verified_receipts: true,
-                    verify_content: false,
-                }),
-            api_key,
-        );
-        let response = crate::http::send_idempotent_with_retry_until(
-            request,
-            "staged missing-blob availability check",
-            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
-        )
-        .await
-        .map_err(|error| {
-            OakError::InvalidArgument(format!(
-                "push admission phase could not check locally missing staged blobs: {error}; no remote state was mutated"
-            ))
-        })?;
-        if !response.status().is_success() {
-            let status = response.status();
-            let detail = crate::http::error_text(response).await;
-            return Err(OakError::InvalidArgument(format!(
-                "push admission phase could not check locally missing staged blobs: blobs/check returned {status} ({detail}); no remote state was mutated"
-            )));
-        }
-        let proof: BlobCheckResponse = response.json().await.map_err(|error| {
-            OakError::InvalidArgument(format!(
-                "push admission phase could not decode the staged blob availability response: {error}; no remote state was mutated"
-            ))
-        })?;
-        validate_receipt_predicate_ack(&proof, true, "staged missing-blob availability")?;
-        let missing =
-            validate_blob_check_missing(page, proof.missing, "staged missing-blob availability")?;
-        if !missing.is_empty() {
-            let mut missing: Vec<String> = missing.into_iter().collect();
-            missing.sort();
-            return Err(OakError::InvalidArgument(format!(
-                "push admission phase found locally missing staged blob(s) {} unavailable on the server; restore them before retrying. No remote state was mutated",
-                missing.join(", ")
-            )));
-        }
-    }
-    Ok(())
-}
-
 async fn remote_missing_staged_blobs(
     client: &reqwest::Client,
     remote: &str,
@@ -1458,12 +1339,6 @@ async fn remote_missing_staged_blobs(
         }
     }
     Ok(missing)
-}
-
-#[derive(Debug, Clone)]
-struct PreparedMappingProof {
-    descriptor: BlobProofDescriptor,
-    chunks: Vec<BlobProofChunk>,
 }
 
 /// Reads a blob's bytes back through its locally stored chunk mapping,
@@ -1704,11 +1579,7 @@ fn map_outgoing_blobs(blobs: &mut [BlobData], sources: &mut Vec<PreparedChunk>) 
 /// mapping is computed here in one streaming pass over the local store
 /// (verifying its bytes against its hash); the upload later cuts the same
 /// bytes with the same function and is checked against it.
-fn prepare_staged_mapping_proofs(
-    repo: &SqliteRepository,
-    blobs: &mut [BlobData],
-) -> Result<Vec<PreparedMappingProof>> {
-    let mut proofs = Vec::new();
+fn prepare_staged_mapping_proofs(repo: &SqliteRepository, blobs: &mut [BlobData]) -> Result<()> {
     for blob in blobs.iter_mut() {
         if is_deferred(blob) {
             if blob.size > oak_core::protocol::MAPPING_PROOF_MAX_BLOB_BYTES {
@@ -1745,29 +1616,8 @@ fn prepare_staged_mapping_proofs(
                 blob.hash
             )));
         }
-        let proof_chunks: Vec<BlobProofChunk> = blob
-            .chunks
-            .iter()
-            .map(|chunk| BlobProofChunk {
-                hash: chunk.hash.clone(),
-                offset: chunk.offset,
-                size: chunk.size,
-            })
-            .collect();
-        let total_chunks = u32::try_from(proof_chunks.len()).map_err(|_| {
-            OakError::InvalidArgument("async_v1 mapping reference count overflow".to_string())
-        })?;
-        proofs.push(PreparedMappingProof {
-            descriptor: BlobProofDescriptor {
-                hash: blob.hash.clone(),
-                size: blob.size,
-                mapping_digest: oak_core::protocol::blob_mapping_digest(&proof_chunks),
-                total_chunks,
-            },
-            chunks: proof_chunks,
-        });
     }
-    Ok(proofs)
+    Ok(())
 }
 
 fn preflight_staged_blob_batches(
@@ -1781,578 +1631,6 @@ fn preflight_staged_blob_batches(
         prepare_staged_mapping_proofs(repo, &mut objects.blobs)?;
     }
     Ok(batches)
-}
-
-fn validate_mapping_proof_completion(
-    expected: &std::collections::HashSet<String>,
-    proof: BlobProofResponse,
-    token: Option<&str>,
-) -> Result<String> {
-    if let Some(job) = proof.mapping_proof_job.as_ref() {
-        if job.status != "complete" || token.is_some_and(|expected| job.token != expected) {
-            return Err(OakError::InvalidArgument(
-                "asynchronous blob mapping proof returned a mismatched terminal job; retry the whole push so the exact mapping generation can be re-proven. No head was advanced"
-                    .to_string(),
-            ));
-        }
-    }
-    let mut returned = std::collections::HashSet::new();
-    for hash in proof.verified.iter().chain(&proof.missing) {
-        if !expected.contains(hash) || !returned.insert(hash.clone()) {
-            return Err(OakError::InvalidArgument(
-                "asynchronous blob mapping proof returned an unknown or duplicate blob hash; retry after the server rollout converges. No head was advanced"
-                    .to_string(),
-            ));
-        }
-    }
-    if returned != *expected {
-        return Err(OakError::InvalidArgument(
-            "asynchronous blob mapping proof returned an incomplete result; retry after the server rollout converges. No head was advanced"
-                .to_string(),
-        ));
-    }
-    if !proof.missing.is_empty() {
-        return Err(OakError::InvalidArgument(format!(
-            "asynchronous blob mapping proof could not verify blob(s) {}; restore their exact chunk content before retrying. No head was advanced",
-            proof.missing.join(", ")
-        )));
-    }
-    let proof_token = proof.proof_token.ok_or_else(|| {
-        OakError::InvalidArgument(
-            "asynchronous blob mapping proof completed without a proof_token; retry after every server replica supports async_v1. No head was advanced"
-                .to_string(),
-        )
-    })?;
-    if proof_token.is_empty() || token.is_some_and(|expected| proof_token != expected) {
-        return Err(OakError::InvalidArgument(
-            "asynchronous blob mapping proof returned a missing or mismatched proof_token; retry the whole push. No head was advanced"
-                .to_string(),
-        ));
-    }
-    Ok(proof_token)
-}
-
-fn pending_mapping_proof_job(proof: BlobProofResponse) -> Result<MappingProofJob> {
-    let job = proof.mapping_proof_job.ok_or_else(|| {
-        OakError::InvalidArgument(
-            "asynchronous blob mapping proof returned HTTP 202 without an opaque job; retry after the server rollout converges. No head was advanced"
-                .to_string(),
-        )
-    })?;
-    if job.token.is_empty() || !matches!(job.status.as_str(), "uploading" | "pending" | "running") {
-        return Err(OakError::InvalidArgument(
-            "asynchronous blob mapping proof returned an invalid pending job; retry after the server rollout converges. No head was advanced"
-                .to_string(),
-        ));
-    }
-    Ok(job)
-}
-
-const MAPPING_PROOF_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-const MAPPING_PROOF_MAX_RESTARTS: usize = 3;
-const STAGED_PUBLICATION_REQUEST_TIMEOUT: std::time::Duration =
-    std::time::Duration::from_secs(5 * 60);
-const STAGED_PUBLICATION_RESPONSE_MAX_BYTES: usize = 64 * 1024;
-async fn read_staged_publication_body(
-    mut response: reqwest::Response,
-    timeout: std::time::Duration,
-) -> Result<Vec<u8>> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > STAGED_PUBLICATION_RESPONSE_MAX_BYTES as u64)
-    {
-        return Err(OakError::Server(format!(
-            "staged publication response exceeded {STAGED_PUBLICATION_RESPONSE_MAX_BYTES} bytes"
-        )));
-    }
-    tokio::time::timeout(timeout, async move {
-        let mut body = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|error| OakError::Http(error.to_string()))?
-        {
-            if body.len().saturating_add(chunk.len()) > STAGED_PUBLICATION_RESPONSE_MAX_BYTES {
-                return Err(OakError::Server(format!(
-                    "staged publication response exceeded {STAGED_PUBLICATION_RESPONSE_MAX_BYTES} bytes"
-                )));
-            }
-            body.extend_from_slice(&chunk);
-        }
-        Ok(body)
-    })
-    .await
-    .map_err(|_| OakError::Server("staged publication response body timed out".to_string()))?
-}
-
-async fn send_staged_publication_with_cap(
-    request: reqwest::RequestBuilder,
-    body: Vec<u8>,
-    request_timeout: std::time::Duration,
-    reconciliation_commands: &[String],
-    reconciliation_note: Option<&str>,
-) -> Result<PushResponse> {
-    // A staged session makes an explicitly repeated request idempotent, but an
-    // ambiguous acknowledgement still must not trigger a client replay. Send
-    // this mutation envelope once; retain the session identity for explicit
-    // reconciliation or a future user-directed retry.
-    let response = crate::http::send_publication_request_with_reply_timeout(
-        request,
-        body,
-        "staged publication",
-        reconciliation_commands,
-        request_timeout,
-    )
-    .await
-    .map_err(|error| annotate_publication_error(error, reconciliation_note))?;
-    let status = response.status();
-    if status.is_success() {
-        let body = read_staged_publication_body(response, request_timeout)
-            .await
-            .map_err(|_| {
-                crate::http::publication_unconfirmed(
-                    "staged publication",
-                    publication_reason(
-                        "the successful response did not yield a complete bounded receipt",
-                        reconciliation_note,
-                    ),
-                    reconciliation_commands.to_vec(),
-                )
-            })?;
-        return serde_json::from_slice(&body).map_err(|_| {
-            crate::http::publication_unconfirmed(
-                "staged publication",
-                publication_reason(
-                    "the successful response did not contain a valid bounded receipt",
-                    reconciliation_note,
-                ),
-                reconciliation_commands.to_vec(),
-            )
-        });
-    }
-    if matches!(status.as_u16(), 404 | 405) {
-        return Err(OakError::InvalidArgument(
-            "server replica does not support the required staged-v1 push endpoint; upgrade or retry after deployment converges. No head was advanced"
-                .to_string(),
-        ));
-    }
-    if crate::http::publication_status_is_unconfirmed(status) {
-        return Err(crate::http::publication_unconfirmed(
-            "staged publication",
-            publication_reason(
-                format!("the server returned HTTP {status}"),
-                reconciliation_note,
-            ),
-            reconciliation_commands.to_vec(),
-        ));
-    }
-    Err(OakError::Server(format!(
-        "staged publication was rejected with HTTP {status}; the response body was omitted because remote diagnostics may contain secrets"
-    )))
-}
-
-fn proof_deadline_error() -> OakError {
-    OakError::InvalidArgument(
-        "asynchronous blob mapping proof exceeded its size-aware staged-session deadline; retry the push to resume or restart exact proof. No head was advanced"
-            .to_string(),
-    )
-}
-
-async fn send_mapping_proof_request(
-    request: reqwest::RequestBuilder,
-    deadline: tokio::time::Instant,
-) -> Result<reqwest::Response> {
-    send_mapping_proof_request_with_cap(request, deadline, MAPPING_PROOF_REQUEST_TIMEOUT).await
-}
-
-async fn send_mapping_proof_request_with_cap(
-    request: reqwest::RequestBuilder,
-    deadline: tokio::time::Instant,
-    request_timeout: std::time::Duration,
-) -> Result<reqwest::Response> {
-    let mut backoff = std::time::Duration::from_millis(100);
-    loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return Err(proof_deadline_error());
-        }
-        let attempt = request.try_clone().ok_or_else(|| {
-            OakError::InvalidArgument(
-                "asynchronous mapping proof request cannot be replayed safely".to_string(),
-            )
-        })?;
-        match attempt.timeout(request_timeout.min(remaining)).send().await {
-            Ok(response)
-                if matches!(
-                    response.status(),
-                    reqwest::StatusCode::REQUEST_TIMEOUT
-                        | reqwest::StatusCode::TOO_MANY_REQUESTS
-                        | reqwest::StatusCode::BAD_GATEWAY
-                        | reqwest::StatusCode::SERVICE_UNAVAILABLE
-                        | reqwest::StatusCode::GATEWAY_TIMEOUT
-                ) => {}
-            Ok(response) => return Ok(response),
-            Err(_) => {}
-        }
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return Err(proof_deadline_error());
-        }
-        tokio::time::sleep(backoff.min(remaining)).await;
-        backoff = (backoff * 2).min(std::time::Duration::from_secs(5));
-    }
-}
-
-async fn decode_mapping_proof_json<T: serde::de::DeserializeOwned>(
-    response: reqwest::Response,
-    deadline: tokio::time::Instant,
-    context: &str,
-) -> Result<T> {
-    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-    if remaining.is_zero() {
-        return Err(proof_deadline_error());
-    }
-    tokio::time::timeout(
-        MAPPING_PROOF_REQUEST_TIMEOUT.min(remaining),
-        response.json(),
-    )
-    .await
-    .map_err(|_| proof_deadline_error())?
-    .map_err(|error| {
-        OakError::InvalidArgument(format!(
-            "could not decode {context}: {error}; no head was advanced"
-        ))
-    })
-}
-
-#[derive(Debug)]
-enum MappingProofAttemptError {
-    Restart(String),
-    Fatal(OakError),
-}
-
-impl From<OakError> for MappingProofAttemptError {
-    fn from(value: OakError) -> Self {
-        Self::Fatal(value)
-    }
-}
-
-async fn restart_or_status_error(
-    response: reqwest::Response,
-    deadline: tokio::time::Instant,
-    context: &str,
-) -> MappingProofAttemptError {
-    let status = response.status();
-    if status == reqwest::StatusCode::CONFLICT {
-        if let Ok(error) =
-            decode_mapping_proof_json::<ErrorResponse>(response, deadline, "mapping proof conflict")
-                .await
-        {
-            if error.error == oak_core::protocol::MAPPING_PROOF_GENERATION_CONFLICT {
-                return MappingProofAttemptError::Fatal(OakError::InvalidArgument(format!(
-                    "{context} failed permanently with {}: the server's live blob mapping changed while it was being proved; retry from a fresh local mapping plan. No head was advanced",
-                    error.error
-                )));
-            }
-        }
-        MappingProofAttemptError::Restart(format!("{context} returned {status}"))
-    } else if status == reqwest::StatusCode::NOT_FOUND {
-        MappingProofAttemptError::Restart(format!("{context} returned {status}"))
-    } else {
-        MappingProofAttemptError::Fatal(OakError::InvalidArgument(format!(
-            "{context} returned {status}; no head was advanced"
-        )))
-    }
-}
-
-async fn poll_mapping_proof_job(
-    client: &reqwest::Client,
-    remote: &str,
-    endpoint_path: &str,
-    api_key: Option<&str>,
-    expected: &std::collections::HashSet<String>,
-    mut job: MappingProofJob,
-    deadline: tokio::time::Instant,
-) -> std::result::Result<String, MappingProofAttemptError> {
-    loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return Err(MappingProofAttemptError::Fatal(proof_deadline_error()));
-        }
-        tokio::time::sleep(
-            std::time::Duration::from_millis(job.retry_after_ms.clamp(1, 5_000)).min(remaining),
-        )
-        .await;
-        let response = with_auth(
-            client.get(format!(
-                "{remote}/api/{endpoint_path}/blobs/proofs/{}",
-                urlencoding::encode(&job.token)
-            )),
-            api_key,
-        );
-        let response = send_mapping_proof_request(response, deadline).await?;
-        if response.status() == reqwest::StatusCode::ACCEPTED {
-            let next: BlobProofResponse = decode_mapping_proof_json(
-                response,
-                deadline,
-                "pending asynchronous blob mapping proof",
-            )
-            .await?;
-            let next_job = pending_mapping_proof_job(next)?;
-            if next_job.token != job.token {
-                return Err(MappingProofAttemptError::Fatal(OakError::InvalidArgument(
-                    "asynchronous blob mapping proof changed its opaque job token; retry the whole push. No head was advanced"
-                        .to_string(),
-                )));
-            }
-            job = next_job;
-            continue;
-        }
-        if response.status().is_success() {
-            let proof: BlobProofResponse = decode_mapping_proof_json(
-                response,
-                deadline,
-                "completed asynchronous blob mapping proof",
-            )
-            .await?;
-            return Ok(validate_mapping_proof_completion(
-                expected,
-                proof,
-                Some(&job.token),
-            )?);
-        }
-        return Err(restart_or_status_error(
-            response,
-            deadline,
-            &format!("asynchronous blob mapping proof {}", job.token),
-        )
-        .await);
-    }
-}
-
-struct UploadedMappingProof {
-    expected: std::collections::HashSet<String>,
-    job: MappingProofJob,
-    terminal_token: Option<String>,
-}
-
-async fn upload_mapping_set_once(
-    client: &reqwest::Client,
-    remote: &str,
-    endpoint_path: &str,
-    api_key: Option<&str>,
-    mappings: &[PreparedMappingProof],
-    deadline: tokio::time::Instant,
-) -> std::result::Result<UploadedMappingProof, MappingProofAttemptError> {
-    let expected: std::collections::HashSet<String> = mappings
-        .iter()
-        .map(|mapping| mapping.descriptor.hash.clone())
-        .collect();
-    if expected.len() != mappings.len() {
-        return Err(MappingProofAttemptError::Fatal(OakError::InvalidArgument(
-            "async-v1 proof set contains duplicate blob hashes; no head was advanced".to_string(),
-        )));
-    }
-    let create = with_auth(
-        client
-            .post(format!(
-                "{remote}/api/{endpoint_path}/blobs/proofs/async-v1"
-            ))
-            .json(&BlobProofRequest {
-                blobs: mappings
-                    .iter()
-                    .map(|mapping| mapping.descriptor.clone())
-                    .collect(),
-            }),
-        api_key,
-    );
-    let response = send_mapping_proof_request(create, deadline).await?;
-    if response.status().is_success() && response.status() != reqwest::StatusCode::ACCEPTED {
-        let proof =
-            decode_mapping_proof_json(response, deadline, "completed mapping proof").await?;
-        let token = validate_mapping_proof_completion(&expected, proof, None)?;
-        return Ok(UploadedMappingProof {
-            expected,
-            job: MappingProofJob {
-                token: token.clone(),
-                status: "complete".to_string(),
-                retry_after_ms: 0,
-            },
-            terminal_token: Some(token),
-        });
-    }
-    if response.status() != reqwest::StatusCode::ACCEPTED {
-        return Err(restart_or_status_error(response, deadline, "mapping proof create").await);
-    }
-    let created: BlobProofResponse =
-        decode_mapping_proof_json(response, deadline, "mapping proof create response").await?;
-    let job = pending_mapping_proof_job(created)?;
-    if job.status != "uploading" {
-        return Err(MappingProofAttemptError::Fatal(OakError::InvalidArgument(
-            "mapping proof create did not return uploading state; no head was advanced".to_string(),
-        )));
-    }
-
-    for (blob_index, mapping) in mappings.iter().enumerate() {
-        for (page_index, chunks) in mapping
-            .chunks
-            .chunks(oak_core::protocol::MAPPING_PROOF_PAGE_CHUNK_REFS)
-            .enumerate()
-        {
-            let first_chunk_index = page_index
-                .checked_mul(oak_core::protocol::MAPPING_PROOF_PAGE_CHUNK_REFS)
-                .and_then(|index| u32::try_from(index).ok())
-                .ok_or_else(|| {
-                    MappingProofAttemptError::Fatal(OakError::InvalidArgument(
-                        "mapping proof page index overflow".to_string(),
-                    ))
-                })?;
-            let body = BlobProofPagesRequest {
-                pages: vec![BlobProofMappingPage {
-                    blob_index: u32::try_from(blob_index).map_err(|_| {
-                        MappingProofAttemptError::Fatal(OakError::InvalidArgument(
-                            "mapping proof blob index overflow".to_string(),
-                        ))
-                    })?,
-                    first_chunk_index,
-                    chunks: chunks.to_vec(),
-                }],
-            };
-            let encoded = serde_json::to_vec(&body).map_err(OakError::from)?;
-            if encoded.len() > oak_core::protocol::MAPPING_PROOF_PAGE_BODY_BYTES {
-                return Err(MappingProofAttemptError::Fatal(OakError::InvalidArgument(
-                    format!(
-                        "mapping proof page encoded to {} bytes, above async_v1's {}-byte limit; no remote state was mutated",
-                        encoded.len(),
-                        oak_core::protocol::MAPPING_PROOF_PAGE_BODY_BYTES
-                    ),
-                )));
-            }
-            let put = with_auth(
-                client
-                    .put(format!(
-                        "{remote}/api/{endpoint_path}/blobs/proofs/{}/mappings",
-                        urlencoding::encode(&job.token)
-                    ))
-                    .header(reqwest::header::CONTENT_TYPE, "application/json")
-                    .body(encoded),
-                api_key,
-            );
-            let response = send_mapping_proof_request(put, deadline).await?;
-            if !response.status().is_success() {
-                return Err(
-                    restart_or_status_error(response, deadline, "mapping proof page").await,
-                );
-            }
-            let accepted: BlobProofPagesResponse =
-                decode_mapping_proof_json(response, deadline, "mapping proof page response")
-                    .await?;
-            if accepted.accepted_chunks != chunks.len() as u32 {
-                return Err(MappingProofAttemptError::Fatal(OakError::InvalidArgument(
-                    "mapping proof page response accepted a different chunk count; no head was advanced"
-                        .to_string(),
-                )));
-            }
-        }
-    }
-
-    Ok(UploadedMappingProof {
-        expected,
-        job,
-        terminal_token: None,
-    })
-}
-
-async fn upload_mapping_set_with_restarts(
-    client: &reqwest::Client,
-    remote: &str,
-    endpoint_path: &str,
-    api_key: Option<&str>,
-    mappings: &[PreparedMappingProof],
-    deadline: tokio::time::Instant,
-) -> Result<UploadedMappingProof> {
-    let mut last_restart = None;
-    for _ in 0..MAPPING_PROOF_MAX_RESTARTS {
-        match upload_mapping_set_once(client, remote, endpoint_path, api_key, mappings, deadline)
-            .await
-        {
-            Ok(uploaded) => return Ok(uploaded),
-            Err(MappingProofAttemptError::Restart(detail)) => last_restart = Some(detail),
-            Err(MappingProofAttemptError::Fatal(error)) => return Err(error),
-        }
-    }
-    Err(OakError::InvalidArgument(format!(
-        "async_v1 mapping pages could not restart safely after {MAPPING_PROOF_MAX_RESTARTS} attempts ({}); no head was advanced",
-        last_restart.unwrap_or_else(|| "restart budget exhausted".to_string())
-    )))
-}
-
-async fn finalize_mapping_set(
-    client: &reqwest::Client,
-    remote: &str,
-    endpoint_path: &str,
-    api_key: Option<&str>,
-    mut uploaded: UploadedMappingProof,
-    deadline: tokio::time::Instant,
-) -> std::result::Result<String, MappingProofAttemptError> {
-    if let Some(token) = uploaded.terminal_token {
-        return Ok(token);
-    }
-    let finalize = with_auth(
-        client
-            .post(format!(
-                "{remote}/api/{endpoint_path}/blobs/proofs/{}/finalize",
-                urlencoding::encode(&uploaded.job.token)
-            ))
-            .json(&BlobProofFinalizeRequest {}),
-        api_key,
-    );
-    let response = send_mapping_proof_request(finalize, deadline).await?;
-    if response.status() == reqwest::StatusCode::ACCEPTED {
-        let pending: BlobProofResponse =
-            decode_mapping_proof_json(response, deadline, "mapping proof finalize response")
-                .await?;
-        let next_job = pending_mapping_proof_job(pending)?;
-        if next_job.token != uploaded.job.token {
-            return Err(MappingProofAttemptError::Fatal(OakError::InvalidArgument(
-                "mapping proof finalize changed its opaque token; no head was advanced".to_string(),
-            )));
-        }
-        uploaded.job = next_job;
-        poll_mapping_proof_job(
-            client,
-            remote,
-            endpoint_path,
-            api_key,
-            &uploaded.expected,
-            uploaded.job,
-            deadline,
-        )
-        .await
-    } else if response.status().is_success() {
-        let proof: BlobProofResponse =
-            decode_mapping_proof_json(response, deadline, "completed mapping proof").await?;
-        Ok(validate_mapping_proof_completion(
-            &uploaded.expected,
-            proof,
-            Some(&uploaded.job.token),
-        )?)
-    } else {
-        Err(restart_or_status_error(response, deadline, "mapping proof finalize").await)
-    }
-}
-
-async fn prove_mapping_set_once(
-    client: &reqwest::Client,
-    remote: &str,
-    endpoint_path: &str,
-    api_key: Option<&str>,
-    mappings: &[PreparedMappingProof],
-    deadline: tokio::time::Instant,
-) -> std::result::Result<String, MappingProofAttemptError> {
-    let uploaded =
-        upload_mapping_set_once(client, remote, endpoint_path, api_key, mappings, deadline).await?;
-    finalize_mapping_set(client, remote, endpoint_path, api_key, uploaded, deadline).await
 }
 
 fn split_staged_blob_batches(blobs: Vec<PlannedBlob>) -> Result<Vec<Vec<PlannedBlob>>> {
@@ -2596,457 +1874,6 @@ fn split_staged_tree_batches_with_limits(
     Ok(batches)
 }
 
-fn split_staged_commit_batches(
-    commits: Vec<oak_core::Commit>,
-    manifest_entries: &std::collections::HashMap<Hash, usize>,
-    manifest_path_bytes: &std::collections::HashMap<Hash, usize>,
-) -> Result<Vec<Vec<oak_core::Commit>>> {
-    let mut batches = Vec::new();
-    let mut current = Vec::new();
-    let mut current_files = 0usize;
-    let mut current_entries = 0usize;
-    let mut current_metadata = 0usize;
-    let mut current_path_bytes = 0usize;
-    let mut current_roots = std::collections::HashSet::new();
-    for commit in commits {
-        let files = commit.files.len();
-        let entries = manifest_entries
-            .get(&commit.manifest_hash)
-            .copied()
-            .unwrap_or(0);
-        let metadata = oak_core::protocol::staged_commit_metadata_bytes(&commit_to_wire(&commit));
-        let root_path_bytes = manifest_path_bytes
-            .get(&commit.manifest_hash)
-            .copied()
-            .unwrap_or(0);
-        let new_root_path_bytes = usize::from(!current_roots.contains(&commit.manifest_hash))
-            .saturating_mul(root_path_bytes);
-        if files > STAGED_MAX_FILE_CHANGES
-            || entries > STAGED_MAX_RESOLVED_ENTRIES
-            || metadata > STAGED_MAX_METADATA_BYTES
-            || new_root_path_bytes > oak_core::protocol::STAGED_MAX_EXPANDED_PATH_BYTES
-        {
-            return Err(OakError::InvalidArgument(format!(
-                "push admission phase rejected commit {} because it exceeds one staged-v1 admission envelope; no remote state was mutated",
-                commit.hash
-            )));
-        }
-        if !current.is_empty()
-            && (current.len() == BOOTSTRAP_BATCH_SIZE
-                || current_files.saturating_add(files) > STAGED_MAX_FILE_CHANGES
-                || current_entries.saturating_add(entries) > STAGED_MAX_RESOLVED_ENTRIES
-                || current_metadata.saturating_add(metadata) > STAGED_MAX_METADATA_BYTES
-                || current_path_bytes.saturating_add(new_root_path_bytes)
-                    > oak_core::protocol::STAGED_MAX_EXPANDED_PATH_BYTES)
-        {
-            batches.push(std::mem::take(&mut current));
-            current_files = 0;
-            current_entries = 0;
-            current_metadata = 0;
-            current_path_bytes = 0;
-            current_roots.clear();
-        }
-        current_files = current_files.saturating_add(files);
-        current_entries = current_entries.saturating_add(entries);
-        current_metadata = current_metadata.saturating_add(metadata);
-        if current_roots.insert(commit.manifest_hash.clone()) {
-            current_path_bytes = current_path_bytes.saturating_add(root_path_bytes);
-        }
-        current.push(commit);
-    }
-    if !current.is_empty() {
-        batches.push(current);
-    }
-    Ok(batches)
-}
-
-/// Count tree-entry placements, not unique tree objects: the same subtree
-/// referenced by two directories is visited twice by server validation.
-fn validation_cost_for_root(
-    repo: &SqliteRepository,
-    root: &Hash,
-    costs: &mut std::collections::HashMap<Hash, usize>,
-) -> Result<usize> {
-    costs.entry(oak_core::Tree::empty_hash()).or_insert(0);
-    let mut active = std::collections::HashSet::new();
-    let mut stack = vec![(root.clone(), false)];
-    while let Some((hash, expanded)) = stack.pop() {
-        if costs.contains_key(&hash) {
-            continue;
-        }
-        let tree = repo.get_tree(&hash)?.ok_or_else(|| OakError::InvalidArgument(format!("window push requires parent tree {hash}; fetch its history before retrying. No remote state was mutated")))?;
-        if expanded {
-            let mut count = tree.entries.len();
-            for e in &tree.entries {
-                if e.kind == oak_core::TreeEntryKind::Tree {
-                    count = count
-                        .checked_add(*costs.get(&e.hash).ok_or_else(|| {
-                            OakError::InvalidArgument("unresolved child validation budget".into())
-                        })?)
-                        .ok_or_else(|| {
-                            OakError::InvalidArgument("tree validation budget overflow".into())
-                        })?;
-                }
-            }
-            if count > STAGED_MAX_RESOLVED_ENTRIES {
-                return Err(OakError::InvalidArgument(format!("one tree requires {count} validation placements, exceeding the per-window limit {STAGED_MAX_RESOLVED_ENTRIES}; reduce this snapshot before pushing. No remote state was mutated")));
-            }
-            active.remove(&hash);
-            costs.insert(hash, count);
-        } else {
-            if !active.insert(hash.clone()) {
-                return Err(OakError::InvalidArgument(
-                    "cyclic tree validation graph".into(),
-                ));
-            }
-            stack.push((hash, true));
-            for e in tree.entries.iter().rev() {
-                if e.kind == oak_core::TreeEntryKind::Tree {
-                    stack.push((e.hash.clone(), false));
-                }
-            }
-        }
-    }
-    costs
-        .get(root)
-        .copied()
-        .ok_or_else(|| OakError::InvalidArgument("missing root validation budget".into()))
-}
-
-/// Preserve topological commit order while bounding the roots the server
-/// actually traverses, including external parent manifests at each boundary.
-fn split_window_commit_batches(
-    repo: &SqliteRepository,
-    commits: Vec<oak_core::Commit>,
-    costs: &mut std::collections::HashMap<Hash, usize>,
-    path_bytes: &std::collections::HashMap<Hash, usize>,
-) -> Result<Vec<Vec<oak_core::Commit>>> {
-    let mut batches = Vec::new();
-    let mut current = Vec::new();
-    let mut roots = std::collections::HashSet::new();
-    let mut incoming_roots = std::collections::HashSet::new();
-    let (mut work, mut files, mut metadata, mut paths) = (0usize, 0usize, 0usize, 0usize);
-    for commit in commits {
-        let mut needed = std::collections::HashSet::from([commit.manifest_hash.clone()]);
-        for parent in [
-            commit.parent_hash.as_ref(),
-            commit.merge_parent_hash.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            let parent = repo.get_commit(parent)?.ok_or_else(|| OakError::InvalidArgument(format!("window push requires parent commit {parent} for its validation budget; fetch its history before retrying. No remote state was mutated")))?;
-            needed.insert(parent.manifest_hash);
-        }
-        for root in &needed {
-            validation_cost_for_root(repo, root, costs)?;
-        }
-        let commit_metadata =
-            oak_core::protocol::staged_commit_metadata_bytes(&commit_to_wire(&commit));
-        loop {
-            let extra_work = needed
-                .difference(&roots)
-                .fold(0usize, |n, root| n.saturating_add(costs[root]));
-            let extra_paths = if incoming_roots.contains(&commit.manifest_hash) {
-                0
-            } else {
-                path_bytes
-                    .get(&commit.manifest_hash)
-                    .copied()
-                    .ok_or_else(|| {
-                        OakError::InvalidArgument("missing manifest path budget".into())
-                    })?
-            };
-            let fits = current.len() < BOOTSTRAP_BATCH_SIZE
-                && work.saturating_add(extra_work) <= STAGED_MAX_RESOLVED_ENTRIES
-                && files.saturating_add(commit.files.len()) <= STAGED_MAX_FILE_CHANGES
-                && metadata.saturating_add(commit_metadata) <= STAGED_MAX_METADATA_BYTES
-                && paths.saturating_add(extra_paths)
-                    <= oak_core::protocol::STAGED_MAX_EXPANDED_PATH_BYTES;
-            if fits {
-                work += extra_work;
-                files += commit.files.len();
-                metadata += commit_metadata;
-                paths += extra_paths;
-                roots.extend(needed);
-                incoming_roots.insert(commit.manifest_hash.clone());
-                current.push(commit);
-                break;
-            }
-            if current.is_empty() {
-                return Err(OakError::InvalidArgument(format!("commit {} and its parent validation roots exceed one staged window; reduce this snapshot before pushing. No remote state was mutated",commit.hash)));
-            }
-            batches.push(std::mem::take(&mut current));
-            roots.clear();
-            incoming_roots.clear();
-            work = 0;
-            files = 0;
-            metadata = 0;
-            paths = 0;
-        }
-    }
-    if !current.is_empty() {
-        batches.push(current);
-    }
-    Ok(batches)
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn publish_staged_plan(
-    repo: &SqliteRepository,
-    work_tree: &Path,
-    remote: &str,
-    endpoint_path: &str,
-    branch_name: &str,
-    force: bool,
-    api_key: Option<&str>,
-    repo_needs_creation: bool,
-    window_budget: bool,
-    expected_head: Option<Hash>,
-    target_head: Hash,
-    commits: Vec<oak_core::Commit>,
-    objects: PlannedObjects,
-    progress: Option<&indicatif::ProgressBar>,
-    transfer: &Arc<TransferSession>,
-) -> Result<()> {
-    let client = crate::http::api_client();
-    let PlannedObjects {
-        tree_hashes,
-        blobs,
-        manifest_entries,
-        mut validation_entries,
-        manifest_path_bytes,
-        missing_blobs,
-        ..
-    } = objects;
-    if repo_needs_creation && !missing_blobs.is_empty() {
-        return Err(OakError::InvalidArgument(format!(
-            "push admission phase cannot create a repository with locally missing blob(s) {}; restore them before retrying. No remote state was mutated",
-            missing_blobs
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        )));
-    }
-    if !repo_needs_creation {
-        confirm_staged_missing_blobs_available(
-            &client,
-            remote,
-            endpoint_path,
-            api_key,
-            &missing_blobs,
-        )
-        .await?;
-    }
-    let remote_missing = if repo_needs_creation {
-        blobs.iter().map(|blob| blob.hash.clone()).collect()
-    } else {
-        // This query chooses the upload delta; it must not physically
-        // re-verify every blob reachable from the outgoing commit closure.
-        // The staged server fences and proves the exact session membership
-        // before its head CAS. Locally missing blobs were separately checked
-        // for server availability above because the client cannot upload them.
-        remote_missing_staged_blobs(&client, remote, endpoint_path, api_key, &blobs, true).await?
-    };
-    let remote_missing_blobs: Vec<PlannedBlob> = blobs
-        .into_iter()
-        .filter(|blob| remote_missing.contains(&blob.hash))
-        .collect();
-    // Materialize, verify, and (when required) rechunk every remote-missing
-    // blob before creating a repository, proof generation, staged session, or
-    // uploading any content. The resulting local mappings are durable, so the
-    // execution phase rematerializes only content-addressed references.
-    let blob_batches = preflight_staged_blob_batches(repo, remote_missing_blobs)?;
-    let commit_batches = if window_budget {
-        split_window_commit_batches(repo, commits, &mut validation_entries, &manifest_path_bytes)?
-    } else {
-        split_staged_commit_batches(commits, &manifest_entries, &manifest_path_bytes)?
-    };
-    let stage_id = uuid::Uuid::new_v4().simple().to_string();
-    let abort_expected_head = expected_head.clone();
-    let final_handoff = StagedFinalHandoff::default();
-    let final_handoff_for_operation = final_handoff.clone();
-    let operation = async {
-        // Staged batches share one server-side session and stay sequential;
-        // each batch's chunks upload concurrently through the one uploader.
-        let blob_batch_count = blob_batches.len();
-        for (index, batch) in blob_batches.into_iter().enumerate() {
-            if index > 0 {
-                transfer.report_phase(&format!("Staged {index}/{blob_batch_count} blob batch(es)"));
-            }
-            let objects = materialize_planned_blob_batch(repo, batch)?;
-            Box::pin(push_async_with_endpoint(
-                repo,
-                work_tree,
-                remote,
-                endpoint_path,
-                Some(branch_name),
-                force,
-                api_key,
-                Some(PreplannedBatch {
-                    window_budget,
-                    stage_id: Some(stage_id.clone()),
-                    expected_head: expected_head.clone(),
-                    commits: Vec::new(),
-                    staged_protocol: true,
-                    finalize: false,
-                    target_head: None,
-                    objects: Some(objects),
-                    final_handoff: None,
-                    transfer: transfer.clone(),
-                }),
-                None,
-                false,
-            ))
-            .await?;
-        }
-        let mut pending_trees = std::collections::VecDeque::from(tree_hashes);
-        while let Some(objects) = materialize_next_staged_tree_batch(repo, &mut pending_trees)? {
-            Box::pin(push_async_with_endpoint(
-                repo,
-                work_tree,
-                remote,
-                endpoint_path,
-                Some(branch_name),
-                force,
-                api_key,
-                Some(PreplannedBatch {
-                    window_budget,
-                    stage_id: Some(stage_id.clone()),
-                    expected_head: expected_head.clone(),
-                    commits: Vec::new(),
-                    staged_protocol: true,
-                    finalize: false,
-                    target_head: None,
-                    objects: Some(objects),
-                    final_handoff: None,
-                    transfer: transfer.clone(),
-                }),
-                None,
-                false,
-            ))
-            .await?;
-        }
-        for batch in commit_batches {
-            let batch_len = batch.len();
-            Box::pin(push_async_with_endpoint(
-                repo,
-                work_tree,
-                remote,
-                endpoint_path,
-                Some(branch_name),
-                force,
-                api_key,
-                Some(PreplannedBatch {
-                    window_budget,
-                    stage_id: Some(stage_id.clone()),
-                    expected_head: expected_head.clone(),
-                    commits: batch,
-                    staged_protocol: true,
-                    finalize: false,
-                    target_head: None,
-                    objects: Some(PreplannedObjects {
-                        trees: Vec::new(),
-                        blobs: Vec::new(),
-                        chunks: Vec::new(),
-                    }),
-                    final_handoff: None,
-                    transfer: transfer.clone(),
-                }),
-                None,
-                false,
-            ))
-            .await?;
-            if let Some(progress) = progress {
-                progress.inc(batch_len as u64);
-            }
-        }
-        let result = Box::pin(push_async_with_endpoint(
-            repo,
-            work_tree,
-            remote,
-            endpoint_path,
-            Some(branch_name),
-            force,
-            api_key,
-            Some(PreplannedBatch {
-                window_budget,
-                stage_id: Some(stage_id.clone()),
-                expected_head,
-                commits: Vec::new(),
-                staged_protocol: true,
-                finalize: true,
-                target_head: Some(target_head),
-                objects: Some(PreplannedObjects {
-                    trees: Vec::new(),
-                    blobs: Vec::new(),
-                    chunks: Vec::new(),
-                }),
-                final_handoff: Some(final_handoff_for_operation.clone()),
-                transfer: transfer.clone(),
-            }),
-            None,
-            false,
-        ))
-        .await;
-        if !matches!(&result, Err(OakError::PublicationUnconfirmed { .. })) {
-            final_handoff_for_operation.clear();
-        }
-        result
-    };
-    let result = await_staged_operation(operation, tokio::signal::ctrl_c(), &final_handoff).await;
-    if should_abort_staged_session(&result, &final_handoff) {
-        best_effort_abort_staged_session(
-            &client,
-            remote,
-            endpoint_path,
-            &stage_id,
-            branch_name,
-            abort_expected_head.as_ref(),
-            api_key,
-        )
-        .await;
-    }
-    result
-}
-
-fn should_abort_staged_session(result: &Result<()>, final_handoff: &StagedFinalHandoff) -> bool {
-    result.is_err()
-        && final_handoff.operation_id().is_none()
-        && !matches!(result, Err(OakError::PublicationUnconfirmed { .. }))
-}
-
-async fn await_staged_operation<Operation, Signal>(
-    operation: Operation,
-    signal: Signal,
-    final_handoff: &StagedFinalHandoff,
-) -> Result<()>
-where
-    Operation: std::future::Future<Output = Result<()>>,
-    Signal: std::future::Future<Output = std::io::Result<()>>,
-{
-    tokio::pin!(operation);
-    tokio::pin!(signal);
-    tokio::select! {
-        result = &mut operation => result,
-        signal = &mut signal => match final_handoff.operation_id() {
-            Some(operation_id) => Err(crate::http::publication_unconfirmed(
-                "staged publication",
-                signal.map_or_else(
-                    |_| format!("cancellation monitoring ended after possible staged-final handoff; durable local operation id {operation_id}"),
-                    |_| format!("the process was interrupted after possible staged-final handoff; durable local operation id {operation_id}"),
-                ),
-                vec!["oak agent state --refresh --json --compact".to_string()],
-            )),
-            None => Err(OakError::InvalidArgument(signal.map_or_else(
-                |error| format!("push cancellation monitor failed before staged finalization: {error}"),
-                |_| "push interrupted before staged finalization".to_string(),
-            ))),
-        },
-    }
-}
-
 /// Minute-zero bridge for a fixed server whose staged workers are not ready.
 /// Immutable blobs and trees are uploaded in bounded, headless ordinary
 /// requests; the complete self-contained commit graph is then published by
@@ -3112,15 +1939,9 @@ async fn publish_phase_one_ordinary_bootstrap(
             force,
             api_key,
             Some(PreplannedBatch {
-                window_budget: false,
-                stage_id: None,
                 expected_head: None,
                 commits: Vec::new(),
-                staged_protocol: false,
-                finalize: false,
-                target_head: None,
                 objects: Some(objects),
-                final_handoff: None,
                 transfer: transfer.clone(),
             }),
             None,
@@ -3139,15 +1960,9 @@ async fn publish_phase_one_ordinary_bootstrap(
             force,
             api_key,
             Some(PreplannedBatch {
-                window_budget: false,
-                stage_id: None,
                 expected_head: None,
                 commits: Vec::new(),
-                staged_protocol: false,
-                finalize: false,
-                target_head: None,
                 objects: Some(objects),
-                final_handoff: None,
                 transfer: transfer.clone(),
             }),
             None,
@@ -3165,19 +1980,13 @@ async fn publish_phase_one_ordinary_bootstrap(
         force,
         api_key,
         Some(PreplannedBatch {
-            window_budget: false,
-            stage_id: None,
             expected_head: None,
             commits,
-            staged_protocol: false,
-            finalize: false,
-            target_head: None,
             objects: Some(PreplannedObjects {
                 trees: Vec::new(),
                 blobs: Vec::new(),
                 chunks: Vec::new(),
             }),
-            final_handoff: None,
             transfer: transfer.clone(),
         }),
         None,
@@ -3322,15 +2131,9 @@ pub(crate) async fn publish_import_window(
             false,
             api_key,
             Some(PreplannedBatch {
-                window_budget: false,
-                stage_id: None,
                 expected_head: expected_head.clone(),
                 commits: Vec::new(),
-                staged_protocol: false,
-                finalize: false,
-                target_head: None,
                 objects: Some(objects),
-                final_handoff: None,
                 transfer: transfer.clone(),
             }),
             None,
@@ -3350,19 +2153,13 @@ pub(crate) async fn publish_import_window(
         false,
         api_key,
         Some(PreplannedBatch {
-            window_budget: false,
-            stage_id: None,
             expected_head,
             commits,
-            staged_protocol: false,
-            finalize: false,
-            target_head: None,
             objects: Some(PreplannedObjects {
                 trees: Vec::new(),
                 blobs: Vec::new(),
                 chunks: Vec::new(),
             }),
-            final_handoff: None,
             transfer: transfer.clone(),
         }),
         None,
@@ -4045,8 +2842,6 @@ fn collect_planned_objects_with_known(
         blobs,
         missing_blobs,
         manifest_entries,
-        validation_entries,
-        manifest_path_bytes,
         direct_tree_entries,
         tree_metadata_bytes,
         expanded_path_bytes,
@@ -4154,20 +2949,6 @@ fn branch_to_push_data(branch: &oak_core::Branch) -> BranchData {
     }
 }
 
-#[cfg(test)]
-async fn staged_session_capability_available(
-    client: &reqwest::Client,
-    remote: &str,
-    api_key: Option<&str>,
-) -> Result<bool> {
-    Ok(matches!(
-        server_push_capability(client, remote, api_key)
-            .await?
-            .transport,
-        ServerPushCapability::StagedReady
-    ))
-}
-
 async fn server_push_capability(
     client: &reqwest::Client,
     remote: &str,
@@ -4181,7 +2962,6 @@ async fn server_push_capability(
     if matches!(response.status().as_u16(), 404 | 405) {
         return Ok(NegotiatedServerPushCapability {
             transport: ServerPushCapability::Legacy,
-            window_budget: false,
             content_receipt_enforcement_required: false,
         });
     }
@@ -4199,18 +2979,6 @@ async fn server_push_capability(
     let content_receipt_enforcement_required = capability["content_receipt_enforcement_required"]
         .as_bool()
         .unwrap_or(false);
-    let staged_ready = capability["push_protocol"] == "staged_v1"
-        && capability["staged_capabilities_ready"] == true
-        && capability["staged_session_protocol"] == "opaque_v1"
-        && capability["mapping_proof_protocol"] == oak_core::protocol::MAPPING_PROOF_PROTOCOL
-        && capability["staged_abort_protocol"] == oak_core::protocol::STAGED_ABORT_PROTOCOL;
-    if staged_ready {
-        return Ok(NegotiatedServerPushCapability {
-            transport: ServerPushCapability::StagedReady,
-            window_budget: capability["staged_budget_protocol"] == STAGED_WINDOW_BUDGET_PROTOCOL,
-            content_receipt_enforcement_required,
-        });
-    }
     // A fixed server deliberately advertises this exact append-only shape
     // while staged workers/backfills are still coming online. It preserves
     // object-only ordinary pushes (which cannot move a head) and one bounded
@@ -4224,7 +2992,6 @@ async fn server_push_capability(
         && capability["ordinary_bootstrap_protocol"]
             == oak_core::protocol::ORDINARY_BOOTSTRAP_PROTOCOL;
     Ok(NegotiatedServerPushCapability {
-        window_budget: false,
         transport: if phase_one_ordinary {
             ServerPushCapability::PhaseOneOrdinaryBootstrap
         } else {
@@ -4232,74 +2999,6 @@ async fn server_push_capability(
         },
         content_receipt_enforcement_required,
     })
-}
-
-async fn best_effort_abort_staged_session(
-    client: &reqwest::Client,
-    remote: &str,
-    endpoint_path: &str,
-    stage_id: &str,
-    branch_name: &str,
-    expected_head: Option<&Hash>,
-    api_key: Option<&str>,
-) {
-    best_effort_abort_staged_session_with_timeout(
-        client,
-        remote,
-        endpoint_path,
-        stage_id,
-        branch_name,
-        expected_head,
-        api_key,
-        std::time::Duration::from_secs(3),
-    )
-    .await;
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn best_effort_abort_staged_session_with_timeout(
-    client: &reqwest::Client,
-    remote: &str,
-    endpoint_path: &str,
-    stage_id: &str,
-    branch_name: &str,
-    expected_head: Option<&Hash>,
-    api_key: Option<&str>,
-    timeout: std::time::Duration,
-) {
-    let abort = with_auth(
-        client
-            .post(format!(
-                "{remote}/api/{endpoint_path}/push/staged-v1/{stage_id}/abort"
-            ))
-            .json(&StagedAbortRequest {
-                branch_name: branch_name.to_string(),
-                expected_branch_head: expected_head.map(ToString::to_string),
-            }),
-        api_key,
-    );
-    let response = match tokio::time::timeout(timeout, abort.send()).await {
-        Ok(response) => response,
-        Err(_) => {
-            output::vlog(&format!(
-                "push: staged abort timed out after {}ms; the server will expire the session",
-                timeout.as_millis()
-            ));
-            return;
-        }
-    };
-    match response {
-        Ok(response) if response.status().is_success() => {
-            output::vlog(&format!("push: released staged session {stage_id}"));
-        }
-        Ok(response) => output::vlog(&format!(
-            "push: staged abort returned {}; the server will expire the session",
-            response.status()
-        )),
-        Err(error) => output::vlog(&format!(
-            "push: staged abort could not reach the server ({error}); the server will expire the session"
-        )),
-    }
 }
 
 pub(crate) async fn preflight_remote_repo(
@@ -4514,7 +3213,6 @@ struct PublicationAttemptInput<'a> {
     transport: crate::publication_state::PublicationTransport,
     body: &'a [u8],
     request_url: &'a str,
-    final_handoff: Option<&'a StagedFinalHandoff>,
 }
 
 fn prepare_publication_attempt(
@@ -4572,9 +3270,6 @@ fn prepare_publication_attempt(
         endpoint_path: request_url.path(),
     })?;
     attempt.mark_sent()?;
-    if let Some(handoff) = input.final_handoff {
-        handoff.record(attempt.operation_id());
-    }
     Ok(Some(attempt))
 }
 
@@ -5755,8 +4450,6 @@ const STAGED_MAX_TREE_ENTRIES: usize = oak_core::protocol::STAGED_MAX_DIRECT_TRE
 const STAGED_MAX_BLOBS: usize = oak_core::protocol::STAGED_MAX_BLOBS;
 const STAGED_MAX_BLOB_BYTES: u64 = oak_core::protocol::STAGED_MAX_DECLARED_BLOB_BYTES;
 const STAGED_CLIENT_BLOB_BATCH_BYTES: u64 = 64 * 1024 * 1024;
-const STAGED_MAX_FILE_CHANGES: usize = oak_core::protocol::STAGED_MAX_FILE_CHANGES;
-const STAGED_MAX_RESOLVED_ENTRIES: usize = oak_core::protocol::STAGED_MAX_RESOLVED_MANIFEST_ENTRIES;
 const STAGED_MAX_METADATA_BYTES: usize = oak_core::protocol::STAGED_MAX_CANONICAL_METADATA_BYTES;
 
 struct PreplannedObjects {
@@ -5775,39 +4468,12 @@ enum PreparedChunk {
 }
 
 struct PreplannedBatch {
-    window_budget: bool,
-    stage_id: Option<String>,
     expected_head: Option<Hash>,
     commits: Vec<oak_core::Commit>,
-    staged_protocol: bool,
-    finalize: bool,
-    target_head: Option<Hash>,
     objects: Option<PreplannedObjects>,
-    final_handoff: Option<StagedFinalHandoff>,
     /// The operation's content-transfer session: every batch of one push
     /// shares its upload slots, observed counts and progress.
     transfer: Arc<TransferSession>,
-}
-
-#[derive(Clone, Default)]
-struct StagedFinalHandoff(std::sync::Arc<std::sync::Mutex<Option<String>>>);
-
-impl StagedFinalHandoff {
-    fn record(&self, operation_id: &str) {
-        *self.0.lock().expect("staged final handoff lock poisoned") =
-            Some(operation_id.to_string());
-    }
-
-    fn clear(&self) {
-        *self.0.lock().expect("staged final handoff lock poisoned") = None;
-    }
-
-    fn operation_id(&self) -> Option<String> {
-        self.0
-            .lock()
-            .expect("staged final handoff lock poisoned")
-            .clone()
-    }
 }
 
 /// Async push implementation that works with both repo and space endpoints.
@@ -6121,34 +4787,6 @@ async fn push_async_with_endpoint_outcome(
                             &transfer_session,
                         )
                         .await?;
-                    } else if matches!(
-                        transport,
-                        PushTransport::StagedReady | PushTransport::StagedWindowReady
-                    ) {
-                        let main_tip = repo.get_branch_head("main")?.ok_or_else(|| {
-                            OakError::InvalidArgument(
-                                "push admission phase lost bootstrap main tip; no remote state was mutated"
-                                    .to_string(),
-                            )
-                        })?;
-                        publish_staged_plan(
-                            repo,
-                            work_tree,
-                            remote,
-                            endpoint_path,
-                            "main",
-                            force,
-                            api_key,
-                            repo_needs_creation,
-                            transport == PushTransport::StagedWindowReady,
-                            expected_head,
-                            main_tip,
-                            main_commits,
-                            objects,
-                            Some(&pb),
-                            &transfer_session,
-                        )
-                        .await?;
                     } else {
                         for batch in main_commits.chunks(BOOTSTRAP_BATCH_SIZE) {
                             let batch = batch.to_vec();
@@ -6163,15 +4801,9 @@ async fn push_async_with_endpoint_outcome(
                                 force,
                                 api_key,
                                 Some(PreplannedBatch {
-                                    window_budget: false,
-                                    stage_id: None,
                                     expected_head: expected_head.clone(),
                                     commits: batch,
-                                    staged_protocol: false,
-                                    finalize: false,
-                                    target_head: None,
                                     objects: None,
-                                    final_handoff: None,
                                     transfer: transfer_session.clone(),
                                 }),
                                 repo_path_for_web,
@@ -6261,19 +4893,9 @@ async fn push_async_with_endpoint_outcome(
 
     // Build (or consume) the exact topological operation slice. Imported
     // timestamps are provenance, never execution order.
-    let window_budget = preplanned_batch
+    let preplanned_control = preplanned_batch
         .as_ref()
-        .is_some_and(|batch| batch.window_budget);
-    let preplanned_control = preplanned_batch.as_ref().map(|batch| {
-        (
-            batch.stage_id.clone(),
-            batch.staged_protocol,
-            batch.finalize,
-            batch.expected_head.clone(),
-            batch.target_head.clone(),
-            batch.final_handoff.clone(),
-        )
-    });
+        .map(|batch| batch.expected_head.clone());
     let preplanned_objects = preplanned_batch
         .as_mut()
         .and_then(|batch| batch.objects.take());
@@ -6422,57 +5044,10 @@ async fn push_async_with_endpoint_outcome(
                 }
                 return Ok(finish(true, target));
             }
-            if matches!(
-                transport,
-                PushTransport::StagedReady | PushTransport::StagedWindowReady
-            ) {
-                let target = repo.get_branch_head(name)?.ok_or_else(|| {
-                    OakError::InvalidArgument(format!(
-                        "push admission phase lost target head for branch {name}; no remote state was mutated"
-                    ))
-                })?;
-                publish_staged_plan(
-                    repo,
-                    work_tree,
-                    remote,
-                    endpoint_path,
-                    name,
-                    force,
-                    api_key,
-                    repo_needs_creation,
-                    transport == PushTransport::StagedWindowReady,
-                    remote_head.clone(),
-                    target.clone(),
-                    commits,
-                    objects,
-                    None,
-                    &transfer_session,
-                )
-                .await?;
-                if emit_result {
-                    announce_transfer();
-                    if quiet_stdout() {
-                        output::print_line(&format!("Pushed to {remote}"));
-                    } else if let Some(repo_path) = repo_path_for_web {
-                        output::success(&format!(
-                            "Push complete: {}",
-                            super::branch_web_url(remote, repo_path, name)
-                        ));
-                    } else {
-                        output::success("Push complete");
-                    }
-                }
-                return Ok(finish(true, Some(target)));
-            }
         }
     }
 
-    if commits.is_empty()
-        && !has_preplanned_objects
-        && preplanned_control
-            .as_ref()
-            .is_none_or(|(_, _, _, _, target, _)| target.is_none())
-    {
+    if commits.is_empty() && !has_preplanned_objects && preplanned_control.is_none() {
         if let Some(name) = branch_name {
             if let Some(target) = repo.get_branch_head(name)? {
                 if remote_head.as_ref() != Some(&target) {
@@ -6598,16 +5173,7 @@ async fn push_async_with_endpoint_outcome(
 
     let commit_data: Vec<CommitData> = commits.iter().map(commit_to_wire).collect();
     admit_outgoing_wire_objects(&commit_data, &trees)?;
-    let staged = preplanned_control
-        .as_ref()
-        .is_some_and(|(_, staged, _, _, _, _)| *staged);
-    let intended_published_head = if staged {
-        preplanned_control
-            .as_ref()
-            .and_then(|(_, _, finalize, _, target, _)| finalize.then(|| target.clone()).flatten())
-    } else {
-        commit_data.last().map(|commit| Hash(commit.hash.clone()))
-    };
+    let intended_published_head = commit_data.last().map(|commit| Hash(commit.hash.clone()));
     let (publication_reconciliation_commands, publication_reconciliation_note) =
         publication_reconciliation_context(repo, remote, branch_name)?;
 
@@ -6628,15 +5194,10 @@ async fn push_async_with_endpoint_outcome(
             .map(ToString::to_string)
             .collect();
         hashes.sort();
-        let negotiated = if staged {
-            None
-        } else {
-            Some(server_push_capability(&client, remote, api_key).await?)
-        };
-        let require_verified_receipts = staged
-            || negotiated
-                .as_ref()
-                .is_some_and(|capability| capability.content_receipt_enforcement_required);
+        let negotiated = Some(server_push_capability(&client, remote, api_key).await?);
+        let require_verified_receipts = negotiated
+            .as_ref()
+            .is_some_and(|capability| capability.content_receipt_enforcement_required);
         let hydrate_from_legacy = negotiated
             .as_ref()
             .is_some_and(|capability| capability.transport == ServerPushCapability::Legacy);
@@ -6740,7 +5301,7 @@ async fn push_async_with_endpoint_outcome(
     // Auto-create only after the exact payload's content-addressed metadata
     // has passed admission. A damaged local commit/tree must never leave an
     // empty remote repo behind as a side effect of a rejected push.
-    if repo_needs_creation && !staged {
+    if repo_needs_creation {
         created_repo = create_remote_repo(&client, remote, endpoint_path, api_key).await?;
     }
 
@@ -6778,10 +5339,7 @@ async fn push_async_with_endpoint_outcome(
         ));
     }
     let mut blob_presence_confirmed = false;
-    if !(blobs.is_empty()
-        || skip_blob_check
-        || staged && (repo_needs_creation || had_preplanned_payload))
-    {
+    if !(blobs.is_empty() || skip_blob_check) {
         let blob_hashes: Vec<String> = blobs.iter().map(|b| b.hash.clone()).collect();
         let t_check = std::time::Instant::now();
         let mut missing = std::collections::HashSet::new();
@@ -6798,7 +5356,7 @@ async fn push_async_with_endpoint_outcome(
                     .post(format!("{remote}/api/{endpoint_path}/blobs/check"))
                     .json(&BlobCheckRequest {
                         hashes: page.to_vec(),
-                        require_verified_receipts: staged,
+                        require_verified_receipts: false,
                         verify_content: false,
                     }),
                 api_key,
@@ -6815,7 +5373,7 @@ async fn push_async_with_endpoint_outcome(
                         .json()
                         .await
                         .map_err(|e| OakError::Http(e.to_string()))?;
-                    validate_receipt_predicate_ack(&body, staged, "blob presence check")?;
+                    validate_receipt_predicate_ack(&body, false, "blob presence check")?;
                     missing.extend(validate_blob_check_missing(
                         page,
                         body.missing,
@@ -6825,12 +5383,6 @@ async fn push_async_with_endpoint_outcome(
                 Ok(resp) if resp.status().is_redirection() => {
                     return Err(crate::http::server_error(resp).await);
                 }
-                Ok(resp) if staged => {
-                    return Err(OakError::InvalidArgument(format!(
-                        "staged blob verification returned {}; no remote state was mutated",
-                        resp.status()
-                    )));
-                }
                 Ok(resp) => {
                     output::vlog(&format!(
                         "push: blobs/check returned {} in {:.3}s; sending all blobs",
@@ -6839,11 +5391,6 @@ async fn push_async_with_endpoint_outcome(
                     ));
                     checked_every_page = false;
                     break;
-                }
-                Err(error) if staged => {
-                    return Err(OakError::InvalidArgument(format!(
-                        "staged blob verification failed: {error}; no remote state was mutated"
-                    )));
                 }
                 Err(error) => {
                     output::vlog(&format!(
@@ -6906,49 +5453,6 @@ async fn push_async_with_endpoint_outcome(
         t_collect.elapsed().as_secs_f64()
     ));
 
-    // Verify and map every missing chunked blob locally before the first
-    // remote mutation. Then create its exact inactive proof generation and
-    // upload bounded metadata pages before any chunk upload.
-    let mut uploaded_mapping_proof = None;
-    let mapping_proofs = if staged {
-        prepare_staged_mapping_proofs(repo, &mut blobs)?
-    } else {
-        Vec::new()
-    };
-    if staged && repo_needs_creation {
-        created_repo = create_remote_repo(&client, remote, endpoint_path, api_key).await?;
-    }
-    if !mapping_proofs.is_empty() {
-        let total_refs: usize = mapping_proofs
-            .iter()
-            .map(|mapping| mapping.chunks.len())
-            .sum();
-        let total_bytes: u64 = mapping_proofs
-            .iter()
-            .map(|mapping| mapping.descriptor.size)
-            .sum();
-        if mapping_proofs.len() > oak_core::protocol::MAPPING_PROOF_MAX_BLOBS
-            || total_refs > oak_core::protocol::MAPPING_PROOF_MAX_SET_CHUNK_REFS
-            || total_bytes > oak_core::protocol::MAPPING_PROOF_MAX_SET_BYTES
-        {
-            return Err(OakError::InvalidArgument(
-                "staged blob batch exceeds one async_v1 proof set; no remote state was mutated"
-                    .to_string(),
-            ));
-        }
-        let deadline = tokio::time::Instant::now() + transfer::size_aware_timeout(total_bytes);
-        let uploaded = upload_mapping_set_with_restarts(
-            &client,
-            remote,
-            endpoint_path,
-            api_key,
-            &mapping_proofs,
-            deadline,
-        )
-        .await?;
-        uploaded_mapping_proof = Some((uploaded, deadline));
-    }
-
     // Upload the chunks the server lacks through the one uploader
     // (`crate::transfer`): bounded negotiation pages, bounded concurrency,
     // acknowledgement as uploads finish. Planned staged pushes carry only
@@ -6958,12 +5462,8 @@ async fn push_async_with_endpoint_outcome(
         .iter()
         .filter(|blob| !blob.chunks.is_empty() || is_deferred(blob))
         .fold(0u64, |total, blob| total.saturating_add(blob.size));
-    let chunk_overall_deadline = uploaded_mapping_proof
-        .as_ref()
-        .map(|(_, deadline)| *deadline)
-        .unwrap_or_else(|| {
-            tokio::time::Instant::now() + transfer::size_aware_timeout(chunk_declared_bytes)
-        });
+    let chunk_overall_deadline =
+        tokio::time::Instant::now() + transfer::size_aware_timeout(chunk_declared_bytes);
     let uploader = ChunkUploader {
         remote,
         endpoint_path,
@@ -6972,54 +5472,6 @@ async fn push_async_with_endpoint_outcome(
         session: transfer_session.clone(),
     };
     upload_outgoing_chunks(&uploader, repo, all_chunk_data, &mut blobs).await?;
-
-    if let Some((uploaded, deadline)) = uploaded_mapping_proof {
-        let proof_token = match finalize_mapping_set(
-            &client,
-            remote,
-            endpoint_path,
-            api_key,
-            uploaded,
-            deadline,
-        )
-        .await
-        {
-            Ok(token) => token,
-            Err(MappingProofAttemptError::Fatal(error)) => return Err(error),
-            Err(MappingProofAttemptError::Restart(mut detail)) => {
-                let mut token = None;
-                for _ in 1..MAPPING_PROOF_MAX_RESTARTS {
-                    match prove_mapping_set_once(
-                        &client,
-                        remote,
-                        endpoint_path,
-                        api_key,
-                        &mapping_proofs,
-                        deadline,
-                    )
-                    .await
-                    {
-                        Ok(value) => {
-                            token = Some(value);
-                            break;
-                        }
-                        Err(MappingProofAttemptError::Restart(next)) => detail = next,
-                        Err(MappingProofAttemptError::Fatal(error)) => return Err(error),
-                    }
-                }
-                token.ok_or_else(|| {
-                    OakError::InvalidArgument(format!(
-                        "async_v1 mapping finalization could not restart safely after {MAPPING_PROOF_MAX_RESTARTS} attempts ({detail}); no head was advanced"
-                    ))
-                })?
-            }
-        };
-        for blob in &mut blobs {
-            if !blob.chunks.is_empty() {
-                blob.mapping_proof_token = Some(proof_token.clone());
-            }
-        }
-    }
 
     // Build branch data if we have a current branch
     let description_generation = repo.description_publication_generation()?;
@@ -7031,21 +5483,8 @@ async fn push_async_with_endpoint_outcome(
     let published_description = branch_data
         .as_ref()
         .map(|branch| (branch.name.clone(), branch.description.clone()));
-    let description_is_published = !staged
-        || preplanned_control
-            .as_ref()
-            .is_some_and(|(_, _, finalize, _, _, _)| *finalize);
-
-    // Staged publication uses a structurally versioned endpoint. Never send
-    // staging semantics to legacy `/push`: an old mixed-deployment replica
-    // could ignore unknown fields and expose an intermediate side-line head.
-    let request_path = if staged && window_budget {
-        format!("{remote}/api/{endpoint_path}/push/staged-window-v1")
-    } else if staged {
-        format!("{remote}/api/{endpoint_path}/push/staged-v1")
-    } else {
-        format!("{remote}/api/{endpoint_path}/push")
-    };
+    let description_is_published = true;
+    let request_path = format!("{remote}/api/{endpoint_path}/push");
     let commit_count = commit_data.len();
     let blob_count = blobs.len();
     let tree_count = trees.len();
@@ -7054,79 +5493,7 @@ async fn push_async_with_endpoint_outcome(
     ));
     let t_push = std::time::Instant::now();
     let mut publication_attempt;
-    let push_resp: PushResponse = if staged {
-        let (stage_id, _, finalize, expected_head, target_head, final_handoff) =
-            preplanned_control.expect("staged request has preplanned control");
-        let branch = branch_data.ok_or_else(|| {
-            OakError::InvalidArgument(
-                "staged push requires explicit branch metadata; no remote state was mutated"
-                    .to_string(),
-            )
-        })?;
-        let attempt_expected = expected_head.clone();
-        let attempt_target = target_head.clone();
-        let staged_request = StagedPushRequest {
-            stage_id: stage_id.ok_or_else(|| {
-                OakError::InvalidArgument(
-                    "staged push is missing its operation session id; no remote state was mutated"
-                        .to_string(),
-                )
-            })?,
-            expected_branch_head: expected_head.map(|hash| hash.to_string()),
-            branch,
-            finalize,
-            force,
-            target_head: target_head.map(|hash| hash.to_string()),
-            commits: commit_data,
-            blobs,
-            trees,
-        };
-        let body = serde_json::to_vec(&staged_request).map_err(|error| {
-            OakError::InvalidArgument(format!(
-                "could not encode staged publication request: {error}; no remote state was mutated"
-            ))
-        })?;
-        let request = with_auth(
-            client
-                .post(&request_path)
-                .header("x-oak-user", super::commit::get_author())
-                .header(reqwest::header::CONTENT_TYPE, "application/json"),
-            api_key,
-        );
-        publication_attempt = prepare_publication_attempt(
-            work_tree,
-            remote,
-            endpoint_path,
-            PublicationAttemptInput {
-                branch: Some(&staged_request.branch),
-                target: attempt_target.as_ref(),
-                expected: attempt_expected.as_ref(),
-                force,
-                transport: crate::publication_state::PublicationTransport::StagedFinal,
-                body: &body,
-                request_url: &request_path,
-                final_handoff: final_handoff.as_ref(),
-            },
-        )?;
-        match send_staged_publication_with_cap(
-            request,
-            body,
-            STAGED_PUBLICATION_REQUEST_TIMEOUT,
-            &publication_reconciliation_commands,
-            publication_reconciliation_note,
-        )
-        .await
-        {
-            Ok(response) => response,
-            Err(error) => {
-                let error = publication_error_with_operation(error, publication_attempt.as_ref());
-                if !matches!(error, OakError::PublicationUnconfirmed { .. }) {
-                    reject_and_retire_publication_attempt(&mut publication_attempt);
-                }
-                return Err(error);
-            }
-        }
-    } else {
+    let push_resp: PushResponse = {
         let ordinary_request = PushRequest {
             expected_head: if force {
                 None
@@ -7165,7 +5532,6 @@ async fn push_async_with_endpoint_outcome(
                 transport: crate::publication_state::PublicationTransport::Ordinary,
                 body: &body,
                 request_url: &request_path,
-                final_handoff: None,
             },
         )?;
         let response = match crate::http::send_publication_request(
@@ -7207,8 +5573,8 @@ async fn push_async_with_endpoint_outcome(
             }
             reject_and_retire_publication_attempt(&mut publication_attempt);
             return Err(OakError::Server(format!(
-                "Push publication was rejected with HTTP {status}; the response body was omitted because remote diagnostics may contain secrets"
-            )));
+            "Push publication was rejected with HTTP {status}; the response body was omitted because remote diagnostics may contain secrets"
+        )));
         }
         let body = crate::http::bounded_publication_body(response)
             .await
@@ -7713,20 +6079,15 @@ async fn create_organization_interactive(
 #[cfg(test)]
 mod tests {
     use super::{
-        admit_local_blob_descriptor, admit_outgoing_blob, best_effort_abort_staged_session,
-        best_effort_abort_staged_session_with_timeout, collect_planned_objects, commit_to_wire,
+        admit_local_blob_descriptor, admit_outgoing_blob, collect_planned_objects, commit_to_wire,
         local_blob_mapping, map_outgoing_blobs, materialize_planned_blob_batch,
         parse_remote_identity, plan_outgoing_commits, prepare_staged_mapping_proofs,
-        prove_mapping_set_once, publication_reconciliation_context, remote_missing_staged_blobs,
-        select_staged_protocol, send_mapping_proof_request_with_cap,
-        send_staged_publication_with_cap, server_push_capability, split_staged_blob_batches,
-        split_staged_tree_batches_with_limits, staged_protocol_required,
-        staged_session_capability_available, upload_mapping_set_once,
-        upload_mapping_set_with_restarts, validate_blob_check_missing,
-        validate_external_edge_proofs, validate_push_operation_caps,
-        validate_receipt_predicate_ack, validate_successful_publication_ack, PlannedBlob,
-        PreparedChunk, PreparedMappingProof, PushOperationTotals, ServerPushCapability,
-        BOOTSTRAP_BATCH_SIZE, STAGED_PUBLICATION_RESPONSE_MAX_BYTES,
+        publication_reconciliation_context, remote_missing_staged_blobs, select_staged_protocol,
+        server_push_capability, split_staged_blob_batches, split_staged_tree_batches_with_limits,
+        staged_protocol_required, validate_blob_check_missing, validate_external_edge_proofs,
+        validate_push_operation_caps, validate_receipt_predicate_ack,
+        validate_successful_publication_ack, PlannedBlob, PreparedChunk, PushOperationTotals,
+        ServerPushCapability, BOOTSTRAP_BATCH_SIZE,
     };
 
     #[test]
@@ -8110,244 +6471,6 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn staged_abort_posts_exact_session_boundary_with_auth() {
-        use wiremock::matchers::{body_json, header, method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/api/oak/oak/push/staged-v1/0123456789abcdef/abort"))
-            .and(header("authorization", "Bearer secret"))
-            .and(body_json(serde_json::json!({
-                "branch_name": "main",
-                "expected_branch_head": null
-            })))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "aborted": true,
-                "state": "aborted"
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        best_effort_abort_staged_session(
-            &crate::http::api_client(),
-            &server.uri(),
-            "oak/oak",
-            "0123456789abcdef",
-            "main",
-            None,
-            Some("secret"),
-        )
-        .await;
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn staged_abort_never_waits_for_a_peer_that_withholds_headers() {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/api/oak/oak/push/staged-v1/stuck/abort"))
-            .respond_with(ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(5)))
-            .mount(&server)
-            .await;
-        let started = std::time::Instant::now();
-        best_effort_abort_staged_session_with_timeout(
-            &crate::http::api_client(),
-            &server.uri(),
-            "oak/oak",
-            "stuck",
-            "main",
-            None,
-            None,
-            std::time::Duration::from_millis(25),
-        )
-        .await;
-        assert!(started.elapsed() < std::time::Duration::from_secs(1));
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn staged_capability_probe_falls_back_when_exact_abort_v1_is_absent() {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/api/capabilities"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "push_protocol": "staged_v1",
-                "staged_session_protocol": "opaque_v1",
-                "staged_capabilities_ready": true,
-                "mapping_proof_protocol": "async_v1",
-                "staged_abort_protocol": "v2"
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        assert!(!staged_session_capability_available(
-            &crate::http::api_client(),
-            &server.uri(),
-            None,
-        )
-        .await
-        .unwrap());
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn staged_publication_does_not_replay_when_final_response_body_is_withheld() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        async fn read_request(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
-            let mut received = Vec::new();
-            let mut buffer = [0u8; 4096];
-            let (header_end, content_length) = loop {
-                let read = stream.read(&mut buffer).await.unwrap();
-                assert_ne!(read, 0);
-                received.extend_from_slice(&buffer[..read]);
-                if let Some(header_end) = received.windows(4).position(|part| part == b"\r\n\r\n") {
-                    let header_end = header_end + 4;
-                    let headers = String::from_utf8_lossy(&received[..header_end]);
-                    let content_length = headers
-                        .lines()
-                        .filter_map(|line| line.split_once(':'))
-                        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-                        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
-                        .unwrap_or(0);
-                    break (header_end, content_length);
-                }
-            };
-            while received.len() < header_end + content_length {
-                let read = stream.read(&mut buffer).await.unwrap();
-                assert_ne!(read, 0);
-                received.extend_from_slice(&buffer[..read]);
-            }
-            received[header_end..header_end + content_length].to_vec()
-        }
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let (bodies_tx, mut bodies_rx) = tokio::sync::mpsc::unbounded_channel();
-        tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            bodies_tx.send(read_request(&mut stream).await).unwrap();
-            let body = br#"{"success":true,"new_head":null,"message":"ok"}"#;
-            stream
-                .write_all(
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
-                        body.len()
-                    )
-                    .as_bytes(),
-                )
-                .await
-                .unwrap();
-            stream.write_all(b"{").await.unwrap();
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-        });
-
-        let request_body = br#"{"stage_id":"same-request"}"#.to_vec();
-        let result = send_staged_publication_with_cap(
-            crate::http::api_client()
-                .post(format!("http://{address}/api/oak/oak/push/staged-v1"))
-                .header(reqwest::header::CONTENT_TYPE, "application/json"),
-            request_body.clone(),
-            std::time::Duration::from_millis(50),
-            &[],
-            None,
-        )
-        .await;
-        assert!(matches!(
-            result,
-            Err(OakError::PublicationUnconfirmed { .. })
-        ));
-        assert_eq!(bodies_rx.recv().await.unwrap(), request_body);
-        assert!(bodies_rx.recv().await.is_none());
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn staged_final_ambiguity_persists_one_restart_record() {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let dir = tempfile::tempdir().unwrap();
-        crate::commands::init::run(dir.path(), false).unwrap();
-        std::fs::write(dir.path().join("tracked.txt"), "staged target\n").unwrap();
-        crate::commands::commit::run(dir.path()).unwrap();
-        let repo = SqliteRepository::open(&dir.path().join(".oak/oak.db")).unwrap();
-        let branch = repo.get_current_branch_name().unwrap().unwrap();
-        let target = repo.get_branch_head(&branch).unwrap().unwrap();
-        let server = MockServer::builder().start().await;
-        Mock::given(method("GET"))
-            .and(path("/api/oak/oak"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "head": null
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path(format!("/api/oak/oak/branches/{branch}")))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "head": null
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/api/oak/oak/push/staged-v1"))
-            .respond_with(ResponseTemplate::new(502))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let error = super::push_async_with_endpoint_outcome(
-            &repo,
-            dir.path(),
-            &server.uri(),
-            "oak/oak",
-            Some(&branch),
-            false,
-            Some("test-token"),
-            Some(super::PreplannedBatch {
-                window_budget: false,
-                stage_id: Some("staged-final-test".to_string()),
-                expected_head: None,
-                commits: Vec::new(),
-                staged_protocol: true,
-                finalize: true,
-                target_head: Some(target),
-                objects: Some(super::PreplannedObjects {
-                    trees: Vec::new(),
-                    blobs: Vec::new(),
-                    chunks: Vec::new(),
-                }),
-                final_handoff: None,
-                transfer: crate::transfer::TransferSession::new(),
-            }),
-            Some("oak/oak"),
-            false,
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(error, OakError::PublicationUnconfirmed { .. }));
-        let page = crate::publication_state::AttemptStore::checkout(&dir.path().join(".oak"))
-            .page(None, 50)
-            .unwrap();
-        assert_eq!(page.pending_publication_count, 1);
-        assert_eq!(
-            page.pending_publications[0].transport,
-            crate::publication_state::PublicationTransport::StagedFinal
-        );
-        assert_eq!(
-            page.pending_publications[0].state,
-            crate::publication_state::AttemptState::SentUnconfirmed
-        );
-    }
-
     #[test]
     fn durable_request_identity_binds_the_actual_publication_route() {
         use sha2::{Digest, Sha256};
@@ -8376,7 +6499,6 @@ mod tests {
                 transport: crate::publication_state::PublicationTransport::StagedFinal,
                 body,
                 request_url: "https://example.com/base/api/owner/repo/push/staged-v1",
-                final_handoff: None,
             },
         )
         .unwrap()
@@ -8405,7 +6527,6 @@ mod tests {
                 transport: crate::publication_state::PublicationTransport::Ordinary,
                 body: ordinary_body,
                 request_url: "https://example.com/base/api/owner/repo/push",
-                final_handoff: None,
             },
         )
         .unwrap()
@@ -8426,129 +6547,6 @@ mod tests {
         assert_eq!(recorded.request_identity, hex::encode(digest.finalize()));
         drop(handle);
         drop(ordinary);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn cancellation_after_final_handoff_is_unconfirmed_and_not_abortable() {
-        let dir = tempfile::tempdir().unwrap();
-        crate::commands::init::run(dir.path(), false).unwrap();
-        let target = Hash("a".repeat(64));
-        let branch = super::BranchData {
-            name: "topic".to_string(),
-            description: None,
-            parent_branch: Some("main".to_string()),
-            status: "open".to_string(),
-            created_at: chrono::Utc::now().to_rfc3339(),
-            close_reason: None,
-        };
-        let handoff = super::StagedFinalHandoff::default();
-        let handle = super::prepare_publication_attempt(
-            dir.path(),
-            "https://example.com",
-            "owner/repo",
-            super::PublicationAttemptInput {
-                branch: Some(&branch),
-                target: Some(&target),
-                expected: None,
-                force: false,
-                transport: crate::publication_state::PublicationTransport::StagedFinal,
-                body: b"final body",
-                request_url: "https://example.com/api/owner/repo/push/staged-v1",
-                final_handoff: Some(&handoff),
-            },
-        )
-        .unwrap()
-        .unwrap();
-        let operation_id = handle.operation_id().to_string();
-        drop(handle);
-
-        let result = super::await_staged_operation(
-            std::future::pending::<oak_core::Result<()>>(),
-            std::future::ready(Ok(())),
-            &handoff,
-        )
-        .await;
-        let error = result.as_ref().unwrap_err();
-        assert!(matches!(error, OakError::PublicationUnconfirmed { .. }));
-        assert!(error.to_string().contains(&operation_id));
-        assert!(!super::should_abort_staged_session(&result, &handoff));
-        let page = crate::publication_state::AttemptStore::checkout(&dir.path().join(".oak"))
-            .page(None, 50)
-            .unwrap();
-        assert_eq!(page.pending_publication_count, 1);
-        assert_eq!(
-            page.pending_publications[0].state,
-            crate::publication_state::AttemptState::SentUnconfirmed
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn staged_publication_terminal_ambiguity_is_typed_and_redacted() {
-        use wiremock::matchers::method;
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .respond_with(
-                ResponseTemplate::new(502)
-                    .set_body_string("SYNTHETIC_PRIVATE_ERROR_MARKER access_token=do-not-print"),
-            )
-            .expect(1)
-            .mount(&server)
-            .await;
-        let commands = vec!["oak branch show feature --remote --json".to_string()];
-        let result = send_staged_publication_with_cap(
-            crate::http::api_client().post(server.uri()),
-            b"{}".to_vec(),
-            std::time::Duration::from_secs(1),
-            &commands,
-            None,
-        )
-        .await;
-        let error = match result {
-            Ok(_) => panic!("terminal ambiguous staged response must be typed"),
-            Err(error) => error,
-        };
-
-        assert!(matches!(error, OakError::PublicationUnconfirmed { .. }));
-        let message = error.to_string();
-        assert!(!message.contains("SYNTHETIC_PRIVATE_ERROR_MARKER"));
-        assert!(!message.contains("access_token"));
-        assert!(!message.contains("retry the push"));
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn staged_publication_first_rejection_is_redacted_and_not_retried() {
-        use wiremock::matchers::method;
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .respond_with(
-                ResponseTemplate::new(400)
-                    .set_body_string("SYNTHETIC_PRIVATE_ERROR_MARKER access_token=do-not-print"),
-            )
-            .expect(1)
-            .mount(&server)
-            .await;
-        let result = send_staged_publication_with_cap(
-            crate::http::api_client().post(server.uri()),
-            b"{}".to_vec(),
-            std::time::Duration::from_secs(1),
-            &[],
-            None,
-        )
-        .await;
-        let error = match result {
-            Ok(_) => panic!("explicit staged rejection must fail"),
-            Err(error) => error,
-        };
-
-        assert!(matches!(error, OakError::Server(_)));
-        let message = error.to_string();
-        assert!(message.contains("400 Bad Request"));
-        assert!(!message.contains("SYNTHETIC_PRIVATE_ERROR_MARKER"));
-        assert!(!message.contains("access_token"));
     }
 
     #[test]
@@ -8606,369 +6604,6 @@ mod tests {
         assert!(!note.contains("override.example"));
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn staged_publication_rejects_an_oversized_success_body() {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let server = MockServer::start().await;
-        let oversized = serde_json::to_vec(&PushResponse {
-            success: true,
-            new_head: None,
-            message: "x".repeat(STAGED_PUBLICATION_RESPONSE_MAX_BYTES),
-            view: None,
-        })
-        .unwrap();
-        assert!(oversized.len() > STAGED_PUBLICATION_RESPONSE_MAX_BYTES);
-        Mock::given(method("POST"))
-            .and(path("/api/oak/oak/push/staged-v1"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .insert_header("content-type", "application/json")
-                    .set_body_bytes(oversized),
-            )
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let result = send_staged_publication_with_cap(
-            crate::http::api_client().post(format!("{}/api/oak/oak/push/staged-v1", server.uri())),
-            serde_json::to_vec(&serde_json::json!({"stage_id": "same-request"})).unwrap(),
-            std::time::Duration::from_secs(1),
-            &[],
-            None,
-        )
-        .await;
-        let error = match result {
-            Ok(_) => panic!("oversized staged response must be rejected"),
-            Err(error) => error,
-        };
-        assert!(matches!(error, OakError::PublicationUnconfirmed { .. }));
-        assert!(error.to_string().contains("complete bounded receipt"));
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn async_mapping_proof_polls_the_opaque_job_to_exact_completion() {
-        use oak_core::protocol::{BlobProofChunk, BlobProofDescriptor};
-        use wiremock::matchers::{body_json, header, method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let server = MockServer::start().await;
-        let chunks = vec![BlobProofChunk {
-            hash: "c".repeat(64),
-            offset: 0,
-            size: 3,
-        }];
-        let descriptor = BlobProofDescriptor {
-            hash: "a".repeat(64),
-            size: 3,
-            mapping_digest: oak_core::protocol::blob_mapping_digest(&chunks),
-            total_chunks: 1,
-        };
-        let mapping = PreparedMappingProof {
-            descriptor: descriptor.clone(),
-            chunks: chunks.clone(),
-        };
-        Mock::given(method("POST"))
-            .and(path("/api/oak/oak/blobs/proofs/async-v1"))
-            .and(header("authorization", "Bearer secret"))
-            .and(body_json(serde_json::json!({
-                "blobs": [descriptor.clone()]
-            })))
-            .respond_with(ResponseTemplate::new(202).set_body_json(serde_json::json!({
-                "verified": [],
-                "missing": [],
-                "mapping_proof_job": {
-                    "token": "opaque/token",
-                    "status": "uploading",
-                    "retry_after_ms": 1
-                }
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("PUT"))
-            .and(path("/api/oak/oak/blobs/proofs/opaque%2Ftoken/mappings"))
-            .and(header("authorization", "Bearer secret"))
-            .and(body_json(serde_json::json!({
-                "pages": [{
-                    "blob_index": 0,
-                    "first_chunk_index": 0,
-                    "chunks": chunks
-                }]
-            })))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "accepted_chunks": 1,
-                "complete_blobs": [0],
-                "all_mappings_complete": true
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/api/oak/oak/blobs/proofs/opaque%2Ftoken/finalize"))
-            .and(header("authorization", "Bearer secret"))
-            .and(body_json(serde_json::json!({})))
-            .respond_with(ResponseTemplate::new(202).set_body_json(serde_json::json!({
-                "verified": [],
-                "missing": [],
-                "mapping_proof_job": {
-                    "token": "opaque/token",
-                    "status": "pending",
-                    "retry_after_ms": 1
-                }
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/api/oak/oak/blobs/proofs/opaque%2Ftoken"))
-            .and(header("authorization", "Bearer secret"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "verified": [descriptor.hash.clone()],
-                "missing": [],
-                "proof_token": "opaque/token",
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let token = prove_mapping_set_once(
-            &crate::http::api_client(),
-            &server.uri(),
-            "oak/oak",
-            Some("secret"),
-            std::slice::from_ref(&mapping),
-            tokio::time::Instant::now() + std::time::Duration::from_secs(10),
-        )
-        .await
-        .unwrap();
-        assert_eq!(token, "opaque/token");
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn async_mapping_proof_restarts_a_stale_create_with_the_exact_request() {
-        use oak_core::protocol::{BlobProofChunk, BlobProofDescriptor};
-        use wiremock::matchers::{body_json, method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let server = MockServer::start().await;
-        let chunks = vec![BlobProofChunk {
-            hash: "c".repeat(64),
-            offset: 0,
-            size: 3,
-        }];
-        let descriptor = BlobProofDescriptor {
-            hash: "a".repeat(64),
-            size: 3,
-            mapping_digest: oak_core::protocol::blob_mapping_digest(&chunks),
-            total_chunks: 1,
-        };
-        let request = serde_json::json!({ "blobs": [descriptor.clone()] });
-        Mock::given(method("POST"))
-            .and(path("/api/oak/oak/blobs/proofs/async-v1"))
-            .and(body_json(request.clone()))
-            .respond_with(ResponseTemplate::new(409))
-            .with_priority(1)
-            .up_to_n_times(2)
-            .expect(2)
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/api/oak/oak/blobs/proofs/async-v1"))
-            .and(body_json(request))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "verified": [descriptor.hash.clone()],
-                "missing": [],
-                "proof_token": "replacement-token"
-            })))
-            .with_priority(2)
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let uploaded = upload_mapping_set_with_restarts(
-            &crate::http::api_client(),
-            &server.uri(),
-            "oak/oak",
-            None,
-            &[PreparedMappingProof {
-                descriptor: descriptor.clone(),
-                chunks,
-            }],
-            tokio::time::Instant::now() + std::time::Duration::from_secs(10),
-        )
-        .await
-        .unwrap();
-        let token = uploaded.terminal_token.unwrap();
-        assert_eq!(token, "replacement-token");
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn terminal_mapping_generation_conflict_is_not_retried() {
-        use oak_core::protocol::{BlobProofChunk, BlobProofDescriptor};
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/api/oak/oak/blobs/proofs/async-v1"))
-            .respond_with(ResponseTemplate::new(409).set_body_json(serde_json::json!({
-                "error": oak_core::protocol::MAPPING_PROOF_GENERATION_CONFLICT
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let chunks = vec![BlobProofChunk {
-            hash: "c".repeat(64),
-            offset: 0,
-            size: 3,
-        }];
-        let result = upload_mapping_set_with_restarts(
-            &crate::http::api_client(),
-            &server.uri(),
-            "oak/oak",
-            None,
-            &[PreparedMappingProof {
-                descriptor: BlobProofDescriptor {
-                    hash: "a".repeat(64),
-                    size: 3,
-                    mapping_digest: oak_core::protocol::blob_mapping_digest(&chunks),
-                    total_chunks: 1,
-                },
-                chunks,
-            }],
-            tokio::time::Instant::now() + std::time::Duration::from_secs(5),
-        )
-        .await;
-        let error = match result {
-            Ok(_) => panic!("terminal generation conflict must fail closed"),
-            Err(error) => error,
-        };
-        assert!(error
-            .to_string()
-            .contains(oak_core::protocol::MAPPING_PROOF_GENERATION_CONFLICT));
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn async_mapping_pages_preserve_header_order_and_split_at_ten_thousand_refs() {
-        use oak_core::protocol::{BlobProofChunk, BlobProofDescriptor};
-        use wiremock::matchers::{body_json, method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let server = MockServer::start().await;
-        let first_chunks = vec![BlobProofChunk {
-            hash: "c".repeat(64),
-            offset: 0,
-            size: 1,
-        }];
-        let second_chunks: Vec<BlobProofChunk> = (0..10_001)
-            .map(|offset| BlobProofChunk {
-                hash: "d".repeat(64),
-                offset,
-                size: 1,
-            })
-            .collect();
-        let mappings = vec![
-            PreparedMappingProof {
-                descriptor: BlobProofDescriptor {
-                    hash: "a".repeat(64),
-                    size: 1,
-                    mapping_digest: oak_core::protocol::blob_mapping_digest(&first_chunks),
-                    total_chunks: 1,
-                },
-                chunks: first_chunks.clone(),
-            },
-            PreparedMappingProof {
-                descriptor: BlobProofDescriptor {
-                    hash: "b".repeat(64),
-                    size: 10_001,
-                    mapping_digest: oak_core::protocol::blob_mapping_digest(&second_chunks),
-                    total_chunks: 10_001,
-                },
-                chunks: second_chunks.clone(),
-            },
-        ];
-        Mock::given(method("POST"))
-            .and(path("/api/oak/oak/blobs/proofs/async-v1"))
-            .and(body_json(serde_json::json!({
-                "blobs": [mappings[0].descriptor.clone(), mappings[1].descriptor.clone()]
-            })))
-            .respond_with(ResponseTemplate::new(202).set_body_json(serde_json::json!({
-                "verified": [],
-                "missing": [],
-                "mapping_proof_job": {
-                    "token": "ordered-token",
-                    "status": "uploading",
-                    "retry_after_ms": 1
-                }
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let mapping_path = "/api/oak/oak/blobs/proofs/ordered-token/mappings";
-        for (blob_index, first_chunk_index, chunks) in [
-            (0u32, 0u32, first_chunks),
-            (1, 0, second_chunks[..10_000].to_vec()),
-            (1, 10_000, second_chunks[10_000..].to_vec()),
-        ] {
-            let accepted_chunks = chunks.len() as u32;
-            Mock::given(method("PUT"))
-                .and(path(mapping_path))
-                .and(body_json(serde_json::json!({
-                    "pages": [{
-                        "blob_index": blob_index,
-                        "first_chunk_index": first_chunk_index,
-                        "chunks": chunks
-                    }]
-                })))
-                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "accepted_chunks": accepted_chunks,
-                    "complete_blobs": [],
-                    "all_mappings_complete": false
-                })))
-                .expect(1)
-                .mount(&server)
-                .await;
-        }
-
-        let uploaded = upload_mapping_set_once(
-            &crate::http::api_client(),
-            &server.uri(),
-            "oak/oak",
-            None,
-            &mappings,
-            tokio::time::Instant::now() + std::time::Duration::from_secs(10),
-        )
-        .await
-        .unwrap();
-        assert_eq!(uploaded.job.token, "ordered-token");
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn mapping_proof_deadline_bounds_a_peer_that_never_returns_headers() {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/proof"))
-            .respond_with(ResponseTemplate::new(202).set_delay(std::time::Duration::from_secs(5)))
-            .mount(&server)
-            .await;
-        let started = std::time::Instant::now();
-        let error = send_mapping_proof_request_with_cap(
-            crate::http::api_client().post(format!("{}/proof", server.uri())),
-            tokio::time::Instant::now() + std::time::Duration::from_millis(200),
-            std::time::Duration::from_millis(25),
-        )
-        .await
-        .unwrap_err();
-
-        assert!(started.elapsed() < std::time::Duration::from_secs(1));
-        assert!(error.to_string().contains("deadline"));
-    }
-
     #[test]
     fn parse_remote_identity_returns_valid_owner_and_repo() {
         let linked = parse_remote_identity("oak/benchmarks").unwrap();
@@ -8995,41 +6630,6 @@ mod tests {
                 parse_remote_identity(spec).is_err(),
                 "expected {spec:?} to be rejected"
             );
-        }
-    }
-
-    #[test]
-    fn window_budget_preserves_legacy_and_other_cumulative_caps() {
-        let totals = PushOperationTotals {
-            resolved_manifest_entries: 1_005_000,
-            window_resolved_entries: 1_007_010,
-            blobs: 50_001,
-            ..Default::default()
-        };
-        assert!(validate_push_operation_caps(totals).is_err());
-        assert!(super::validate_push_operation_caps_for_budget(totals, true).is_ok());
-        let exact = PushOperationTotals {
-            window_resolved_entries: super::STAGED_WINDOW_MAX_RESOLVED_MANIFEST_ENTRIES,
-            blobs: super::STAGED_WINDOW_MAX_BLOBS,
-            ..Default::default()
-        };
-        assert!(super::validate_push_operation_caps_for_budget(exact, true).is_ok());
-        for over in [
-            PushOperationTotals {
-                window_resolved_entries: exact.window_resolved_entries + 1,
-                ..exact
-            },
-            PushOperationTotals {
-                blobs: exact.blobs + 1,
-                ..exact
-            },
-            PushOperationTotals {
-                canonical_metadata_bytes: oak_core::protocol::STAGED_MAX_CANONICAL_METADATA_BYTES
-                    + 1,
-                ..exact
-            },
-        ] {
-            assert!(super::validate_push_operation_caps_for_budget(over, true).is_err());
         }
     }
 
@@ -9131,189 +6731,6 @@ mod tests {
         );
         assert!(
             message.contains("does not advertise ordinary_bootstrap_protocol=headless_preload_v1")
-        );
-    }
-
-    #[tokio::test]
-    async fn blob_preload_is_selected_only_without_staged_and_only_for_blob_totals() {
-        use wiremock::{matchers::path, Mock, MockServer, ResponseTemplate};
-        let headless = serde_json::json!({"push_protocol":"legacy","staged_capabilities_ready":false,"staged_session_protocol":"opaque_v1","staged_abort_protocol":"v1","known_loss_protocol":oak_core::protocol::KNOWN_LOSS_PROTOCOL,"ordinary_bootstrap_protocol":"headless_preload_v1"});
-        let staged = serde_json::json!({"push_protocol":"staged_v1","staged_capabilities_ready":true,"staged_session_protocol":"opaque_v1","mapping_proof_protocol":"async_v1","staged_abort_protocol":"v1","ordinary_bootstrap_protocol":"headless_preload_v1"});
-        let legacy =
-            serde_json::json!({"push_protocol":"legacy","staged_capabilities_ready":false});
-        let blobs = PushOperationTotals {
-            blobs: 129,
-            ..Default::default()
-        };
-        let bytes = PushOperationTotals {
-            blobs: 1,
-            declared_blob_bytes: 100 * 1024 * 1024,
-            ..Default::default()
-        };
-        let commits = PushOperationTotals {
-            commits: 501,
-            blobs: 129,
-            ..Default::default()
-        };
-        use super::PushTransport::*;
-        for (capabilities, totals, first_publication, existing_repo, expected) in [
-            (&headless, blobs, false, true, OrdinaryBlobPreload),
-            (&headless, bytes, false, true, OrdinaryBlobPreload),
-            (&headless, commits, false, true, StagedRequiredUnavailable),
-            (&headless, blobs, false, false, StagedRequiredUnavailable),
-            // The first-publication bridge keeps its precedence.
-            (&headless, blobs, true, true, PhaseOneOrdinaryBootstrap),
-            // staged_v1 stays preferred whenever the server has it.
-            (&staged, blobs, false, true, StagedReady),
-            (&staged, bytes, true, true, StagedReady),
-            (&legacy, blobs, false, true, StagedRequiredUnavailable),
-            (&legacy, bytes, true, true, StagedRequiredUnavailable),
-        ] {
-            let server = MockServer::start().await;
-            Mock::given(path("/api/capabilities"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(capabilities.clone()))
-                .expect(1)
-                .mount(&server)
-                .await;
-            let (transport, _) = super::select_push_transport(
-                &crate::http::api_client(),
-                &server.uri(),
-                None,
-                totals,
-                first_publication,
-                existing_repo,
-            )
-            .await
-            .unwrap();
-            assert_eq!(transport, expected, "{capabilities} {totals:?}");
-        }
-    }
-
-    #[tokio::test]
-    async fn extended_admission_requires_exact_complete_window_capability() {
-        use wiremock::{matchers::path, Mock, MockServer, ResponseTemplate};
-        for (protocol, ready, allowed) in [
-            ("window_v1", true, true),
-            ("unknown", true, false),
-            ("", true, false),
-            ("window_v1", false, false),
-        ] {
-            let server = MockServer::start().await;
-            Mock::given(path("/api/capabilities")).respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"push_protocol":"staged_v1","staged_capabilities_ready":ready,"staged_session_protocol":"opaque_v1","mapping_proof_protocol":"async_v1","staged_abort_protocol":"v1","staged_budget_protocol":protocol}))).expect(1).mount(&server).await;
-            let totals = PushOperationTotals {
-                blobs: 50_001,
-                ..Default::default()
-            };
-            let result = super::select_push_transport(
-                &crate::http::api_client(),
-                &server.uri(),
-                None,
-                totals,
-                false,
-                false,
-            )
-            .await;
-            if allowed {
-                assert_eq!(result.unwrap().0, super::PushTransport::StagedWindowReady);
-            } else {
-                assert!(result.is_err());
-            }
-            assert_eq!(
-                server.received_requests().await.unwrap().len(),
-                1,
-                "admission must not mutate remote state"
-            );
-        }
-    }
-
-    #[test]
-    fn window_batches_bound_201_five_thousand_file_roots_and_parent_work() {
-        for placements in [5000usize, 5010] {
-            let (_dir, repo) = temp_repo();
-            let mut commits = Vec::new();
-            let mut costs = std::collections::HashMap::new();
-            let mut paths = std::collections::HashMap::new();
-            let mut parent = None;
-            for index in 0..201 {
-                let root = hash_bytes(format!("root{index}").as_bytes());
-                let commit = Commit::new(
-                    "main".into(),
-                    parent,
-                    None,
-                    root.clone(),
-                    "test".into(),
-                    None,
-                    vec![],
-                )
-                .unwrap();
-                repo.store_commit(&commit).unwrap();
-                costs.insert(root.clone(), placements);
-                paths.insert(root, 50_000);
-                parent = Some(commit.hash.clone());
-                commits.push(commit);
-            }
-            let original: Vec<_> = commits.iter().map(|c| c.hash.clone()).collect();
-            let batches =
-                super::split_window_commit_batches(&repo, commits, &mut costs, &paths).unwrap();
-            assert_eq!(
-                batches.iter().map(Vec::len).collect::<Vec<_>>(),
-                if placements == 5000 {
-                    vec![200, 1]
-                } else {
-                    vec![199, 2]
-                }
-            );
-            for batch in &batches {
-                let mut roots = std::collections::HashSet::new();
-                for c in batch {
-                    roots.insert(c.manifest_hash.clone());
-                    if let Some(parent) = &c.parent_hash {
-                        roots.insert(repo.get_commit(parent).unwrap().unwrap().manifest_hash);
-                    }
-                }
-                assert!(roots.iter().map(|r| costs[r]).sum::<usize>() <= 1_000_000);
-            }
-            assert_eq!(
-                batches
-                    .into_iter()
-                    .flatten()
-                    .map(|c| c.hash)
-                    .collect::<Vec<_>>(),
-                original
-            );
-        }
-    }
-
-    #[test]
-    fn window_validation_counts_directory_edges_and_repeated_subtree_placements() {
-        let (_dir, repo) = temp_repo();
-        let blob = repo.put_blob(b"x".to_vec()).unwrap();
-        let leaf = Tree::new(vec![TreeEntry {
-            name: "f".into(),
-            kind: TreeEntryKind::Blob,
-            hash: blob,
-            mode: FileMode::Regular,
-            size: None,
-        }])
-        .unwrap();
-        repo.store_tree(&leaf).unwrap();
-        let root = Tree::new(
-            ["a", "b"]
-                .into_iter()
-                .map(|name| TreeEntry {
-                    name: name.into(),
-                    kind: TreeEntryKind::Tree,
-                    hash: leaf.hash.clone(),
-                    mode: FileMode::Regular,
-                    size: None,
-                })
-                .collect(),
-        )
-        .unwrap();
-        repo.store_tree(&root).unwrap();
-        assert_eq!(
-            super::validation_cost_for_root(&repo, &root.hash, &mut Default::default()).unwrap(),
-            4
         );
     }
 
@@ -9742,17 +7159,8 @@ mod tests {
             expected,
             "bootstrap"
         );
-        let proofs = prepare_staged_mapping_proofs(&staged_repo, &mut bootstrap.blobs).unwrap();
+        prepare_staged_mapping_proofs(&staged_repo, &mut bootstrap.blobs).unwrap();
         assert_eq!(wire_mapping(&bootstrap.blobs[0]), expected, "staged");
-        assert_eq!(
-            proofs[0]
-                .chunks
-                .iter()
-                .map(|chunk| (chunk.hash.clone(), chunk.offset, chunk.size))
-                .collect::<Vec<_>>(),
-            expected,
-            "staged mapping proof"
-        );
         for (name, repo) in [("preload", &preload_repo), ("staged", &staged_repo)] {
             assert!(
                 repo.get_blob_chunks(&hash)
@@ -9928,9 +7336,7 @@ mod tests {
         assert_eq!(objects.blobs[0].content, content);
         assert!(objects.blobs[0].chunks.is_empty());
         assert!(objects.chunks.is_empty());
-        assert!(prepare_staged_mapping_proofs(&repo, &mut objects.blobs)
-            .unwrap()
-            .is_empty());
+        prepare_staged_mapping_proofs(&repo, &mut objects.blobs).unwrap();
         assert_eq!(repo.get_blob_chunks(&blob_hash).unwrap().unwrap().len(), 3);
     }
 
