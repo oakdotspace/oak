@@ -2,6 +2,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
+use futures_util::StreamExt;
 use oak_core::{
     Blob, Commit, FileChange, Hash, IgnorePatterns, Manifest, ManifestEntry, MetadataKey, OakError,
     Result,
@@ -1847,104 +1848,252 @@ async fn backfill_parent_ancestor_chain(
     api_key: Option<&str>,
 ) -> Result<BackfillReport> {
     const MAX_CHAIN_BACKFILL: usize = 100_000;
+    // The server's per-request caps: `hashes` per `commits/info`, and
+    // commits per `first_parent` walk.
+    const MAX_HASHES_PER_REQUEST: usize = 256;
+    const MAX_SPINE_WALK: usize = 200;
+    // Batches sent at once in one round.
+    const MAX_BATCHES_IN_FLIGHT: usize = 4;
 
-    let mut queue = std::collections::VecDeque::new();
-    for root in roots.into_iter().flatten() {
-        queue.push_back(root);
-    }
+    // The walk goes in rounds, and each round is one wait on the server
+    // however many commits it fetches. Every missing commit at the frontier
+    // is asked for in batches, all at once, and the first one is instead
+    // asked for as a first-parent walk, which brings back a stretch of the
+    // main line in one answer. The walk starts short and doubles, so an
+    // incremental pull that is only a few commits behind fetches little it
+    // already has, and a fresh shallow clone reaches its whole history in a
+    // handful of rounds instead of one request per commit.
     let mut seen = std::collections::HashSet::new();
+    // The first root is the first parent: the main line to walk.
+    let mut next_spine: Option<Hash> = roots.first().cloned().flatten();
+    let mut frontier: Vec<Hash> = roots.into_iter().flatten().collect();
     let mut report = BackfillReport::default();
+    let mut spine_walk = 8usize;
+    // A server can refuse the walk (a view of the repo answers only for the
+    // hashes asked); then every commit is asked for by hash.
+    let mut walk_refused = false;
 
-    while let Some(ancestor_hash) = queue.pop_front() {
-        if seen.contains(ancestor_hash.as_str()) {
-            continue;
+    loop {
+        // Follow everything already stored locally without asking the server.
+        let mut wanted: Vec<Hash> = Vec::new();
+        let mut budget_hit = false;
+        while let Some(ancestor_hash) = frontier.pop() {
+            if seen.contains(ancestor_hash.as_str()) {
+                continue;
+            }
+            // Bound all unique visited rows, including locally cached history.
+            // Duplicate edges must not exhaust the budget at the boundary.
+            if seen.len() >= MAX_CHAIN_BACKFILL {
+                budget_hit = true;
+                break;
+            }
+            seen.insert(ancestor_hash.to_string());
+            // A cached commit may itself be the boundary of a shallow clone.
+            // Its presence proves this row, not the closure of either parent edge.
+            if let Some(commit) = repo.get_commit(&ancestor_hash)? {
+                frontier.extend(
+                    [commit.parent_hash, commit.merge_parent_hash]
+                        .into_iter()
+                        .flatten(),
+                );
+                continue;
+            }
+            wanted.push(ancestor_hash);
         }
-        // Bound all unique visited rows, including locally cached history.
-        // Duplicate edges must not exhaust the budget at the boundary.
-        if seen.len() >= MAX_CHAIN_BACKFILL {
+        if budget_hit {
             report.incomplete = true;
             break;
         }
-        seen.insert(ancestor_hash.to_string());
-        // A cached commit may itself be the boundary of a shallow clone.
-        // Its presence proves this row, not the closure of either parent edge.
-        if let Some(commit) = repo.get_commit(&ancestor_hash)? {
-            queue.extend(
-                [commit.parent_hash, commit.merge_parent_hash]
-                    .into_iter()
-                    .flatten(),
-            );
-            continue;
+        if wanted.is_empty() {
+            break;
         }
+
         // Ancestor rows never store trees, so don't ask the server to walk
         // them (servers that predate `metadata_only` ignore the field).
-        let ameta = fetch_commit_metadata(
+        let spine_at = next_spine
+            .take()
+            .and_then(|next| wanted.iter().position(|hash| *hash == next))
+            .unwrap_or(0);
+        let spine = wanted.remove(spine_at);
+        let spine_request = fetch_ancestor_metadata(
             client,
             remote,
             owner,
             repo_name,
-            &ancestor_hash,
+            vec![spine.clone()],
+            (!walk_refused).then_some(spine_walk),
             api_key,
-            true,
-        )
-        .await
-        .unwrap_or_default();
-        // Without the server's manifest_hash we can't store a faithful row
-        // (the commit's hash derives from it); stop this edge rather than
-        // corrupting the chain with a placeholder.
-        let Some(ancestor_manifest_hash) = ameta.manifest_hash else {
-            report.incomplete = true;
-            continue;
-        };
-        let ancestor_parent = ameta.parent_hash.clone();
-        let ancestor_merge_parent = ameta.merge_parent_hash.clone();
-        let Some(files) = ameta.files else {
-            report.incomplete = true;
-            continue;
-        };
-        let Some(author) = ameta.author else {
-            report.incomplete = true;
-            continue;
-        };
-        let Some(timestamp) = ameta.timestamp else {
-            report.incomplete = true;
-            continue;
-        };
-        // The ancestor's own branch name is required: branch_name is part of
-        // the commit hash preimage, and merge-parent edges reach tips of
-        // *other* branches. Stamping `parent_name` here would make every
-        // merged feature-branch tip fail verification, so when the server
-        // omits the field the gap is left instead of guessed at.
-        let Some(branch_name) = ameta.branch_name else {
-            report.incomplete = true;
-            continue;
-        };
-        let ancestor_commit = Commit::rehydrate_verified(
-            &ancestor_hash,
-            branch_name,
-            ameta.parent_hash,
-            ameta.merge_parent_hash,
-            ancestor_manifest_hash,
-            author,
-            ameta.message,
-            files,
-            timestamp,
-        )
-        .map_err(|e| {
-            OakError::InvalidHash(format!(
-                "remote ancestor commit metadata does not reproduce its hash: {e}"
-            ))
-        })?;
-        repo.store_commit(&ancestor_commit)?;
-        report.linked += 1;
-        queue.extend(
-            [ancestor_parent, ancestor_merge_parent]
-                .into_iter()
-                .flatten(),
         );
+        let batch_requests = futures_util::stream::iter(
+            wanted
+                .chunks(MAX_HASHES_PER_REQUEST)
+                .map(|batch| {
+                    fetch_ancestor_metadata(
+                        client,
+                        remote,
+                        owner,
+                        repo_name,
+                        batch.to_vec(),
+                        None,
+                        api_key,
+                    )
+                })
+                .collect::<Vec<_>>(),
+        )
+        .buffer_unordered(MAX_BATCHES_IN_FLIGHT)
+        .collect::<Vec<_>>();
+        let (mut spine_answer, batch_answers) = tokio::join!(spine_request, batch_requests);
+        if spine_answer.is_err() && !walk_refused {
+            walk_refused = true;
+            spine_answer = fetch_ancestor_metadata(
+                client,
+                remote,
+                owner,
+                repo_name,
+                vec![spine.clone()],
+                None,
+                api_key,
+            )
+            .await;
+        }
+        spine_walk = (spine_walk * 4).min(MAX_SPINE_WALK);
+        // Where the main line continues: the first parent of the oldest
+        // commit the walk returned (answers are newest first).
+        if let Ok(walked) = &spine_answer {
+            next_spine = walked
+                .last()
+                .and_then(|oldest| oldest.parent_hash.clone())
+                .map(Hash);
+        }
+
+        let mut returned = std::collections::HashSet::new();
+        for entry in std::iter::once(spine_answer)
+            .chain(batch_answers)
+            // A failed request leaves its commits missing, as an omitted
+            // commit does, and the report says the ancestry is incomplete.
+            .filter_map(|answer| answer.ok())
+            .flatten()
+        {
+            let ancestor_hash = Hash(entry.hash.clone());
+            if !returned.insert(entry.hash.clone()) {
+                continue;
+            }
+            // A first-parent walk can run on into commits this repository
+            // already has; they were stored with their edges, so skip them.
+            if repo.get_commit(&ancestor_hash)?.is_some() {
+                continue;
+            }
+            seen.insert(entry.hash.clone());
+            match rehydrate_ancestor(&ancestor_hash, entry)? {
+                Some(ancestor_commit) => {
+                    let parents = [
+                        ancestor_commit.parent_hash.clone(),
+                        ancestor_commit.merge_parent_hash.clone(),
+                    ];
+                    repo.store_commit(&ancestor_commit)?;
+                    report.linked += 1;
+                    frontier.extend(parents.into_iter().flatten());
+                }
+                // Without every field of the hash preimage the row can't be
+                // stored faithfully; leave this edge missing rather than
+                // corrupt the chain with a placeholder.
+                None => report.incomplete = true,
+            }
+        }
+        // A commit asked for and not returned (unknown, hidden, or a failed
+        // request) stays missing.
+        if std::iter::once(&spine)
+            .chain(wanted.iter())
+            .any(|hash| !returned.contains(hash.as_str()))
+        {
+            report.incomplete = true;
+        }
     }
 
     Ok(report)
+}
+
+/// One `commits/info` round for the ancestor backfill: metadata only for
+/// `hashes`, or with `first_parent` a walk of up to that many commits back
+/// from the one hash. A server that predates `first_parent` ignores it and
+/// answers for the one hash.
+async fn fetch_ancestor_metadata(
+    client: &reqwest::Client,
+    remote: &str,
+    owner: &str,
+    repo_name: &str,
+    hashes: Vec<Hash>,
+    first_parent: Option<usize>,
+    api_key: Option<&str>,
+) -> Result<Vec<CommitInfoEntry>> {
+    #[derive(Serialize)]
+    struct AncestorInfoReq<'a> {
+        hashes: Vec<&'a str>,
+        metadata_only: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        first_parent: Option<usize>,
+    }
+    let url = format!("{remote}/api/{owner}/{repo_name}/commits/info");
+    let body = AncestorInfoReq {
+        hashes: hashes.iter().map(|hash| hash.as_str()).collect(),
+        metadata_only: true,
+        first_parent,
+    };
+    let resp = with_auth(client.post(&url).json(&body), api_key)
+        .send()
+        .await
+        .map_err(|e| OakError::Http(e.to_string()))?;
+    if !resp.status().is_success() {
+        return Err(crate::http::server_error(resp).await);
+    }
+    let parsed: CommitInfoResp = resp
+        .json()
+        .await
+        .map_err(|e| OakError::Http(e.to_string()))?;
+    Ok(parsed.commits)
+}
+
+/// A backfilled ancestor row from its `commits/info` entry: `None` when the
+/// server left out a field of the hash preimage, an error when the fields
+/// don't reproduce the hash.
+fn rehydrate_ancestor(ancestor_hash: &Hash, entry: CommitInfoEntry) -> Result<Option<Commit>> {
+    let (Some(manifest_hash), Some(files), Some(author), Some(timestamp)) = (
+        entry.manifest_hash,
+        entry.files,
+        entry.author,
+        entry
+            .timestamp
+            .as_deref()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&chrono::Utc)),
+    ) else {
+        return Ok(None);
+    };
+    // The ancestor's own branch name is required: branch_name is part of
+    // the commit hash preimage, and merge-parent edges reach tips of
+    // *other* branches. Stamping the parent branch's name here would make
+    // every merged feature-branch tip fail verification, so when the server
+    // omits the field the gap is left instead of guessed at.
+    let Some(branch_name) = entry.branch_name else {
+        return Ok(None);
+    };
+    Commit::rehydrate_verified(
+        ancestor_hash,
+        branch_name,
+        entry.parent_hash.map(Hash),
+        entry.merge_parent_hash.map(Hash),
+        Hash(manifest_hash),
+        author,
+        entry.message,
+        files.into_iter().map(file_change_from_wire).collect(),
+        timestamp,
+    )
+    .map(Some)
+    .map_err(|e| {
+        OakError::InvalidHash(format!(
+            "remote ancestor commit metadata does not reproduce its hash: {e}"
+        ))
+    })
 }
 
 #[derive(Default)]
@@ -3724,6 +3873,145 @@ mod canonical_main_tests {
             .collect()
     }
 
+    /// A `commits/info` server that answers what it is asked: the requested
+    /// hashes, or a first-parent walk of at most 200 commits.
+    struct HonestCommitInfo {
+        commits: std::collections::HashMap<String, Commit>,
+        /// Refuse first-parent walks, as a view of the repo does.
+        refuse_walk: bool,
+    }
+
+    impl wiremock::Respond for HonestCommitInfo {
+        fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            let hashes: Vec<String> = body["hashes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|hash| hash.as_str().unwrap().to_string())
+                .collect();
+            assert!(hashes.len() <= 256, "over the server's per-request cap");
+            let mut out = Vec::new();
+            if let Some(limit) = body["first_parent"].as_u64() {
+                if self.refuse_walk {
+                    return ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                        "error": "first_parent isn't available in a view"
+                    }));
+                }
+                assert_eq!(hashes.len(), 1);
+                let mut cursor = Some(hashes[0].clone());
+                while let Some(hash) = cursor {
+                    if out.len() >= (limit as usize).min(200) {
+                        break;
+                    }
+                    let Some(commit) = self.commits.get(&hash) else {
+                        break;
+                    };
+                    out.push(commit_info_json(commit));
+                    cursor = commit.parent_hash.as_ref().map(|h| h.to_string());
+                }
+            } else {
+                for hash in &hashes {
+                    if let Some(commit) = self.commits.get(hash) {
+                        out.push(commit_info_json(commit));
+                    }
+                }
+            }
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "commits": out }))
+        }
+    }
+
+    /// A deep squash-merged history backfills in a few rounds, not one
+    /// request per commit, and links every commit.
+    #[tokio::test(flavor = "current_thread")]
+    async fn backfill_fetches_deep_history_in_a_few_rounds() {
+        let requests = backfill_deep_history(500, false).await;
+        assert!(requests <= 16, "{requests} requests");
+    }
+
+    /// A server that refuses the first-parent walk still gets the whole
+    /// history, asked for by hash.
+    #[tokio::test(flavor = "current_thread")]
+    async fn backfill_without_first_parent_walks_still_links_everything() {
+        backfill_deep_history(20, true).await;
+    }
+
+    /// Backfills `main_commits` squash merges of two-commit branches and
+    /// returns how many `commits/info` requests it took.
+    async fn backfill_deep_history(main_commits: i64, refuse_walk: bool) -> usize {
+        let temp = TempDir::new().unwrap();
+        let server = MockServer::start().await;
+        let repo = open_linked_repo(&temp, &server.uri());
+        let manifest = Manifest::empty().hash;
+        // 500 main commits, each squash-merging a two-commit branch that
+        // started from the main commit before it.
+        let mut all = Vec::new();
+        let mut main_parent: Option<Hash> = None;
+        for i in 0..main_commits {
+            let mut branch_parent = main_parent.clone();
+            for j in 0..2 {
+                let branch_commit = Commit::with_timestamp(
+                    format!("topic-{i}"),
+                    branch_parent.clone(),
+                    None,
+                    manifest.clone(),
+                    "tester".into(),
+                    Some(format!("work {i}.{j}")),
+                    Vec::new(),
+                    chrono::DateTime::from_timestamp(1_700_000_000 + i, 0).unwrap(),
+                )
+                .unwrap();
+                branch_parent = Some(branch_commit.hash.clone());
+                all.push(branch_commit);
+            }
+            let squash = Commit::with_timestamp(
+                "main".into(),
+                main_parent.clone(),
+                branch_parent,
+                manifest.clone(),
+                "<remote>".into(),
+                Some(format!("merge {i}")),
+                Vec::new(),
+                chrono::DateTime::from_timestamp(1_700_000_000 + i, 0).unwrap(),
+            )
+            .unwrap();
+            main_parent = Some(squash.hash.clone());
+            all.push(squash);
+        }
+        let head = all.last().unwrap().clone();
+        Mock::given(method("POST"))
+            .and(urlpath("/api/oak/oak/commits/info"))
+            .respond_with(HonestCommitInfo {
+                commits: all
+                    .iter()
+                    .map(|commit| (commit.hash.to_string(), commit.clone()))
+                    .collect(),
+                refuse_walk,
+            })
+            .mount(&server)
+            .await;
+        repo.store_commit(&head).unwrap();
+
+        let report = backfill_parent_ancestor_chain(
+            &repo,
+            &crate::http::api_client(),
+            &server.uri(),
+            "oak",
+            "oak",
+            vec![head.parent_hash.clone(), head.merge_parent_hash.clone()],
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert!(!report.incomplete);
+        assert_eq!(report.linked, all.len() - 1);
+        for commit in &all {
+            assert!(repo.get_commit(&commit.hash).unwrap().is_some());
+        }
+        commit_info_request_count(&server).await
+    }
+
     /// Shallow-clone state with a deep remote main: a head-only refresh of a
     /// local, hydrated head makes no metadata request and stores nothing.
     #[tokio::test(flavor = "current_thread")]
@@ -3944,12 +4232,10 @@ mod canonical_main_tests {
 
         assert_eq!(got, Some(head.hash.clone()));
         assert_eq!(repo.get_branch_head("main").unwrap(), Some(head.hash));
-        // Head (with trees) + both squash commits + the foreign tip + all of
-        // the history below the boundary: exactly the Complete walk.
-        assert_eq!(
-            commit_info_request_count(&server).await,
-            1 + 2 + 1 + below.len()
-        );
+        // Head (with trees), then the backfill in rounds rather than one
+        // request per ancestor: this mock answers every request with the
+        // whole history, so the first round links all of it.
+        assert_eq!(commit_info_request_count(&server).await, 2);
         for linked in [&squash, &foreign_squash, &foreign_tip]
             .into_iter()
             .chain(below.iter())
@@ -4088,10 +4374,9 @@ mod canonical_main_tests {
                 .all(|c| repo.get_commit(&c.hash).unwrap().is_some()),
             "the merge-base caller links the complete ancestry"
         );
-        assert_eq!(
-            commit_info_request_count(&server).await,
-            1 + below.len() + gap.len()
-        );
+        // The head, then one backfill round: the mock answers every
+        // request with the whole history.
+        assert_eq!(commit_info_request_count(&server).await, 2);
         let synced = repo.get_branch_head("topic").unwrap().unwrap();
         assert_ne!(synced, topic_head);
         assert_eq!(

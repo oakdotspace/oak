@@ -1051,6 +1051,18 @@ async fn select_push_transport_for_plan(
             .filter(|blob| !objects.server_has_blobs.contains(&blob.hash))
             .cloned()
             .collect();
+        // The server is missing at most the blobs not already proven present,
+        // so when even all of those fit one ordinary publication there is
+        // nothing to decide: skip the presence probe, a sequential round trip
+        // the publication's own blob check would repeat. This is the common
+        // case of a small change to a repository with more files than one
+        // envelope holds.
+        let unproven_hashes: std::collections::HashSet<Hash> =
+            unproven.iter().map(|blob| blob.hash.clone()).collect();
+        let upper_bound = totals_for_remote_missing_blobs(totals, objects, &unproven_hashes);
+        if !staged_protocol_required(upper_bound) {
+            return Ok(PushTransportDecision::ordinary(upper_bound));
+        }
         remote_missing_staged_blobs(client, remote, endpoint_path, api_key, &unproven, false)
             .await?
     };

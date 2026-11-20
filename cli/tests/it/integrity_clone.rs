@@ -985,9 +985,10 @@ async fn blank_api_key_environment_falls_back_to_the_stored_remote_credential() 
         cloned.get_metadata(MetadataKey::ApiKey).unwrap().as_deref(),
         Some("stored-api-key")
     );
-    // Capabilities, preflight and pull, plus the boundaries probe that tells
-    // clone whether to ask for a partial checkout (a 404 here: none).
-    assert_eq!(server.received_requests().await.unwrap().len(), 4);
+    // Capabilities, preflight and pull, plus the boundaries and layout
+    // probes, sent together, that tell clone whether to ask for a partial
+    // checkout (404s here: none).
+    assert_eq!(server.received_requests().await.unwrap().len(), 5);
 }
 
 #[tokio::test]
@@ -1066,9 +1067,10 @@ async fn clone_does_not_persist_a_credential_the_server_rejected() {
     let cloned = SqliteRepository::open(&destination.join(".oak/oak.db")).unwrap();
     assert_eq!(cloned.get_metadata(MetadataKey::ApiKey).unwrap(), None);
     assert!(String::from_utf8_lossy(&output.stderr).contains("not persisted"));
-    // Capabilities, preflight and pull, plus the boundaries probe that tells
-    // clone whether to ask for a partial checkout (a 404 here: none).
-    assert_eq!(server.received_requests().await.unwrap().len(), 4);
+    // Capabilities, preflight and pull, plus the boundaries and layout
+    // probes, sent together, that tell clone whether to ask for a partial
+    // checkout (404s here: none).
+    assert_eq!(server.received_requests().await.unwrap().len(), 5);
 }
 
 #[tokio::test]

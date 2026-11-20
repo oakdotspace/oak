@@ -278,8 +278,15 @@ async fn fetch_after_head_only_switch_still_repairs_complete_ancestry() {
         fx.ancestors.len(),
         "fetch must link every ancestor, merge parents included"
     );
+    // The head, then the ancestors in rounds of batched requests rather
+    // than one request per ancestor.
     let requests = fx.commit_info_requests().await;
-    assert_eq!(requests.len(), 1 + fx.ancestors.len());
+    assert!(
+        requests.len() < 1 + fx.ancestors.len() / 4,
+        "{} commits/info requests for {} ancestors",
+        requests.len(),
+        fx.ancestors.len()
+    );
     for request in &requests {
         assert_eq!(
             request["metadata_only"], true,

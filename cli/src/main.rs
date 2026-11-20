@@ -1760,16 +1760,27 @@ fn main() {
                             None => (|| {
                                 let target =
                                     commands::access::RepoTarget::for_spec(&remote, &name)?;
-                                let hidden = rt
-                                    .block_on(commands::access::hidden_directories(&target))
-                                    .ok()??;
+                                // Both probes at once: each is a round trip
+                                // to the server, and the layout is only
+                                // read when the first answers.
+                                let (hidden, layout) = rt.block_on(async {
+                                    tokio::join!(
+                                        commands::access::hidden_directories(&target),
+                                        async {
+                                            if whole_repo {
+                                                None
+                                            } else {
+                                                commands::access::repo_layout(&target).await
+                                            }
+                                        }
+                                    )
+                                });
+                                let hidden = hidden.ok()??;
                                 // A large repo gets a path checkout of its
                                 // top-level files unless `--path /` asked
                                 // for all of it.
                                 if !whole_repo {
-                                    if let Some(layout) =
-                                        rt.block_on(commands::access::repo_layout(&target))
-                                    {
+                                    if let Some(layout) = layout {
                                         match commands::view::default_path_checkout(
                                             &target.slug(),
                                             &layout,
