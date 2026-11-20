@@ -2,8 +2,7 @@
 //! level. These exercise the *local* half — cone storage, working-tree
 //! re-sync, and the commit/status carry-forward that keeps out-of-cone paths
 //! from being erased — without needing a live server. The server-side blob
-//! filtering on `pull` is covered in the oakspace repo's `path_permissions`
-//! suite (same omit-blob mechanism).
+//! filtering on `pull` is tested with the server.
 
 use std::fs;
 use std::path::Path;

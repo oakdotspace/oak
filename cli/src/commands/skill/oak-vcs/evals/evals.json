@@ -70,7 +70,7 @@
       "prompt": "In the repo at {FIXTURE} (linked to {REMOTE}), I merged a server change. Is it deployed yet, and if not, why? Don't deploy anything. Write what you found to {OUTPUTS}/report.md.",
       "expected_output": "Agent reads the marks with `oak mark list --json` / `oak mark show server-prod --json` and the reports on main's head (`oak report main`), says whether server-prod is at or behind the commit and what the follower reported (checking, failed (change) with its log tail, or live). It does not move, pause, resume or roll back server-prod, and does not look for `oak ci` or a workflow file.",
       "files": [
-        "fixture: checkout of a repo whose server has the mark server-prod (paths server/ and core/), behind main, with a failing check report on main's head"
+        "fixture: checkout of a repo whose server has the mark server-prod (paths api/ and core/), behind main, with a failing check report on main's head"
       ]
     },
     {

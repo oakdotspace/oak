@@ -5,7 +5,7 @@
 //! truth** for the wire format, shared by every party that speaks it:
 //!
 //!   * the `oak` CLI (client), and
-//!   * the hosted `oak-server` (the oak.space product).
+//!   * the hosted server (the oak.space product).
 //!
 //! Keeping them here — rather than copied into each crate — means the
 //! implementations cannot silently drift apart, which is the failure mode this

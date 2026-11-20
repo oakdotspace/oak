@@ -754,8 +754,8 @@ fn local_changes_message(
 }
 
 impl ErrorCode {
-    /// The code for an approval refusal reason sent by the server
-    /// (`oak-web` `api/approvals.rs`) or raised by this client. Every reason
+    /// The code for an approval refusal reason sent by the server or raised
+    /// by this client. Every reason
     /// the server emits keeps its exact string; a reason from a newer server
     /// is `None` and is reported as `approval_refused` plus `server_code`.
     pub fn from_approval_reason(reason: &str) -> Option<ErrorCode> {
@@ -1043,9 +1043,8 @@ mod contract_vocabulary_tests {
         }
     }
 
-    /// The server's approval refusal codes (oakspace
-    /// `crates/oak-web/src/server/api/approvals.rs`, every `err(_, CODE, _)`
-    /// and `code:`), pinned: each must pass through with its exact string.
+    /// The server's approval refusal codes, pinned: each must pass through
+    /// with its exact string.
     #[test]
     fn every_server_approval_reason_keeps_its_exact_code() {
         const SERVER_TABLE: &[&str] = &[

@@ -2424,8 +2424,8 @@ pub(crate) async fn merge_to_main_via_server(
 
     let token = super::credentials::effective_token_for_repository(&remote, repo);
 
-    // Server mounts repo routes directly under `/api` (no `repos/` prefix):
-    // see `build_api_routes` in oak-server/src/lib.rs. The trailing-slash trim
+    // The server mounts repo routes directly under `/api` (no `repos/`
+    // prefix). The trailing-slash trim
     // keeps a `https://oak.space/` remote from producing a `//api/...` URL.
     let url = format!(
         "{remote}/api/{owner}/{repo_name}/branches/{}/merge{}",

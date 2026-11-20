@@ -1,6 +1,5 @@
-//! `oak root` against a fake roots API that behaves like oak-web's
-//! (`server::api::roots` + `root_content`): a linear head CAS on push, pulls
-//! that return the head commit and only the trees `since` doesn't reach, and
+//! `oak root` against a fake roots API that behaves like the server's: a
+//! linear head CAS on push, pulls that return the head commit and only the trees `since` doesn't reach, and
 //! blobs by hash. Covers the round trip between two checkouts, sending only
 //! new content, `head_moved`, three-way pulls and conflicts, the checkout
 //! ignoring `roots/NAME/`, a root started from a `main` commit, and the

@@ -3868,7 +3868,7 @@ mod tests {
             "oak",
             "doctor",
             "--repo",
-            "oak/oakspace",
+            "acme/widgets",
             "--remote",
             "https://oak.space",
             "--json",
@@ -3883,7 +3883,7 @@ mod tests {
                 json,
                 ..
             } => {
-                assert_eq!(repo.as_deref(), Some("oak/oakspace"));
+                assert_eq!(repo.as_deref(), Some("acme/widgets"));
                 assert_eq!(remote.as_deref(), Some("https://oak.space"));
                 assert!(json);
             }
@@ -3894,7 +3894,7 @@ mod tests {
     #[test]
     fn doctor_rejects_zero_depth_during_argument_parsing() {
         let result =
-            Cli::try_parse_from(["oak", "doctor", "--repo", "oak/oakspace", "--depth", "0"]);
+            Cli::try_parse_from(["oak", "doctor", "--repo", "acme/widgets", "--depth", "0"]);
         let error = match result {
             Ok(_) => panic!("zero depth must not reach the network layer"),
             Err(error) => error,
@@ -3922,7 +3922,7 @@ mod tests {
             "blob",
             "abc123",
             "--repo",
-            "oak/oakspace",
+            "acme/widgets",
             "--depth",
             "10001",
         ]);
@@ -3941,7 +3941,7 @@ mod tests {
             "blob",
             "abc123",
             "--repo",
-            "oak/oakspace",
+            "acme/widgets",
             "--json",
         ])
         .expect("doctor blob syntax should parse")
@@ -3955,7 +3955,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(hash, "abc123");
-                assert_eq!(repo, "oak/oakspace");
+                assert_eq!(repo, "acme/widgets");
                 assert!(json);
             }
             _ => panic!("expected Doctor::Blob"),

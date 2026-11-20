@@ -1441,7 +1441,7 @@ mod tests {
     fn preflight_accepts_only_complete_operator_adjudicated_known_loss() {
         let report: IntegrityReport = serde_json::from_value(serde_json::json!({
             "schema_version": 1,
-            "repo": "oak/oakspace",
+            "repo": "acme/widgets",
             "status": "content_incomplete",
             "healthy": false,
             "complete": true,

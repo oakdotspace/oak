@@ -11,7 +11,7 @@ main `16a220e8`.
 
 ## `oak queue`
 
-The CLI for the server's merge queue (oakspace migration 0141).
+The CLI for the server's merge queue.
 
 - `oak queue add` queues a branch (default: the current one) at its pushed
   head, instead of merging it.

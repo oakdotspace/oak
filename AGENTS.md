@@ -3,9 +3,8 @@
 Guidance for AI coding agents working in this repository.
 
 Oak is version control built for you and your agents. This repo holds the
-reusable VCS library (`core/`), the `oak` CLI (`cli/`), and the server behind
-oak.space (`server/`). Agents are among the CLI's main users, so you're
-working on a tool you also use.
+reusable VCS library (`core/`) and the `oak` CLI (`cli/`). Agents are among
+the CLI's main users, so you're working on a tool you also use.
 
 > Claude Code reads `CLAUDE.md`, which is a one-line `@AGENTS.md` import, so
 > this file is the single source of truth.
@@ -70,13 +69,9 @@ branch and validation result.
 - Build with `cargo build -p oakvcs-cli`; the package is `oakvcs-cli`, not
   `oak-cli`. `cargo xtask ci` runs the checks (fmt, clippy, nextest).
   Repo tasks live in `cli/xtask`; there is no Makefile at the root.
-- `server/` is a separate Cargo workspace (not a member of the root one): run
-  `cargo`/`make` from `server/`, and follow [server/CLAUDE.md](server/CLAUDE.md)
-  for changes there. A change to `cli/` or `core/` that touches the protocol
-  should also pass the CLI's end-to-end tests,
-  `cargo nextest run -p oak-cli-tests` from `server/`.
-- A CLI flag or command change also needs the docs' command inventory
-  refreshed: see the header of `server/crates/oak-web/src/docs/cli_coverage.rs`.
+- If your checkout has other top-level folders with their own `CLAUDE.md`,
+  read those before finishing a change to `cli/` or `core/`: they can add
+  checks for CLI and protocol changes.
 
 ## Finishing a task
 

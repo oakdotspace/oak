@@ -5,10 +5,7 @@
 #                         standalone — e.g. a Unity integration depends on just
 #                         this with `default-features = false`)
 #   cli/  → oakvcs-cli   (the `oak` binary)
-#   cli/xtask → xtask    (repo tasks: `cargo xtask ci`, `cargo xtask release`;
-#                         never published)
-#
-# The server isn't a member of this workspace, and nothing here depends on it.
+#   cli/xtask → xtask    (repo tasks: `cargo xtask ci`; never published)
 [workspace]
 members = ["core", "cli", "cli/xtask"]
 # A plain `cargo build` / `cargo test` at the root covers the published crates.

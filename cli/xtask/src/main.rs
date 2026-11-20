@@ -1,9 +1,5 @@
 //! Repo tasks for the CLI workspace, run as `cargo xtask <task>` (the alias
 //! is in `.cargo/config.toml`). Tasks run from the repo root.
-//!
-//! The release steps are internal: `cargo xtask release <step>` runs
-//! `server/ops/release/release.sh`, which only checkouts that can read
-//! `server/ops/` have.
 
 // cli/clippy.toml routes the CLI's prints through its broken-pipe-safe
 // writer; this tool prints one usage text and has no such writer.
@@ -15,10 +11,8 @@ use std::process::{exit, Command};
 const USAGE: &str = "\
 Usage: cargo xtask <task>
 
-  ci               cargo fmt --check, clippy -D warnings, then nextest
-                   (needs `cargo install cargo-nextest`)
-  release <step>   a CLI release step (internal: server/ops/release/release.sh;
-                   `cargo xtask release help` lists the steps)
+  ci    cargo fmt --check, clippy -D warnings, then nextest
+        (needs `cargo install cargo-nextest`)
 ";
 
 fn main() {
@@ -26,7 +20,6 @@ fn main() {
     let root = repo_root();
     let status = match args.first().map(String::as_str) {
         Some("ci") => ci(&root),
-        Some("release") => release(&root, &args[1..]),
         Some("help" | "-h" | "--help") | None => {
             print!("{USAGE}");
             0
@@ -69,20 +62,6 @@ fn ci(root: &Path) -> i32 {
         }
     }
     0
-}
-
-fn release(root: &Path, args: &[String]) -> i32 {
-    let script = root.join("server/ops/release/release.sh");
-    if !script.is_file() {
-        eprintln!(
-            "xtask: the release steps are internal (server/ops/release/release.sh isn't in this checkout)"
-        );
-        return 1;
-    }
-    run(Command::new("bash")
-        .arg(script)
-        .args(args)
-        .current_dir(root))
 }
 
 fn run(cmd: &mut Command) -> i32 {

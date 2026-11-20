@@ -66,9 +66,8 @@ pub use view::{
 };
 
 // Client-side storage: the synchronous `Repository` trait and its local
-// SQLite backend. Merged in from the former `oak-storage` crate so this one
-// crate carries both the data model and a local repository implementation. Gated behind the default `local-repo`
-// feature.
+// SQLite backend, so this one crate carries both the data model and a local
+// repository implementation. Gated behind the default `local-repo` feature.
 #[cfg(feature = "local-repo")]
 pub use sqlite::{
     BulkImporter, ChangeCaptureProvenance, CompactStats, PreparedBlob, SqliteRepository,
@@ -1656,7 +1655,7 @@ mod tests {
     /// A pre-merge_parent-era commit (6-field legacy v1 preimage, no merge
     /// parent) must rehydrate against its claimed hash — the fix that lets
     /// post-verification binaries clone repos rooted in April-2026-era
-    /// history (e.g. oak/oakspace's root commit f15a1608).
+    /// history.
     #[test]
     fn test_rehydrate_accepts_legacy_pre_merge_parent_preimage() {
         let timestamp = chrono::DateTime::parse_from_rfc3339("2026-04-12T09:30:00.123456+00:00")

@@ -2,7 +2,7 @@
 //!
 //! Exercises the real reqwest client against wiremock-served responses so
 //! the JSON shapes, concurrency, and error paths are verified end-to-end
-//! without spinning up the full oak-server (which requires Postgres).
+//! without spinning up a real Oak server.
 
 use std::path::Path;
 

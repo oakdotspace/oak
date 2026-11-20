@@ -7,7 +7,7 @@ support.
 
 This folder is the `oakvcs-cli` package, the crate that defines the `oak`
 binary. It sits in the workspace at the repository root next to the library
-it builds on; the server and web UI are in `../server/`.
+it builds on.
 
 ## Structure
 
@@ -18,12 +18,11 @@ it builds on; the server and web UI are in `../server/`.
 
 `oakvcs-core` is the sibling `../core` crate, linked by path inside the
 workspace (and by version on crates.io). The storage it provides is
-**client-only** — it depends on neither `sqlx` nor any server data model.
-Oak's server-side PostgreSQL storage lives in `../server/crates/oak-storage`.
+**client-only**: it depends on neither `sqlx` nor any server data model.
 
 ## Installing
 
-Oak is in **public beta** (v0.114.0). Install the prebuilt `oak` binary:
+Oak is in **public beta**. Install the prebuilt `oak` binary:
 
 ```bash
 curl -fsSL oak.space/install | sh

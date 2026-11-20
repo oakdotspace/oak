@@ -6018,8 +6018,8 @@ async fn push_async_with_endpoint_outcome(
     // after import) and report "already up to date" while abandoning the
     // imported history on the client.
     //
-    // The server's bootstrap exception (`pushes_to_main` in
-    // `oak-server/src/api/repos.rs`) requires `req.branch.name == "main"`
+    // The server's bootstrap exception for pushes to main requires
+    // `req.branch.name == "main"`
     // AND at least one commit with `branch_name == "main"`. Both hold
     // for the recursive call because `convert_history` writes imported
     // commits with `branch_name = "main"` and the recursive call sets

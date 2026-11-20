@@ -240,11 +240,3 @@ as uncommitted additions. This affected plain `oak close --remote NAME` too.
 - **First pull/fetch cost.** The first `oak pull` / `oak fetch` in a shallow
   worker, and any refresh after main moves, still costs O(history) round trips
   (about 3 minutes on oak/oak).
-
-## Release proof and publication
-
-Run `make release-proof` from a complete source checkout of the release commit
-(see [release readiness](release-readiness.md)). Then dispatch the "Release
-(staging)" workflow. It builds, signs, stages, verifies, promotes, and flips
-the GitHub draft live. This release ships through GitHub Releases, oak.space
-and `oak upgrade`.

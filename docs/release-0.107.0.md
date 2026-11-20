@@ -92,12 +92,3 @@ These don't change the shipped CLI:
   UUID names (`release-profiles-xcode-sync`), macOS xattrs stripped from the
   Linux toolchain image's build context (`release-linux-image-no-xattrs`).
 - A test fix for the native-CI budget test (`ci-cache-test-actions-cache`).
-
-## Release proof and publication
-
-Run `make release-proof` from a complete source checkout of the release commit
-(see [release readiness](release-readiness.md)). Then deploy the `production`
-environment on Oak CI (`oak ci deploy -e production --wait 150`, or
-Settings → Environments → Deploy). The run builds, signs, notarizes, stages,
-verifies, promotes, and flips the GitHub draft live. This release ships
-through GitHub Releases, oak.space and `oak upgrade`.

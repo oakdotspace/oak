@@ -1,6 +1,6 @@
 //! Client-side awareness of path-permission-withheld ("restricted") content.
 //!
-//! The oakspace server's path-based permissions (access boundaries) withhold the *content* of files under a restricted path while
+//! The server's path-based permissions (access boundaries) withhold the *content* of files under a restricted path while
 //! still shipping the tree structure, so manifest hashes verify but the
 //! withheld files can't materialize. Responses name the withheld blob hashes
 //! (`restricted_blobs` on pull, `restricted` on `blobs/info` and

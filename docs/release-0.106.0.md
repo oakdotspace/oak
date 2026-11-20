@@ -18,8 +18,8 @@ Released source: oak/oak main at the version-bump commit (notes cover main
 through `26151ffa`). The previous stable release, v0.105.0, was built from
 oak/oak main `d4d8062d`.
 
-This is the first release built on Oak CI's macOS release runner
-([release on Oak CI](release-on-oak-ci.md)) instead of GitHub Actions. Its
+This is the first release built on Oak CI's macOS release runner instead of
+GitHub Actions. Its
 Developer ID certificate is new (SHA-1 `F400DBAE…`), so the darwin binaries
 and OakMount.app carry a different signing certificate from 0.105.0's. The
 team (452XFR864N) and the minisign key are unchanged, so `oak upgrade` and
@@ -79,16 +79,5 @@ These don't change the shipped CLI:
 - The release pipeline itself: Oak CI workflows and the release runner
   (`oak-ci-release`, `zach-393c3b`, `zach-9d1c18`).
 - A VS Code extension in `editors/vscode` (`vscode-extension`).
-- A design doc for binary `Hash` values in `oak-core`
-  (`binary-hashes-design`).
 - A test-only fix that scopes the shared HTTP client pool per Tokio runtime
   in debug builds (`mrmrs-3b28f9`).
-
-## Release proof and publication
-
-Run `make release-proof` from a complete source checkout of the release commit
-(see [release readiness](release-readiness.md)). Then deploy the `production`
-environment on Oak CI (`oak ci deploy -e production --wait 150`, or
-Settings → Environments → Deploy). The run builds, signs, notarizes, stages,
-verifies, promotes, and flips the GitHub draft live. This release ships
-through GitHub Releases, oak.space and `oak upgrade`.

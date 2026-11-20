@@ -282,8 +282,8 @@ currently deployed server they degrade explicitly, not silently:
 
 **Not in this release:** the fix for concurrent hosted merges that could return
 success without landing, or drop a push that arrived during a merge, is a
-**server-side (oakspace) change**. It is not a client feature and ships only
-with an oakspace deploy.
+**server-side change**. It is not a client feature and ships only with a
+server deploy.
 
 ## Known issues
 
@@ -304,16 +304,3 @@ with an oakspace deploy.
   errors are still reported as "incomplete".
 - `oak merge --json` can print progress lines on stdout before the JSON when it
   refreshes main.
-
-## Release proof and publication
-
-Run `make release-proof` from a complete source checkout of the release commit
-(see [release readiness](release-readiness.md)). Then:
-
-1. Dispatch the "Release (staging)" workflow. It builds, signs, stages,
-   verifies, promotes, and flips the GitHub draft live.
-2. Dispatch "Publish to crates.io": `oakvcs-core` first, then `oakvcs-cli`
-   after the matching core version is visible on the index.
-
-Note: crates.io is at 0.102.1. 0.103.0 was not published there, so this is
-the first crates.io update since 0.102.1.

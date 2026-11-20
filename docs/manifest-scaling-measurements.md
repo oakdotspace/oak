@@ -152,7 +152,7 @@ all-paths set stop fitting in cache.
 | zstd tree rows, one full version | 0.57 MiB | 5.7 MiB | 56.8 MiB |
 | New tree objects per 1-file commit | 5 (5.8 KiB) | 6 (7.5 KiB) | 9 (8.6 KiB) |
 
-The code comment on the manifest cache (now `postgres/caches.rs`) sizes the cache for manifests of "a few
+The code comment on the server's manifest cache sizes the cache for manifests of "a few
 hundred small entries". With 10k-file manifests a full cache already exceeds
 1 GiB.
 
@@ -272,8 +272,8 @@ These were not in the original list. Each is small and independent.
   about 203 bytes per entry at 1M).
 - **Stop calling `Manifest::get` in per-path loops.** Each miss is a full
   scan (0.94 ms at 1M), so loops over touched paths cost O(touched × files).
-  Examples: revert in `oak-web/src/server/api/repos/merge.rs` (two scans per
-  path), and mount status in `cli/src/commands/mount/mod.rs:1708`. Index by
+  Examples: the server's revert (two scans per path), and mount status in
+  `cli/src/commands/mount/mod.rs:1708`. Index by
   path when looping.
 - **Use `get_blob_size` in `rebuild_base_sizes`** instead of `get_blob`, so
   locally present blobs don't have their full content decoded.
@@ -282,8 +282,8 @@ These were not in the original list. Each is small and independent.
 
 Measured 2026-10-18 on the same machine and the same synthetic repos, with a
 second scratch bench linked against the patched core. The code is on two
-branches, pushed but not merged: `manifest-tree-walks` in oak/oak (core and
-CLI) and `manifest-cache-bytes` in oak/oakspace (server).
+branches, pushed but not merged: `manifest-tree-walks` (core and CLI) and
+`manifest-cache-bytes` (server).
 
 | 1-file change | 10k | 100k | 1M |
 |---|---|---|---|
@@ -376,7 +376,7 @@ Validation:
   `native_ci_build_budget_preserves_coverage_without_restoring_target`,
   already fails on main: it looks for a `cache:` block that main's
   `.oak/workflows/ci.yml` doesn't have.
-- **oakspace:** all 1,326 nextest tests pass against a local Postgres.
+- **Server:** all 1,326 nextest tests pass against a local Postgres.
 - **Both repos:** `cargo fmt` and `clippy -D warnings` are clean.
 
 ## Pull fast-forward and dirty guards

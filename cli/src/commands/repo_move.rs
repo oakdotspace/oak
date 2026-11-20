@@ -1,5 +1,5 @@
 //! `oak repo move` and `oak repo adopt`: moving a repo, with its history,
-//! into a directory of another repo (`docs/moving-repos.md` in oakspace).
+//! into a directory of another repo.
 //!
 //! `move` asks the server to run the job on the target repo and follows it.
 //! `adopt` is for a checkout of a repo that has moved: the archived repo

@@ -1,8 +1,8 @@
 # Marks for many deploys in one repo
 
 Status: phases 1–3 are built (folders, change events, pause, many marks per
-follower), and the check-then-deploy split below replaced `--on`. oak/oak
-moves over (phase 6) with runbook 19 (internal). Phases 4 and 5 are not built.
+follower), and the check-then-deploy split below replaced `--on`. Phases 4
+and 5 are not built.
 
 ## What we want
 
@@ -38,9 +38,9 @@ appended to `mark_moves` and signed as an `oak-release-grant-v1` grant.
 when the mark **moves**. History reads only the marks at the commits on screen,
 so thousands of marks are already fine there.
 
-oak/oak used two or three marks per thing: someone ran the tests and moved
-`server-good`, then a person with release rights moved `server-prod`, which
-the deploy machine followed. For thousands of deploys that means twice the
+Before this, a repo used two or three marks per thing: someone ran the tests
+and moved `app-good`, then a person with release rights moved `app-prod`,
+which the deploy machine followed. For thousands of deploys that means twice the
 marks, a person in every deploy, and a long-poll per mark.
 
 ## The change
@@ -198,15 +198,6 @@ to Move here and Roll back here), and the failing reports on the commits after
 it. "All marks" gets a "behind" filter. Settings → Marks edits paths in place
 in each mark's row.
 
-## oak/oak itself
-
-`server-prod` has the folders `server/` and `core/`; its follower checks each
-change, moves the mark when the build and tests pass, and deploys the move.
-`cli` has `cli/` and `core/`; its follower only checks and moves, and the
-2 PM daily release ships `cli`'s commit (a release is versioned and
-published once a day rather than deployed per change). `server-good`,
-`cli-good`, `cli-approved` and `cli-released` go away. How the machines
-change over is in the internal runbooks, not here.
 
 ## Phases
 
@@ -220,8 +211,6 @@ change over is in the internal runbooks, not here.
 4. **Grants v2 and move-before-activate.**
 5. **Starting from good.** `oak start` picks its base from the marks covering
    the task's folders.
-6. **oak/oak moves over.** `server-prod` with folders, change events, then
-   `server-good` retired.
 
 ## Open questions
 
