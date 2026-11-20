@@ -384,34 +384,12 @@ fn scan_working_dir_inner(
                         Err(e) => return Err(e.into()),
                     }
                 }
-
-                // The metadata dir is otherwise skipped, but `.oak/workflows/`
-                // holds tracked files (older history kept Oak CI's workflow files there). Descend into it like
-                // a normal subdirectory so its files are walked; the ignore
-                // rules (which carve `.oak/workflows/` out of the blanket
-                // `.oak/` exclusion) decide what's tracked.
-                let workflows = path.join("workflows");
-                if let Ok(md) = fs::symlink_metadata(&workflows) {
-                    if md.file_type().is_dir()
-                        && !ignore.is_ignored(Path::new(".oak/workflows"), true)
-                    {
-                        subdirs.push(workflows);
-                    }
-                }
+                // The rest of the metadata dir is never walked.
                 continue;
             }
 
             if is_real_dir && relative_path.file_name().is_some_and(|name| name == ".oak") {
-                // Metadata too (a nested `.oak/workflows/` is ignored: only the
-                // repo root's is tracked).
-                let workflows = path.join("workflows");
-                if let Ok(md) = fs::symlink_metadata(&workflows) {
-                    if md.file_type().is_dir()
-                        && !ignore.is_ignored(&relative_path.join("workflows"), true)
-                    {
-                        subdirs.push(workflows);
-                    }
-                }
+                // A nested `.oak/` is metadata too, and never walked.
                 continue;
             }
 

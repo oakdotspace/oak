@@ -1,4 +1,9 @@
-include!("change_capture.rs");
+// Shares `change_capture.rs`'s fixture and helpers (it used to
+// `include!` the whole file, which ran every one of its tests again here).
+use super::change_capture::*;
+use std::process::Command;
+
+use oak_core::{FileMode, ManifestEntry, MetadataKey, Repository, SqliteRepository};
 
 #[test]
 fn council_rejects_legacy_tree_with_same_flattened_manifest_wrong_identity() {

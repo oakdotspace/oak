@@ -99,7 +99,7 @@ pub fn run(url: &str, dest: Option<PathBuf>, cwd: &Path) -> Result<()> {
         //    interactive `.oakignore` prompt — the user just answered an
         //    interactive `git clone` and another prompt mid-flow is jarring.
         // The destination was empty before `git clone`, so any `.oak/` here came
-        // from the git tree itself, e.g. a tracked `.oak/workflows`. Apply the
+        // from the git tree itself, e.g. a tracked `.oak/attributes`. Apply the
         // same rule as `oak init` instead of refusing every such repository.
         let oak_dir = full_dest.join(".oak");
         if crate::commands::init::oak_dir_holds_repository(&oak_dir) {
@@ -111,7 +111,7 @@ pub fn run(url: &str, dest: Option<PathBuf>, cwd: &Path) -> Result<()> {
         let untrusted = untrusted_oak_entries(&full_dest)?;
         if !untrusted.is_empty() {
             return Err(OakError::InvalidPath(format!(
-                "refusing to import a git repository that tracks {}: only .oak/attributes, .oak/PERMISSIONS and .oak/workflows/ may come from a repository (.oak/hooks would run on `oak commit`).",
+                "refusing to import a git repository that tracks {}: only .oak/attributes and .oak/PERMISSIONS may come from a repository (.oak/hooks would run on `oak commit`).",
                 untrusted.join(", ")
             )));
         }
@@ -249,10 +249,12 @@ pub fn run(url: &str, dest: Option<PathBuf>, cwd: &Path) -> Result<()> {
 }
 
 /// What a freshly cloned git tree put under `.oak/` besides the files Oak
-/// tracks there (`attributes`, `PERMISSIONS`, `workflows/`). The rest of that
-/// directory is local state Oak trusts — notably `.oak/hooks/<event>`, which
-/// `oak commit` executes — and git, unlike Oak, checks out whatever the remote
-/// repository tracks.
+/// tracks there (`attributes`, `PERMISSIONS`). The rest of that directory is
+/// local state Oak trusts — notably `.oak/hooks/<event>`, which `oak commit`
+/// executes — and git, unlike Oak, checks out whatever the remote repository
+/// tracks. `workflows/` (Oak CI's old workflow files, which a git export of
+/// older history carries) is left alone: nothing reads it, and the import
+/// leaves its files out like any other path Oak can't track.
 pub(crate) fn untrusted_oak_entries(work_tree: &Path) -> Result<Vec<String>> {
     let Ok(entries) = fs::read_dir(work_tree.join(".oak")) else {
         return Ok(Vec::new());
@@ -673,7 +675,9 @@ fn topological_walk(
 /// that aren't UTF-8, that hold control characters, a `.git` or `.oakroot`
 /// component (git refuses `.git` too, but crafted histories carry it), or
 /// anything under `.oak/` except the files Oak tracks there. The rule is
-/// [`oak_core::worktree_path_problem`]'s, minus its Windows-only checks.
+/// [`oak_core::worktree_path_problem`]'s, minus its Windows-only checks, and
+/// stricter about `.oak/workflows/`: older Oak commits may still hold it, but
+/// an import has no reason to bring it in.
 fn untrackable_reason(path: &str) -> Option<&'static str> {
     let components: Vec<&str> = path.split('/').collect();
     for (index, component) in components.iter().enumerate() {
@@ -689,10 +693,9 @@ fn untrackable_reason(path: &str) -> Option<&'static str> {
         if oak_core::is_metadata_dir_component(component, ".oak") {
             let tracked = *component == ".oak"
                 && index == 0
-                && (matches!(path, ".oak/attributes" | ".oak/PERMISSIONS")
-                    || (components.len() > 2 && components[1] == "workflows"));
+                && matches!(path, ".oak/attributes" | ".oak/PERMISSIONS");
             if !tracked {
-                return Some("only .oak/attributes, .oak/PERMISSIONS and .oak/workflows/ may be tracked in .oak");
+                return Some("only .oak/attributes and .oak/PERMISSIONS may be tracked in .oak");
             }
         }
     }
@@ -1044,10 +1047,8 @@ impl TreeConversion<'_> {
                 self.report.skipped_submodules.insert(path);
                 continue;
             }
-            // A directory is judged by a path inside it, so `.oak/workflows`
-            // (a directory Oak tracks files under) isn't refused as a file.
-            // The root `.oak` itself holds tracked files; its entries are
-            // judged one by one.
+            // A directory is judged by a path inside it. The root `.oak`
+            // itself holds tracked files; its entries are judged one by one.
             let probe = if mode.is_tree() {
                 format!("{path}/x")
             } else {
@@ -1174,7 +1175,7 @@ mod tests {
     }
 
     #[test]
-    fn clone_imports_a_git_repo_that_tracks_oak_workflows() {
+    fn clone_leaves_oak_workflows_out_of_an_import() {
         let tmp = tempfile::tempdir().unwrap();
         let source = tmp.path().join("source");
         fs::create_dir_all(source.join(".oak/workflows")).unwrap();
@@ -1185,13 +1186,11 @@ mod tests {
         git(&source, &["commit", "-q", "-m", "tracks .oak/workflows"]);
 
         let dest = tmp.path().join("dest");
+        // Oak CI's old workflow files (an export of older Oak history carries
+        // them) don't stop the import; they're left out of it.
         run(source.to_str().unwrap(), Some(dest.clone()), tmp.path())
             .expect("a tracked .oak/workflows is not an existing repository");
 
-        assert_eq!(
-            fs::read_to_string(dest.join(".oak/workflows/ci.yml")).unwrap(),
-            "on: [push]\n"
-        );
         let repo = SqliteRepository::open(&dest.join(".oak/oak.db")).unwrap();
         let tip = repo
             .get_branch_head("main")
@@ -1204,7 +1203,7 @@ mod tests {
             .expect("tip manifest");
         let mut paths: Vec<&str> = manifest.entries.iter().map(|e| e.path.as_str()).collect();
         paths.sort_unstable();
-        assert_eq!(paths, [".oak/workflows/ci.yml", "README.md"]);
+        assert_eq!(paths, ["README.md"]);
     }
 
     #[test]

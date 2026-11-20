@@ -1,4 +1,7 @@
-include!("change_capture.rs");
+// Shares `change_capture.rs`'s fixture and helpers (it used to
+// `include!` the whole file, which ran every one of its tests again here).
+use super::change_capture::*;
+use oak_core::{FileMode, ManifestEntry, MetadataKey, Repository, SqliteRepository};
 
 #[cfg(unix)]
 #[test]

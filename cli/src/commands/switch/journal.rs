@@ -59,8 +59,9 @@ pub(crate) fn ensure_no_pending(oak_dir: &Path) -> Result<()> {
 }
 
 fn state(root: &Path, path: &str, repo: &dyn Repository, store: bool) -> Result<State> {
-    // These internal directories can be ancestors of tracked workflow and
-    // attribute files. They are observed only; never materialized as entries.
+    // These internal directories can be ancestors of tracked attribute files
+    // (and of `.oak/workflows/` files older commits hold). They are observed
+    // only; never materialized as entries.
     if path != ".oak" && path != ".oak/workflows" {
         oak_core::validate_worktree_path(path)?;
     }
@@ -676,44 +677,6 @@ mod tests {
         assert_eq!(
             fs::read(outside.path().join("child")).unwrap(),
             b"outside sentinel"
-        );
-    }
-
-    #[test]
-    fn journal_handles_tracked_workflows_without_treating_sidecar_directories_as_files() {
-        let (dir, original, _) = fixture();
-        fs::create_dir_all(dir.path().join(".oak/workflows")).unwrap();
-        fs::write(
-            dir.path().join(".oak/workflows/ci.yml"),
-            "original workflow",
-        )
-        .unwrap();
-        commit::run(dir.path()).unwrap();
-        switch::create(dir.path(), "workflow-target", switch::WorktreePolicy::Carry).unwrap();
-        fs::write(dir.path().join(".oak/workflows/ci.yml"), "target workflow").unwrap();
-        commit::run(dir.path()).unwrap();
-        let ctx = crate::resolve::resolve(dir.path()).unwrap();
-        let repo = ctx.open().unwrap();
-        let head = repo.get_head().unwrap().unwrap();
-        switch::run(dir.path(), Some(&original), false).unwrap();
-        let lock = WorkdirLock::acquire(&ctx.oak_dir).unwrap();
-        let root = repo.get_commit(&head).unwrap().unwrap().manifest_hash;
-        let holds = switch::WorktreeHolds::after_clean_guard(repo.as_ref()).unwrap();
-        let plan = switch::WorkingDirMove::plan(repo.as_ref(), &holds, &root).unwrap();
-        Journal::begin(
-            &ctx,
-            repo.as_ref(),
-            &plan,
-            "workflow-target",
-            Some(head),
-            None,
-        )
-        .unwrap();
-        drop(lock);
-        switch::run(dir.path(), Some("workflow-target"), false).unwrap();
-        assert_eq!(
-            fs::read(dir.path().join(".oak/workflows/ci.yml")).unwrap(),
-            b"target workflow"
         );
     }
 

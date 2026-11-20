@@ -5,8 +5,9 @@ use crate::error::Result;
 
 /// Version-controlled files that live directly inside the `.oak/` metadata
 /// directory. Everything else under `.oak/` (the local `oak.db`, caches,
-/// in-progress markers) is repository state and never tracked. `.oak/workflows/`
-/// is a tracked *directory* and is handled separately.
+/// in-progress markers) is repository state and never tracked, including
+/// `.oak/workflows/`, where Oak CI kept its workflow files (older history may
+/// still hold them; see [`crate::worktree_path_problem`]).
 ///
 /// `.oak/PERMISSIONS` is the retired path-permissions file (access rules now
 /// live on the server, as ownership boundaries). Servers no longer read it;
@@ -179,17 +180,6 @@ impl IgnorePatterns {
             return false;
         }
 
-        // - `.oak/workflows/`: retired CI workflow files (workflows are stored
-        //   on the server now and these are never read). Older history holds
-        //   them, so like `.oak/PERMISSIONS` they stay trackable: the
-        //   directory stays walkable and its files are never ignored.
-        if path_str == ".oak/workflows"
-            || path_str == ".oak/workflows/"
-            || path_str.starts_with(".oak/workflows/")
-        {
-            return false;
-        }
-
         // The `.oak` directory itself must not be ignored as a *directory* so
         // the working-tree walker can descend into it and see the
         // version-controlled entries above. Files directly under `.oak` that
@@ -268,21 +258,15 @@ mod tests {
     }
 
     #[test]
-    fn test_tracks_oak_workflows() {
+    fn retired_oak_workflows_are_ignored_like_the_rest_of_oak() {
         let temp = TempDir::new().unwrap();
         let patterns = IgnorePatterns::empty(temp.path());
-        // CI workflow definitions under `.oak/workflows/` are version-controlled
-        // (read server-side from the commit), so the directory stays walkable
-        // and its files are not ignored — unlike the rest of `.oak/`.
-        assert!(!patterns.is_ignored(Path::new(".oak/workflows"), true));
-        assert!(!patterns.is_ignored(Path::new(".oak/workflows/ci.yml"), false));
-        assert!(!patterns.is_ignored(Path::new("apps/web/.oak"), true));
-        // Only the repo root's: a nested `.oak/workflows/` is ignored.
+        // Oak CI kept workflow files in `.oak/workflows/`; nothing reads them
+        // now, and they aren't tracked.
+        assert!(patterns.is_ignored(Path::new(".oak/workflows"), true));
+        assert!(patterns.is_ignored(Path::new(".oak/workflows/ci.yml"), false));
         assert!(patterns.is_ignored(Path::new("apps/web/.oak/workflows/ci.yml"), false));
-        assert!(patterns.is_ignored(Path::new("apps/web/.oak/oak.db"), false));
-        assert!(!patterns.is_ignored(Path::new(".oak/workflows/deploy.yaml"), false));
-        // Other `.oak/` contents remain ignored.
-        assert!(patterns.is_ignored(Path::new(".oak/oak.db"), false));
+        assert!(!patterns.is_ignored(Path::new(".oak/attributes"), false));
     }
 
     #[test]

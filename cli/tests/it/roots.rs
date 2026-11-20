@@ -503,7 +503,7 @@ async fn a_root_started_from_main_pulls_its_base_and_pushes_only_new_content() {
         st.start_from_main(&[
             ("README.md", b"# web\n"),
             ("src/lib.rs", b"pub fn hi() {}\n"),
-            (".oak/workflows/ci.yml", b"on: [push]\n"),
+            (".oak/attributes", b"*.bin binary\n"),
         ])
     };
 
@@ -517,8 +517,8 @@ async fn a_root_started_from_main_pulls_its_base_and_pushes_only_new_content() {
         "pub fn hi() {}\n"
     );
     assert_eq!(
-        std::fs::read_to_string(dir.join(".oak/workflows/ci.yml")).unwrap(),
-        "on: [push]\n"
+        std::fs::read_to_string(dir.join(".oak/attributes")).unwrap(),
+        "*.bin binary\n"
     );
 
     // The checkout ignores it, `.oak/` inside it included.
@@ -533,7 +533,7 @@ async fn a_root_started_from_main_pulls_its_base_and_pushes_only_new_content() {
     );
 
     // A patch on the line: one new blob, main's files aren't sent again, and
-    // the workflow file stays in the root's tree.
+    // the attributes file stays in the root's tree.
     std::fs::write(dir.join("src/lib.rs"), "pub fn hi() { fix() }\n").unwrap();
     let doc = ok_json(&oak(&dir, &f.home, &["root", "push", "--json"]));
     assert_eq!(doc["pushed"], true);

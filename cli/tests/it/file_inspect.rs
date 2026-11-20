@@ -591,9 +591,9 @@ fn human_inspection_has_no_background_update_side_effects() {
 }
 
 #[test]
-fn tracked_oak_workflows_are_inspectable_without_opening_metadata_paths() {
-    let (dir, _, _) = fixture_path(b"on: [push]\n", FileMode::Regular, ".oak/workflows/ci.yml");
-    let (output, value) = inspect(dir.path(), "HEAD", ".oak/workflows/ci.yml", None);
+fn tracked_oak_files_are_inspectable_without_opening_metadata_paths() {
+    let (dir, _, _) = fixture_path(b"*.bin binary\n", FileMode::Regular, ".oak/attributes");
+    let (output, value) = inspect(dir.path(), "HEAD", ".oak/attributes", None);
     assert!(output.status.success(), "{value}");
     assert_eq!(value["evidence"]["status"], "verified");
     let (output, value) = inspect(dir.path(), "HEAD", ".oak/oak.db", None);

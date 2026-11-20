@@ -340,8 +340,8 @@ pub fn is_metadata_dir_component(component: &str, dir: &str) -> bool {
 ///
 /// - Nothing may land inside `.oak/` except the tracked files Oak defines
 ///   (`.oak/attributes`, and the retired but still trackable
-///   `.oak/PERMISSIONS` and `.oak/workflows/**`, which older history holds:
-///   workflows are stored on the server now). The rest of
+///   `.oak/PERMISSIONS`), plus `.oak/workflows/**`, which Oak no longer
+///   tracks but older history holds (Oak CI's workflow files). The rest of
 ///   that directory is the local database, in-progress markers, and
 ///   executable hooks, so a tree that could write `.oak/hooks/pre-commit`
 ///   would run code on the next `oak commit`.
@@ -378,13 +378,16 @@ pub fn worktree_path_problem(path: &str) -> Option<String> {
         }
         if is_metadata_dir_component(component, ".oak") {
             // Only at the repo root, so a tree can't plant a nested repo.
+            // `.oak/workflows/` isn't tracked any more (Oak CI kept its
+            // workflow files there), but older commits hold it and nothing
+            // reads it, so checking one out still writes it.
             let tracked = *component == ".oak"
                 && index == 0
                 && (crate::ignore::TRACKED_OAK_FILES.contains(&path)
                     || (components.len() > 2 && components[1] == "workflows"));
             if !tracked {
                 return Some(
-                    "only .oak/attributes, .oak/PERMISSIONS, and .oak/workflows/ may be tracked inside .oak"
+                    "only .oak/attributes and .oak/PERMISSIONS may be tracked inside .oak"
                         .to_string(),
                 );
             }

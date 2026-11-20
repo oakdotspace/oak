@@ -6150,21 +6150,22 @@ fn switch_remote_flag_behaves_like_plain_switch() {
 }
 
 #[test]
-fn only_the_repo_roots_workflows_are_tracked() {
+fn oak_workflows_are_not_tracked() {
+    // Oak CI kept workflow files in `.oak/workflows/`; they're metadata like
+    // the rest of `.oak/` now, at the root or nested.
     let temp = tempfile::TempDir::new().unwrap();
     let root = temp.path();
     assert!(oak(root, &["init", "."]).status.success());
-    std::fs::create_dir_all(root.join("apps/web/.oak/workflows")).unwrap();
-    std::fs::write(root.join("apps/web/.oak/workflows/ci.yml"), "x\n").unwrap();
+    for dir in [".oak/workflows", "apps/web/.oak/workflows"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+        std::fs::write(root.join(dir).join("ci.yml"), "x\n").unwrap();
+    }
     std::fs::write(root.join("apps/web/.oak/oak.db"), "not tracked\n").unwrap();
 
     let out = oak(root, &["status", "--json"]);
     assert!(out.status.success(), "{}", stderr(&out));
     let status = stdout(&out);
-    assert!(
-        !status.contains("apps/web/.oak/workflows/ci.yml"),
-        "a nested .oak/workflows/ isn't tracked: {status}"
-    );
+    assert!(!status.contains("workflows"), "{status}");
     assert!(!status.contains("oak.db"), "{status}");
 }
 
@@ -6175,8 +6176,8 @@ fn incomplete_oak_dir_guidance_is_safe_and_init_completes_it() {
     // incomplete ancestor from a subdirectory.
     let temp = tempfile::TempDir::new().unwrap();
     let root = temp.path();
-    std::fs::create_dir_all(root.join(".oak/workflows")).unwrap();
-    std::fs::write(root.join(".oak/workflows/ci.yml"), "x\n").unwrap();
+    std::fs::create_dir_all(root.join(".oak")).unwrap();
+    std::fs::write(root.join(".oak/attributes"), "x\n").unwrap();
     std::fs::create_dir(root.join("sub")).unwrap();
     let canonical = std::fs::canonicalize(root).unwrap();
 
@@ -6197,7 +6198,7 @@ fn incomplete_oak_dir_guidance_is_safe_and_init_completes_it() {
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(root.join(".oak/oak.db").is_file());
     assert_eq!(
-        std::fs::read_to_string(root.join(".oak/workflows/ci.yml")).unwrap(),
+        std::fs::read_to_string(root.join(".oak/attributes")).unwrap(),
         "x\n"
     );
     let out = oak(root, &["status", "--json"]);

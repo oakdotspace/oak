@@ -4,7 +4,7 @@ use oak_core::{
     Branch, FileMode, ManifestEntry, MetadataKey, Repository, SqliteRepository, StatCacheEntry,
 };
 
-fn fixture() -> (tempfile::TempDir, oak_core::Hash) {
+pub(crate) fn fixture() -> (tempfile::TempDir, oak_core::Hash) {
     let dir = tempfile::TempDir::new().unwrap();
     std::fs::create_dir(dir.path().join(".oak")).unwrap();
     let repo = SqliteRepository::open(&dir.path().join(".oak/oak.db")).unwrap();
@@ -67,7 +67,10 @@ fn fixture() -> (tempfile::TempDir, oak_core::Hash) {
     (dir, head)
 }
 
-fn capture(dir: &std::path::Path, paths: &[&str]) -> (std::process::Output, serde_json::Value) {
+pub(crate) fn capture(
+    dir: &std::path::Path,
+    paths: &[&str],
+) -> (std::process::Output, serde_json::Value) {
     let output = Command::new(env!("CARGO_BIN_EXE_oak"))
         .args(["change", "capture", "--json"])
         .args(paths)
@@ -78,7 +81,9 @@ fn capture(dir: &std::path::Path, paths: &[&str]) -> (std::process::Output, serd
     parse_capture_output(output)
 }
 
-fn parse_capture_output(output: std::process::Output) -> (std::process::Output, serde_json::Value) {
+pub(crate) fn parse_capture_output(
+    output: std::process::Output,
+) -> (std::process::Output, serde_json::Value) {
     let json = serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
         panic!(
             "stdout={} stderr={}",
@@ -90,7 +95,7 @@ fn parse_capture_output(output: std::process::Output) -> (std::process::Output, 
 }
 
 #[cfg(unix)]
-fn capture_without_read_privilege(
+pub(crate) fn capture_without_read_privilege(
     dir: &std::path::Path,
 ) -> (std::process::Output, serde_json::Value) {
     // CI may run as root, which can read a chmod(000) file. Exercise the real

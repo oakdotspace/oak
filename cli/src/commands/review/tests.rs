@@ -94,8 +94,32 @@ fn fork_point_partial_graph_never_certifies_stale_base_behind_target_gap() {
 /// complete-graph result is a best common ancestor (independent oracle);
 /// and replaying a hydration loop (fetch the reported gaps,
 /// retry) converges on the complete-graph result.
+///
+/// The seeds are split across four tests so nextest runs them side by side
+/// (each seed materializes several SQLite repos, about 0.3s apiece).
 #[test]
-fn partial_graph_merge_base_is_full_graph_result_or_unavailable() {
+fn partial_graph_merge_base_is_full_graph_result_or_unavailable_shard_0() {
+    partial_graph_merge_base_property(0);
+}
+
+#[test]
+fn partial_graph_merge_base_is_full_graph_result_or_unavailable_shard_1() {
+    partial_graph_merge_base_property(1);
+}
+
+#[test]
+fn partial_graph_merge_base_is_full_graph_result_or_unavailable_shard_2() {
+    partial_graph_merge_base_property(2);
+}
+
+#[test]
+fn partial_graph_merge_base_is_full_graph_result_or_unavailable_shard_3() {
+    partial_graph_merge_base_property(3);
+}
+
+const PROPERTY_SHARDS: u64 = 4;
+
+fn partial_graph_merge_base_property(shard: u64) {
     // 64 seeds keep CI fast; set OAK_MERGE_BASE_PROPERTY_SEEDS for a soak.
     let seeds: u64 = std::env::var("OAK_MERGE_BASE_PROPERTY_SEEDS")
         .ok()
@@ -103,7 +127,7 @@ fn partial_graph_merge_base_is_full_graph_result_or_unavailable() {
         .unwrap_or(64);
     let mut violations: Vec<String> = Vec::new();
     let mut stats = [0usize; 4]; // [pairs, bounded-certified, bounded-unavailable, hydration rounds]
-    for seed in 0..seeds {
+    for seed in (0..seeds).filter(|seed| seed % PROPERTY_SHARDS == shard) {
         let mut rng = fx::Rng::new(0x0a4b_5eed ^ seed);
         let dag = fx::random_oak_dag(&mut rng);
         let (_full_dir, full) = dag.graph.materialize(|_| true);
