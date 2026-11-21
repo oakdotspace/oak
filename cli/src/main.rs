@@ -1625,15 +1625,13 @@ fn main() {
             };
             // A `--path a,b --path c` flatten: split each value on commas so
             // both repeatable and comma-separated forms work.
-            // `--path /` (or `.`) is the whole repo: a full checkout, even of
-            // a repo large enough to get a path checkout by default.
+            // `--path /` (or `.`) is the whole repo: a full checkout.
             let sparse = oak_core::SparseCone::new(
                 paths
                     .iter()
                     .flat_map(|p| p.split(','))
                     .filter(|p| !matches!(p.trim(), "." | "./")),
             );
-            let whole_repo = !paths.is_empty() && sparse.is_none();
             if sparse.is_some()
                 && (name.is_none()
                     || name
@@ -1732,9 +1730,6 @@ fn main() {
                         // checkouts of this repo: a view, which leaves the
                         // other directories out of the tree entirely rather
                         // than only withholding their content.
-                        let mut default_checkout: Option<
-                            oak_core::Result<commands::view::DefaultPathCheckout>,
-                        > = None;
                         let view = match sparse.as_ref() {
                             Some(cone) => (|| {
                                 let target =
@@ -1760,44 +1755,9 @@ fn main() {
                             None => (|| {
                                 let target =
                                     commands::access::RepoTarget::for_spec(&remote, &name)?;
-                                // Both probes at once: each is a round trip
-                                // to the server, and the layout is only
-                                // read when the first answers.
-                                let (hidden, layout) = rt.block_on(async {
-                                    tokio::join!(
-                                        commands::access::hidden_directories(&target),
-                                        async {
-                                            if whole_repo {
-                                                None
-                                            } else {
-                                                commands::access::repo_layout(&target).await
-                                            }
-                                        }
-                                    )
-                                });
-                                let hidden = hidden.ok()??;
-                                // A large repo gets a path checkout of its
-                                // top-level files unless `--path /` asked
-                                // for all of it.
-                                if !whole_repo {
-                                    if let Some(layout) = layout {
-                                        match commands::view::default_path_checkout(
-                                            &target.slug(),
-                                            &layout,
-                                        ) {
-                                            Ok(Some(chosen)) => {
-                                                let view = chosen.view.clone();
-                                                default_checkout = Some(Ok(chosen));
-                                                return Some(view);
-                                            }
-                                            Ok(None) => {}
-                                            Err(e) => {
-                                                default_checkout = Some(Err(e));
-                                                return None;
-                                            }
-                                        }
-                                    }
-                                }
+                                let hidden = rt
+                                    .block_on(commands::access::hidden_directories(&target))
+                                    .ok()??;
                                 if hidden == 0 {
                                     return None;
                                 }
@@ -1813,25 +1773,11 @@ fn main() {
                                 })
                             })(),
                         };
-                        let default_checkout = match default_checkout {
-                            Some(Err(e)) => return Err(e),
-                            Some(Ok(chosen)) => Some(chosen),
-                            None => None,
-                        };
-                        let _appendix = match (&default_checkout, json) {
-                            (Some(chosen), true) => Some(chosen.json_appendix()?),
-                            _ => None,
-                        };
                         match view {
                             Some(view) => {
                                 oak_cli::http::set_active_view(Some(view.clone()));
                                 clone(&name, None)
                                     .and_then(|()| commands::view::record_view(&full_dest, &view))
-                                    .map(|()| {
-                                        if let (Some(chosen), false) = (&default_checkout, json) {
-                                            chosen.print_note();
-                                        }
-                                    })
                             }
                             None => clone(&name, sparse.clone()),
                         }

@@ -2166,9 +2166,7 @@ pub(super) struct CloneArgs {
     /// files). Repeatable (`--path src --path docs/api`) or comma-separated.
     /// Status and commit then cost only what is checked out, and commits
     /// carry the rest forward untouched. Change it later with `oak sparse`.
-    /// Without --path, a repo of 100,000 files or more
-    /// (OAK_PATH_CHECKOUT_MIN_FILES) is checked out as its top-level files
-    /// only; `--path /` checks out everything.
+    /// `--path /` checks out everything.
     #[arg(long = "path", value_name = "PREFIX")]
     pub(super) paths: Vec<String>,
 

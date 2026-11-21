@@ -49,11 +49,8 @@ the repo opens an interactive picker — always pass it when unattended.
   branch when `--branch` is omitted). Its working tree remains complete, but
   local history plus integrity-proof and recovery scope are narrower.
 - `--path PREFIX` — sparse clone: check out only files under these prefixes
-  (repeatable or comma-separated); manage later with `oak sparse`. Without
-  it, a repo of 100,000+ files (`OAK_PATH_CHECKOUT_MIN_FILES`) is checked out
-  as its top-level files only: the `--json` receipt's `partial_checkout`
-  block lists the top-level `directories` and the `oak sparse add` commands
-  to run. `--path /` checks out everything.
+  (repeatable or comma-separated); manage later with `oak sparse`.
+  `--path /` checks out everything.
 - `--from LOCAL_CHECKOUT` — seed content from an existing local checkout of
   the same repository (same owner/name and remote origin; refused otherwise
   before anything is created). Only content chunks are reused, each re-hashed

@@ -252,33 +252,6 @@ pub async fn hidden_directories(target: &RepoTarget) -> Result<Option<u64>> {
     Ok(Some(value["hidden_directories"].as_u64().unwrap_or(0)))
 }
 
-/// What `GET …/layout` answers: `main`'s file count (at the newest size
-/// snapshot) and the top-level names the caller can read.
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct RepoLayout {
-    #[serde(default)]
-    pub file_count: Option<u64>,
-    #[serde(default)]
-    pub directories: Vec<String>,
-    #[serde(default)]
-    pub files: Vec<String>,
-}
-
-/// `main`'s size and top level, or `None` from a server without the
-/// endpoint (or on any failure: the caller then clones as it always has).
-pub async fn repo_layout(target: &RepoTarget) -> Option<RepoLayout> {
-    let response = target
-        .get(target.url("layout"), crate::http::read_only_probe_timeout())
-        .send()
-        .await
-        .ok()?;
-    if !response.status().is_success() {
-        return None;
-    }
-    let body = bounded_body(response).await.ok()?;
-    serde_json::from_slice(&body).ok()
-}
-
 /// Does the server serve partial (view) checkouts of this repo? It does
 /// whenever it has boundaries for it: both come with path rules.
 pub async fn serves_views(target: &RepoTarget) -> bool {
