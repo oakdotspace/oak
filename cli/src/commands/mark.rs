@@ -31,6 +31,7 @@ use serde_json::{json, Value};
 
 use super::access::RepoTarget;
 use super::branch_target::bounded_body;
+use super::mark_live::{LineSplitter, Live, Reporter, RunTimes};
 use super::report::{post_report, ReportArgs};
 use crate::output;
 
@@ -195,6 +196,10 @@ fn short(hash: &str) -> &str {
     &hash[..hash.len().min(12)]
 }
 
+fn short8(hash: &str) -> &str {
+    &hash[..hash.len().min(8)]
+}
+
 fn behind_text(m: &MarkWire) -> String {
     let mut text = match m.behind {
         Some(0) => "at head".to_string(),
@@ -332,6 +337,18 @@ pub async fn show(target: RepoTarget, mark: &str, json: bool) -> Result<()> {
         output::print_line(
             "Grants: carry a fixed identity set through the API (an existing deploy box checks it)",
         );
+    }
+    if let Ok(now) = serde_json::from_value::<super::mark_live::NowWire>(value["now"].clone()) {
+        match (&now.run, &now.waiting) {
+            (Some(run), _) if run.running() => {
+                output::print_line(&format!("Now: {}", run.headline))
+            }
+            (_, Some(w)) => output::print_line(&format!("Now: {}", w.text)),
+            (Some(run), None) if !run.headline.is_empty() => {
+                output::print_line(&format!("Last run: {}", run.headline))
+            }
+            _ => {}
+        }
     }
     if let Ok(mv) = serde_json::from_value::<MoveWire>(value["current_move"].clone()) {
         output::print_line(&format!(
@@ -690,6 +707,10 @@ pub struct FollowState {
     /// The change being handled, so a restart can say it was interrupted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub running_change: Option<String>,
+    /// The times of the last run of each kind (`check`, `deploy`) that
+    /// passed: the estimates progress reports give for the next one.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub estimates: BTreeMap<String, RunTimes>,
 }
 
 impl FollowState {
@@ -887,9 +908,11 @@ fn pump<R: Read + Send + 'static>(
     mut from: R,
     to_stderr: bool,
     tail: Arc<Mutex<Tail>>,
+    live: Option<Live>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut buf = [0u8; 8192];
+        let mut lines = LineSplitter::default();
         loop {
             match from.read(&mut buf) {
                 Ok(0) | Err(_) => break,
@@ -902,8 +925,14 @@ fn pump<R: Read + Send + 'static>(
                     if let Ok(mut t) = tail.lock() {
                         t.push(&buf[..n]);
                     }
+                    if let Some(live) = &live {
+                        lines.push(&buf[..n], live);
+                    }
                 }
             }
+        }
+        if let Some(live) = &live {
+            lines.finish(live);
         }
     })
 }
@@ -921,12 +950,14 @@ fn follow_report_body(state: &str, move_id: i64, output: &str) -> String {
 
 /// Run `run` in `dir` with `env`, streaming its output; `(success, tail)`.
 /// With `quiet_stdout` (under `--json`) the script's stdout goes to stderr,
-/// so stdout carries only the receipt.
+/// so stdout carries only the receipt. With `live`, its lines (and the
+/// `::step` lines among them) go to the run's progress too.
 fn run_script(
     dir: &Path,
     run: &[String],
     env: &BTreeMap<String, String>,
     quiet_stdout: bool,
+    live: Option<Live>,
 ) -> Result<(bool, String)> {
     let (program, args) = run
         .split_first()
@@ -958,8 +989,11 @@ fn run_script(
     let out = child
         .stdout
         .take()
-        .map(|s| pump(s, quiet_stdout, tail.clone()));
-    let err = child.stderr.take().map(|s| pump(s, true, tail.clone()));
+        .map(|s| pump(s, quiet_stdout, tail.clone(), live.clone()));
+    let err = child
+        .stderr
+        .take()
+        .map(|s| pump(s, true, tail.clone(), live.clone()));
     let status = child.wait()?;
     for t in [out, err].into_iter().flatten() {
         let _ = t.join();
@@ -1090,8 +1124,10 @@ pub async fn follow(target: RepoTarget, args: FollowArgs, json: bool) -> Result<
 
     let mut backoff = Duration::from_secs(2);
     loop {
+        // `doing=idle`: a single follower asks only between runs, so the
+        // server can tell an idle follower from one that went away.
         let mut url = format!(
-            "{}?after={}&timeout={}",
+            "{}?after={}&timeout={}&doing=idle",
             target.url(&mark_path(&mark, "follow")),
             state.last_move_id,
             args.wait_seconds
@@ -1251,15 +1287,18 @@ async fn prepare(f: &Follower<'_>, commit: &str) -> Result<()> {
 }
 
 /// Run `run` (the check or the deploy) in the work dir with `env`:
-/// `(succeeded, end of output)`.
+/// `(succeeded, end of output)`. Its output feeds `live`.
 async fn run_in_dir(
     f: &Follower<'_>,
     run: Vec<String>,
     env: BTreeMap<String, String>,
+    live: &Live,
 ) -> (bool, String) {
     let dir = f.dir.to_path_buf();
     let json = f.json;
-    match tokio::task::spawn_blocking(move || run_script(&dir, &run, &env, json)).await {
+    let live = live.clone();
+    match tokio::task::spawn_blocking(move || run_script(&dir, &run, &env, json, Some(live))).await
+    {
         Ok(Ok(result)) => result,
         Ok(Err(e)) => (false, format!("[oak mark follow] {e}\n")),
         Err(e) => (false, format!("[oak mark follow] {e}\n")),
@@ -1292,21 +1331,48 @@ async fn handle_change(
     ));
     state.running_change = Some(commit.clone());
     save(state)?;
-    let report = |body: String, move_id: Option<i64>| ReportArgs {
+    let live = Live::new("check", state.estimates.get("check").cloned());
+    let report = |body: String, move_id: Option<i64>, progress: &str| ReportArgs {
         commit: commit.clone(),
         name: f.report_name.to_string(),
         body,
         url: None,
         move_id,
+        progress: Some(live.with(|p| p.wire(progress))),
     };
-    if let Err(e) = post_report(f.target, &report("checking (change)".to_string(), None)).await {
+    if let Err(e) = post_report(
+        f.target,
+        &report("checking (change)".to_string(), None, "running"),
+    )
+    .await
+    {
         output::warning(&format!("couldn't report checking: {e}"));
     }
+    let reporter = Reporter::start(
+        f.target.clone(),
+        commit.clone(),
+        f.report_name.to_string(),
+        None,
+        format!("checking {}", short8(&commit)),
+        live.clone(),
+    );
     let check = vec![f.args.check.clone().unwrap_or_default()];
-    let (ok, tail) = match prepare(f, &commit).await {
-        Ok(()) => run_in_dir(f, check, change_env(f.target, wire, change)).await,
+    if f.args.checkout {
+        live.begin_step("checkout");
+    }
+    let prepared = prepare(f, &commit).await;
+    live.end_step();
+    let (ok, tail) = match prepared {
+        Ok(()) => run_in_dir(f, check, change_env(f.target, wire, change), &live).await,
         Err(e) => (false, format!("[oak mark follow] checkout failed: {e}\n")),
     };
+    live.end_step();
+    reporter.stop().await;
+    if ok {
+        state
+            .estimates
+            .insert("check".to_string(), live.with(|p| p.times()));
+    }
     let mut deploy: Option<i64> = None;
     let ok = if ok {
         // It passed: move the mark here.
@@ -1336,7 +1402,7 @@ async fn handle_change(
                     state.last_move_id = state.last_move_id.max(mv.id);
                     follow_report_body("passed", mv.id, &tail)
                 };
-                if let Err(e) = post_report(f.target, &report(body, Some(mv.id))).await {
+                if let Err(e) = post_report(f.target, &report(body, Some(mv.id), "passed")).await {
                     output::warning(&format!("couldn't report passed: {e}"));
                 }
                 output::success(&format!(
@@ -1353,7 +1419,7 @@ async fn handle_change(
                     wire.mark,
                     tail.trim_end()
                 );
-                let _ = post_report(f.target, &report(body, None)).await;
+                let _ = post_report(f.target, &report(body, None, "failed")).await;
                 output::warning(&format!(
                     "the check passed at {}, but moving {} failed: {e}",
                     short(&commit),
@@ -1369,7 +1435,7 @@ async fn handle_change(
         } else {
             format!("failed (change)\n\n{tail}")
         };
-        if let Err(e) = post_report(f.target, &report(body, None)).await {
+        if let Err(e) = post_report(f.target, &report(body, None, "failed")).await {
             output::warning(&format!("couldn't report failed: {e}"));
         }
         output::warning(&format!(
@@ -1465,21 +1531,34 @@ async fn handle_move(
     state.running_move_id = Some(mv.id);
     state.running_commit = Some(mv.to.clone());
     save(state)?;
-    let report = |body: String| ReportArgs {
+    let live = Live::new("deploy", state.estimates.get("deploy").cloned());
+    let report = |body: String, progress: &str| ReportArgs {
         commit: mv.to.clone(),
         name: report_name.to_string(),
         body,
         url: None,
         move_id: Some(mv.id),
+        progress: Some(live.with(|p| p.wire(progress))),
     };
     if let Err(e) = post_report(
         target,
-        &report(format!("deploying (move #{} by {})", mv.id, mv.mover)),
+        &report(
+            format!("deploying (move #{} by {})", mv.id, mv.mover),
+            "running",
+        ),
     )
     .await
     {
         output::warning(&format!("couldn't report deploying: {e}"));
     }
+    let reporter = Reporter::start(
+        target.clone(),
+        mv.to.clone(),
+        report_name.to_string(),
+        Some(mv.id),
+        format!("deploying {} (move #{})", short8(&mv.to), mv.id),
+        live.clone(),
+    );
     let on_main = wire.line.as_deref().is_none_or(|l| l == "main");
     let prepared = if wire.grant_expired {
         Err(OakError::Server(format!(
@@ -1493,14 +1572,26 @@ async fn handle_move(
             wire.line.as_deref().unwrap_or("a root")
         )))
     } else {
-        prepare(f, &mv.to).await
+        if args.checkout {
+            live.begin_step("checkout");
+        }
+        let prepared = prepare(f, &mv.to).await;
+        live.end_step();
+        prepared
     };
     let (ok, tail) = match prepared {
-        Ok(()) => run_in_dir(f, args.run.clone(), follow_env(target, wire, mv)).await,
+        Ok(()) => run_in_dir(f, args.run.clone(), follow_env(target, wire, mv), &live).await,
         Err(e) => (false, format!("[oak mark follow] checkout failed: {e}\n")),
     };
+    live.end_step();
+    reporter.stop().await;
     let st = if ok { "live" } else { "failed" };
-    if let Err(e) = post_report(target, &report(follow_report_body(st, mv.id, &tail))).await {
+    if ok {
+        state
+            .estimates
+            .insert("deploy".to_string(), live.with(|p| p.times()));
+    }
+    if let Err(e) = post_report(target, &report(follow_report_body(st, mv.id, &tail), st)).await {
         output::warning(&format!("couldn't report {st}: {e}"));
     }
     state.running_move_id = None;
@@ -1742,7 +1833,10 @@ async fn follow_many(target: RepoTarget, args: FollowArgs, json: bool) -> Result
     }
 
     let mut running: tokio::task::JoinSet<(String, Result<bool>)> = tokio::task::JoinSet::new();
-    let mut busy: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    // The marks running now, and the commit each runs for.
+    let mut busy: BTreeMap<String, String> = BTreeMap::new();
+    // Marks with an event waiting for a free job (`--jobs`).
+    let mut queued: BTreeMap<String, String> = BTreeMap::new();
     let mut handled: Vec<Value> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
     let mut backoff = Duration::from_secs(2);
@@ -1767,12 +1861,25 @@ async fn follow_many(target: RepoTarget, args: FollowArgs, json: bool) -> Result
                     .collect()
             })
             .unwrap_or_default();
+        // What it's doing with each mark, so the mark's page can say a
+        // change is queued or what it's running (idle when absent).
+        let doing: BTreeMap<&String, Value> = busy
+            .iter()
+            .map(|(m, c)| (m, json!({ "state": "running", "commit": c })))
+            .chain(
+                queued
+                    .iter()
+                    .filter(|(m, _)| !busy.contains_key(*m))
+                    .map(|(m, c)| (m, json!({ "state": "queued", "commit": c }))),
+            )
+            .collect();
         let body = json!({
             "match": pattern,
             "cursors": cursors,
-            "skip": busy.iter().collect::<Vec<_>>(),
+            "skip": busy.keys().collect::<Vec<_>>(),
             "changes": args.changes(),
             "timeout": wait,
+            "doing": doing,
         });
         let request = send(
             &target,
@@ -1835,10 +1942,17 @@ async fn follow_many(target: RepoTarget, args: FollowArgs, json: bool) -> Result
                 all.save(&state_path)?;
             }
         }
+        queued.clear();
         for event in wire.events {
-            if busy.contains(&event.mark) || busy.len() >= args.jobs {
+            if busy.contains_key(&event.mark) {
                 continue;
             }
+            let commit = event
+                .mv
+                .as_ref()
+                .map(|m| m.to.clone())
+                .or_else(|| event.change.as_ref().map(|c| c.commit.clone()))
+                .unwrap_or_default();
             let last_move = shared
                 .lock()
                 .ok()
@@ -1859,13 +1973,17 @@ async fn follow_many(target: RepoTarget, args: FollowArgs, json: bool) -> Result
                 (None, None) => continue,
                 _ => event,
             };
+            if busy.len() >= args.jobs {
+                queued.insert(event.mark.clone(), commit);
+                continue;
+            }
             handled.push(json!({
                 "mark": event.mark,
                 "event": if event.mv.is_some() { "move" } else { "change" },
                 "commit": event.mv.as_ref().map(|m| m.to.clone())
                     .or_else(|| event.change.as_ref().map(|c| c.commit.clone())),
             }));
-            busy.insert(event.mark.clone());
+            busy.insert(event.mark.clone(), commit);
             running.spawn(run_event(
                 target.clone(),
                 args.clone(),

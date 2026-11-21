@@ -30,6 +30,9 @@ pub struct ReportArgs {
     pub body: String,
     pub url: Option<String>,
     pub move_id: Option<i64>,
+    /// A follower's run as data (`oak mark follow`): its kind, state and
+    /// steps. See `mark_live`.
+    pub progress: Option<Value>,
 }
 
 fn short(hash: &str) -> &str {
@@ -56,6 +59,15 @@ pub fn read_body(body: Option<String>, body_file: Option<&Path>) -> Result<Strin
 
 /// File a report; the server's answer (the report as stored).
 pub async fn post_report(target: &RepoTarget, args: &ReportArgs) -> Result<Value> {
+    post_report_with_timeout(target, args, REQUEST_TIMEOUT).await
+}
+
+/// [`post_report`], giving up after `timeout`.
+pub async fn post_report_with_timeout(
+    target: &RepoTarget,
+    args: &ReportArgs,
+    timeout: Duration,
+) -> Result<Value> {
     let mut body = json!({ "name": args.name, "body": args.body });
     if let Some(u) = &args.url {
         body["url"] = json!(u);
@@ -63,13 +75,16 @@ pub async fn post_report(target: &RepoTarget, args: &ReportArgs) -> Result<Value
     if let Some(m) = args.move_id {
         body["move_id"] = json!(m);
     }
+    if let Some(p) = &args.progress {
+        body["progress"] = p.clone();
+    }
     send(
         target,
         target
             .request(
                 reqwest::Method::POST,
                 reports_url(target, &args.commit),
-                REQUEST_TIMEOUT,
+                timeout,
             )
             .json(&body),
     )

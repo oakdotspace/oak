@@ -2105,6 +2105,21 @@ fn main() {
                     true,
                     json,
                 )),
+                MarkCommands::Watch {
+                    mark: m,
+                    log,
+                    timeout,
+                    wait,
+                } => rt.block_on(commands::mark_live::watch(
+                    target,
+                    commands::mark_live::WatchArgs {
+                        mark: m,
+                        log,
+                        timeout: timeout.unwrap_or(0),
+                        wait_seconds: wait.clamp(1, 55),
+                    },
+                    json,
+                )),
                 MarkCommands::Log { mark: m, limit } => {
                     rt.block_on(mark::log(target, &m, limit, json))
                 }
@@ -2143,6 +2158,7 @@ fn main() {
                             body,
                             url,
                             move_id,
+                            progress: None,
                         },
                         json,
                     ))
@@ -2208,6 +2224,7 @@ fn main() {
                     body,
                     url,
                     move_id,
+                    progress: None,
                 },
                 json,
             ))

@@ -75,6 +75,7 @@ mark report	json-hidden
 mark resume	json	
 mark rollback	json	
 mark show	json	
+mark watch	json	
 merge	json	
 open	json	
 owners	json	

@@ -3045,6 +3045,30 @@ pub(super) enum MarkCommands {
         #[arg(long)]
         note: Option<String>,
     },
+    /// Follow a mark's check or deploy as it runs
+    ///
+    /// Print each step of the mark's current run (or, when none is running,
+    /// the next one) as it starts, and exit when the run ends: 0 when it
+    /// passed or went live, 1 when it failed. Steps come from the follower's
+    /// script (`::step <name>` lines). While a change at main's head waits,
+    /// it says why (the follower is offline, or busy with another commit).
+    ///
+    /// `--log` also prints the script's output as it arrives. Under `--json`
+    /// each event is a JSON line on stderr and stdout gets one document when
+    /// the run ends.
+    Watch {
+        /// The mark's name.
+        mark: String,
+        /// Print the script's output too.
+        #[arg(long)]
+        log: bool,
+        /// Give up after this many seconds (exit 1).
+        #[arg(long, value_name = "SECONDS")]
+        timeout: Option<u64>,
+        /// Seconds each request waits.
+        #[arg(long, default_value_t = 50, hide = true)]
+        wait: u64,
+    },
     /// Show a mark's moves, newest first, with their reports
     Log {
         /// The mark's name.

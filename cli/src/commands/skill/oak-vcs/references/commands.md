@@ -888,6 +888,7 @@ oak mark list --changed --json             # marks whose folders changed at main
 oak mark pause web --note "bad config"     # stop change events; `oak mark resume web`
 oak mark follow web --check test.sh --run deploy.sh [--dir DIR] [--once] [-- ARGS]
 oak mark follow --match 'web-*' --jobs 8 --check test.sh --run deploy.sh   # many marks
+oak mark watch web [--log] [--timeout S] [--json]   # follow its run; exit 0 passed/live, 1 failed
 ```
 
 - `move` is forward only along `main`'s first parents (the same commit again
@@ -909,6 +910,15 @@ oak mark follow --match 'web-*' --jobs 8 --check test.sh --run deploy.sh   # man
   followed by the output's tail. Newest move
   wins; the state file makes restarts safe. `--once` exits after one move (0
   when none came). Under `--json` the script's stdout goes to stderr.
+- Scripts mark steps with `::step <name>` lines. While one runs, the
+  follower replaces its report every ~5 s and at each step:
+  `checking 3f2a8b1c: test, 6m of ~13m` (estimate from the last passing
+  run), the steps with their times, and the last 200 lines. Final reports
+  keep the words above. `oak mark watch MARK` prints each step as it starts
+  (or why a change waits: follower offline, queued behind a commit) and
+  exits 0 when the run passes or goes live, 1 when it fails or `--timeout`
+  passes; under `--json`, events are JSON lines on stderr and one document
+  goes to stdout. `oak mark show` includes the run in progress.
 - A mark with paths (`--path`, `oak mark paths MARK PATH...`, admins) sends
   **change events** when main's head holds something different under them
   (`changed: true` in `list`/`show`). `follow --check SCRIPT` then checks the
