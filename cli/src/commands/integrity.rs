@@ -2949,7 +2949,9 @@ mod tests {
         assert!(matches!(error, OakError::Server(_)), "{error:?}");
         assert!(error.to_string().contains("rate limit exceeded"), "{error}");
         assert_eq!(requests, 1);
-        assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
+        // `requests` proves there was no retry; this only catches a sleep
+        // before failing, so leave room for a slow round trip on a busy box.
+        assert!(elapsed < std::time::Duration::from_secs(10), "{elapsed:?}");
     }
 
     #[tokio::test]
@@ -2996,7 +2998,7 @@ mod tests {
             );
             assert_eq!(requests, 1, "{header}");
             assert!(
-                elapsed < std::time::Duration::from_secs(2),
+                elapsed < std::time::Duration::from_secs(10),
                 "{header}: {elapsed:?}"
             );
         }

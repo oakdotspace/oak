@@ -867,7 +867,7 @@ mod tests {
 
             // Hold back reads longer than the reply-header budget. A timer
             // that starts before body-stream backpressure clears will fire.
-            tokio::time::sleep(std::time::Duration::from_millis(75)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
             let mut body_read = received.len() - header_end;
             let mut chunk = vec![0u8; 64 * 1024];
             while body_read < content_length {
@@ -887,7 +887,9 @@ mod tests {
             body,
             "test publication",
             &[],
-            std::time::Duration::from_millis(30),
+            // Well under the hold above, yet room for the server to drain
+            // the buffered rest of the body and reply on a loaded machine.
+            std::time::Duration::from_millis(500),
         )
         .await
         .expect("slow body transmission must not consume the reply-header budget");

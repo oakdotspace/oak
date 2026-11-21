@@ -1829,12 +1829,23 @@ mod tests {
                 wanted | 0o2000,
                 wanted | 0o1000,
             ] {
-                fs::set_permissions(&file, fs::Permissions::from_mode(dirty_mode)).unwrap();
+                // An unprivileged chmod may silently drop bits: setgid when
+                // the caller isn't in the file's group (Linux, macOS), sticky
+                // on a regular file (macOS). Judge by the mode that landed.
+                let _ = fs::set_permissions(&file, fs::Permissions::from_mode(dirty_mode));
                 let before = fs::metadata(&file).unwrap();
                 apply_manifest(&lock, &root, &repo, &manifest, ApplyOpts::default()).unwrap();
                 let after = fs::metadata(&file).unwrap();
                 assert_eq!(after.mode() & 0o7777, wanted);
-                assert_ne!(after.ino(), before.ino());
+                if before.mode() & 0o7777 == wanted {
+                    assert_eq!(
+                        after.ino(),
+                        before.ino(),
+                        "mode {dirty_mode:o} did not stick"
+                    );
+                } else {
+                    assert_ne!(after.ino(), before.ino(), "mode {dirty_mode:o}");
+                }
                 assert_eq!(fs::read(&file).unwrap(), b"target\n");
             }
         }

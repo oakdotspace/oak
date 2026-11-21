@@ -190,9 +190,16 @@ async fn lost_publication_reply_leaves_durable_restart_evidence_without_replay()
     })
     .await
     .unwrap();
+    // Check before joining: a CLI that exits without posting leaves the server
+    // blocked in accept(), and the join would hang instead of failing.
+    assert_eq!(
+        posts.load(Ordering::SeqCst),
+        1,
+        "mutation must be sent exactly once; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     server.join().unwrap();
     assert!(!output.status.success(), "lost reply must remain uncertain");
-    assert_eq!(posts.load(Ordering::SeqCst), 1, "mutation must not replay");
 
     let page = oak_cli::publication_state::AttemptStore::checkout(&temp.path().join(".oak"))
         .page(None, 50)

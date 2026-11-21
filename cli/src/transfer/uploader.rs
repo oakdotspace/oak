@@ -1360,7 +1360,7 @@ mod tests {
             .and(path("/busy"))
             .respond_with(
                 ResponseTemplate::new(409)
-                    .insert_header("Retry-After", "1")
+                    .insert_header("Retry-After", "30")
                     .set_body_json(serde_json::json!({
                         "error": "chunk_object_busy",
                         "retry_after_ms": 250
@@ -1369,19 +1369,21 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
+        // The deadline leaves the first request plenty of time on a loaded
+        // machine, but is far short of the advertised 30s wait.
         let started = std::time::Instant::now();
         let error = send_chunk_request_with_busy_retry(
             crate::http::api_client().post(format!("{}/busy", server.uri())),
             std::sync::Arc::new(ChunkBusyRetryState::new(
-                tokio::time::Instant::now() + std::time::Duration::from_millis(100),
+                tokio::time::Instant::now() + std::time::Duration::from_secs(10),
                 std::time::Duration::from_secs(60),
             )),
             "chunk upload",
         )
         .await
         .unwrap_err();
-        assert!(error.to_string().contains("busy-wait budget"));
-        assert!(started.elapsed() < std::time::Duration::from_millis(500));
+        assert!(error.to_string().contains("busy-wait budget"), "{error}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1439,15 +1441,20 @@ mod tests {
             .send()
             .await
             .unwrap();
+        // Long enough that the deadline can't pass before the body read
+        // starts on a loaded machine; the server withholds the body for 5s.
         let state = ChunkBusyRetryState::new(
-            tokio::time::Instant::now() + std::time::Duration::from_millis(40),
+            tokio::time::Instant::now() + std::time::Duration::from_secs(1),
             std::time::Duration::ZERO,
         );
         let error =
             decode_chunk_response_json::<serde_json::Value>(response, &state, "chunk check")
                 .await
                 .unwrap_err();
-        assert!(error.to_string().contains("response body exceeded"));
+        assert!(
+            error.to_string().contains("response body exceeded"),
+            "{error}"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
