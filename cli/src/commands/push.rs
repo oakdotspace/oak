@@ -3105,6 +3105,28 @@ struct EndpointPushOutcome {
     /// offers to land the branch on main once the checkout is linked (see
     /// [`offer_land_on_main_after_first_push`]).
     repo_created: bool,
+    /// What the merge answered, when the push went as a push-merge
+    /// (`POST …/branches/:b/push-merge`) and the server merged.
+    merge_reply: Option<super::merge::MergeReply>,
+}
+
+/// Ask the push to merge the branch in the same request, where the server
+/// takes push-merges; the caller then handles [`EndpointPushOutcome::merge_reply`].
+pub(crate) struct PushMergeIntent {
+    pub force: bool,
+}
+
+/// The `merge` half of a push-merge reply.
+#[derive(Deserialize)]
+struct RelayedMerge {
+    #[serde(default)]
+    merge: Option<RelayedMergeReply>,
+}
+
+#[derive(Deserialize)]
+struct RelayedMergeReply {
+    status: u16,
+    body: serde_json::Value,
 }
 
 const REMOTE_OVERRIDE_RECONCILIATION_NOTE: &str = "the mutation used a remote override that is not the checkout's configured remote, so `oak branch show --remote` would inspect a different server; `oak status --json` only identifies the configured local context";
@@ -4148,8 +4170,44 @@ async fn push_async_with_outcome(
         None,
         Some(&repo_path),
         true,
+        None,
     )
     .await
+}
+
+/// Push `branch_name` and, where the server takes push-merges, merge it in
+/// the same request. `Some(reply)` is the merge's answer, for
+/// [`super::merge::merge_to_main_with_reply`]; `None` means nothing merged
+/// yet (an older server, nothing new to push, or a push sent in batches), so
+/// the caller merges as before.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn push_and_merge_async(
+    repo: &SqliteRepository,
+    work_tree: &Path,
+    remote: &str,
+    owner: &str,
+    repo_name: &str,
+    branch_name: &str,
+    api_key: Option<&str>,
+    force_merge: bool,
+    emit_result: bool,
+) -> Result<Option<super::merge::MergeReply>> {
+    let repo_path = format!("{owner}/{repo_name}");
+    let outcome = push_async_with_endpoint_outcome(
+        repo,
+        work_tree,
+        remote,
+        &repo_path,
+        Some(branch_name),
+        false,
+        api_key,
+        None,
+        Some(&repo_path),
+        emit_result,
+        Some(&PushMergeIntent { force: force_merge }),
+    )
+    .await?;
+    Ok(outcome.merge_reply)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4523,6 +4581,7 @@ async fn push_async_with_endpoint(
         preplanned_batch,
         repo_path_for_web,
         emit_result,
+        None,
     )
     .await
     .map(|_| ())
@@ -4540,6 +4599,7 @@ async fn push_async_with_endpoint_outcome(
     mut preplanned_batch: Option<PreplannedBatch>,
     repo_path_for_web: Option<&str>,
     emit_result: bool,
+    merge: Option<&PushMergeIntent>,
 ) -> Result<EndpointPushOutcome> {
     let client = crate::http::api_client();
     // One content-transfer session per push operation: the top-level call
@@ -4565,6 +4625,7 @@ async fn push_async_with_endpoint_outcome(
             current_branch_pushed_head: head,
             transfer: transfer_session.counts(),
             repo_created: false,
+            merge_reply: None,
         }
     };
 
@@ -5496,15 +5557,30 @@ async fn push_async_with_endpoint_outcome(
         .as_ref()
         .map(|branch| (branch.name.clone(), branch.description.clone()));
     let description_is_published = true;
-    let request_path = format!("{remote}/api/{endpoint_path}/push");
+    // A push asked to merge goes to the push-merge route first. A server
+    // without it answers 404 or 405 having published nothing, and the same
+    // body then goes as an ordinary push (the caller merges afterwards).
+    // Only the operation's own request carries the merge: a push sent in
+    // batches merges after its last batch, the old way.
+    let mut request_paths: Vec<String> = merge
+        .filter(|_| owns_transfer_session)
+        .zip(branch_name)
+        .map(|(intent, branch)| {
+            format!(
+                "{remote}/api/{endpoint_path}/branches/{}/push-merge{}",
+                super::branch_api_segment(branch),
+                if intent.force { "?force=1" } else { "" },
+            )
+        })
+        .into_iter()
+        .collect();
+    request_paths.push(format!("{remote}/api/{endpoint_path}/push"));
     let commit_count = commit_data.len();
     let blob_count = blobs.len();
     let tree_count = trees.len();
-    output::vlog(&format!(
-        "push: POST {request_path} ({commit_count} commit(s), {blob_count} blob(s), {tree_count} tree(s))"
-    ));
     let t_push = std::time::Instant::now();
     let mut publication_attempt;
+    let mut merge_reply: Option<super::merge::MergeReply> = None;
     let push_resp: PushResponse = {
         let ordinary_request = PushRequest {
             expected_head: if force {
@@ -5525,94 +5601,135 @@ async fn push_async_with_endpoint_outcome(
                     .to_string(),
             )
         })?;
-        let request = with_auth(
-            client
-                .post(&request_path)
-                .header("x-oak-user", super::commit::get_author())
-                .header(reqwest::header::CONTENT_TYPE, "application/json"),
-            api_key,
-        );
-        publication_attempt = prepare_publication_attempt(
-            work_tree,
-            remote,
-            endpoint_path,
-            PublicationAttemptInput {
-                branch: ordinary_request.branch.as_ref(),
-                target: intended_published_head.as_ref(),
-                expected: remote_head.as_ref(),
-                force,
-                transport: crate::publication_state::PublicationTransport::Ordinary,
-                body: &body,
-                request_url: &request_path,
-            },
-        )?;
-        let response = match crate::http::send_publication_request(
-            request,
-            body,
-            "push publication",
-            &publication_reconciliation_commands,
-        )
-        .await
-        .map_err(|error| annotate_publication_error(error, publication_reconciliation_note))
-        {
-            Ok(response) => response,
-            Err(error) => {
-                return Err(publication_error_with_operation(
-                    error,
-                    publication_attempt.as_ref(),
-                ));
-            }
-        };
-        output::vlog(&format!(
-            "push: publication returned {} in {:.3}s",
-            response.status(),
-            t_push.elapsed().as_secs_f64()
-        ));
-        if !response.status().is_success() {
-            let status = response.status();
-            if crate::http::publication_status_is_unconfirmed(status) {
-                return Err(publication_error_with_operation(
-                    crate::http::publication_unconfirmed(
-                        "push publication",
-                        publication_reason(
-                            format!("the server returned HTTP {status}"),
-                            publication_reconciliation_note,
-                        ),
-                        publication_reconciliation_commands,
-                    ),
-                    publication_attempt.as_ref(),
-                ));
-            }
-            reject_and_retire_publication_attempt(&mut publication_attempt);
-            return Err(OakError::Server(format!(
-            "Push publication was rejected with HTTP {status}; the response body was omitted because remote diagnostics may contain secrets"
-        )));
-        }
-        let body = crate::http::bounded_publication_body(response)
+        let mut body = body;
+        let mut request_paths = request_paths.into_iter().peekable();
+        loop {
+            let Some(request_path) = request_paths.next() else {
+                unreachable!("the ordinary push path is always last");
+            };
+            let is_push_merge = request_paths.peek().is_some();
+            output::vlog(&format!(
+                "push: POST {request_path} ({commit_count} commit(s), {blob_count} blob(s), {tree_count} tree(s))"
+            ));
+            let request = with_auth(
+                client
+                    .post(&request_path)
+                    .header("x-oak-user", super::commit::get_author())
+                    .header(reqwest::header::CONTENT_TYPE, "application/json"),
+                api_key,
+            );
+            publication_attempt = prepare_publication_attempt(
+                work_tree,
+                remote,
+                endpoint_path,
+                PublicationAttemptInput {
+                    branch: ordinary_request.branch.as_ref(),
+                    target: intended_published_head.as_ref(),
+                    expected: remote_head.as_ref(),
+                    force,
+                    transport: crate::publication_state::PublicationTransport::Ordinary,
+                    body: &body,
+                    request_url: &request_path,
+                },
+            )?;
+            // The body stays for an ordinary retry only while one may follow.
+            let sent = if is_push_merge {
+                body.clone()
+            } else {
+                std::mem::take(&mut body)
+            };
+            let response = match crate::http::send_publication_request(
+                request,
+                sent,
+                "push publication",
+                &publication_reconciliation_commands,
+            )
             .await
-            .map_err(|reason| {
+            .map_err(|error| annotate_publication_error(error, publication_reconciliation_note))
+            {
+                Ok(response) => response,
+                Err(error) => {
+                    return Err(publication_error_with_operation(
+                        error,
+                        publication_attempt.as_ref(),
+                    ));
+                }
+            };
+            output::vlog(&format!(
+                "push: publication returned {} in {:.3}s",
+                response.status(),
+                t_push.elapsed().as_secs_f64()
+            ));
+            if is_push_merge
+                && matches!(
+                    response.status(),
+                    reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED
+                )
+            {
+                // A server without push-merges: nothing was published.
+                reject_and_retire_publication_attempt(&mut publication_attempt);
+                output::vlog("push: the server has no push-merge; pushing, then merging");
+                continue;
+            }
+            if !response.status().is_success() {
+                let status = response.status();
+                if crate::http::publication_status_is_unconfirmed(status) {
+                    return Err(publication_error_with_operation(
+                        crate::http::publication_unconfirmed(
+                            "push publication",
+                            publication_reason(
+                                format!("the server returned HTTP {status}"),
+                                publication_reconciliation_note,
+                            ),
+                            publication_reconciliation_commands,
+                        ),
+                        publication_attempt.as_ref(),
+                    ));
+                }
+                reject_and_retire_publication_attempt(&mut publication_attempt);
+                return Err(OakError::Server(format!(
+                "Push publication was rejected with HTTP {status}; the response body was omitted because remote diagnostics may contain secrets"
+            )));
+            }
+            let receipt = crate::http::bounded_publication_body(response)
+                .await
+                .map_err(|reason| {
+                    publication_error_with_operation(
+                        crate::http::publication_unconfirmed(
+                            "push publication",
+                            publication_reason(reason.to_string(), publication_reconciliation_note),
+                            publication_reconciliation_commands.clone(),
+                        ),
+                        publication_attempt.as_ref(),
+                    )
+                })?;
+            let push_resp: PushResponse = serde_json::from_slice(&receipt).map_err(|_| {
                 publication_error_with_operation(
                     crate::http::publication_unconfirmed(
                         "push publication",
-                        publication_reason(reason.to_string(), publication_reconciliation_note),
+                        publication_reason(
+                            "the successful response did not contain a valid receipt",
+                            publication_reconciliation_note,
+                        ),
                         publication_reconciliation_commands.clone(),
                     ),
                     publication_attempt.as_ref(),
                 )
             })?;
-        serde_json::from_slice(&body).map_err(|_| {
-            publication_error_with_operation(
-                crate::http::publication_unconfirmed(
-                    "push publication",
-                    publication_reason(
-                        "the successful response did not contain a valid receipt",
-                        publication_reconciliation_note,
-                    ),
-                    publication_reconciliation_commands.clone(),
-                ),
-                publication_attempt.as_ref(),
-            )
-        })?
+            if is_push_merge {
+                if let Ok(RelayedMerge {
+                    merge: Some(relayed),
+                }) = serde_json::from_slice(&receipt)
+                {
+                    merge_reply = Some(super::merge::MergeReply {
+                        status: reqwest::StatusCode::from_u16(relayed.status)
+                            .unwrap_or(reqwest::StatusCode::INTERNAL_SERVER_ERROR),
+                        body: serde_json::to_vec(&relayed.body).map_err(|error| error.to_string()),
+                    });
+                }
+            }
+            break push_resp;
+        }
     };
     output::vlog(&format!(
         "push: publication completed in {:.3}s",
@@ -5656,10 +5773,10 @@ async fn push_async_with_endpoint_outcome(
             }
         }
         if !emit_result {
-            return Ok(finish(
-                intended_published_head.is_some(),
-                intended_published_head,
-            ));
+            return Ok(EndpointPushOutcome {
+                merge_reply,
+                ..finish(intended_published_head.is_some(), intended_published_head)
+            });
         }
         announce_transfer();
         if quiet_stdout() {
@@ -5677,6 +5794,7 @@ async fn push_async_with_endpoint_outcome(
 
     Ok(EndpointPushOutcome {
         repo_created: created_repo,
+        merge_reply,
         ..finish(intended_published_head.is_some(), intended_published_head)
     })
 }

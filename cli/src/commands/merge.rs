@@ -125,8 +125,40 @@ async fn run_once(
     // A successful push leaves the server's branch head equal to the local
     // one (the server CAS-checks the expected head); any push failure aborts
     // the merge.
-    push_branch_for_merge(&ctx, &branch_name, json).await?;
-    merge_to_main_via_server(&lock, repo.as_ref(), root, &branch_name, force, json).await
+    //
+    // Where the server takes push-merges, the push carries the merge and
+    // the server answers both at once; otherwise it merges afterwards.
+    // The blast radius `--json` reports is read meanwhile.
+    let impact = async {
+        if json {
+            let paths =
+                super::access::branch_changed_paths(repo.as_ref(), root).unwrap_or_default();
+            super::access::impact_for(repo.as_ref(), &paths).await
+        } else {
+            None
+        }
+    };
+    let (merged, impact) = tokio::join!(
+        push_branch_for_merge(&ctx, &branch_name, force, json),
+        impact
+    );
+    match merged? {
+        Some(reply) => {
+            merge_to_main_with_reply(
+                &lock,
+                repo.as_ref(),
+                root,
+                &branch_name,
+                force,
+                json,
+                Some((reply, impact)),
+            )
+            .await
+        }
+        None => {
+            merge_to_main_via_server(&lock, repo.as_ref(), root, &branch_name, force, json).await
+        }
+    }
 }
 
 /// Resolution of the per-path conflicts a manifest-level 3-way merge emitted,
@@ -350,11 +382,15 @@ pub(crate) fn refuse_conflicts_outside_cone<'a>(
 /// branch head equals the local one on return: the push protocol CAS-checks
 /// the expected branch head and errors on divergence, and that error aborts
 /// the merge.
+/// Push the branch for `oak merge`, asking the server to merge it in the
+/// same request. `Some` is the merge's answer; `None` means the caller
+/// still has to merge (see [`super::push::push_and_merge_async`]).
 async fn push_branch_for_merge(
     ctx: &crate::resolve::RepoContext,
     branch_name: &str,
+    force: bool,
     suppress_result: bool,
-) -> Result<()> {
+) -> Result<Option<MergeReply>> {
     let repo = SqliteRepository::open(&ctx.db_path()?)?;
     let remote = repo.get_metadata(MetadataKey::RemoteUrl)?.ok_or_else(|| {
         OakError::Server(
@@ -374,30 +410,16 @@ async fn push_branch_for_merge(
         )
     })?;
     let api_key = super::credentials::effective_token_for_repository(&remote, &repo);
-
-    if suppress_result {
-        return super::push::push_async_suppressing_result(
-            &repo,
-            &ctx.work_tree,
-            &remote,
-            &owner,
-            &repo_name,
-            Some(branch_name),
-            false,
-            api_key.as_deref(),
-        )
-        .await;
-    }
-
-    super::push::push_async(
+    super::push::push_and_merge_async(
         &repo,
         &ctx.work_tree,
         &remote,
         &owner,
         &repo_name,
-        Some(branch_name),
-        false,
+        branch_name,
         api_key.as_deref(),
+        force,
+        !suppress_result,
     )
     .await
 }
@@ -2312,6 +2334,32 @@ struct MergeResponse {
     parent_hash: Option<String>,
     #[serde(default)]
     merge_parent_hash: Option<String>,
+    // The commit's other hashed fields, on servers that send them: with all
+    // of them the commit is stored without asking `/commits/info`.
+    #[serde(default)]
+    branch_name: Option<String>,
+    #[serde(default)]
+    author: Option<String>,
+    #[serde(default)]
+    timestamp: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// The landed commit, rebuilt from the merge reply's fields and checked
+/// against its hash. `None` when the reply lacks a field (an older server)
+/// or the fields don't reproduce the hash.
+fn commit_from_merge_reply(merged: &MergeResponse, head_hash: &Hash) -> Option<oak_core::Commit> {
+    oak_core::Commit::rehydrate_verified(
+        head_hash,
+        merged.branch_name.clone()?,
+        merged.parent_hash.clone().map(Hash),
+        merged.merge_parent_hash.clone().map(Hash),
+        Hash(merged.manifest_hash.clone()?),
+        merged.author.clone()?,
+        Some(merged.message.clone()),
+        Vec::new(),
+        merged.timestamp?,
+    )
+    .ok()
 }
 
 #[derive(Serialize)]
@@ -2404,6 +2452,32 @@ pub(crate) async fn merge_to_main_via_server(
     force: bool,
     json: bool,
 ) -> Result<()> {
+    merge_to_main_with_reply(lock, repo, root, branch_name, force, json, None).await
+}
+
+/// What the merge endpoint answered: read off the wire, or relayed by a
+/// push-merge (`POST …/push-merge`), which merged in the same request as
+/// the push.
+#[derive(Debug)]
+pub(crate) struct MergeReply {
+    pub status: reqwest::StatusCode,
+    /// The body, or why it couldn't be read.
+    pub body: std::result::Result<Vec<u8>, String>,
+}
+
+/// [`merge_to_main_via_server`], or, with `relayed`, the rest of it once a
+/// push-merge already merged: the reply is handled exactly as the merge
+/// endpoint's own. `impact` is the blast radius when the caller already
+/// read it (`--json`).
+pub(crate) async fn merge_to_main_with_reply(
+    lock: &WorkdirLock,
+    repo: &dyn Repository,
+    root: &Path,
+    branch_name: &str,
+    force: bool,
+    json: bool,
+    relayed: Option<(MergeReply, Option<super::access::ImpactJson>)>,
+) -> Result<()> {
     let remote = repo.get_metadata(MetadataKey::RemoteUrl)?.ok_or_else(|| {
         OakError::Server(
             "Repository has no remote configured. Run `oak push` to link it to a server."
@@ -2434,36 +2508,45 @@ pub(crate) async fn merge_to_main_via_server(
         remote = remote.trim_end_matches('/'),
     );
 
-    let client = crate::http::api_client();
     let submitted_branch_head = repo.get_branch_head(branch_name)?;
     let reconciliation_commands = merge_publication_reconciliation_commands(branch_name);
-    // The blast radius, read before the merge retires the branch.
-    let impact = if json {
-        let paths = super::access::branch_changed_paths(repo, root).unwrap_or_default();
-        super::access::impact_for(repo, &paths).await
-    } else {
-        None
+    let (reply, impact) = match relayed {
+        Some((reply, impact)) => (reply, impact),
+        None => {
+            // The blast radius, read before the merge retires the branch.
+            let impact = if json {
+                let paths = super::access::branch_changed_paths(repo, root).unwrap_or_default();
+                super::access::impact_for(repo, &paths).await
+            } else {
+                None
+            };
+            // Nothing on the server holds a merge back, so the merge is a
+            // single POST. Path-rule approvals come back as a typed refusal.
+            let client = crate::http::api_client();
+            let mut req = client.post(&url);
+            if let Some(t) = &token {
+                req = req.header("authorization", format!("Bearer {t}"));
+            }
+            let resp = crate::http::send_publication_request(
+                req,
+                Vec::new(),
+                "merge publication",
+                &reconciliation_commands,
+            )
+            .await?;
+            let status = resp.status();
+            let body = crate::http::bounded_publication_body(resp)
+                .await
+                .map_err(|error| error.to_string());
+            (MergeReply { status, body }, impact)
+        }
     };
-    // Nothing on the server holds a merge back, so the merge is a single
-    // POST. Path-rule approvals come back as a typed refusal.
-    let mut req = client.post(&url);
-    if let Some(t) = &token {
-        req = req.header("authorization", format!("Bearer {t}"));
-    }
-    let resp = crate::http::send_publication_request(
-        req,
-        Vec::new(),
-        "merge publication",
-        &reconciliation_commands,
-    )
-    .await?;
-    if resp.status() == reqwest::StatusCode::PRECONDITION_FAILED {
+    let status = reply.status;
+    if status == reqwest::StatusCode::PRECONDITION_FAILED {
         // A refusal, not an ambiguous mutation outcome. Only typed codes are
         // read — never render the remote body: proxies and custom servers
         // may include private diagnostics in it.
-        let body = crate::http::bounded_publication_body(resp)
-            .await
-            .unwrap_or_default();
+        let body = reply.body.unwrap_or_default();
         if let Some(refused) = super::approve::merge_refusal(branch_name, &body) {
             return Err(refused);
         }
@@ -2473,7 +2556,6 @@ pub(crate) async fn merge_to_main_via_server(
         )));
     }
 
-    let status = resp.status();
     if crate::http::publication_status_is_unconfirmed(status) {
         return Err(crate::http::publication_unconfirmed(
             "merge publication",
@@ -2482,9 +2564,7 @@ pub(crate) async fn merge_to_main_via_server(
         ));
     }
     if status == reqwest::StatusCode::CONFLICT {
-        let body = crate::http::bounded_publication_body(resp)
-            .await
-            .unwrap_or_default();
+        let body = reply.body.unwrap_or_default();
         let body = String::from_utf8_lossy(&body);
         if let Some(refused) = super::approve::merge_refusal(branch_name, body.as_bytes()) {
             return Err(refused);
@@ -2492,9 +2572,7 @@ pub(crate) async fn merge_to_main_via_server(
         return Err(server_merge_conflict_error(branch_name, &body));
     }
     if !status.is_success() {
-        let body = crate::http::bounded_publication_body(resp)
-            .await
-            .unwrap_or_default();
+        let body = reply.body.unwrap_or_default();
         let body = String::from_utf8_lossy(&body);
         // The server refuses to merge a branch it has already closed — merged
         // here earlier but the local row never caught up, merged in the web UI,
@@ -2511,15 +2589,13 @@ pub(crate) async fn merge_to_main_via_server(
         )));
     }
 
-    let receipt = crate::http::bounded_publication_body(resp)
-        .await
-        .map_err(|error| {
-            crate::http::publication_unconfirmed(
-                "merge publication",
-                error.to_string(),
-                reconciliation_commands.clone(),
-            )
-        })?;
+    let receipt = reply.body.map_err(|error| {
+        crate::http::publication_unconfirmed(
+            "merge publication",
+            error,
+            reconciliation_commands.clone(),
+        )
+    })?;
     let merged: MergeResponse = serde_json::from_slice(&receipt).map_err(|_| {
         crate::http::publication_unconfirmed(
             "merge publication",
@@ -3286,18 +3362,24 @@ async fn try_ingest_merged_main(
     // the branch row below.
     let stored = repo.get_commit(&head_hash)?;
     if stored.is_none_or(|commit| commit.verify_fields().is_err()) {
-        let client = crate::http::api_client();
-        let Some(mut commit) = super::sync::fetch_verified_commit(
-            &client,
-            remote.trim_end_matches('/'),
-            owner,
-            repo_name,
-            &head_hash,
-            api_key,
-        )
-        .await
-        else {
-            return Ok(None);
+        let mut commit = match commit_from_merge_reply(merged, &head_hash) {
+            Some(commit) => commit,
+            None => {
+                let client = crate::http::api_client();
+                let Some(commit) = super::sync::fetch_verified_commit(
+                    &client,
+                    remote.trim_end_matches('/'),
+                    owner,
+                    repo_name,
+                    &head_hash,
+                    api_key,
+                )
+                .await
+                else {
+                    return Ok(None);
+                };
+                commit
+            }
         };
         if commit.manifest_hash != manifest_hash {
             return Ok(None);
@@ -3586,6 +3668,9 @@ mod tests {
             manifest_hash: None,
             parent_hash: None,
             merge_parent_hash: None,
+            branch_name: None,
+            author: None,
+            timestamp: None,
         };
         let error = validate_merge_receipt(
             &merged,
@@ -3614,6 +3699,9 @@ mod tests {
             manifest_hash: None,
             parent_hash: None,
             merge_parent_hash: Some("c".repeat(64)),
+            branch_name: None,
+            author: None,
+            timestamp: None,
         };
         assert!(matches!(
             validate_merge_receipt(
@@ -3700,6 +3788,9 @@ mod tests {
             manifest_hash: Some(commit.manifest_hash.to_string()),
             parent_hash: commit.parent_hash.as_ref().map(Hash::to_string),
             merge_parent_hash: commit.merge_parent_hash.as_ref().map(Hash::to_string),
+            branch_name: None,
+            author: None,
+            timestamp: None,
         }
     }
 
