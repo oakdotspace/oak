@@ -69,9 +69,9 @@ mark follow	json
 mark list	json	
 mark log	json	
 mark move	json	
+mark moves	json	
 mark paths	json	
 mark pause	json	
-mark report	json-hidden	
 mark resume	json	
 mark rollback	json	
 mark show	json	
@@ -100,7 +100,6 @@ repo adopt	json
 repo list	json	
 repo move	json	
 repo visibility	json	
-report	json	
 reset	json	
 restore	json	
 retention	json	

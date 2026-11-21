@@ -5,15 +5,16 @@
 //! Marks live on the server (`/api/:owner/:name/marks`). A mark moves
 //! forward along `main`'s first-parent history; moving it back is a
 //! rollback, which takes a repo admin (or its owners, when the mark allows
-//! it). Every move is signed with the server's release grant key, and
-//! `oak mark follow` hands the grant to its `--run` script (`OAK_GRANT`,
-//! `OAK_GRANT_SIGNATURE`) along with `OAK_COMMIT`, `OAK_MOVE_ID` and the rest.
+//! it). `oak mark follow` runs its `--run` script for each move with
+//! `OAK_COMMIT`, `OAK_MOVE_ID` and the rest. What was done with the mark at a
+//! commit (checked it, deployed it) is the mark's log there
+//! (`oak mark log`).
 //!
 //! A mark can name folders (`--path`). A follower with `--check` hears when
 //! `main`'s head changes what is under them (a change event): it checks the
 //! head out and runs the check. When the check passes it moves the mark
-//! there and runs `--run` for that move, with its grant, as for any move; a
-//! failing check is reported on the commit and the mark stays where it was.
+//! there and runs `--run` for that move, as for any move; a failing check is
+//! reported and the mark stays where it was.
 //! When the deploy of a move the follower made itself fails, it rolls the
 //! mark back to where it was (which pauses it) or, if it may not, pauses it,
 //! so the mark always points at the last commit that passed and went out.
@@ -32,46 +33,18 @@ use serde_json::{json, Value};
 use super::access::RepoTarget;
 use super::branch_target::bounded_body;
 use super::mark_live::{LineSplitter, Live, Reporter, RunTimes};
-use super::report::{post_report, ReportArgs};
+use super::mark_log::{post_log, LogArgs};
 use crate::output;
 
 pub const SCHEMA_VERSION: u32 = 1;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
-/// The most of a script's output a report carries, from its end.
+/// The most of a script's output a mark log carries, from its end.
 const LOG_TAIL_BYTES: usize = 64 * 1024;
 
 /// The variables a follower's script may get from the server, besides the
-/// ones `oak` sets itself. Anything else a server sends is ignored.
-/// `OAK_GRANT` is the move's signed grant (base64), `OAK_GRANT_SIGNATURE`
-/// its minisign signature (base64) and `OAK_REPO_ID` the repo's numeric id.
-pub const FOLLOW_ENV_NAMES: [&str; 3] = ["OAK_REPO_ID", "OAK_GRANT", "OAK_GRANT_SIGNATURE"];
-
-/// Deprecated: the names the deploy scripts read when marks replaced Oak
-/// CI. Still passed through (and filled in from the new names) because a
-/// deploy machine may run a script installed outside the repo, or roll back
-/// to a commit whose scripts read them. Remove once nothing reads them.
-pub const DEPRECATED_FOLLOW_ENV_NAMES: [&str; 13] = [
-    "OAK_CI_REPO_ID",
-    "OAK_CI_COMMIT",
-    "OAK_CI_BRANCH",
-    "OAK_CI_WORKFLOW_PATH",
-    "OAK_CI_WORKFLOW_HASH",
-    "OAK_CI_EVENT",
-    "OAK_CI_RUN_ID",
-    "OAK_CI_AUTHORIZATION_ID",
-    "OAK_CI_ENVIRONMENT_ID",
-    "OAK_CI_ENVIRONMENT_NAME",
-    "OAK_CI_POLICY_VERSION",
-    "OAK_CI_RELEASE_GRANT",
-    "OAK_CI_RELEASE_GRANT_SIGNATURE",
-];
-
-/// Each new name and the deprecated one carrying the same value.
-const RENAMED_FOLLOW_ENV: [(&str, &str); 3] = [
-    ("OAK_REPO_ID", "OAK_CI_REPO_ID"),
-    ("OAK_GRANT", "OAK_CI_RELEASE_GRANT"),
-    ("OAK_GRANT_SIGNATURE", "OAK_CI_RELEASE_GRANT_SIGNATURE"),
-];
+/// ones `oak` sets itself: `OAK_REPO_ID`, the repo's numeric id. Anything
+/// else a server sends is ignored.
+pub const FOLLOW_ENV_NAMES: [&str; 1] = ["OAK_REPO_ID"];
 
 /// Names `oak mark follow` sets itself.
 const OWN_FOLLOW_ENV_NAMES: [&str; 10] = [
@@ -109,8 +82,6 @@ pub struct MarkWire {
     pub followers: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub commit_hidden: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub legacy_identity: Option<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -142,8 +113,9 @@ pub struct MoveWire {
     #[serde(default)]
     pub authorization_id: String,
     pub created_at: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub reports: Vec<Value>,
+    /// The mark's log at the move (`reports` from older servers).
+    #[serde(default, alias = "reports", skip_serializing_if = "Vec::is_empty")]
+    pub logs: Vec<Value>,
 }
 
 fn error_for(target: &RepoTarget, status: reqwest::StatusCode, body: &[u8]) -> OakError {
@@ -332,11 +304,6 @@ pub async fn show(target: RepoTarget, mark: &str, json: bool) -> Result<()> {
                 format!(" ({})", m.paused_note)
             }
         ));
-    }
-    if m.legacy_identity.is_some() {
-        output::print_line(
-            "Grants: carry a fixed identity set through the API (an existing deploy box checks it)",
-        );
     }
     if let Ok(now) = serde_json::from_value::<super::mark_live::NowWire>(value["now"].clone()) {
         match (&now.run, &now.waiting) {
@@ -580,7 +547,7 @@ pub async fn delete(target: RepoTarget, mark: &str, json: bool) -> Result<()> {
 }
 
 /// `oak mark log MARK`.
-pub async fn log(target: RepoTarget, mark: &str, limit: u32, json: bool) -> Result<()> {
+pub async fn moves(target: RepoTarget, mark: &str, limit: u32, json: bool) -> Result<()> {
     let url = format!(
         "{}?limit={}",
         target.url(&mark_path(mark, "moves")),
@@ -607,22 +574,16 @@ pub async fn log(target: RepoTarget, mark: &str, limit: u32, json: bool) -> Resu
             .as_deref()
             .map(|f| format!("{} -> ", short(f)))
             .unwrap_or_default();
-        let reports: Vec<String> = mv
-            .reports
+        let logs: Vec<String> = mv
+            .logs
             .iter()
             .filter_map(|r| {
-                let name = r.get("name")?.as_str()?;
                 // Older servers sent a state instead of a headline.
                 let said = r
                     .get("headline")
                     .or_else(|| r.get("state"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                Some(if said.is_empty() {
-                    name.to_string()
-                } else {
-                    format!("{name}: {said}")
-                })
+                    .and_then(Value::as_str)?;
+                (!said.is_empty()).then(|| said.to_string())
             })
             .collect();
         output::print_line(&format!(
@@ -637,10 +598,10 @@ pub async fn log(target: RepoTarget, mark: &str, limit: u32, json: bool) -> Resu
             } else {
                 format!("  \"{}\"", mv.note)
             },
-            if reports.is_empty() {
+            if logs.is_empty() {
                 String::new()
             } else {
-                format!("  [{}]", reports.join(", "))
+                format!("  [{}]", logs.join(", "))
             }
         ));
     }
@@ -670,10 +631,6 @@ pub struct FollowArgs {
     pub state_file: Option<PathBuf>,
     pub once: bool,
     pub checkout: bool,
-    /// Run the script even when the server sends no grant or move
-    /// variables (this credential isn't one of the mark's followers).
-    pub no_grant: bool,
-    pub report_name: Option<String>,
     /// Seconds each request waits (tests shorten it).
     pub wait_seconds: u64,
 }
@@ -786,9 +743,6 @@ pub struct FollowWire {
     pub mv: Option<MoveWire>,
     #[serde(default)]
     pub timed_out: bool,
-    /// The move is too old for its grant to be signed again.
-    #[serde(default)]
-    pub grant_expired: bool,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     #[serde(default)]
@@ -812,9 +766,7 @@ pub struct ChangeWire {
 
 /// The environment a follower's script runs with: `OAK_COMMIT`,
 /// `OAK_MARK`, `OAK_MOVE_ID`, `OAK_MOVE_KIND`, `OAK_LINE`, `OAK_REPO`,
-/// `OAK_REMOTE`, and the allow-listed variables the server sent for the
-/// move (`OAK_REPO_ID`, `OAK_GRANT`, `OAK_GRANT_SIGNATURE`, and the
-/// deprecated `OAK_CI_*` aliases).
+/// `OAK_REMOTE`, and `OAK_REPO_ID` when the server sent it.
 pub fn follow_env(
     target: &RepoTarget,
     wire: &FollowWire,
@@ -823,26 +775,9 @@ pub fn follow_env(
     let mut env: BTreeMap<String, String> = wire
         .env
         .iter()
-        .filter(|(k, v)| {
-            (FOLLOW_ENV_NAMES.contains(&k.as_str())
-                || DEPRECATED_FOLLOW_ENV_NAMES.contains(&k.as_str()))
-                && !v.contains('\0')
-        })
+        .filter(|(k, v)| FOLLOW_ENV_NAMES.contains(&k.as_str()) && !v.contains('\0'))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    // A server from before the rename sends only the deprecated names, and
-    // a later one may send only the new ones: fill in whichever is missing.
-    for (new, old) in RENAMED_FOLLOW_ENV {
-        match (env.get(new).cloned(), env.get(old).cloned()) {
-            (None, Some(v)) => {
-                env.insert(new.into(), v);
-            }
-            (Some(v), None) => {
-                env.insert(old.into(), v);
-            }
-            _ => {}
-        }
-    }
     env.insert("OAK_COMMIT".into(), mv.to.clone());
     env.insert("OAK_MARK".into(), wire.mark.clone());
     env.insert("OAK_MOVE_ID".into(), mv.id.to_string());
@@ -971,11 +906,7 @@ fn run_script(
     let mut cmd = Command::new(&resolved);
     cmd.args(args).current_dir(dir);
     // Never let a stale value from the follower's own environment through.
-    for name in FOLLOW_ENV_NAMES
-        .iter()
-        .chain(DEPRECATED_FOLLOW_ENV_NAMES.iter())
-        .chain(OWN_FOLLOW_ENV_NAMES.iter())
-    {
+    for name in FOLLOW_ENV_NAMES.iter().chain(OWN_FOLLOW_ENV_NAMES.iter()) {
         cmd.env_remove(name);
     }
     cmd.envs(env);
@@ -1075,23 +1006,22 @@ pub async fn follow(target: RepoTarget, args: FollowArgs, json: bool) -> Result<
     let mut lock_path = state_path.clone().into_os_string();
     lock_path.push(".lock");
     let _lock = FollowLock::acquire(Path::new(&lock_path))?;
-    let report_name = args.report_name.clone().unwrap_or_else(|| mark.clone());
     let mut state = FollowState::load(&state_path, &mark)?;
 
     // A move that was running when the follower stopped is not run again:
-    // its authorization may already be spent. Say so and wait for the next.
+    // it may have half happened. Say so and wait for the next.
     if let Some(interrupted) = state.running_move_id.take() {
         if let Some(commit) = state.running_commit.take() {
-            let _ = post_report(
+            let _ = post_log(
                 &target,
-                &ReportArgs {
+                &LogArgs {
                     commit,
-                    name: report_name.clone(),
+                    mark: mark.clone(),
                     body: format!(
                         "failed (move #{interrupted})\n\nThe follower stopped while running it; move the mark again to retry."
                     ),
                     move_id: Some(interrupted),
-                    ..ReportArgs::default()
+                    ..LogArgs::default()
                 },
             )
             .await;
@@ -1104,13 +1034,13 @@ pub async fn follow(target: RepoTarget, args: FollowArgs, json: bool) -> Result<
     }
     // Likewise a change: the next change tries again.
     if let Some(commit) = state.running_change.take() {
-        let _ = post_report(
+        let _ = post_log(
             &target,
-            &ReportArgs {
+            &LogArgs {
                 commit: commit.clone(),
-                name: report_name.clone(),
+                mark: mark.clone(),
                 body: "failed (change)\n\nThe follower stopped while running it; the next change on main tries again.".to_string(),
-                ..ReportArgs::default()
+                ..LogArgs::default()
             },
         )
         .await;
@@ -1197,7 +1127,7 @@ pub async fn follow(target: RepoTarget, args: FollowArgs, json: bool) -> Result<
             target: &target,
             args: &args,
             dir: &dir,
-            report_name: &report_name,
+            mark: &mark,
             json,
         };
         let (ok, handled) = match &event {
@@ -1264,7 +1194,8 @@ struct Follower<'a> {
     target: &'a RepoTarget,
     args: &'a FollowArgs,
     dir: &'a Path,
-    report_name: &'a str,
+    /// The mark: its logs are what the follower writes.
+    mark: &'a str,
     json: bool,
 }
 
@@ -1332,26 +1263,26 @@ async fn handle_change(
     state.running_change = Some(commit.clone());
     save(state)?;
     let live = Live::new("check", state.estimates.get("check").cloned());
-    let report = |body: String, move_id: Option<i64>, progress: &str| ReportArgs {
+    let report = |body: String, move_id: Option<i64>, progress: &str| LogArgs {
         commit: commit.clone(),
-        name: f.report_name.to_string(),
+        mark: f.mark.to_string(),
         body,
         url: None,
         move_id,
         progress: Some(live.with(|p| p.wire(progress))),
     };
-    if let Err(e) = post_report(
+    if let Err(e) = post_log(
         f.target,
         &report("checking (change)".to_string(), None, "running"),
     )
     .await
     {
-        output::warning(&format!("couldn't report checking: {e}"));
+        output::warning(&format!("couldn't write the mark log (checking): {e}"));
     }
     let reporter = Reporter::start(
         f.target.clone(),
         commit.clone(),
-        f.report_name.to_string(),
+        f.mark.to_string(),
         None,
         format!("checking {}", short8(&commit)),
         live.clone(),
@@ -1402,8 +1333,8 @@ async fn handle_change(
                     state.last_move_id = state.last_move_id.max(mv.id);
                     follow_report_body("passed", mv.id, &tail)
                 };
-                if let Err(e) = post_report(f.target, &report(body, Some(mv.id), "passed")).await {
-                    output::warning(&format!("couldn't report passed: {e}"));
+                if let Err(e) = post_log(f.target, &report(body, Some(mv.id), "passed")).await {
+                    output::warning(&format!("couldn't write the mark log (passed): {e}"));
                 }
                 output::success(&format!(
                     "{} passed at {} (move #{})",
@@ -1419,7 +1350,7 @@ async fn handle_change(
                     wire.mark,
                     tail.trim_end()
                 );
-                let _ = post_report(f.target, &report(body, None, "failed")).await;
+                let _ = post_log(f.target, &report(body, None, "failed")).await;
                 output::warning(&format!(
                     "the check passed at {}, but moving {} failed: {e}",
                     short(&commit),
@@ -1435,8 +1366,8 @@ async fn handle_change(
         } else {
             format!("failed (change)\n\n{tail}")
         };
-        if let Err(e) = post_report(f.target, &report(body, None, "failed")).await {
-            output::warning(&format!("couldn't report failed: {e}"));
+        if let Err(e) = post_log(f.target, &report(body, None, "failed")).await {
+            output::warning(&format!("couldn't write the mark log (failed): {e}"));
         }
         output::warning(&format!(
             "{} failed its check at {}; it stays at its last good commit",
@@ -1505,7 +1436,7 @@ async fn handle_move(
     mv: &MoveWire,
     own: bool,
 ) -> Result<bool> {
-    let (target, args, report_name) = (f.target, f.args, f.report_name);
+    let (target, args) = (f.target, f.args);
     output::info(&format!(
         "{} moved to {} (move #{}, {} by {})",
         wire.mark,
@@ -1514,17 +1445,9 @@ async fn handle_move(
         mv.kind,
         mv.mover
     ));
-    if wire.env.is_empty() && !wire.grant_expired {
-        if !args.no_grant {
-            return Err(OakError::InvalidArgument(format!(
-                "the server sent move #{} of {} without a grant or move variables: this \
-                 credential isn't one of the mark's followers (or can't see that commit). Use a \
-                 follower's key, or pass --no-grant if the script doesn't need them",
-                mv.id, wire.mark
-            )));
-        }
+    if wire.env.is_empty() {
         output::warning(&format!(
-            "--no-grant: the script for {} gets no grant or OAK_REPO_ID",
+            "this credential isn't one of {}'s followers: the script gets no OAK_REPO_ID",
             wire.mark
         ));
     }
@@ -1532,15 +1455,15 @@ async fn handle_move(
     state.running_commit = Some(mv.to.clone());
     save(state)?;
     let live = Live::new("deploy", state.estimates.get("deploy").cloned());
-    let report = |body: String, progress: &str| ReportArgs {
+    let report = |body: String, progress: &str| LogArgs {
         commit: mv.to.clone(),
-        name: report_name.to_string(),
+        mark: wire.mark.clone(),
         body,
         url: None,
         move_id: Some(mv.id),
         progress: Some(live.with(|p| p.wire(progress))),
     };
-    if let Err(e) = post_report(
+    if let Err(e) = post_log(
         target,
         &report(
             format!("deploying (move #{} by {})", mv.id, mv.mover),
@@ -1549,23 +1472,18 @@ async fn handle_move(
     )
     .await
     {
-        output::warning(&format!("couldn't report deploying: {e}"));
+        output::warning(&format!("couldn't write the mark log (deploying): {e}"));
     }
     let reporter = Reporter::start(
         target.clone(),
         mv.to.clone(),
-        report_name.to_string(),
+        wire.mark.clone(),
         Some(mv.id),
         format!("deploying {} (move #{})", short8(&mv.to), mv.id),
         live.clone(),
     );
     let on_main = wire.line.as_deref().is_none_or(|l| l == "main");
-    let prepared = if wire.grant_expired {
-        Err(OakError::Server(format!(
-            "move #{} is too old for its grant to be signed again; move {} again to deploy it",
-            mv.id, wire.mark
-        )))
-    } else if args.checkout && !on_main {
+    let prepared = if args.checkout && !on_main {
         Err(OakError::InvalidArgument(format!(
             "{} points into {}; follow checks out main commits only (use --no-checkout)",
             wire.mark,
@@ -1591,8 +1509,8 @@ async fn handle_move(
             .estimates
             .insert("deploy".to_string(), live.with(|p| p.times()));
     }
-    if let Err(e) = post_report(target, &report(follow_report_body(st, mv.id, &tail), st)).await {
-        output::warning(&format!("couldn't report {st}: {e}"));
+    if let Err(e) = post_log(target, &report(follow_report_body(st, mv.id, &tail), st)).await {
+        output::warning(&format!("couldn't write the mark log ({st}): {e}"));
     }
     state.running_move_id = None;
     state.running_commit = None;
@@ -1749,7 +1667,7 @@ async fn run_event(
         target: &target,
         args: &args,
         dir: &mark_dir,
-        report_name: &name,
+        mark: &name,
         json,
     };
     let mut save = |st: &FollowState| -> Result<()> {
@@ -1807,14 +1725,14 @@ async fn follow_many(target: RepoTarget, args: FollowArgs, json: bool) -> Result
             (_, _, Some(c)) => (c.clone(), None),
             _ => continue,
         };
-        let _ = post_report(
+        let _ = post_log(
             &target,
-            &ReportArgs {
+            &LogArgs {
                 commit: commit.clone(),
-                name: st.mark.clone(),
+                mark: st.mark.clone(),
                 body: "failed\n\nThe follower stopped while running it.".to_string(),
                 move_id,
-                ..ReportArgs::default()
+                ..LogArgs::default()
             },
         )
         .await;
@@ -2051,35 +1969,16 @@ mod tests {
         .unwrap();
         let mv = wire.mv.clone().unwrap();
         let env = follow_env(&target(), &wire, &mv);
-        assert_eq!(env["OAK_CI_RUN_ID"], "7");
         assert_eq!(env["OAK_MOVE_ID"], "7");
         assert_eq!(env["OAK_MARK"], "server-prod");
         assert_eq!(env["OAK_REPO"], "acme/demo");
         assert_eq!(env["OAK_LINE"], "main");
-        assert_eq!(env["OAK_GRANT"], "Zw==");
-        // The deprecated aliases are filled in from the new names.
-        assert_eq!(env["OAK_CI_RELEASE_GRANT"], "Zw==");
-        assert_eq!(env["OAK_CI_REPO_ID"], "42");
+        assert_eq!(env["OAK_REPO_ID"], "42");
+        // What an older server still sends is left out.
+        assert!(!env.contains_key("OAK_GRANT"));
+        assert!(!env.contains_key("OAK_CI_RUN_ID"));
         assert!(!env.contains_key("LD_PRELOAD"));
         assert!(!env.contains_key("PATH"));
-    }
-
-    #[test]
-    fn follow_env_fills_new_names_from_an_older_server() {
-        let wire: FollowWire = serde_json::from_value(json!({
-            "mark": "server-prod",
-            "move": {"id": 9, "mark": "server-prod", "kind": "forward", "to": "d".repeat(64),
-                     "mover": "bot", "created_at": "2026-11-16T00:00:00Z"},
-            "env": {"OAK_CI_REPO_ID": "42", "OAK_CI_RELEASE_GRANT": "Zw==",
-                    "OAK_CI_RELEASE_GRANT_SIGNATURE": "cw=="},
-        }))
-        .unwrap();
-        let mv = wire.mv.clone().unwrap();
-        let env = follow_env(&target(), &wire, &mv);
-        assert_eq!(env["OAK_REPO_ID"], "42");
-        assert_eq!(env["OAK_GRANT"], "Zw==");
-        assert_eq!(env["OAK_GRANT_SIGNATURE"], "cw==");
-        assert_eq!(env["OAK_CI_RELEASE_GRANT"], "Zw==");
     }
 
     #[test]

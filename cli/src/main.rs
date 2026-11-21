@@ -242,6 +242,10 @@ fn removed_command_message(args: &[String]) -> Option<String> {
         "grep" => "`oak grep --remote` was removed. Search a clone instead: `oak clone ORG/REPO --shallow DIR`, then grep there".to_string(),
         "mcp" => "`oak mcp` was removed. Agents with a shell use the CLI and `oak skill install`; others connect to https://oak.space/mcp".to_string(),
         "watch" => "`oak watch` was removed. Commit with `oak commit` and publish with `oak push`".to_string(),
+        "report" => "`oak report` moved: what was done with a mark is its log. Use `oak mark log MARK [COMMIT]`".to_string(),
+        "mark" if words.next().map(String::as_str) == Some("report") => {
+            "`oak mark report` is now `oak mark log MARK [COMMIT]`".to_string()
+        }
         _ => return None,
     };
     Some(message)
@@ -2066,8 +2070,8 @@ fn main() {
                     },
                     json,
                 )),
-                MarkCommands::Log { mark: m, limit } => {
-                    rt.block_on(mark::log(target, &m, limit, json))
+                MarkCommands::Moves { mark: m, limit } => {
+                    rt.block_on(mark::moves(target, &m, limit, json))
                 }
                 MarkCommands::Delete { mark: m, yes } => {
                     if !yes {
@@ -2087,20 +2091,28 @@ fn main() {
                     }
                     rt.block_on(mark::delete(target, &m, json))
                 }
-                MarkCommands::Report {
+                MarkCommands::Log {
+                    mark: m,
                     commit,
-                    name,
                     body,
                     body_file,
                     url,
                     move_id,
+                    limit,
                 } => {
-                    let body = commands::report::read_body(body, body_file.as_deref())?;
-                    rt.block_on(commands::report::file(
+                    use commands::mark_log;
+                    if body.is_none() && body_file.is_none() {
+                        return match commit {
+                            Some(c) => rt.block_on(mark_log::show(target, &m, &c, json)),
+                            None => rt.block_on(mark_log::list(target, &m, limit, json)),
+                        };
+                    }
+                    let body = mark_log::read_body(body, body_file.as_deref())?;
+                    rt.block_on(mark_log::write(
                         target,
-                        commands::report::ReportArgs {
-                            commit,
-                            name,
+                        mark_log::LogArgs {
+                            commit: commit.unwrap_or_default(),
+                            mark: m,
                             body,
                             url,
                             move_id,
@@ -2120,8 +2132,7 @@ fn main() {
                     state_file,
                     once,
                     no_checkout,
-                    no_grant,
-                    report_name,
+                    no_grant: _,
                     wait,
                 } => rt.block_on(mark::follow(
                     target,
@@ -2135,45 +2146,11 @@ fn main() {
                         state_file,
                         once,
                         checkout: !no_checkout,
-                        no_grant,
-                        report_name,
                         wait_seconds: wait.clamp(1, 55),
                     },
                     json,
                 )),
             }
-        })(),
-
-        Commands::Report {
-            commit,
-            name,
-            body,
-            body_file,
-            url,
-            move_id,
-            repo,
-            remote,
-            json,
-        } => (|| {
-            let target =
-                commands::access::RepoTarget::resolve(&cwd, repo.as_deref(), remote.as_deref())?;
-            use commands::report;
-            if body.is_none() && body_file.is_none() {
-                return rt.block_on(report::list(target, &commit, name.as_deref(), json));
-            }
-            let body = report::read_body(body, body_file.as_deref())?;
-            rt.block_on(report::file(
-                target,
-                report::ReportArgs {
-                    commit,
-                    name: name.unwrap_or_default(),
-                    body,
-                    url,
-                    move_id,
-                    progress: None,
-                },
-                json,
-            ))
         })(),
 
         Commands::Retention {
@@ -3211,11 +3188,7 @@ fn help_groups() -> Vec<HelpGroup> {
             "Marks & pages",
             BLUE,
             vec![
-                ("mark", "Move and follow marks: named pointers on main"),
-                (
-                    "report",
-                    "Say something about a commit, or read what was said",
-                ),
+                ("mark", "Move and follow marks, and read their logs"),
                 ("page", "Oak Pages sites served at https://NAME.oak.page/"),
             ],
         ),
@@ -3454,60 +3427,51 @@ mod tests {
     }
 
     #[test]
-    fn report_files_with_a_name_and_body_or_lists_without() {
-        assert!(Cli::try_parse_from(["oak", "report", "main"]).is_ok());
-        assert!(Cli::try_parse_from(["oak", "report", "main", "--name", "tests"]).is_ok());
+    fn mark_log_writes_shows_or_lists() {
+        for args in [
+            vec!["oak", "mark", "log", "web"],
+            vec!["oak", "mark", "log", "web", "-n", "5"],
+            vec!["oak", "mark", "log", "web", "main"],
+            vec!["oak", "mark", "log", "web", "--body", "live"],
+            vec!["oak", "mark", "log", "web", "3f2a8b1c", "--body-file", "-"],
+            vec![
+                "oak",
+                "mark",
+                "log",
+                "web",
+                "main",
+                "--body",
+                "ok",
+                "--url",
+                "https://x",
+                "--move-id",
+                "3",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(&args).is_ok(), "{args:?}");
+        }
+        // --url and --move-id go with a body; one body at a time.
+        assert!(Cli::try_parse_from(["oak", "mark", "log", "web", "--url", "u"]).is_err());
         assert!(Cli::try_parse_from([
             "oak",
-            "report",
-            "main",
-            "--name",
-            "tests",
-            "--body",
-            "ok",
-            "--url",
-            "https://x",
-            "--move-id",
-            "3",
-            "--json",
-            "--repo",
-            "acme/demo",
-            "--server",
-            "https://oak.example",
-        ])
-        .is_ok());
-        assert!(
-            Cli::try_parse_from(["oak", "report", "main", "--name", "t", "--body-file", "-"])
-                .is_ok()
-        );
-        // A body needs a name; --url and --move-id need a body.
-        assert!(Cli::try_parse_from(["oak", "report", "main", "--body", "ok"]).is_err());
-        assert!(
-            Cli::try_parse_from(["oak", "report", "main", "--name", "t", "--url", "u"]).is_err()
-        );
-        assert!(Cli::try_parse_from([
-            "oak",
-            "report",
-            "main",
-            "--name",
-            "t",
+            "mark",
+            "log",
+            "web",
             "--body",
             "a",
             "--body-file",
             "f",
         ])
         .is_err());
-        // `oak mark report` still files one, and stays out of help.
-        assert!(Cli::try_parse_from([
-            "oak", "mark", "report", "main", "--name", "tests", "--body", "ok",
-        ])
-        .is_ok());
         let help = <Cli as clap::CommandFactory>::command()
             .find_subcommand_mut("mark")
             .unwrap()
             .render_long_help()
             .to_string();
-        assert!(!help.contains("\n  report "), "{help}");
+        assert!(
+            help.contains("\n  log ") && help.contains("\n  moves "),
+            "{help}"
+        );
     }
 
     #[test]
@@ -4002,6 +3966,8 @@ mod tests {
             (&["--timings", "ci"], "oak mark"),
             (&["mount", "acme/web", "dir"], "oak worktree add"),
             (&["watch"], "oak commit"),
+            (&["report", "main", "--name", "web"], "oak mark log"),
+            (&["mark", "report", "web"], "oak mark log"),
             (&["grep", "--remote", "fn x"], "oak clone"),
             (&["mcp"], "https://oak.space/mcp"),
         ] {

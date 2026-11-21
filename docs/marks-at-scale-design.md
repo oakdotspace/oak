@@ -1,8 +1,10 @@
 # Marks for many deploys in one repo
 
 Status: phases 1–3 are built (folders, change events, pause, many marks per
-follower), and the check-then-deploy split below replaced `--on`. Phases 4
-and 5 are not built.
+follower), and the check-then-deploy split below replaced `--on`. Phase 4 is
+not built. Moves are no longer signed, so the grants this design once planned
+(grants v2, move-before-activate) are dropped, and reports became mark logs:
+what was done with a mark at a commit.
 
 ## What we want
 
@@ -33,7 +35,7 @@ Marks (`docs-pages/marks.md`, migration 0185, `oak_storage::marks`,
 agents). `requires` and required approvers existed for mark chains and were
 dropped (migration 0200). Moves are forward-only, rollback takes an
 admin or the owner group with `allow_group_rollback`, and every move is
-appended to `mark_moves` and signed as an `oak-release-grant-v1` grant.
+appended to `mark_moves`.
 `oak mark follow MARK --run SCRIPT` long-polls one mark and runs the script
 when the mark **moves**. History reads only the marks at the commits on screen,
 so thousands of marks are already fine there.
@@ -93,9 +95,9 @@ On a **change** event the follower checks the new head out and runs the
 check:
 
 - if it exits 0, moves the mark to that commit, then runs `--run` for that
-  move with its grant, like any move;
-- if it fails, files a failing report on that commit (the end of the log) and
-  leaves the mark where it is, on the last commit that worked.
+  move, like any move;
+- if it fails, writes the mark's failing log at that commit (the end of the
+  log) and leaves the mark where it is, on the last commit that worked.
 
 The next change tries again from the newest head, so a fix that lands after a
 break deploys on its own. On a **move** event (someone rolled back, or moved
@@ -103,12 +105,11 @@ it by hand) the follower deploys the mark's commit. When the deploy of a move
 the follower made itself fails, it rolls the mark back to where it was, which
 pauses it (or pauses it, when it may not roll back).
 
-Splitting the check from the deploy is what lets a deploy that checks a
-grant work: the check needs no grant, the move makes one, and the deploy
-gets it. So the mark's commit always means "passed and went out", the
-reports on the commits after it say why they didn't, and there's one mark
+Splitting the check from the deploy means the mark's commit always means
+"passed and went out", the mark's logs at the commits after it say why
+they didn't, and there's one mark
 per deployable thing. The scripts decide what "tests" and "deploy" mean; Oak
-only sees the move or the report. Without `--check` the follower deploys only
+only sees the move or the mark log. Without `--check` the follower deploys only
 what people move; without `--run` a pass only moves the mark.
 
 ### Holding, rolling back, signing off
@@ -124,11 +125,10 @@ what people move; without `--run` a pass only moves the mark.
 ### Who moves the mark
 
 The follower moves the mark, so the follower's agent needs to be allowed to:
-it's on the mark's owner group. For a protected mark (one with a fixed
-grant identity) the agent's key needs the `release` scope, which organization
-agents can hold and a person's agent key can't. That key lives on the deploy
-machine, so teammates and their agents ship by merging and never need release
-rights of their own. Who may pause, resume and roll back is the owner group,
+it's on the mark's owner group, with a key that has the `release` scope
+(which moves marks and writes nothing else). That key lives on the deploy
+machine, so teammates and their agents ship by merging and never need the
+right to move the mark themselves. Who may pause, resume and roll back is the owner group,
 as today.
 
 ### Many marks on one machine
@@ -144,9 +144,7 @@ past its cursor. Events coalesce per mark, marks run independently up to
 live in the follower's state file, keyed by mark.
 
 The script gets `OAK_MARK`, `OAK_MARK_PATHS`, `OAK_INPUTS`, `OAK_EVENT`
-(`change` or `move`) and the current `OAK_COMMIT`, `OAK_MOVE_ID`, `OAK_GRANT`.
-On a change event there's no move yet, so no grant: a deploy that needs one
-asks for it with the move the follower makes before activating (see Phases).
+(`change` or `move`) and the current `OAK_COMMIT` and `OAK_MOVE_ID`.
 
 ## Starting work from a good commit
 
@@ -177,25 +175,11 @@ Nothing per mark per commit.
 - "At or after" checks use `commit_main_reach` positions (migration 0190)
   instead of walking the chain.
 
-## Grants
-
-A move made by a follower after a change is signed like any move. Moves of
-marks with paths also name the inputs hash, which `oak-release-grant-v1`
-doesn't carry, so they use `oak-release-grant-v2` (the v1 fields renamed for
-marks, plus `inputs`). v1 stays frozen for marks without paths and the
-machines that check it.
-
-A deploy that must check a grant before activating (oak.space's own server
-does) needs the move before it activates: the follower builds and tests,
-moves the mark, gets the grant, then activates; if activation fails it rolls
-the mark back and reports. `--move-before-activate` names that order and
-`OAK_ACTIVATE` tells the script which half it's in.
-
 ## On the web
 
 A mark's page shows its folders and whether it's paused (Pause / Resume next
-to Move here and Roll back here), and the failing reports on the commits after
-it. "All marks" gets a "behind" filter. Settings → Marks edits paths in place
+to Move here and Roll back here), and its failing logs at the commits
+after it. "All marks" gets a "behind" filter. Settings → Marks edits paths in place
 in each mark's row.
 
 
@@ -205,11 +189,10 @@ in each mark's row.
    resume.
 2. **Change events.** `oak mark follow` hears changes, coalesces them, checks
    out only the mark's folders at the exact commit, moves the mark on success
-   and reports on failure. `--on`.
+   and logs failures. `--on`.
 3. **Many marks per follower.** `--match` and lists, one long-poll, `--jobs`,
    per-mark cursors.
-4. **Grants v2 and move-before-activate.**
-5. **Starting from good.** `oak start` picks its base from the marks covering
+4. **Starting from good.** `oak start` picks its base from the marks covering
    the task's folders.
 
 ## Open questions

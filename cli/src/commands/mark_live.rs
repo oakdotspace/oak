@@ -2,11 +2,11 @@
 //! deploy runs, and `oak mark watch`, which follows it from anywhere.
 //!
 //! A script marks its steps by printing a line `::step <name>` (stdout or
-//! stderr). While it runs, the follower replaces its report under the mark's
-//! name every few seconds and at each step change with a headline such as
+//! stderr). While it runs, the follower replaces the mark's log at the commit
+//! every few seconds and at each step change with a headline such as
 //! `checking 3f2a8b1c: nextest, 6m of ~13m`, the steps with their times, and
 //! the last lines of output. The estimates come from the last run of the same
-//! kind that passed, kept in the follower's state file. The report also
+//! kind that passed, kept in the follower's state file. The log also
 //! carries the same facts as data (`progress`), which the server keeps in
 //! memory for the mark's page and `oak mark watch`.
 
@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 
 use super::access::RepoTarget;
 use super::mark::send;
-use super::report::{post_report_with_timeout, ReportArgs};
+use super::mark_log::{post_log_with_timeout, LogArgs};
 use crate::output;
 
 /// What a script prints to start a step.
@@ -357,12 +357,12 @@ pub struct Reporter {
 }
 
 impl Reporter {
-    /// Start reporting `live` on `commit` under `name` (with `move_id`), its
-    /// headline starting with `label` (`checking 3f2a8b1c`).
+    /// Start writing `live` as `mark`'s log at `commit` (with `move_id`),
+    /// its headline starting with `label` (`checking 3f2a8b1c`).
     pub fn start(
         target: RepoTarget,
         commit: String,
-        name: String,
+        mark: String,
         move_id: Option<i64>,
         label: String,
         live: Live,
@@ -384,17 +384,17 @@ impl Reporter {
                     continue;
                 };
                 last = Some(Instant::now());
-                let args = ReportArgs {
+                let args = LogArgs {
                     commit: commit.clone(),
-                    name: name.clone(),
+                    mark: mark.clone(),
                     body,
                     url: None,
                     move_id,
                     progress: Some(wire),
                 };
-                if let Err(e) = post_report_with_timeout(&target, &args, PROGRESS_TIMEOUT).await {
+                if let Err(e) = post_log_with_timeout(&target, &args, PROGRESS_TIMEOUT).await {
                     if !warned {
-                        output::warning(&format!("couldn't report progress: {e}"));
+                        output::warning(&format!("couldn't write the mark log (progress): {e}"));
                         warned = true;
                     }
                 }

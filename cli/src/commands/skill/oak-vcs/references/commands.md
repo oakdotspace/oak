@@ -14,7 +14,7 @@ First compiled from `oak <command> --help` at v0.101 and updated incrementally s
 - [Account & repos](#account--repos): login/logout/whoami, auth status, repo list, repo visibility
 - [Groups and path rules](#groups-and-path-rules): groups, group, access, owners, approve, partial checkouts, repo move/adopt
 - [Roots](#roots): root list, show, create, archive, pull, push (separate timelines, release lines)
-- [Marks](#marks): mark list, show, create, move, rollback, log, report, follow (what has passed what; deploys)
+- [Marks](#marks): mark list, show, create, move, rollback, moves, log, follow (what has passed what; deploys)
 - [Sites](#sites): Oak Pages
 - [Retention](#retention): retention list, set, remove; expired history versions
 - [Repo health](#repo-health): doctor, doctor blob, doctor compact
@@ -876,11 +876,14 @@ the move. Marks live on the server.
 
 ```bash
 oak mark list --json                       # name, commit, behind, owner_group, paths, can_move
-oak mark show server-prod --json           # + current_move (mover, note, authorization_id)
+oak mark show server-prod --json           # + current_move (mover, note)
 oak mark create web --path services/web,libs/ui --owner-group web   # org owners/admins
 oak mark move web main --note "redeploy" --json
 oak mark rollback web 1d9e0c77 --json      # admins, or owners with --allow-group-rollback
-oak mark log web -n 20 --json              # moves, newest first, with their reports
+oak mark moves web -n 20 --json            # moves, newest first, with its log at each
+oak mark log web --json                    # its logs, newest first: what was done with it
+oak mark log web 3f2a8b1c                  # its log at one commit, in full
+oak mark log web --body "held: migration first"   # write one (at the mark's commit by default)
 oak mark list --changed --json             # marks whose folders changed at main's head
 oak mark pause web --note "bad config"     # stop change events; `oak mark resume web`
 oak mark follow web --check test.sh --run deploy.sh [--dir DIR] [--once] [-- ARGS]
@@ -892,25 +895,22 @@ oak mark watch web [--log] [--timeout S] [--json]   # follow its run; exit 0 pas
   is allowed, to redeploy); a commit off `main` is refused. Commits: `main`,
   a full hash, or a unique prefix (7+).
 - Moving takes the owner group (org agents on it count), or any writer
-  for a mark with no owner group. A mark with a fixed grant identity (set
-  through the API) is protected: an API key needs the `release` scope (an
-  org agent's key can hold it), and a person's agent key never moves it.
-- `--follower AGENT` lists who follows it: only followers get a
-  move's grant (`OAK_GRANT`), and report on its moves with a
-  read-only key; they can't move it. A create move is never deployed.
-  `follow` as a non-follower stops with an error unless `--no-grant`.
+  for a mark with no owner group. An API key needs the `write` or the
+  `release` scope (a deploy machine's org agent key: `read,release`).
+- `--follower AGENT` lists who follows it: only followers get
+  `OAK_REPO_ID`, and write its logs with a read-only key; they can't move
+  it. A create move is never deployed.
 - `follow --run` deploys each move: it checks the commit out into the work
   dir (a clone made the first time), runs the script with `OAK_COMMIT`, `OAK_MARK`,
-  `OAK_MOVE_ID`, `OAK_MOVE_KIND`, `OAK_LINE`, `OAK_REPO_ID`, and the move's
-  signed grant (`OAK_GRANT`, `OAK_GRANT_SIGNATURE`, base64; the deprecated
-  `OAK_CI_*` names are still set), and reports "deploying (move #N …)", then "live (move #N)" or "failed (move #N)"
-  followed by the output's tail. Newest move
+  `OAK_MOVE_ID`, `OAK_MOVE_KIND`, `OAK_LINE` and `OAK_REPO_ID`, and files the
+  mark's log there: "deploying (move #N …)", then "live (move #N)" or
+  "failed (move #N)" followed by the output's tail. Newest move
   wins; the state file makes restarts safe. `--once` exits after one move (0
   when none came). Under `--json` the script's stdout goes to stderr.
 - Scripts mark steps with `::step <name>` lines. While one runs, the
-  follower replaces its report every ~5 s and at each step:
+  follower replaces its log every ~5 s and at each step:
   `checking 3f2a8b1c: test, 6m of ~13m` (estimate from the last passing
-  run), the steps with their times, and the last 200 lines. Final reports
+  run), the steps with their times, and the last 200 lines. Final logs
   keep the words above. `oak mark watch MARK` prints each step as it starts
   (or why a change waits: follower offline, queued behind a commit) and
   exits 0 when the run passes or goes live, 1 when it fails or `--timeout`
@@ -921,7 +921,7 @@ oak mark watch web [--log] [--timeout S] [--json]   # follow its run; exit 0 pas
   (`changed: true` in `list`/`show`). `follow --check SCRIPT` then checks the
   head out, runs the check with `OAK_EVENT=change`, `OAK_COMMIT`,
   `OAK_INPUTS` and `OAK_MARK_PATHS`, and moves the mark there when it exits 0
-  (then `--run` deploys that move), or reports "failed (change)" and leaves
+  (then `--run` deploys that move), or logs "failed (change)" and leaves
   the mark on its last good commit. Each change runs once; the next change
   tries again. The follower's credential must be allowed to move the mark.
   When the deploy of its own move fails, it rolls the mark back (pausing it)
@@ -933,25 +933,17 @@ oak mark watch web [--log] [--timeout S] [--json]   # follow its run; exit 0 pas
   `./oak-marks`), up to `--jobs` scripts at once; `--once` handles one round
   and prints `handled[]` and `failed[]`.
 
-### oak report COMMIT [--name NAME] [--body TEXT | --body-file FILE] [--repo ORG/REPO] [-r URL] [--json]
-Free text about a commit, filed under a name (`tests`, `server-prod`, `review`).
-
-```bash
-oak report main --name tests --body "412 passed"
-oak report main --name tests --body-file report.md   # `-` for stdin
-oak report main --name tests --body "..." --url URL --move-id 12
-oak report main --json                              # the commit's reports
-oak report main --name tests                        # one report, in full
-```
-
-- Filing needs `--name` and a body; `--url` and `--move-id` need a body.
-  Without a body it lists (`commit`, `reports[]` with `name`, `headline`,
-  `body`, `url`, `move_id`, `reporter`, `updated_at`).
-- A report's first line is the headline shown on History, the rest is on the
-  commit's page; over 64 KiB its start and end are kept. Lists of moves carry
-  only `headline`. The next report under a name on a commit replaces it.
-  Whether a commit passed is a mark's move, not a report: read reports, move
-  marks. `oak mark report` still files one (hidden alias).
+- **Mark logs** (`oak mark log MARK [COMMIT]`) are what was done with a
+  mark at a commit: one per mark and commit, free text whose first line is
+  the headline; the next one there replaces it, and over 64 KiB its start and
+  end are kept. With `--body`/`--body-file` (`-` for stdin) it writes one
+  (`--url`, `--move-id` go with a body); with only COMMIT it shows that one
+  (`log` is null when there is none); with neither it lists the mark's logs
+  (`logs[]` with `mark`, `commit`, `headline`, `body`, `url`, `move_id`,
+  `author`, `updated_at`; `-n` for how many). Whether a commit passed is the
+  mark's move, not a log: read logs, move marks. `oak mark moves MARK` lists
+  the moves (what `oak mark log` listed before); `oak report` and `oak mark
+  report` are gone and point here.
 
 ## Sites
 

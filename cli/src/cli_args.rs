@@ -662,51 +662,6 @@ pub(super) enum Commands {
         json: bool,
     },
 
-    /// Say something about a commit, or read what was said
-    ///
-    /// With --name and --body (or --body-file), file a report on COMMIT
-    /// under that name (`tests`, `server-prod`, `review`). A report is free
-    /// text, usually markdown: its first line is the headline shown on
-    /// History, and the rest (a summary, numbers, the end of a log) is on the
-    /// commit's page. The next report under the same name replaces it.
-    /// Without a body, list the commit's reports (with --name, show that one
-    /// in full). Whether a commit passed something is a mark's move, not a
-    /// report.
-    #[command(group(clap::ArgGroup::new("content").args(["body", "body_file"])))]
-    Report {
-        /// `main`, a full hash or a unique prefix.
-        commit: String,
-        /// What it is about (needed to file one).
-        #[arg(long)]
-        name: Option<String>,
-        /// The report. Over 64 KiB, its start and end are kept.
-        #[arg(long, requires = "name")]
-        body: Option<String>,
-        /// Read the report from a file (`-` for stdin).
-        #[arg(long, value_name = "FILE", requires = "name")]
-        body_file: Option<PathBuf>,
-        /// A link to more.
-        #[arg(long, requires = "content")]
-        url: Option<String>,
-        /// The mark move it is about.
-        #[arg(long, requires = "content")]
-        move_id: Option<i64>,
-        /// The repository as OWNER/NAME, instead of this checkout's.
-        #[arg(long, value_name = "OWNER/NAME")]
-        repo: Option<String>,
-        /// Server URL (with --repo).
-        #[arg(
-            long = "server",
-            short_alias = 'r',
-            alias = "remote",
-            value_name = "URL"
-        )]
-        remote: Option<String>,
-        /// Emit machine-readable JSON.
-        #[arg(long)]
-        json: bool,
-    },
-
     /// Keep only the newest versions of files in a directory
     ///
     /// Older versions keep their commits and history, but the server stops
@@ -2972,8 +2927,8 @@ pub(super) enum MarkCommands {
         /// A line saying what the mark means.
         #[arg(long)]
         description: Option<String>,
-        /// An org agent that follows it: gets its moves' grants and
-        /// reports on them, but can't move it (repeatable).
+        /// An org agent that follows it: gets its moves and changes and
+        /// writes its logs, but can't move it (repeatable).
         #[arg(long = "follower", value_name = "AGENT")]
         followers: Vec<String>,
         /// A folder (or file) of main the mark is about; its followers hear
@@ -3067,8 +3022,8 @@ pub(super) enum MarkCommands {
         #[arg(long, default_value_t = 50, hide = true)]
         wait: u64,
     },
-    /// Show a mark's moves, newest first, with their reports
-    Log {
+    /// Show a mark's moves, newest first, with its log at each
+    Moves {
         /// The mark's name.
         mark: String,
         /// How many moves.
@@ -3083,30 +3038,37 @@ pub(super) enum MarkCommands {
         #[arg(short = 'y', long)]
         yes: bool,
     },
-    /// File a report on a commit (an alias of `oak report`)
-    #[command(hide = true)]
-    Report {
+    /// Read a mark's logs, or write what was done with it
+    ///
+    /// A mark log is what was done with a mark at one commit: its follower
+    /// checked it or deployed it, or you have something to say about it. It
+    /// is free text, usually markdown, whose first line is the headline. A
+    /// mark has one log per commit, and the next one there replaces it.
+    ///
+    /// With --body (or --body-file), write MARK's log at COMMIT (the mark's
+    /// commit by default). With only COMMIT, show the log there in full. With
+    /// neither, list the mark's logs, the newest first.
+    #[command(group(clap::ArgGroup::new("content").args(["body", "body_file"])))]
+    Log {
+        /// The mark's name.
+        mark: String,
         /// `main`, a full hash or a unique prefix.
-        commit: String,
-        /// What it is about.
-        #[arg(long)]
-        name: String,
-        /// The report. Over 64 KiB, its start and end are kept.
-        #[arg(
-            long,
-            conflicts_with = "body_file",
-            required_unless_present = "body_file"
-        )]
+        commit: Option<String>,
+        /// What was done. Over 64 KiB, its start and end are kept.
+        #[arg(long, conflicts_with = "body_file")]
         body: Option<String>,
-        /// Read the report from a file (`-` for stdin).
+        /// Read it from a file (`-` for stdin).
         #[arg(long, value_name = "FILE")]
         body_file: Option<PathBuf>,
         /// A link to more.
-        #[arg(long)]
+        #[arg(long, requires = "content")]
         url: Option<String>,
-        /// The mark move it is about.
-        #[arg(long)]
+        /// The move it is about.
+        #[arg(long, requires = "content")]
         move_id: Option<i64>,
+        /// How many logs to list.
+        #[arg(short = 'n', long, default_value_t = 20)]
+        limit: u32,
     },
     /// Check, move and deploy a mark
     ///
@@ -3114,17 +3076,16 @@ pub(super) enum MarkCommands {
     /// paths (OAK_EVENT=change): check the head out into a work dir (a clone
     /// of the repo, made the first time), run the check there (build and
     /// test), and move the mark to that commit when it passes. A failing
-    /// check is reported on the commit and the mark stays at its last good
-    /// commit. Moving the mark takes a credential that may move it.
+    /// check is reported and the mark stays at its last good commit. Moving
+    /// the mark takes a credential that may move it.
     ///
     /// With `--run`, deploy each move of the mark (the follower's own and
     /// anyone's by hand or rollback): check the commit out and run the
-    /// script with OAK_COMMIT, OAK_MARK, OAK_MOVE_ID, OAK_REPO_ID and the
-    /// move's signed grant (OAK_GRANT, OAK_GRANT_SIGNATURE). When the deploy
-    /// of a move the follower made fails, it rolls the mark back (which
-    /// pauses it), or pauses it when it may not roll back.
+    /// script with OAK_COMMIT, OAK_MARK, OAK_MOVE_ID and OAK_REPO_ID. When
+    /// the deploy of a move the follower made fails, it rolls the mark back
+    /// (which pauses it), or pauses it when it may not roll back.
     ///
-    /// Reports go on each commit under the mark's name (see `oak report`):
+    /// What it does is the mark's log at each commit (see `oak mark log`):
     /// "checking", "passed" or "failed", then "deploying", "live" or
     /// "failed" with the end of the output.
     ///
@@ -3172,14 +3133,9 @@ pub(super) enum MarkCommands {
         /// Run the script in the work dir without checking anything out.
         #[arg(long)]
         no_checkout: bool,
-        /// Run the script even when the server sends no grant (when this
-        /// credential isn't one of the mark's followers). Without it that is
-        /// an error.
-        #[arg(long)]
+        /// Accepted and ignored (moves no longer carry a grant).
+        #[arg(long, hide = true)]
         no_grant: bool,
-        /// The name reports go under (default: the mark's).
-        #[arg(long)]
-        report_name: Option<String>,
         /// Seconds each request waits for a move.
         #[arg(long, default_value_t = 50, hide = true)]
         wait: u64,

@@ -55,8 +55,8 @@ on that group count.
 ```bash
 oak mark list --json                          # each mark, its commit, how far behind main
 oak mark show server-prod --json
-oak mark log server-prod -n 20 --json         # moves with their reports
-oak report main --name tests --body "412 passed"   # `oak report main` lists them
+oak mark log server-prod -n 20 --json         # its logs: what was checked and deployed
+oak mark moves server-prod --json             # its moves, each with its log there
 ```
 
 **Agent norm: never move, pause, resume or roll back a mark that deploys or
