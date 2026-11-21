@@ -1021,13 +1021,18 @@ fn main() {
         Commands::Finish {
             desc,
             desc_file,
+            keep_worktree,
             json,
         } => read_desc_input("oak finish", desc, desc_file).and_then(|description| {
             if json {
-                rt.block_on(commands::finish::run_json(&cwd, &description))
-                    .and_then(|result| output::print_json(&result))
+                rt.block_on(commands::finish::run_json(
+                    &cwd,
+                    &description,
+                    keep_worktree,
+                ))
+                .and_then(|result| output::print_json(&result))
             } else {
-                rt.block_on(commands::finish::run(&cwd, &description))
+                rt.block_on(commands::finish::run(&cwd, &description, keep_worktree))
             }
         }),
         Commands::Branch {
@@ -2767,8 +2772,10 @@ fn main() {
             summary,
             name,
             no_push,
-            clean,
+            dir,
+            no_build_cache,
             worktree,
+            clean: _,
             good: _,
             tip: _,
             json,
@@ -2778,15 +2785,24 @@ fn main() {
             name.as_deref(),
             commands::start::StartOptions {
                 no_push,
-                clean,
-                worktree,
+                dir: dir.or(worktree.flatten()),
+                build_cache: !no_build_cache,
             },
             json,
         )),
         Commands::Worktree { action } => match action {
-            WorktreeCommands::Add { dir, branch, json } => {
-                rt.block_on(commands::worktree::add(&cwd, &dir, branch.as_deref(), json))
-            }
+            WorktreeCommands::Add {
+                dir,
+                branch,
+                no_build_cache,
+                json,
+            } => rt.block_on(commands::worktree::add(
+                &cwd,
+                &dir,
+                branch.as_deref(),
+                !no_build_cache,
+                json,
+            )),
             WorktreeCommands::List { json } => commands::worktree::list(&cwd, json),
             WorktreeCommands::Remove { dir, force, json } => {
                 rt.block_on(commands::worktree::remove(&cwd, &dir, force, json))
@@ -3035,10 +3051,7 @@ fn print_help() {
     for (cmd, desc) in [
         ("oak init", "Create a repository in the current directory"),
         ("oak clone ORG/REPO", "Or clone an existing one"),
-        (
-            "oak start \"SUMMARY\"",
-            "Start a task: a branch kept merged and pushed",
-        ),
+        ("oak start \"SUMMARY\"", "Start a task in its own worktree"),
         ("oak commit", "Checkpoint your work locally"),
         ("oak merge", "Squash-merge the task onto main"),
         ("oak push --repo ORG/REPO", "First push of a new repo"),
@@ -3118,7 +3131,7 @@ fn help_groups() -> Vec<HelpGroup> {
             "Branches & tasks",
             YELLOW,
             vec![
-                ("start", "Start a task: a new branch, described and pushed"),
+                ("start", "Start a task in a new worktree on a new branch"),
                 ("switch", "Switch to or create a branch"),
                 ("branch", "List, inspect, review, or rename branches"),
                 ("desc", "Set the branch description (the merge message)"),

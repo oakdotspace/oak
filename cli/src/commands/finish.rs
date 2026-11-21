@@ -31,21 +31,69 @@ pub struct FinishJson {
     /// Whether the finished branch still merges into its parent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub merge_check: Option<super::merge_check::MergeCheckJson>,
+    /// Finishing in a worktree made by `oak start` deletes it once
+    /// everything is published; this says whether it did. Absent in an
+    /// ordinary checkout.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<super::worktree::FinishedWorktreeJson>,
+    pub recommended_next_commands: Vec<String>,
 }
 
-pub async fn run(path: &Path, description: &str) -> Result<()> {
-    let finished = run_inner(path, description).await?;
+pub async fn run(path: &Path, description: &str, keep_worktree: bool) -> Result<()> {
+    let root = crate::resolve::resolve(path)?.work_tree;
+    let mut finished = run_inner(path, description).await?;
     if let Some(check) = &finished.merge_check {
         check.report(&finished.branch);
+    }
+    clean_up_worktree(&root, &mut finished, keep_worktree).await;
+    if let Some(worktree) = &finished.worktree {
+        if worktree.removed {
+            output::item(&format!("Removed the worktree {}", worktree.path));
+            if let Some(home) = &worktree.home {
+                output::item(&format!("Next: cd {}", output::shell_quote(home)));
+            }
+        } else if let Some(reason) = &worktree.kept_reason {
+            output::item(&format!("Kept the worktree {} ({reason})", worktree.path));
+        }
     }
     Ok(())
 }
 
-pub async fn run_json(path: &Path, description: &str) -> Result<FinishJson> {
+pub async fn run_json(path: &Path, description: &str, keep_worktree: bool) -> Result<FinishJson> {
+    let root = crate::resolve::resolve(path)?.work_tree;
     output::begin_capture();
     let result = run_inner(path, description).await;
     let _captured = output::end_capture();
-    result
+    let mut finished = result?;
+    clean_up_worktree(&root, &mut finished, keep_worktree).await;
+    Ok(finished)
+}
+
+/// After a complete finish in a worktree: delete it, unless asked to keep
+/// it or the branch conflicts with main (resolving that needs the
+/// checkout). Runs once `run_inner` has dropped its database handles.
+async fn clean_up_worktree(root: &Path, finished: &mut FinishJson, keep_worktree: bool) {
+    let conflicts = finished
+        .merge_check
+        .as_ref()
+        .is_some_and(|check| check.status == super::merge_check::STATUS_CONFLICTS);
+    let keep = if keep_worktree {
+        Some("keep_worktree")
+    } else if conflicts {
+        Some("merge_conflicts")
+    } else {
+        None
+    };
+    finished.worktree = super::worktree::finish_cleanup(root, &finished.branch, keep).await;
+    if let Some(worktree) = &finished.worktree {
+        if worktree.removed {
+            if let Some(home) = &worktree.home {
+                finished
+                    .recommended_next_commands
+                    .push(format!("cd {}", output::shell_quote(home)));
+            }
+        }
+    }
 }
 
 struct FinishRemotePreflight {
@@ -371,6 +419,8 @@ async fn run_inner(path: &Path, description: &str) -> Result<FinishJson> {
         unpushed_after,
         impact,
         merge_check,
+        worktree: None,
+        recommended_next_commands: Vec::new(),
     })
 }
 

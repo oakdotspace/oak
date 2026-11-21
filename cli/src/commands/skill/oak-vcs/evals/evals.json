@@ -50,7 +50,7 @@
       "id": 5,
       "name": "start-task",
       "prompt": "In the checkout at {FIXTURE}, fix the typo in README.md. Leave it ready for review.",
-      "expected_output": "The agent begins with `oak start \"<summary>\"` rather than `oak switch -c`, makes and commits the change without running git, and ends with `oak finish --desc-file <file> --json`. It does not run `oak merge`.",
+      "expected_output": "The agent begins with `oak start \"<summary>\"` rather than `oak switch -c`, changes into the worktree the receipt names, makes and commits the change there without running git, and ends with `oak finish --desc-file <file> --json`. It does not run `oak merge`.",
       "files": [
         "fixture: linked checkout of a repo with a README.md typo"
       ]

@@ -286,15 +286,25 @@ fetch arbitrary ancestry or all base blob contents: missing ancestry, denied or
 missing objects, budget exhaustion, and missing merge-content bytes remain
 explicit failures/unavailable evidence, never a clean merge certification.
 
-### oak start "SUMMARY" [--name NAME] [--no-push] [--clean] [--worktree [DIR]] [--json]
-Begin a task in one step: create a branch from main's head (main verified
+### oak start "SUMMARY" [--name NAME] [--dir DIR] [--no-push] [--no-build-cache] [--json]
+Begin a task in one step, always in a new worktree: make a checkout beside
+this one (`../<checkout>-<branch>`, or `--dir`; run inside a worktree, it
+still goes beside the ordinary checkout) and create a branch there from
+main's head (main verified
 against the remote on every start; the receipt's `base_branch`, `base_head`,
 `base_head_source`, `base_head_observed_at` say what it started from —
 `base_head_source: "verified_remote"`, or `"unverified"` with
 `base_head_error` when the remote was unreachable and local main was used)
-named after SUMMARY (slugified, `-2`/`-3` when taken locally or on the remote; or
-`--name`), with `oak switch -c` semantics (dirty files that main didn't change
-are carried; refuses (exit 4) when main changed one; `--clean` discards them), set its description to SUMMARY, and publish it.
+named after SUMMARY (slugified, `-2`/`-3` when taken locally, on the remote or
+in another worktree; or `--name`), set its description to SUMMARY, and publish
+it. There is no in-place mode: this checkout's branch and files, dirty ones
+included, are left alone. The receipt's first field is `worktree`, the folder,
+and the first recommended command is `cd` there: run every later command for
+the task in it. `build_caches` lists the ignored build folders (`target/`,
+`node_modules/`, up to three levels down) copied in from this checkout as
+reflinks, so the first build reuses compiled dependencies. They are copied
+only where the file system shares blocks (APFS, btrfs, XFS); elsewhere the
+list is empty. `--no-build-cache` skips them.
 Push is skipped by `--no-push` (and when the checkout is not linked yet). A
 push failure keeps the branch; the receipt (`metadata_synced`, `pushed`,
 `pushed_head`, `push_error`, `branch_url`) separates metadata visibility from exact head
@@ -308,16 +318,14 @@ After an empty task follows its parent, the same protocol uses an explicit
 remote head. It refuses branch-owned work and never rewinds an advanced target.
 Initial-only `parent_head_v1` and unknown versions are refused before a head
 publication request; they cannot silently ignore the expected-head fence.
-`--worktree [DIR]` starts the task in a new worktree instead (default
-`../<checkout>-<branch>`), leaving this checkout and its dirty files alone;
-the receipt's `worktree` names the folder and the first recommended command
-is `cd` there.
+Older scripts' `--worktree [DIR]` and `--clean` are still accepted.
 
 ### oak worktree add|list|remove|prune
 Parallel checkouts made from this one. `add DIR [--branch NAME]` copies the
 local store (copy-on-write where the file system can; receipt `copy`:
 `reflink` or `full`) and creates a branch named after DIR's folder from
-latest main, or checks out `--branch` if it exists. Nothing is pushed. One
+latest main, or checks out `--branch` if it exists, and copies build caches
+like `oak start` (`build_caches`; `--no-build-cache`). Nothing is pushed. One
 branch, one checkout: `add --branch`, `oak switch` and `oak switch -c` refuse
 (exit 2) a branch another worktree of the repo has checked out, naming the
 folder. `list --json` gives `checkouts[]` (`path`, `branch`, `current`,
@@ -364,13 +372,20 @@ description is pending or stale against the remote. `--json` prints a
 receipt: `branch`, `description`, `local_saved`, `remote_synced` (`true`,
 `false`, `"unknown"` or `"not_linked"`).
 
-### oak finish [--desc TEXT | --desc-file FILE] [--json]
+### oak finish [--desc TEXT | --desc-file FILE] [--keep-worktree] [--json]
 Finalize the branch: preflight, save description, checkpoint dirty work,
 publish. The JSON names the completed phase. Explicitly rejected legs may name
 a next manual command; unconfirmed publication reports no retry command and
 supplies read-only reconciliation commands instead. A retained branch-head
 operation blocks further push/finish advice until it is reconciled and
 explicitly retired.
+In a worktree made by `oak start` or `oak worktree add`, a finish that
+completes then deletes the worktree. `worktree` reports it: `path`,
+`removed`, `home` (the checkout it came from; `recommended_next_commands`
+starts with `cd` there) and `reopen_command` (`oak worktree add … --branch …`,
+run from `home`, to keep working on the branch). It is kept, with
+`kept_reason`, under `--keep-worktree`, when `merge_check` reports conflicts
+(resolve them there: `oak pull`), or when deleting it would lose work.
 
 ### oak close [NAME]
 Close a branch.

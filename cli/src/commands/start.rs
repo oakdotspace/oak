@@ -1,15 +1,20 @@
 //! `oak start "<task summary>"` — begin an agent task in one step.
 //!
 //! 1. Name a branch after the summary (slugified; `-2`, `-3`, ... when the
-//!    name is taken locally or on the remote), or use `--name`.
-//! 2. Create it from latest available main with `oak switch -c` semantics
-//!    (dirty files carried over; `--clean` discards them), at main's head.
-//! 3. Set the branch description to the summary.
-//! 4. Push it immediately so the task is visible on the server (skipped by
+//!    name is taken locally, on the remote, or in another worktree), or use
+//!    `--name`.
+//! 2. Make a worktree for it beside this checkout (`--dir` picks another
+//!    folder) and create the branch there from latest main, at main's head.
+//!    There is no in-place mode: this checkout's files and branch are left
+//!    as they are, so parallel tasks never share a working tree.
+//! 3. Copy this checkout's build caches into the worktree as reflinks.
+//! 4. Set the branch description to the summary.
+//! 5. Push it immediately so the task is visible on the server (skipped by
 //!    `--no-push`, and when the checkout is not linked to a remote yet).
 //!
-//! A push failure does not undo the branch: the task has started, and the
-//! receipt names what to retry.
+//! A push failure does not undo the branch or the worktree: the task has
+//! started, and the receipt names what to retry. `oak finish` in the
+//! worktree removes it once everything is published.
 
 use std::path::Path;
 
@@ -27,14 +32,17 @@ const MAX_SLUG_LEN: usize = 48;
 #[derive(Clone, Debug, Default)]
 pub struct StartOptions {
     pub no_push: bool,
-    pub clean: bool,
-    /// Start in a new worktree: `Some(None)` for the default folder beside
-    /// this checkout, `Some(Some(dir))` for `dir`.
-    pub worktree: Option<Option<std::path::PathBuf>>,
+    /// Folder for the worktree; `None` for the default beside this checkout.
+    pub dir: Option<std::path::PathBuf>,
+    /// Copy build caches into the worktree.
+    pub build_cache: bool,
 }
 
 #[derive(Serialize)]
 pub struct StartJson {
+    /// The worktree the task runs in. First, because the agent's next step
+    /// is to `cd` there: every later command for this task runs in it.
+    pub worktree: String,
     pub schema_version: u32,
     pub kind: &'static str,
     pub branch: String,
@@ -69,9 +77,8 @@ pub struct StartJson {
     /// Why `base_head` could not be verified, when it could not.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_head_error: Option<String>,
-    /// The new worktree the task started in (`--worktree`).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub worktree: Option<String>,
+    /// Build caches copied into the worktree from this checkout.
+    pub build_caches: Vec<super::worktree::BuildCacheJson>,
     pub recommended_next_commands: Vec<String>,
 }
 
@@ -156,7 +163,7 @@ fn linked(repo: &dyn Repository) -> bool {
     .all(|key| repo.get_metadata(*key).ok().flatten().is_some())
 }
 
-/// `oak start "<summary>" [--name NAME] [--no-push] [--clean] [--json]`.
+/// `oak start "<summary>" [--name NAME] [--dir DIR] [--no-push] [--json]`.
 pub async fn run(
     path: &Path,
     summary: &str,
@@ -198,36 +205,27 @@ pub async fn run(
     };
     drop(repo);
 
-    // `--worktree`: everything below runs in a new checkout made from this
-    // one, which starts with no files, so there is nothing to carry.
-    let prepared = match &options.worktree {
-        Some(dir) => {
-            let dir = dir
-                .clone()
-                .unwrap_or_else(|| super::worktree::default_dir(&ctx.work_tree, &branch));
-            Some(super::worktree::prepare(&ctx, path, &dir)?)
-        }
-        None => None,
-    };
-    let worktree_root = prepared.as_ref().map(|p| p.root.clone());
-    let path: &Path = worktree_root.as_deref().unwrap_or(path);
-    let ctx = match &worktree_root {
-        Some(root) => crate::resolve::resolve(root)?,
-        None => ctx,
-    };
-    let options = StartOptions {
-        clean: options.clean || prepared.is_some(),
-        ..options
-    };
+    // Everything below runs in a new checkout made from this one. It starts
+    // with no files, so there is nothing to carry. Run inside a worktree,
+    // the new one still goes beside the ordinary checkout.
+    let dir = options.dir.clone().unwrap_or_else(|| {
+        super::worktree::default_dir(&super::worktree::home_checkout(&ctx.work_tree), &branch)
+    });
+    let prepared = super::worktree::prepare(&ctx, path, &dir)?;
+    let worktree_root = prepared.root.clone();
+    let source_root = ctx.work_tree.clone();
+    let path: &Path = &worktree_root;
+    let ctx = crate::resolve::resolve(&worktree_root)?;
 
     // `oak switch -c` runs its own runtime for the main refresh, so it must
     // run off this one's worker threads.
-    let policy = super::switch::WorktreePolicy::from_clean_flag(options.clean);
     let created = {
         let (path, branch) = (path.to_path_buf(), branch.clone());
-        tokio::task::spawn_blocking(move || super::switch::create(&path, &branch, policy))
-            .await
-            .map_err(|e| OakError::Io(std::io::Error::other(e)))??
+        tokio::task::spawn_blocking(move || {
+            super::switch::create(&path, &branch, super::switch::WorktreePolicy::Discard)
+        })
+        .await
+        .map_err(|e| OakError::Io(std::io::Error::other(e)))??
     };
     let main_observation = created.base.main();
     // Failing to verify main is reported even when main turned out not to
@@ -253,17 +251,21 @@ pub async fn run(
         ),
     };
     let base_description = main_observation.describe();
+    let build_caches = if options.build_cache {
+        super::worktree::seed_build_caches(&source_root, &worktree_root)
+    } else {
+        Vec::new()
+    };
     // The branch exists in the worktree now: keep it from here on, even if
     // the push below fails.
-    if let Some(prepared) = prepared {
-        prepared.keep()?;
-    }
+    prepared.keep()?;
     let repo = ctx.open()?;
     repo.edit_branch_description(&branch, summary)?;
 
     let intended_head = repo.get_branch_head(&branch)?.map(|head| head.to_string());
     let is_linked = linked(repo.as_ref());
     let mut receipt = StartJson {
+        worktree: worktree_root.display().to_string(),
         schema_version: 1,
         kind: "start",
         branch: branch.clone(),
@@ -279,13 +281,11 @@ pub async fn run(
         base_head_source,
         base_head_observed_at,
         base_head_error,
-        worktree: worktree_root
-            .as_ref()
-            .map(|root| root.display().to_string()),
-        recommended_next_commands: worktree_root
-            .iter()
-            .map(|root| format!("cd {}", output::shell_quote(&root.display().to_string())))
-            .collect(),
+        build_caches,
+        recommended_next_commands: vec![format!(
+            "cd {}",
+            output::shell_quote(&worktree_root.display().to_string())
+        )],
     };
     if is_linked {
         if let (Some(remote), Ok((owner, name))) = (
@@ -379,9 +379,7 @@ pub async fn run(
         return output::print_json(&receipt);
     }
     output::success(&format!("Started task on branch '{branch}': {summary}"));
-    if let Some(root) = &receipt.worktree {
-        output::item(&format!("In a new worktree: {root}"));
-    }
+    output::item(&format!("In a new worktree: {}", receipt.worktree));
     match (&created.base, &receipt.base_head) {
         (BranchBase::Main(main), Some(head)) if main.is_verified() => output::item(&format!(
             "Based on main {} (verified against the remote)",
@@ -411,6 +409,11 @@ pub async fn run(
     } else if let Some(reason) = &receipt.push_skipped_reason {
         output::item(&format!("Not pushed ({reason})"));
     }
+    super::worktree::report_build_caches(&receipt.build_caches);
+    output::item(&format!(
+        "Next: cd {}",
+        output::shell_quote(&receipt.worktree)
+    ));
     Ok(())
 }
 

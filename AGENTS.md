@@ -30,7 +30,8 @@ The short version:
 - Lost? `oak agent state --json --compact`.
 
 ```bash
-oak start "task summary"         # every task starts here: branch from main's head, described, pushed
+oak start "task summary" --json  # every task starts here: new worktree, branch from main's head, described, pushed
+cd <worktree>                    # the receipt's first field; run everything for the task there
 oak status --json --compact
 oak diff --print                 # working tree vs HEAD
 oak diff --branch --stat         # the whole branch vs main
@@ -41,13 +42,14 @@ oak log --remote --json -n 20    # remote main's history
 
 ## Parallel tasks
 
-Give each task its own worktree, and never work in a shared or long-lived
-checkout:
+`oak start` always makes a new worktree beside the checkout it runs in, so
+parallel tasks never share a working tree. Build caches (`target/`,
+`node_modules/`) are copied in as reflinks, so the first build isn't cold.
 
 ```bash
-oak start "<summary>" --worktree --json   # new checkout beside this one; `worktree` names it
-cd <worktree>                             # work and `oak finish` there
-oak worktree remove <worktree>            # once the branch is pushed or merged
+oak start "<summary>" --json   # `worktree` (the first field) names the new checkout
+cd <worktree>                  # work and `oak finish` there
+oak finish --desc-file F --json   # publishes, then deletes the worktree; `cd` back as it recommends
 ```
 
 With no checkout yet, clone once first: `oak clone oak/oak --shallow`.

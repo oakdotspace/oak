@@ -45,6 +45,11 @@ struct Entry {
     /// Made by `oak worktree add`, so `oak worktree remove` may delete it.
     #[serde(default)]
     worktree: bool,
+    /// For a worktree: the ordinary checkout it was made from, followed
+    /// through worktrees made from worktrees. New worktrees go beside it,
+    /// and `oak finish` sends the agent back to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    home: Option<PathBuf>,
 }
 
 struct RegistryLock {
@@ -182,17 +187,49 @@ fn register(source: &Path, worktree: &Path, identity: &str) -> Result<()> {
         .retain(|entry| entry.path != worktree && entry.path.join(".oak").is_dir());
     if !registry.checkouts.iter().any(|entry| entry.path == source) {
         registry.checkouts.push(Entry {
-            path: source,
+            path: source.clone(),
             repo: identity.to_string(),
             worktree: false,
+            home: None,
         });
     }
+    let home = home_in(&registry, &source).unwrap_or(source);
     registry.checkouts.push(Entry {
         path: worktree,
         repo: identity.to_string(),
         worktree: true,
+        home: Some(home),
     });
     save_registry(&lock, &registry)
+}
+
+/// The ordinary checkout the worktree at `root` was made from, when `root`
+/// is a registered worktree that recorded it.
+fn home_in(registry: &Registry, root: &Path) -> Option<PathBuf> {
+    registry
+        .checkouts
+        .iter()
+        .find(|entry| entry.path == root && entry.worktree)
+        .and_then(|entry| entry.home.clone())
+}
+
+/// The checkout new worktrees of `root` go beside: `root` itself, or, when
+/// `root` is a worktree, the ordinary checkout it came from (if still
+/// there). Keeps `oak start` run inside a worktree from nesting names.
+pub(crate) fn home_checkout(root: &Path) -> PathBuf {
+    let root = canonical(root);
+    home_in(&load_registry(), &root)
+        .filter(|home| home.join(".oak").is_dir())
+        .unwrap_or(root)
+}
+
+/// Whether `root` is a worktree made by `oak start` or `oak worktree add`.
+pub(crate) fn is_worktree(root: &Path) -> bool {
+    let root = canonical(root);
+    load_registry()
+        .checkouts
+        .iter()
+        .any(|entry| entry.path == root && entry.worktree)
 }
 
 // ---------------------------------------------------------------------------
@@ -407,6 +444,167 @@ fn copy_hooks(source_oak: &Path, target_oak: &Path) -> Result<()> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Build caches
+
+/// Folder names that hold build output or installed dependencies. A fresh
+/// checkout without them rebuilds everything from scratch.
+const BUILD_CACHE_DIRS: [&str; 2] = ["target", "node_modules"];
+
+/// How deep below the checkout root to look for them (`server/target` is
+/// depth 2, `apps/web/node_modules` depth 3).
+const BUILD_CACHE_DEPTH: usize = 3;
+
+/// A build cache copied into a new worktree.
+#[derive(Debug, Clone, Serialize)]
+pub struct BuildCacheJson {
+    /// Relative to the checkout root, with `/` separators.
+    pub path: String,
+    /// Always `"reflink"`: caches are only copied where the copy shares
+    /// blocks with the source, so it costs no disk until written.
+    pub copy: &'static str,
+}
+
+/// Copy the source checkout's build caches (`target/`, `node_modules/`)
+/// into the new worktree, so its first build reuses compiled dependencies
+/// instead of starting cold. Only ignored folders are copied, and only as
+/// reflinks (APFS clonefile, Linux FICLONE): where the file system can't
+/// share blocks, nothing is copied, because a full copy of a build cache
+/// costs more disk than it saves time. Best-effort: a folder that fails is
+/// left out and the worktree is still usable.
+pub(crate) fn seed_build_caches(source: &Path, target: &Path) -> Vec<BuildCacheJson> {
+    let Ok(ignore) = oak_core::IgnorePatterns::new(target) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    find_build_caches(source, Path::new(""), 1, &mut found);
+    let mut seeded = Vec::new();
+    for rel in found {
+        let to = target.join(&rel);
+        // The folder holding the cache must be part of the new checkout, the
+        // cache itself must not be, and nothing may be there yet.
+        let parent_present = to.parent().is_some_and(Path::is_dir);
+        if !parent_present || to.symlink_metadata().is_ok() || !ignore.is_ignored(&rel, true) {
+            continue;
+        }
+        if reflink_tree(&source.join(&rel), &to) {
+            seeded.push(BuildCacheJson {
+                path: rel
+                    .components()
+                    .map(|part| part.as_os_str().to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("/"),
+                copy: "reflink",
+            });
+        }
+    }
+    seeded
+}
+
+fn find_build_caches(root: &Path, rel: &Path, depth: usize, found: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(root.join(rel)) else {
+        return;
+    };
+    let mut entries: Vec<_> = entries.flatten().collect();
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        // `file_type` does not follow symlinks: a linked folder is skipped.
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.') {
+            continue;
+        }
+        let child = rel.join(&*name);
+        if BUILD_CACHE_DIRS.contains(&&*name) {
+            found.push(child);
+        } else if depth < BUILD_CACHE_DEPTH {
+            find_build_caches(root, &child, depth + 1, found);
+        }
+    }
+}
+
+/// Reflink the folder `from` to `to` (which must not exist). On failure
+/// nothing is left at `to`.
+#[cfg(target_vendor = "apple")]
+fn reflink_tree(from: &Path, to: &Path) -> bool {
+    // clonefile(2) clones a whole directory hierarchy in one call.
+    let ok = reflink(from, to);
+    if !ok {
+        let _ = fs::remove_dir_all(to);
+    }
+    ok
+}
+
+#[cfg(target_os = "linux")]
+fn reflink_tree(from: &Path, to: &Path) -> bool {
+    fn walk(from: &Path, to: &Path) -> bool {
+        if fs::create_dir(to).is_err() {
+            return false;
+        }
+        let Ok(entries) = fs::read_dir(from) else {
+            return false;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else { return false };
+            let Ok(kind) = entry.file_type() else {
+                return false;
+            };
+            let (src, dst) = (entry.path(), to.join(entry.file_name()));
+            let ok = if kind.is_dir() {
+                walk(&src, &dst)
+            } else if kind.is_file() {
+                reflink(&src, &dst) && copy_file_metadata(&src, &dst).is_ok()
+            } else if kind.is_symlink() {
+                fs::read_link(&src)
+                    .and_then(|link| std::os::unix::fs::symlink(link, &dst))
+                    .is_ok()
+            } else {
+                true
+            };
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+    // Build tools compare modification times (cargo calls a unit stale
+    // when a dependency's output is newer than it), so the copies keep the
+    // originals' times and permissions.
+    fn copy_file_metadata(src: &Path, dst: &Path) -> std::io::Result<()> {
+        let meta = fs::metadata(src)?;
+        let times = fs::FileTimes::new()
+            .set_accessed(meta.accessed()?)
+            .set_modified(meta.modified()?);
+        fs::File::options()
+            .write(true)
+            .open(dst)?
+            .set_times(times)?;
+        // Last, so a read-only original doesn't stop the write above.
+        fs::set_permissions(dst, meta.permissions())
+    }
+    let ok = walk(from, to);
+    if !ok {
+        let _ = fs::remove_dir_all(to);
+    }
+    ok
+}
+
+#[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
+fn reflink_tree(_from: &Path, _to: &Path) -> bool {
+    false
+}
+
+/// Human output: which build caches came along.
+pub(crate) fn report_build_caches(caches: &[BuildCacheJson]) {
+    if !caches.is_empty() {
+        let paths: Vec<&str> = caches.iter().map(|cache| cache.path.as_str()).collect();
+        output::item(&format!("Build caches copied: {}", paths.join(", ")));
+    }
+}
+
 fn cd_command(path: &Path) -> String {
     format!("cd {}", output::shell_quote(&path.display().to_string()))
 }
@@ -428,11 +626,19 @@ struct AddJson {
     base_head: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     base_head_source: Option<&'static str>,
+    /// Build caches copied from the source checkout.
+    build_caches: Vec<BuildCacheJson>,
     recommended_next_commands: Vec<String>,
 }
 
-/// `oak worktree add DIR [--branch NAME]`.
-pub async fn add(cwd: &Path, dir: &Path, branch: Option<&str>, json: bool) -> Result<()> {
+/// `oak worktree add DIR [--branch NAME] [--no-build-cache]`.
+pub async fn add(
+    cwd: &Path,
+    dir: &Path,
+    branch: Option<&str>,
+    build_cache: bool,
+    json: bool,
+) -> Result<()> {
     if json {
         output::route_narration_to_stderr();
     }
@@ -488,6 +694,11 @@ pub async fn add(cwd: &Path, dir: &Path, branch: Option<&str>, json: bool) -> Re
     };
     let copy = prepared.copy;
     let source = prepared.source.clone();
+    let build_caches = if build_cache {
+        seed_build_caches(&source, &prepared.root)
+    } else {
+        Vec::new()
+    };
     let root = prepared.keep()?;
 
     let (base_head, base_head_source) = match &base {
@@ -511,6 +722,7 @@ pub async fn add(cwd: &Path, dir: &Path, branch: Option<&str>, json: bool) -> Re
         source: source.display().to_string(),
         base_head,
         base_head_source,
+        build_caches,
         recommended_next_commands: vec![
             cd_command(&root),
             "oak status --json --compact".to_string(),
@@ -526,6 +738,7 @@ pub async fn add(cwd: &Path, dir: &Path, branch: Option<&str>, json: bool) -> Re
     if let Some(head) = &receipt.base_head {
         output::item(&format!("Based on main {}", &head[..head.len().min(8)]));
     }
+    report_build_caches(&receipt.build_caches);
     output::item(&format!("Next: {}", cd_command(&root)));
     Ok(())
 }
@@ -660,17 +873,7 @@ pub async fn remove(cwd: &Path, dir: &Path, force: bool, json: bool) -> Result<(
             target.display()
         )));
     }
-    if target.join(".oak").is_dir() {
-        if !force {
-            check_nothing_to_lose(&target).await?;
-        }
-        let _lock = WorkdirLock::acquire(&target.join(".oak"))?;
-        fs::remove_dir_all(&target)?;
-    }
-    let lock = lock_registry()?;
-    let mut registry = load_registry();
-    registry.checkouts.retain(|entry| entry.path != target);
-    save_registry(&lock, &registry)?;
+    delete_worktree(&target, force).await?;
 
     let removed = vec![target.display().to_string()];
     if json {
@@ -683,6 +886,77 @@ pub async fn remove(cwd: &Path, dir: &Path, force: bool, json: bool) -> Result<(
     }
     output::success(&format!("Removed {}", target.display()));
     Ok(())
+}
+
+/// Delete the registered worktree at `target` (canonical) and forget it.
+/// Without `force`, refuses when work would be lost.
+async fn delete_worktree(target: &Path, force: bool) -> Result<()> {
+    if target.join(".oak").is_dir() {
+        if !force {
+            check_nothing_to_lose(target).await?;
+        }
+        let _lock = WorkdirLock::acquire(&target.join(".oak"))?;
+        fs::remove_dir_all(target)?;
+    }
+    let lock = lock_registry()?;
+    let mut registry = load_registry();
+    registry.checkouts.retain(|entry| entry.path != target);
+    save_registry(&lock, &registry)
+}
+
+/// What `oak finish` did with the worktree it ran in.
+#[derive(Debug, Serialize)]
+pub struct FinishedWorktreeJson {
+    pub path: String,
+    pub removed: bool,
+    /// Why it was kept, when it was: `"keep_worktree"` (asked to),
+    /// `"merge_conflicts"` (the branch needs `oak pull` there), or the
+    /// error that stopped the removal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kept_reason: Option<String>,
+    /// The checkout it was made from, where the agent goes next.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub home: Option<String>,
+    /// Makes the worktree again, on the same branch, to keep working.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reopen_command: Option<String>,
+}
+
+/// After a successful `oak finish` in `root`: delete it when it is a
+/// worktree and nothing would be lost, else say why it stays. `None` when
+/// `root` is an ordinary checkout. `keep` is the reason to keep it, when
+/// the caller already has one.
+pub(crate) async fn finish_cleanup(
+    root: &Path,
+    branch: &str,
+    keep: Option<&str>,
+) -> Option<FinishedWorktreeJson> {
+    let root = canonical(root);
+    if !is_worktree(&root) {
+        return None;
+    }
+    let home = home_in(&load_registry(), &root).filter(|home| home.join(".oak").is_dir());
+    let reopen_command = home.as_ref().map(|_| {
+        format!(
+            "oak worktree add {} --branch {} --json",
+            output::shell_quote(&root.display().to_string()),
+            output::shell_quote(branch)
+        )
+    });
+    let kept_reason = match keep {
+        Some(reason) => Some(reason.to_string()),
+        None => delete_worktree(&root, false)
+            .await
+            .err()
+            .map(|error| error.to_string()),
+    };
+    Some(FinishedWorktreeJson {
+        path: root.display().to_string(),
+        removed: kept_reason.is_none(),
+        kept_reason,
+        home: home.map(|home| home.display().to_string()),
+        reopen_command,
+    })
 }
 
 /// Refuse when the worktree holds uncommitted changes, or its branch has

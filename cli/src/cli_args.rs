@@ -275,18 +275,24 @@ pub(super) enum Commands {
         action: WorktreeCommands,
     },
 
-    /// Start a task: a new branch, described and pushed
+    /// Start a task in a new worktree on a new branch
     ///
-    /// Creates a branch named after SUMMARY from latest main (`oak switch -c`
-    /// semantics: dirty files are carried over), sets its description to
-    /// SUMMARY, and pushes it (skipped by `--no-push`). It starts from
-    /// main's head.
+    /// Makes a worktree (a separate checkout) beside this one, named after
+    /// the branch, and creates a branch there named after SUMMARY from
+    /// latest main. Sets its description to SUMMARY and pushes it (skipped
+    /// by `--no-push`). Build caches (`target/`, `node_modules/`) are
+    /// copied in as reflinks where the file system allows. This checkout is
+    /// left as it is. Work in the worktree; `oak finish` there removes it.
     // Args live in their own struct so clap builds them in a separate
     // function: `Commands::augment_subcommands` is one huge stack frame in
     // debug builds, and the parse tests run on 2 MiB test threads.
     Start(StartArgs),
 
     /// Finalize a branch: preflight, push, description sync
+    ///
+    /// In a worktree made by `oak start`, a finish that publishes everything
+    /// then deletes the worktree (kept when the branch conflicts with main,
+    /// or with --keep-worktree).
     Finish {
         /// Branch description to save before finishing.
         #[arg(long, conflicts_with = "desc_file")]
@@ -295,6 +301,10 @@ pub(super) enum Commands {
         /// Read branch description from a UTF-8 file, or '-' for stdin.
         #[arg(long = "desc-file", value_name = "FILE")]
         desc_file: Option<String>,
+
+        /// Keep the worktree after finishing.
+        #[arg(long)]
+        keep_worktree: bool,
 
         /// Emit machine-readable JSON.
         #[arg(long)]
@@ -2227,14 +2237,30 @@ pub(super) struct StartArgs {
     #[arg(long)]
     pub(super) no_push: bool,
 
-    /// Start from latest main cleanly, discarding working-tree changes.
-    #[arg(long)]
-    pub(super) clean: bool,
+    /// Folder for the new worktree (default: beside this checkout, named
+    /// after the branch).
+    #[arg(long, value_name = "DIR")]
+    pub(super) dir: Option<std::path::PathBuf>,
 
-    /// Start in a new worktree at DIR (default: beside this checkout,
-    /// named after the branch). This checkout is left as it is.
-    #[arg(long, value_name = "DIR", num_args = 0..=1)]
+    /// Don't copy build caches (`target/`, `node_modules/`) into the
+    /// worktree.
+    #[arg(long)]
+    pub(super) no_build_cache: bool,
+
+    /// Accepted for older scripts: a task always starts in a new worktree,
+    /// from clean latest main. `--worktree DIR` is `--dir DIR`.
+    #[arg(
+        long,
+        hide = true,
+        value_name = "DIR",
+        num_args = 0..=1,
+        conflicts_with = "dir"
+    )]
     pub(super) worktree: Option<Option<std::path::PathBuf>>,
+
+    /// Accepted for older scripts: a task always starts from clean main.
+    #[arg(long, hide = true)]
+    pub(super) clean: bool,
 
     /// Accepted for older scripts and skill copies: a task always starts
     /// from main's head, so the workflows named here are ignored.
@@ -2270,6 +2296,10 @@ pub(super) enum WorktreeCommands {
         /// Branch to check out or create.
         #[arg(long)]
         branch: Option<String>,
+
+        /// Don't copy build caches (`target/`, `node_modules/`) into it.
+        #[arg(long)]
+        no_build_cache: bool,
 
         /// Emit machine-readable JSON.
         #[arg(long)]

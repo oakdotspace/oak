@@ -105,7 +105,7 @@ pub async fn run(path: &Path, args: WaitArgs) -> Result<()> {
             ))
         }
     };
-    let is_current = current.as_deref() == Some(branch.as_str());
+    let go_there = checkout_commands(&repo, &ctx.work_tree, &branch);
     let started = Instant::now();
     let deadline = args.timeout.map(|s| started + Duration::from_secs(s));
 
@@ -132,7 +132,7 @@ pub async fn run(path: &Path, args: WaitArgs) -> Result<()> {
             return report(
                 &args,
                 &branch,
-                is_current,
+                &go_there,
                 EVENT_UNPUBLISHED,
                 &unpushed,
                 None,
@@ -150,7 +150,7 @@ pub async fn run(path: &Path, args: WaitArgs) -> Result<()> {
                   local_head: Option<String>,
                   main_moves: u32| {
         report(
-            &args, &branch, is_current, event, snap, check, local_head, main_moves, started,
+            &args, &branch, &go_there, event, snap, check, local_head, main_moves, started,
         )
     };
 
@@ -384,47 +384,68 @@ async fn legacy_snapshot(remote: &RemoteIdentity, branch: &str) -> Result<Snapsh
     })
 }
 
-fn next_commands(event: &str, branch: &str, is_current: bool, on_main_move: bool) -> Vec<String> {
+/// Commands that put the agent in a checkout of `branch`, from the
+/// checkout `oak branch wait` ran in: nothing when it is the current
+/// branch, a `cd` when another worktree has it, else a new worktree for it
+/// (never `oak switch`, which would move this checkout under other work).
+fn checkout_commands(repo: &dyn Repository, here: &Path, branch: &str) -> Vec<String> {
+    if repo.get_current_branch_name().ok().flatten().as_deref() == Some(branch) {
+        return Vec::new();
+    }
+    let cd = |path: &Path| format!("cd {}", output::shell_quote(&path.display().to_string()));
+    if let Some(path) = super::worktree::checked_out_elsewhere(repo, here, branch) {
+        return vec![cd(&path)];
+    }
+    let dir = super::worktree::default_dir(&super::worktree::home_checkout(here), branch);
+    vec![
+        format!(
+            "oak worktree add {} --branch {} --json",
+            output::shell_quote(&dir.display().to_string()),
+            output::shell_quote(branch)
+        ),
+        cd(&dir),
+    ]
+}
+
+/// `go_there` is what [`checkout_commands`] returned: empty when the branch
+/// is current here.
+fn next_commands(
+    event: &str,
+    branch: &str,
+    go_there: &[String],
+    on_main_move: bool,
+) -> Vec<String> {
     let quoted = output::shell_quote(branch);
-    let wait = if is_current {
-        format!(
-            "oak branch wait --json{}",
-            if on_main_move { " --on-main-move" } else { "" }
-        )
+    let flag = if on_main_move { " --on-main-move" } else { "" };
+    // After `go_there` the branch is current, so the wait names no branch.
+    let wait_there = format!("oak branch wait --json{flag}");
+    let wait_here = if go_there.is_empty() {
+        wait_there.clone()
     } else {
-        format!(
-            "oak branch wait {quoted} --json{}",
-            if on_main_move { " --on-main-move" } else { "" }
-        )
+        format!("oak branch wait {quoted} --json{flag}")
     };
-    let mut out = Vec::new();
-    let update = |out: &mut Vec<String>| {
-        if !is_current {
-            out.push(format!("oak switch {quoted}"));
-        }
-        out.push("oak pull --json".to_string());
-    };
+    let mut out: Vec<String> = Vec::new();
     match event {
         EVENT_CONFLICTS => {
-            update(&mut out);
+            out.extend_from_slice(go_there);
+            out.push("oak pull --json".to_string());
             out.push("oak conflict status --json".to_string());
             out.push("oak pull --continue".to_string());
             out.push("oak push --json".to_string());
-            out.push(wait);
+            out.push(wait_there);
         }
         EVENT_MAIN_MOVED => {
-            update(&mut out);
+            out.extend_from_slice(go_there);
+            out.push("oak pull --json".to_string());
             out.push("oak push --json".to_string());
-            out.push(wait);
+            out.push(wait_there);
         }
         EVENT_UNPUBLISHED => {
-            if !is_current {
-                out.push(format!("oak switch {quoted}"));
-            }
+            out.extend_from_slice(go_there);
             out.push("oak push --json".to_string());
-            out.push(wait);
+            out.push(wait_there);
         }
-        EVENT_TIMEOUT => out.push(wait),
+        EVENT_TIMEOUT => out.push(wait_here),
         EVENT_MERGED => out.push("oak log --remote --json -n 5".to_string()),
         EVENT_CLOSED => out.push(format!("oak branch show {quoted} --remote --json")),
         _ => {}
@@ -436,7 +457,7 @@ fn next_commands(event: &str, branch: &str, is_current: bool, on_main_move: bool
 fn report(
     args: &WaitArgs,
     branch: &str,
-    is_current: bool,
+    go_there: &[String],
     event: &'static str,
     snap: &Snapshot,
     check: Option<MergeCheckJson>,
@@ -459,7 +480,7 @@ fn report(
         merge_check: check,
         main_moves,
         waited_seconds: started.elapsed().as_secs(),
-        recommended_next_commands: next_commands(event, branch, is_current, args.on_main_move),
+        recommended_next_commands: next_commands(event, branch, go_there, args.on_main_move),
     };
     if args.json {
         return output::print_json(&out);
@@ -493,7 +514,7 @@ mod tests {
 
     #[test]
     fn conflicts_lead_back_to_waiting() {
-        let cmds = next_commands(EVENT_CONFLICTS, "feat", true, false);
+        let cmds = next_commands(EVENT_CONFLICTS, "feat", &[], false);
         assert_eq!(cmds.first().map(String::as_str), Some("oak pull --json"));
         assert_eq!(
             cmds.last().map(String::as_str),
@@ -502,19 +523,23 @@ mod tests {
     }
 
     #[test]
-    fn another_branch_is_switched_to_and_named() {
-        let cmds = next_commands(EVENT_CONFLICTS, "feat", false, true);
-        assert_eq!(cmds[0], "oak switch feat");
+    fn another_branch_is_fixed_in_its_own_checkout() {
+        let go_there = ["cd /w/app-feat".to_string()];
+        let cmds = next_commands(EVENT_CONFLICTS, "feat", &go_there, true);
+        assert_eq!(cmds[0], "cd /w/app-feat");
+        assert!(cmds.iter().all(|c| !c.starts_with("oak switch")));
         assert_eq!(
             cmds.last().map(String::as_str),
-            Some("oak branch wait feat --json --on-main-move")
+            Some("oak branch wait --json --on-main-move")
         );
+        let cmds = next_commands(EVENT_TIMEOUT, "feat", &go_there, false);
+        assert_eq!(cmds, ["oak branch wait feat --json"]);
     }
 
     #[test]
     fn finished_branches_have_nothing_to_wait_on() {
         for event in [EVENT_MERGED, EVENT_CLOSED] {
-            let cmds = next_commands(event, "feat", true, false);
+            let cmds = next_commands(event, "feat", &[], false);
             assert!(cmds.iter().all(|c| !c.starts_with("oak branch wait")));
         }
     }

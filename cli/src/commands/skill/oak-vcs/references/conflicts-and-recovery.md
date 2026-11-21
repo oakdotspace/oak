@@ -18,8 +18,8 @@ locked by another oak process.
 
 ## Uncommitted work in the way of an update
 
-Moving the working tree to another snapshot — `oak start` / `oak switch -c`
-onto a `main` that moved, `oak pull` merging the parent in, a conflicted
+Moving the working tree to another snapshot — `oak switch -c` onto a `main`
+that moved, `oak pull` merging the parent in, a conflicted
 pull's write-out — writes only the files the two snapshots disagree on. Your
 uncommitted edits to other files are carried. When a file the update writes
 also holds uncommitted work (an edit, an untracked file at a path the update
@@ -38,7 +38,7 @@ exactly that:
 oak commit            # record your side
 oak pull              # now a merge, or a reported conflict
 
-# oak start / oak switch -c refused (the new branch starts from the newer main):
+# oak switch -c refused (the new branch starts from the newer main):
 oak commit            # keep the edit on the CURRENT branch ...
 oak pull              # ... and merge main into it (a conflict is reported)
 oak switch -c work --clean   # or: the same command with --clean — DISCARDS the edit

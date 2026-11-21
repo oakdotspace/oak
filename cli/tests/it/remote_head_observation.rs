@@ -82,7 +82,11 @@ fn start_on_an_empty_main_reports_the_commit_the_branch_starts_from() {
         oak(&home, &repo, &["start", "next", "--name", "next", "--json"]),
         "start",
     ));
-    assert_eq!(local_head(&repo, "next").as_deref(), Some(head.as_str()));
+    let worktree = std::path::PathBuf::from(receipt["worktree"].as_str().expect("worktree"));
+    assert_eq!(
+        local_head(&worktree, "next").as_deref(),
+        Some(head.as_str())
+    );
     assert_eq!(receipt["base_head"], head.as_str(), "{receipt}");
     assert_eq!(receipt["base_branch"], current.as_str());
     assert_eq!(receipt["base_head_source"], "local_only");

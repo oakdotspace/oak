@@ -40,15 +40,17 @@ Check with `ls .oak` or `oak status`.
 6. **No stash.** `oak switch -c` carries dirty files that main didn't change
    onto the new branch, and refuses (exit 4) when main changed one. `--clean`
    discards them and starts from fresh main.
-7. **Parallel tasks use worktrees**, one per task:
-   `oak start "<summary>" --worktree` makes a checkout beside this one and
-   starts the task there (the receipt's `worktree` is the folder). A branch is
-   checked out in one worktree at a time.
+7. **Every task gets its own worktree.** `oak start "<summary>"` makes a
+   checkout beside this one, on a new branch from latest main, and leaves
+   this checkout alone. The receipt's first field, `worktree`, is the folder:
+   `cd` there and run everything for the task in it. `oak finish` there
+   deletes it once the work is published.
 
 ## Start, work, finish
 
 ```bash
-oak start "fix the auth redirect"   # every task starts here: branch from main's head, described, pushed
+oak start "fix the auth redirect" --json   # every task starts here: new worktree, branch from main's head, described, pushed
+cd <worktree>                       # the receipt's `worktree`; run the rest there
 oak status --json --compact         # what changed
 oak diff --print                    # working tree vs HEAD as text
 oak diff --branch --stat            # what the whole branch changes vs main
@@ -68,7 +70,10 @@ oak finish --desc-file /tmp/oak-desc.txt --json
 ```
 
 `oak finish` preflights, sets the description, checkpoints dirty work and
-publishes. If a phase fails, its JSON names the exact next command: run that.
+publishes, then deletes the worktree and recommends `cd` back to the checkout
+it came from (kept when the branch conflicts with main, or with
+`--keep-worktree`). If a phase fails, its JSON names the exact next command:
+run that.
 
 **Don't `oak merge` your own branch unless the user asked you to land it.**
 Pushing makes work reviewable; merging changes main.
@@ -82,8 +87,10 @@ the branch kept mergeable until they land it, wait on it instead of stopping:
 oak branch wait --json      # holds until merged, closed, or main moves and it conflicts
 ```
 
-On `event: conflicts` (exit 5) run its `recommended_next_commands`:
-`oak pull`, resolve, test, `oak push`, then `oak branch wait` again. Stop at
+On `event: conflicts` (exit 5) run its `recommended_next_commands`: back
+into a worktree for the branch (`oak worktree add … --branch …`, `cd`) if
+`oak finish` removed it, `oak pull`, resolve, test, `oak push`, then
+`oak branch wait` again. Stop at
 `merged` or `closed`. Run it in the background, or pass `--timeout SECONDS`
 and call it again on `timeout`. `--on-main-move` also returns on clean moves
 of main, to re-test against them. Details:
@@ -96,7 +103,7 @@ Run `oak pull` when `oak status` says main has moved. If it reports a
 each listed file to remove the markers, then `oak pull --continue` (or
 `oak pull --abort`).
 
-If `oak start`, `oak switch -c` or `oak pull` exits 4 with `error.code`
+If `oak switch -c` or `oak pull` exits 4 with `error.code`
 `local_changes_would_be_overwritten`, an uncommitted edit of yours touches a
 file the update changes. Nothing was written. Follow
 `recommended_next_commands`. Exit 4 with `interrupted_worktree_update` means
@@ -119,7 +126,7 @@ commit around it. Details:
 | `git restore p` / `git reset --hard` | `oak restore p -f` / `oak reset -f` |
 | `git stash` | not needed: `oak switch -c` carries dirty files |
 | `git rebase -i` | `oak split --plan FILE` |
-| `git worktree add` | `oak worktree add ../dir` (or `oak start "…" --worktree`) |
+| `git worktree add` | `oak start "…"` (or `oak worktree add ../dir`) |
 | `git branch --show-current` | `oak branch --show-current` |
 | look at a branch without checking it out | `oak diff BRANCH`, `oak branch review BRANCH --json` |
 | escape hatch | `oak export DEST` replays history into a git repo |
