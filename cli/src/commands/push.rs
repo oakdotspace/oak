@@ -1245,6 +1245,29 @@ fn staged_required_unavailable_error(
     }
 }
 
+/// Parents of `commits` that are not among them: where the outgoing suffix
+/// meets history the server already holds. Distinct, in first-seen order.
+fn outgoing_boundary_parents(commits: &[oak_core::Commit]) -> Vec<Hash> {
+    let outgoing: std::collections::HashSet<&Hash> =
+        commits.iter().map(|commit| &commit.hash).collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut parents = Vec::new();
+    for commit in commits {
+        for parent in [
+            commit.parent_hash.as_ref(),
+            commit.merge_parent_hash.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !outgoing.contains(parent) && seen.insert(parent.clone()) {
+                parents.push(parent.clone());
+            }
+        }
+    }
+    parents
+}
+
 fn outgoing_operation_is_self_contained(commits: &[oak_core::Commit]) -> bool {
     let hashes: std::collections::HashSet<&Hash> =
         commits.iter().map(|commit| &commit.hash).collect();
@@ -5014,9 +5037,16 @@ async fn push_async_with_endpoint_outcome(
     // Any outgoing branch can exceed one safe publication envelope. Admit
     // its exact suffix once, then use an isolated staged session rather than
     // exposing a partial feature/main head or relying on timestamp slices.
+    // Besides the heads the server reported, every parent of the outgoing
+    // suffix that is not itself outgoing is a commit the server holds (the
+    // suffix stops exactly there). That is usually the `main` commit the
+    // branch started from: unlike the server's current `main` head, which
+    // moves on with every merge and is rarely stored locally, it always is.
+    let boundary_parents = outgoing_boundary_parents(&commits);
     let server_heads: Vec<&Hash> = [remote_head.as_ref(), repo_head.as_ref()]
         .into_iter()
         .flatten()
+        .chain(boundary_parents.iter())
         .collect();
     let mut blob_preload_performed = false;
     let mut plan_admitted: std::collections::HashSet<Hash> = std::collections::HashSet::new();
