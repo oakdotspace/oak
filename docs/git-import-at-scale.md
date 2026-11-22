@@ -190,7 +190,137 @@ publications. Server work on blob storage is in progress separately.
 - **`oak init --import-git` prints progress without a terminal**: a line
   every 10 seconds.
 
-## Still open
+## The full upload (2026-11-22)
 
-- A full Linux run of `oak import` against the server, once the blob upload
-  work has landed.
+The same Linux clone (HEAD `8dac6df`, 19 Nov 2026), imported into a new
+repository on the hosted server with `oak import`, from the Mac Studio over a
+home uplink (about 115 Mbit/s measured during the run). The CLI was built from
+`main` plus the fixes below. Results so far; the run is still going.
+
+### What broke
+
+**Octopus merges stopped the import at 18,595 commits.** Oak keeps a merge's
+first two parents, but the windows were cut by walking every git parent. A
+commit reachable only through an octopus merge's third or later parent went
+into a window whose tip, in Oak's history, no longer descends from it. The
+server's bootstrap rule requires each window's tip to descend from every
+commit in it, and refused the window with a 403. The first such merge in
+Linux is in early 2006.
+
+The ordering now walks the same two parents the conversion keeps. Commits that
+only a dropped parent leads to are left out and counted
+(`octopus_only_commit_count`, plus a warning). In Linux that is 33,152 of
+1,507,461 commits (2.2%), so 1,474,309 are imported. The merges' trees still
+hold everything those commits changed, but their authorship and messages are
+not in the Oak history. Keeping them would mean splitting each octopus merge
+into a chain of two-parent merges, which adds commits git never had. That's an
+open decision.
+
+### Where the time goes
+
+Per window of about 1,000 commits (early 2006 history, about 3,500 new blobs
+and 5,000 new trees):
+
+| Phase | Time | Share |
+|---|---|---|
+| Converting git objects (overlapped with upload) | 0.4–0.6 s | – |
+| Blob upload (about 27 requests of 128 blobs) | about 20 s | about 70% |
+| Tree upload (one request) | 4–6 s | about 20% |
+| Commit publication (one request) | 1.6–2.5 s | about 7% |
+
+That's 34 commits a second, about 12 hours for the whole history.
+Conversion is not the bottleneck: the git side runs ahead of the uploads the
+whole time.
+
+**Blob batches are bound by the uplink, and most of what crosses it is
+overhead.** A push sends small files inline, as JSON arrays of numbers, and
+the body isn't compressed. On a random sample of 639 kernel files (12.6 MB),
+the JSON was 41 MB (3.26 bytes per content byte). zstd level 3 brings that
+JSON down to 3.4 MB (0.27 bytes per content byte), about 12x smaller.
+Raising blob requests in flight from 3 to 8 didn't help (168 vs 176 blobs a
+second), and each request got slower as more ran at once. The server spent
+about 0.6–0.9 s on each 128-blob request, while the client saw 1.6–2 s at 3
+in flight and up to 8 s at 8.
+
+**The server side isn't the limit.** The same import against a local server
+on the Studio (same build, local disk for content, compressed bodies) ran at
+183 commits a second: 60,426 commits and 4.9 GB of content in 5m 30s, about
+5x the hosted rate. So the hosted rate is set by the uplink and per-request
+latency, not by server work. During that run the local server's resident
+memory held between 1.7 and 2.5 GB from 10k commits on, rising and falling
+rather than growing: a working set (request bodies being parsed, bounded
+caches), not a leak. On a small server that working set is worth knowing
+about.
+
+### What changed
+
+- **Compressed push bodies.** The server decodes `Content-Encoding: zstd` on
+  the push routes, applying the push size limit to the decoded body. The CLI
+  compresses blob preload bodies over 64 KB. A server that doesn't know
+  about this refuses the body as invalid JSON, and the CLI resends that
+  request uncompressed and stops compressing for that server (checked
+  against the production server before it had the change).
+  `OAK_PUSH_COMPRESSION=off` turns it off. This needs a server deploy to help.
+- **Uploads overlap publication.** While a window publishes its trees and
+  commits, the next window's blobs go up at the same time. On the live run
+  this took the rate from 34.1 to 41.4 commits a second (+21%).
+  `OAK_IMPORT_SERIAL_UPLOAD=1` turns it off.
+- **The commit map is kept.** A finished import leaves its git-to-Oak commit
+  map (one `GIT_OID OAK_HASH` line per commit) beside the scratch directory,
+  and names it in the receipt (`commit_map`).
+
+### Checking the result
+
+The kernel has 13 pairs of paths that differ only in case, so checkouts for
+checking go on a case-sensitive volume (a sparse APFS image on macOS). While
+the import runs, a shallow clone gets whatever window tip `main` is at. That
+tip goes through the commit map to its git commit, and every path, mode
+(including executables and symlinks) and git blob id is compared with
+`git ls-tree -r`.
+
+| Sample | Git commit | Entries | Result |
+|---|---|---|---|
+| 1 | `3f02d07` (Jan 2006) | 19,211 | identical |
+| 2 | `8cf60e0` (Jun 2006) | 19,813 | identical |
+| 3 | `19fd4bb` (Nov 2007) | 23,082 | identical |
+
+Commit metadata spot checks (`oak log --remote --json` against `git log`)
+match on author, subject and parents (mapped through the commit map). The
+timestamp Oak keeps is git's committer date; the author date isn't carried.
+`files_changed` reads 0 for imported commits in that output, which is worth
+a look.
+
+`oak export --tree-only --at HASH` would check any commit, but it only reads
+commits already in the local store, so a shallow clone can't use it for older
+history. A server-side "tree at commit" listing, or `--at` fetching what it
+needs, would make history spot checks cheap.
+
+### Rough edges noticed along the way
+
+- **No way to see why a publication was refused.** The 403 above was reported
+  as "rejected with HTTP 403; the response body was omitted". Finding the
+  cause took a rebuilt CLI that printed the server's message. A refusal's
+  message, when it's the server's own error text, is worth showing.
+- **Ctrl-C doesn't stop an import mid-window.** SIGINT left it running.
+  SIGTERM stopped it, and the resume was clean.
+- **Resuming re-checks a whole window's blobs.** 28,891 blobs took 18 s to
+  check before 640 of them were sent.
+- **Shallow clones download slowly here:** 19,211 files (218 MB) took 48–86 s.
+- **Client memory** sits at about 2.7–3.2 GB RSS, mostly the converter's
+  object caches.
+- **Each window waits 0.4–6 s between the head check and publishing its
+  commits.** The repo GET is timed and fast; the branch GET beside it isn't
+  timed, and is the likely cost. Over 1,500 windows this adds up to about an
+  hour.
+
+### Next steps, roughly by payoff
+
+1. Deploy the compressed push bodies. Expected to cut blob upload time
+   several-fold when the uplink is the limit.
+2. Compress tree and commit publication bodies too. Trees are now the next
+   largest phase, and their JSON repeats hex hashes and names. This goes
+   through the publication-attempt journal, so it needs more care than the
+   blob requests.
+3. Larger windows (fewer fixed per-window round trips), now that the window
+   rule handles octopus merges.
+4. Decide on octopus merges: drop (as now) or synthesize two-parent chains.
