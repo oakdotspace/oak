@@ -444,6 +444,13 @@ pub async fn run(options: &ImportOptions) -> Result<ImportOutcome> {
     fs::create_dir_all(&oak_dir)?;
     let db_path = oak_dir.join("oak.db");
     let store = SqliteRepository::open(&db_path)?;
+    if resumed_commits > 0 && !options.dry_run {
+        // Trees from before the interruption are on the server, and nothing
+        // reads them back: the converter starts from an empty memory of
+        // converted trees and rebuilds what it needs. A scratch store from an
+        // older CLI may hold many gigabytes of them.
+        store.clear_trees_and_vacuum()?;
+    }
     store.set_metadata(MetadataKey::RepoName, &name)?;
     if store.get_branch(oak_core::DEFAULT_BRANCH)?.is_none() {
         store.store_branch(&Branch::new(
@@ -456,7 +463,7 @@ pub async fn run(options: &ImportOptions) -> Result<ImportOutcome> {
     // Conversion runs on its own thread, a window or two ahead of the
     // uploads, so the CPU work of window N+1 overlaps the network work of
     // window N.
-    let uploaded: std::sync::Arc<std::sync::Mutex<Vec<Hash>>> = Default::default();
+    let uploaded: std::sync::Arc<std::sync::Mutex<Uploaded>> = Default::default();
     let (sender, mut receiver) = tokio::sync::mpsc::channel::<Result<ConvertedWindow>>(1);
     let producer = {
         let job = ConversionJob {
@@ -535,6 +542,7 @@ pub async fn run(options: &ImportOptions) -> Result<ImportOutcome> {
             .collect();
         let fresh_bytes: u64 = window.fresh.blobs.iter().map(|(_, size)| size).sum();
         let fresh_trees = window.fresh.trees.len();
+        let tree_hashes: Vec<Hash> = window.fresh.trees.clone();
         output::vlog(&format!(
             "import: window {} has {window_commits} commits, {fresh_trees} new trees, {} new blobs ({fresh_bytes} bytes, {} only in history), converted in {:.1}s ({:.1}s prefetching blobs){}",
             outcome.windows + 1,
@@ -642,12 +650,16 @@ pub async fn run(options: &ImportOptions) -> Result<ImportOutcome> {
             outcome.blob_bytes += blobs_sent.blob_bytes;
             outcome.trees += sent.trees;
         }
-        // The server has this window's file content (or, in a dry run, it
-        // was only being measured): the converter may drop it locally.
-        uploaded
-            .lock()
-            .expect("uploaded list poisoned")
-            .extend(blob_hashes);
+        // The server has this window's file content and trees (or, in a dry
+        // run, they were only being measured): the converter may drop them
+        // locally. Trees are most of a long history's scratch store (6.5 GB
+        // a quarter of the way through Linux); the converter remembers which
+        // git trees it converted in memory, not by reading them back.
+        {
+            let mut done = uploaded.lock().expect("uploaded list poisoned");
+            done.blobs.extend(blob_hashes);
+            done.trees.extend(tree_hashes);
+        }
         expected_head = tip;
         check_remote_blobs = false;
         outcome.windows += 1;
@@ -718,6 +730,14 @@ pub async fn run(options: &ImportOptions) -> Result<ImportOutcome> {
     Ok(outcome)
 }
 
+/// Blobs and trees the server holds, which the converter drops from the
+/// scratch store before its next window.
+#[derive(Default)]
+struct Uploaded {
+    blobs: Vec<Hash>,
+    trees: Vec<Hash>,
+}
+
 /// `OAK_IMPORT_SERIAL_UPLOAD=1` sends each window's blobs only after the
 /// previous window published: a baseline for measuring the overlap.
 fn overlap_disabled() -> bool {
@@ -751,7 +771,7 @@ struct ConversionJob {
     window_trees: usize,
     max_commits: Option<usize>,
     /// Blobs the server now holds, to drop from the scratch store.
-    uploaded: std::sync::Arc<std::sync::Mutex<Vec<Hash>>>,
+    uploaded: std::sync::Arc<std::sync::Mutex<Uploaded>>,
 }
 
 impl ConversionJob {
@@ -803,11 +823,11 @@ impl ConversionJob {
         while group < self.ends.len() && next < limit {
             let started = Instant::now();
             // Drop the content of windows the server now holds.
-            let done: Vec<Hash> =
-                std::mem::take(&mut *self.uploaded.lock().expect("uploaded list poisoned"));
-            if !done.is_empty() {
+            let done = std::mem::take(&mut *self.uploaded.lock().expect("uploaded list poisoned"));
+            if !done.blobs.is_empty() || !done.trees.is_empty() {
                 importer.flush()?;
-                store.delete_blob_rows(&done)?;
+                store.delete_blob_rows(&done.blobs)?;
+                store.delete_tree_rows(&done.trees)?;
             }
 
             // Prefetch the blobs of about one window's worth of commits on
@@ -973,6 +993,23 @@ async fn branch_with_history(
 
 /// A failed window leaves `main` at the last window that landed: say so, and
 /// that running the same command again resumes from there.
+/// Whether an import that stopped with `error` can carry on by itself: the
+/// server's answer was lost or it failed transiently (a restart mid-window,
+/// a dropped connection, a 5xx). A resume reads where `main` is and settles
+/// the window that was in flight, so nothing is sent twice.
+pub fn is_resumable(error: &OakError) -> bool {
+    match error {
+        OakError::PublicationUnconfirmed { .. } | OakError::Http(_) => true,
+        OakError::Server(detail) => ["HTTP 500", "HTTP 502", "HTTP 503", "HTTP 504"]
+            .iter()
+            .any(|code| detail.contains(code)),
+        _ => false,
+    }
+}
+
+/// Times `oak import` resumes on its own before giving up.
+pub const AUTO_RESUME_ATTEMPTS: u32 = 5;
+
 fn window_error(error: OakError, spec: &str, done_after: usize, total: usize) -> OakError {
     let note = format!(
         "The import stopped before {done_after}/{total} commits; {spec}'s main is still at the last window that landed. Run the same `oak import` again to resume"

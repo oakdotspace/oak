@@ -1195,6 +1195,35 @@ pub(crate) fn compress_push_body(remote: &str, body: &[u8]) -> Option<Vec<u8>> {
     zstd::bulk::compress(body, 3).ok()
 }
 
+/// Remotes that answered a compressed push body with a push receipt.
+static COMPRESSED_PUSH_BODY_REMOTES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Remember that `remote` read a compressed push body.
+pub(crate) fn confirm_push_body_compression(remote: &str) {
+    COMPRESSED_PUSH_BODY_REMOTES
+        .lock()
+        .expect("push body compression set poisoned")
+        .insert(remote.to_string());
+}
+
+/// The zstd form of a publication body (a push that moves a head or stores
+/// trees), only for a server already known to read compressed push bodies.
+/// A publication is never resent automatically, so it can't use the
+/// refuse-then-resend fallback that blob preloads use; it waits until a
+/// preload has shown the server reads them.
+pub(crate) fn compress_publication_body(remote: &str, body: &[u8]) -> Option<Vec<u8>> {
+    if !COMPRESSED_PUSH_BODY_REMOTES
+        .lock()
+        .expect("push body compression set poisoned")
+        .contains(remote)
+    {
+        return None;
+    }
+    compress_push_body(remote, body)
+}
+
 /// Remember that `remote` reads only uncompressed push bodies.
 pub(crate) fn disable_push_body_compression(remote: &str) {
     PLAIN_PUSH_BODY_REMOTES

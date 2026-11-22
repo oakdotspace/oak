@@ -2505,7 +2505,26 @@ fn main() {
                 dry_run,
                 max_commits,
             };
-            let outcome = rt.block_on(commands::import::run(&options))?;
+            let mut attempt = 0;
+            let outcome = loop {
+                match rt.block_on(commands::import::run(&options)) {
+                    Ok(outcome) => break outcome,
+                    Err(error)
+                        if !options.dry_run
+                            && attempt < commands::import::AUTO_RESUME_ATTEMPTS
+                            && commands::import::is_resumable(&error) =>
+                    {
+                        attempt += 1;
+                        let wait = 10 * u64::from(attempt);
+                        output::warning(&format!(
+                            "The import stopped ({error}). Resuming in {wait}s ({attempt}/{}).",
+                            commands::import::AUTO_RESUME_ATTEMPTS
+                        ));
+                        std::thread::sleep(std::time::Duration::from_secs(wait));
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
             if json {
                 print_receipt("import", outcome.to_json())
             } else {

@@ -2732,6 +2732,9 @@ async fn preload_one_batch(
         let ack: PushResponse = response.json().await.map_err(|_| {
             OakError::Server("the server's reply was not a push receipt".to_string())
         })?;
+        if encoding.is_some() {
+            crate::http::confirm_push_body_compression(remote);
+        }
         if ack.success {
             transfer.record_inline_blobs(inline_blobs, inline_bytes);
             return Ok(());
@@ -5797,7 +5800,7 @@ async fn push_async_with_endpoint_outcome(
             output::vlog(&format!(
                 "push: POST {request_path} ({commit_count} commit(s), {blob_count} blob(s), {tree_count} tree(s))"
             ));
-            let request = with_auth(
+            let mut request = with_auth(
                 client
                     .post(&request_path)
                     .header("x-oak-user", super::commit::get_author())
@@ -5823,6 +5826,21 @@ async fn push_async_with_endpoint_outcome(
                 body.clone()
             } else {
                 std::mem::take(&mut body)
+            };
+            // The attempt journal above recorded the JSON itself; only the
+            // wire form is compressed, and only for a server that has
+            // already read a compressed push body in this process.
+            let sent = match crate::http::compress_publication_body(remote, &sent) {
+                Some(compressed) => {
+                    output::vlog(&format!(
+                        "push: publication body {} bytes zstd from {}",
+                        compressed.len(),
+                        sent.len()
+                    ));
+                    request = request.header(reqwest::header::CONTENT_ENCODING, "zstd");
+                    compressed
+                }
+                None => sent,
             };
             let response = match crate::http::send_publication_request(
                 request,

@@ -283,6 +283,7 @@ tip goes through the commit map to its git commit, and every path, mode
 | 1 | `3f02d07` (Jan 2006) | 19,211 | identical |
 | 2 | `8cf60e0` (Jun 2006) | 19,813 | identical |
 | 3 | `19fd4bb` (Nov 2007) | 23,082 | identical |
+| 4 | `f2fde3a` (May 2012) | 38,937 | identical |
 
 Commit metadata spot checks (`oak log --remote --json` against `git log`)
 match on author, subject and parents (mapped through the commit map). The
@@ -295,6 +296,31 @@ commits already in the local store, so a shallow clone can't use it for older
 history. A server-side "tree at commit" listing, or `--at` fetching what it
 needs, would make history spot checks cheap.
 
+### After the deploy
+
+With compressed blob bodies live, a 128-blob request went from 4–8 s to
+about 0.9 s, and the import from about 38 to 56–66 commits a second. Trees
+became the largest phase: 6–9 s per window for about 5,000 trees, against
+about 4 s of blob upload. Publication bodies (trees and commits) are now
+compressed too, but only once a blob request has shown that the server reads
+compressed bodies, since a publication is never resent automatically.
+
+Two server restarts during the run each stopped the import. The first cut
+off a tree request in flight. After the second, the first tree request took
+more than the CLI's 60 s reply wait, and the retry took 31 s against about
+6 s once warm, so a cold server is much slower to store trees. The import
+now resumes by itself (up to five times, with a growing wait) when a
+window's outcome is unconfirmed or the server fails transiently. The resume
+reads where `main` is and settles the window that was in flight.
+
+**The scratch store kept every tree.** Uploaded blobs were dropped after
+each window, but trees weren't. A quarter of the way through Linux the
+scratch store was 7.5 GB, 6.5 GB of it trees, on course for about 30 GB, and
+it nearly filled the disk. Trees are now dropped once the server holds them
+(the converter remembers converted git trees in memory and never reads them
+back), and a resumed import clears old trees and vacuums the store. The same
+scratch store went from 7.5 GB to 1.7 GB, most of it the commits table.
+
 ### Rough edges noticed along the way
 
 - **No way to see why a publication was refused.** The 403 above was reported
@@ -305,7 +331,7 @@ needs, would make history spot checks cheap.
   SIGTERM stopped it, and the resume was clean.
 - **Resuming re-checks a whole window's blobs.** 28,891 blobs took 18 s to
   check before 640 of them were sent.
-- **Shallow clones download slowly here:** 19,211 files (218 MB) took 48–86 s.
+- **Shallow clones download slowly here:** 19,211 files (218 MB) took 48–86 s, and 38,937 files (446 MB) took 150 s, about 3 MB/s.
 - **Client memory** sits at about 2.7–3.2 GB RSS, mostly the converter's
   object caches.
 - **Each window waits 0.4–6 s between the head check and publishing its

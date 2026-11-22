@@ -931,6 +931,38 @@ impl SqliteRepository {
         Ok(deleted)
     }
 
+    /// Delete the stored `trees` rows of `hashes`. For a scratch store whose
+    /// trees the server already holds (a direct git import between windows);
+    /// never for a working repository, where commits still name these trees.
+    pub fn delete_tree_rows(&self, hashes: &[Hash]) -> Result<usize> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .transaction()
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        let mut deleted = 0usize;
+        {
+            let mut stmt = tx
+                .prepare_cached("DELETE FROM trees WHERE hash = ?1")
+                .map_err(|e| OakError::Database(e.to_string()))?;
+            for hash in hashes {
+                deleted += stmt
+                    .execute(params![hash.as_str()])
+                    .map_err(|e| OakError::Database(e.to_string()))?;
+            }
+        }
+        tx.commit().map_err(|e| OakError::Database(e.to_string()))?;
+        Ok(deleted)
+    }
+
+    /// Delete every `trees` row and give the space back to the file system.
+    /// For a scratch store being resumed: its trees are on the server, and
+    /// the converter rebuilds the ones it needs.
+    pub fn clear_trees_and_vacuum(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch("DELETE FROM trees; VACUUM;")
+            .map_err(|e| OakError::Database(e.to_string()))
+    }
+
     pub fn blob_descriptors(&self, hashes: &[&Hash]) -> Result<Vec<Option<(u64, usize)>>> {
         let conn = self.conn.lock().unwrap();
         Self::with_read_txn(&conn, |conn| {
