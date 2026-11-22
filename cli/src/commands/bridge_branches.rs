@@ -36,7 +36,8 @@ use super::export::check_git_branch_name;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BranchOutcome {
     pub name: String,
-    /// `written`, `unchanged`, `skipped`, `closed_in_oak` or `closed_in_git`.
+    /// `written`, `brought_in` (git's commits went into the Oak branch),
+    /// `unchanged`, `skipped`, `closed_in_oak` or `closed_in_git`.
     pub action: &'static str,
     /// Why, for `skipped` and the two closes.
     pub reason: Option<String>,
@@ -218,10 +219,15 @@ fn title_and_body(name: &str, description: Option<&str>) -> (String, String) {
 
 /// Run this same `oak` in the checkout and read its JSON.
 fn oak_json(cwd: &Path, args: &[&str]) -> Result<Value> {
+    oak_json_env(cwd, args, &[])
+}
+
+fn oak_json_env(cwd: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<Value> {
     let exe = std::env::current_exe()?;
     let out = Command::new(exe)
         .args(args)
         .current_dir(cwd)
+        .envs(envs.iter().copied())
         .stdin(Stdio::null())
         .output()?;
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -292,12 +298,260 @@ async fn fetch_branch(cwd: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// A git branch that moved without the bridge, and the Oak branch it goes
+/// with.
+struct Incoming<'a> {
+    cwd: &'a Path,
+    cache: &'a super::bridge::GitCache,
+    repo: &'a oak_core::SqliteRepository,
+    name: &'a str,
+    /// The Oak branch's head on the server.
+    oak_head: &'a str,
+    /// What the bridge last sent.
+    state: &'a BranchState,
+    /// Where the git branch is now.
+    git_tip: &'a str,
+    /// The git branch that goes with `main`, as a ref in the cache.
+    main_ref: &'a str,
+    /// Take Oak's files and keep the git commits only as history.
+    prefer_oak: bool,
+}
+
+struct BroughtIn {
+    /// The Oak branch's head now.
+    oak_head: String,
+    /// Whether that head's files are exactly the git tip's files.
+    same_files: bool,
+}
+
+/// One file the git commits changed.
+struct GitChange {
+    path: String,
+    /// `None` when the file was deleted.
+    mode_and_blob: Option<(String, String)>,
+}
+
+/// The files that differ between two git commits.
+fn git_changes(cache: &super::bridge::GitCache, from: &str, to: &str) -> Result<Vec<GitChange>> {
+    let raw = cache.run(
+        "diff",
+        &[
+            "diff",
+            "--raw",
+            "-z",
+            "--no-renames",
+            "--no-abbrev",
+            from,
+            to,
+        ],
+    )?;
+    let mut changes = Vec::new();
+    let mut fields = raw.split(|b| *b == 0).filter(|f| !f.is_empty());
+    while let Some(meta) = fields.next() {
+        // ":<old mode> <new mode> <old blob> <new blob> <status>"
+        let meta = String::from_utf8_lossy(meta);
+        let Some(path) = fields.next() else {
+            break;
+        };
+        let path = String::from_utf8_lossy(path).into_owned();
+        let parts: Vec<&str> = meta.trim_start_matches(':').split(' ').collect();
+        let (Some(mode), Some(blob), Some(status)) = (parts.get(1), parts.get(3), parts.get(4))
+        else {
+            continue;
+        };
+        changes.push(GitChange {
+            path,
+            mode_and_blob: (!status.starts_with('D')).then(|| (mode.to_string(), blob.to_string())),
+        });
+    }
+    Ok(changes)
+}
+
+/// A path the bridge will write inside a checkout: relative, with no `..`,
+/// and not Oak's or git's own folder.
+fn safe_path(path: &str) -> bool {
+    let p = Path::new(path);
+    !path.is_empty()
+        && p.components().all(|c| match c {
+            std::path::Component::Normal(part) => {
+                let part = part.to_string_lossy();
+                !part.eq_ignore_ascii_case(".oak") && !part.eq_ignore_ascii_case(".git")
+            }
+            _ => false,
+        })
+}
+
+/// Bring the commits a git branch gained into its Oak branch: the files they
+/// changed are written over the Oak branch's head as one Oak commit, by the
+/// last git commit's author. `Err(reason)` leaves both sides as they are.
+async fn bring_in(incoming: Incoming<'_>) -> Result<std::result::Result<BroughtIn, String>> {
+    let Incoming {
+        cwd,
+        cache,
+        repo,
+        name,
+        oak_head,
+        state,
+        git_tip,
+        main_ref,
+        prefer_oak,
+    } = incoming;
+    let git_branch = git_branch_of(name);
+    if prefer_oak {
+        // The git commits stay as history; Oak's files go on top of them.
+        return Ok(Ok(BroughtIn {
+            oak_head: oak_head.to_string(),
+            same_files: false,
+        }));
+    }
+    let take_oak = format!(
+        "To put Oak's version on top instead, run `oak bridge branches --prefer-oak {name}`"
+    );
+    if !cache.is_ancestor(&state.git_tip, git_tip)? {
+        return Ok(Err(format!(
+            "the git branch {git_branch} was rewritten (it no longer contains {}). {take_oak}",
+            short(&state.git_tip)
+        )));
+    }
+    // If main was merged into the git branch, its commits carry main's
+    // changes as well as the branch's own.
+    let base_before = cache.run_text("merge-base", &["merge-base", &state.git_tip, main_ref])?;
+    let base_after = cache.run_text("merge-base", &["merge-base", git_tip, main_ref])?;
+    if base_before != base_after {
+        return Ok(Err(format!(
+            "main was merged into the git branch {git_branch}, which isn't brought into Oak yet. Merge main into the Oak branch with `oak pull` there. {take_oak}"
+        )));
+    }
+    let changes = git_changes(cache, &state.git_tip, git_tip)?;
+    if let Some(bad) = changes.iter().find(|c| {
+        !safe_path(&c.path) || matches!(&c.mode_and_blob, Some((mode, _)) if mode == "160000")
+    }) {
+        return Ok(Err(format!(
+            "the git branch {git_branch} changed '{}', which Oak can't hold. {take_oak}",
+            bad.path
+        )));
+    }
+
+    // Both sides moved: fine when they changed different files.
+    if oak_head != state.oak_head {
+        if let Err(e) = fetch_branch(cwd, name).await {
+            return Ok(Err(format!("it couldn't be fetched: {e}")));
+        }
+        let commits = (
+            repo.get_commit(&Hash(state.oak_head.clone()))?,
+            repo.get_commit(&Hash(oak_head.to_string()))?,
+        );
+        let (Some(before), Some(after)) = commits else {
+            return Ok(Err(format!(
+                "it changed in Oak and in git, and the Oak commit last sent isn't in this clone to compare. {take_oak}"
+            )));
+        };
+        let (before, after) = (load_files(repo, &before)?, load_files(repo, &after)?);
+        let both: Vec<&str> = changes
+            .iter()
+            .map(|c| c.path.as_str())
+            .filter(|path| before.get(*path) != after.get(*path))
+            .take(3)
+            .collect();
+        if !both.is_empty() {
+            return Ok(Err(format!(
+                "it changed in Oak and in git in the same file(s): {}. Bring git's commits in by hand, or: {take_oak}",
+                both.join(", ")
+            )));
+        }
+    }
+
+    // A checkout of the Oak branch to write git's files into.
+    let remote = repo
+        .get_metadata(oak_core::MetadataKey::RemoteUrl)?
+        .map(|r| r.trim_end_matches('/').to_string())
+        .filter(|r| !r.is_empty())
+        .ok_or_else(|| {
+            OakError::InvalidArgument("this checkout isn't linked to a server".to_string())
+        })?;
+    let (owner, repo_name) = super::read_repo_identity(repo)?;
+    let temp = tempfile::Builder::new().prefix("oak-bridge-").tempdir()?;
+    let checkout = temp.path().join("branch");
+    let cloned = oak_json(
+        temp.path(),
+        &[
+            "clone",
+            &format!("{remote}/{owner}/{repo_name}"),
+            "branch",
+            "--branch",
+            name,
+            "--shallow",
+            "--json",
+        ],
+    );
+    match cloned {
+        Ok(receipt) if receipt["result"]["head"].as_str() == Some(oak_head) => {}
+        Ok(_) => return Ok(Err("it moved while the bridge was running".to_string())),
+        Err(e) => return Ok(Err(format!("the Oak branch couldn't be checked out: {e}"))),
+    }
+    for change in &changes {
+        let target = checkout.join(&change.path);
+        match &change.mode_and_blob {
+            None => {
+                let _ = std::fs::remove_file(&target);
+            }
+            Some((mode, blob)) => {
+                let content = cache.run("cat-file", &["cat-file", "blob", blob])?;
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let _ = std::fs::remove_file(&target);
+                if mode == "120000" {
+                    #[cfg(unix)]
+                    std::os::unix::fs::symlink(
+                        String::from_utf8_lossy(&content).into_owned(),
+                        &target,
+                    )?;
+                    #[cfg(not(unix))]
+                    std::fs::write(&target, &content)?;
+                } else {
+                    std::fs::write(&target, &content)?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let bits = if mode == "100755" { 0o755 } else { 0o644 };
+                        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(bits))?;
+                    }
+                }
+            }
+        }
+    }
+    // The Oak commit is by whoever made the last git commit.
+    let author = cache.run_text("log", &["log", "-1", "--format=%an <%ae>", git_tip])?;
+    if let Err(e) = oak_json_env(
+        &checkout,
+        &["commit", "--push", "--json"],
+        &[("OAK_AUTHOR", author.as_str())],
+    ) {
+        return Ok(Err(format!(
+            "git's commits couldn't be published to the Oak branch: {e}"
+        )));
+    }
+    let status = oak_json(&checkout, &["status", "--json"])?;
+    let Some(new_head) = status["head"].as_str() else {
+        return Ok(Err("the Oak branch's new head couldn't be read".to_string()));
+    };
+    Ok(Ok(BroughtIn {
+        oak_head: new_head.to_string(),
+        same_files: oak_head == state.oak_head,
+    }))
+}
+
 fn git_branch_of(name: &str) -> String {
     format!("{BRANCH_PREFIX}{name}")
 }
 
 /// `oak bridge branches`.
-pub async fn sync(cwd: &Path, options: &PushOptions) -> Result<BranchesOutcome> {
+pub async fn sync(
+    cwd: &Path,
+    options: &PushOptions,
+    prefer_oak: &[String],
+) -> Result<BranchesOutcome> {
     let Mirror {
         repo,
         link,
@@ -448,12 +702,12 @@ pub async fn sync(cwd: &Path, options: &PushOptions) -> Result<BranchesOutcome> 
         if ended.contains_key(name) {
             continue;
         }
-        let Some(oak_head) = branch.head.as_deref() else {
+        let Some(mut oak_head) = branch.head.clone() else {
             continue;
         };
         let git_branch = git_branch_of(name);
         let git_ref = format!("refs/heads/{git_branch}");
-        let previous = state.branches.get(name).cloned();
+        let mut previous = state.branches.get(name).cloned();
         if check_git_branch_name(&git_branch).is_err() {
             outcomes.push(outcome(
                 name,
@@ -464,20 +718,49 @@ pub async fn sync(cwd: &Path, options: &PushOptions) -> Result<BranchesOutcome> 
             continue;
         }
         let git_tip = cache.resolve(&git_ref)?;
-        match (&previous, &git_tip) {
-            // The git branch moved without the bridge: someone pushed to it.
-            (Some(st), Some(tip)) if *tip != st.git_tip => {
-                outcomes.push(outcome(
+        // The git branch moved without the bridge: someone pushed to it.
+        // Their commits go into the Oak branch first.
+        let mut brought_in = false;
+        if let (Some(st), Some(tip)) = (previous.clone(), &git_tip) {
+            if *tip != st.git_tip {
+                let incoming = Incoming {
+                    cwd,
+                    cache: &cache,
+                    repo: &repo,
                     name,
-                    "skipped",
-                    Some(format!(
-                        "the git branch {git_branch} has commits made in git ({}), which aren't brought into Oak yet",
-                        short(tip)
-                    )),
-                    previous.as_ref(),
-                ));
-                continue;
+                    oak_head: &oak_head,
+                    state: &st,
+                    git_tip: tip,
+                    main_ref: &format!("refs/heads/{}", link.git_branch),
+                    prefer_oak: prefer_oak.iter().any(|n| n == name),
+                };
+                match bring_in(incoming).await? {
+                    Ok(result) => {
+                        oak_head = result.oak_head;
+                        let updated = BranchState {
+                            // Empty when Oak's head holds more than the git
+                            // tip does: the next step writes it out.
+                            oak_head: if result.same_files {
+                                oak_head.clone()
+                            } else {
+                                String::new()
+                            },
+                            git_tip: tip.clone(),
+                            pull_request: st.pull_request,
+                            description: st.description.clone(),
+                        };
+                        state.branches.insert(name.to_string(), updated.clone());
+                        previous = Some(updated);
+                        brought_in = result.same_files;
+                    }
+                    Err(reason) => {
+                        outcomes.push(outcome(name, "skipped", Some(reason), Some(&st)));
+                        continue;
+                    }
+                }
             }
+        }
+        match (&previous, &git_tip) {
             // A git branch of that name the bridge has no record of.
             (None, Some(tip)) => {
                 outcomes.push(outcome(
@@ -492,7 +775,12 @@ pub async fn sync(cwd: &Path, options: &PushOptions) -> Result<BranchesOutcome> 
                 continue;
             }
             (Some(st), Some(_)) if st.oak_head == oak_head => {
-                outcomes.push(outcome(name, "unchanged", None, previous.as_ref()));
+                let action = if brought_in {
+                    "brought_in"
+                } else {
+                    "unchanged"
+                };
+                outcomes.push(outcome(name, action, None, previous.as_ref()));
                 continue;
             }
             _ => {}
@@ -507,7 +795,7 @@ pub async fn sync(cwd: &Path, options: &PushOptions) -> Result<BranchesOutcome> 
             ));
             continue;
         }
-        let fork = match fork_point(cwd, name, oak_head)? {
+        let fork = match fork_point(cwd, name, &oak_head)? {
             Ok(fork) => fork,
             Err(reason) => {
                 outcomes.push(outcome(name, "skipped", Some(reason), previous.as_ref()));
@@ -528,7 +816,7 @@ pub async fn sync(cwd: &Path, options: &PushOptions) -> Result<BranchesOutcome> 
             continue;
         };
         let commits = (
-            repo.get_commit(&Hash(oak_head.to_string()))?,
+            repo.get_commit(&Hash(oak_head.clone()))?,
             repo.get_commit(&fork)?,
         );
         let (Some(head_commit), Some(base_commit)) = commits else {
@@ -575,7 +863,7 @@ pub async fn sync(cwd: &Path, options: &PushOptions) -> Result<BranchesOutcome> 
         };
         push_specs.push(format!("{git_ref}:{git_ref}"));
         let st = BranchState {
-            oak_head: oak_head.to_string(),
+            oak_head: oak_head.clone(),
             git_tip: written,
             pull_request: previous.as_ref().and_then(|p| p.pull_request),
             description: previous.as_ref().and_then(|p| p.description.clone()),

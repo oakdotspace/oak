@@ -2436,7 +2436,11 @@ fn main() {
                 }
                 Ok(())
             })(),
-            BridgeCommands::Branches { no_fetch, json } => (|| {
+            BridgeCommands::Branches {
+                prefer_oak,
+                no_fetch,
+                json,
+            } => (|| {
                 if json {
                     output::route_narration_to_stderr();
                 }
@@ -2446,7 +2450,8 @@ fn main() {
                 if !no_fetch && commands::bridge::planned_oak_branch(&cwd, &options)? == "main" {
                     rt.block_on(commands::fetch::run(&cwd, None))?;
                 }
-                let outcome = rt.block_on(commands::bridge_branches::sync(&cwd, &options))?;
+                let outcome =
+                    rt.block_on(commands::bridge_branches::sync(&cwd, &options, &prefer_oak))?;
                 if json {
                     return print_receipt("bridge_branches", outcome.to_json());
                 }
@@ -2467,6 +2472,10 @@ fn main() {
                     match branch.action {
                         "written" => output::success(&format!(
                             "{} is on git branch {}{pull_request}{reason}",
+                            branch.name, branch.git_branch
+                        )),
+                        "brought_in" => output::success(&format!(
+                            "{} took the commits made on git branch {}{pull_request}",
                             branch.name, branch.git_branch
                         )),
                         "unchanged" => {

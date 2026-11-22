@@ -191,9 +191,18 @@ pull request for it.
 - **Ending a branch on either side ends it on the other.** A pull request
   merged or closed on GitHub closes its Oak branch. An Oak branch merged or
   closed closes its pull request, with a comment, and removes its git branch.
-- **Git wins nothing silently.** A git branch `oak/<name>` that moved without
-  the bridge (someone pushed to the pull request) is left alone and reported.
-  Bringing those commits into the Oak branch is the next piece.
+- **Commits made in git come back.** When `oak/<name>` moved without the
+  bridge (someone pushed to the pull request), the files those commits
+  changed are written over the Oak branch's head in a throwaway checkout and
+  published as one Oak commit by the last git commit's author. The git branch
+  is not touched: its tip and the new Oak head are recorded as a pair.
+- **Both sides moved.** If they changed different files, git's commits come
+  in and then Oak's head goes out on top of git's tip. If they changed the
+  same file, nothing is guessed: both are left as they are and the run names
+  the files. The same goes for a git branch that was rewritten (a force
+  push) or had `main` merged into it, since those commits hold more than the
+  branch's own changes. `--prefer-oak <name>` is the way out: Oak's files go
+  on top of whatever the git branch holds, and git's commits stay as history.
 - **The map follows git.** When git's branch is ahead of the last sync and
   Oak has the same commits (they came in through `oak bridge pull`), the
   bridge pairs them the way it takes up an imported history. When git is
@@ -223,9 +232,10 @@ Phases:
 1. Done: shared conversion, the one-way mirror, taking up an imported git
    repository, the link with its leader, and `main` following git.
 2. Two-way with a forge while git leads `main`. Done: Oak branches as git
-   branches and pull requests, and GitHub App sign-in. Still to build:
-   commits made on a pull request's git branch coming back into the Oak
-   branch, pull requests opened in git becoming Oak branches, `oak merge`
+   branches and pull requests, GitHub App sign-in, and commits made on a
+   pull request's git branch coming back into the Oak branch. Still to
+   build: `main` merged into a pull request's git branch, pull requests
+   opened in git becoming Oak branches, `oak merge`
    merging the pull request, webhooks so a run starts on a push instead of a
    schedule, a service account as the bridge's identity in place of an
    owner's credential, and a hosted runner.

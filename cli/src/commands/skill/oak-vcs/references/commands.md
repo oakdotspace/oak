@@ -1091,7 +1091,7 @@ clone holds gets no git commit (`commits_unchanged`). Receipt
 `kind: bridge_push`: `oak_head`, `git_head`, `commits_written`,
 `commits_mapped`, `pushed`.
 
-### oak bridge branches [--no-fetch] [--json]
+### oak bridge branches [--prefer-oak BRANCH]... [--no-fetch] [--json]
 In the checkout `oak bridge push` uses: send every open branch to the linked
 git repository as git branch `oak/NAME`, one git commit per run holding the
 branch's changes against the main commit it is based on (the git branch only
@@ -1100,10 +1100,13 @@ moves forward). On github.com with a token (`OAK_GITHUB_TOKEN`, `GITHUB_TOKEN`,
 each branch gets a pull request titled and described from the branch
 description. A pull request merged or closed on GitHub closes its Oak branch;
 an Oak branch merged or closed closes its pull request and removes its git
-branch. Commits pushed to `oak/NAME` in git are not brought into Oak: the
-branch is skipped and reported. Receipt `kind: bridge_branches`: `branches[]`
-with `action` (`written`, `unchanged`, `skipped`, `closed_in_oak`,
-`closed_in_git`), `reason`, `git_branch`, `pull_request`, `pull_request_url`.
+branch. Commits pushed to `oak/NAME` in git come back: the files they changed
+become one commit on the Oak branch by the last git commit's author
+(`brought_in`). A branch is skipped, with the reason, when both sides changed
+the same file, the git branch was rewritten, or main was merged into it;
+`--prefer-oak BRANCH` then puts Oak's files on top of git's commits. Receipt
+`kind: bridge_branches`: `branches[]` with `action` (`written`, `brought_in`,
+`unchanged`, `skipped`, `closed_in_oak`, `closed_in_git`), `reason`, `git_branch`, `pull_request`, `pull_request_url`.
 
 ### oak bridge lead [git|oak|off] --repo ORG/REPO [--git GIT_URL] [--git-branch NAME] [--json]
 Show (no value) or set which side leads `main` for a repo linked to a git

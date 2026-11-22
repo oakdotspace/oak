@@ -1420,9 +1420,17 @@ pub(super) enum BridgeCommands {
     /// closes its Oak branch, and an Oak branch merged or closed in Oak
     /// closes its pull request and removes its git branch.
     ///
-    /// Commits pushed to oak/NAME in git aren't brought into Oak yet; such a
-    /// branch is left alone and reported.
+    /// Commits pushed to oak/NAME in git come back: the files they changed
+    /// are written to the Oak branch as one commit by the last git commit's
+    /// author. If both sides changed the same file, or the git branch was
+    /// rewritten or had main merged into it, the branch is left alone and
+    /// the run says why.
     Branches {
+        /// For this branch, put Oak's files on top of whatever the git
+        /// branch holds, keeping git's commits only as history. Repeatable.
+        #[arg(long = "prefer-oak", value_name = "BRANCH")]
+        prefer_oak: Vec<String>,
+
         /// Use what this clone already has, without asking the server for
         /// main's latest commits first.
         #[arg(long)]
