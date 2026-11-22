@@ -578,6 +578,7 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
             chunks: Vec::new(),
             batch_url: None,
             restricted: Vec::new(),
+            pack_ranges: Vec::new(),
         };
         for page in all_missing_hashes.chunks(10_000) {
             let dl_request = with_auth(
@@ -586,6 +587,7 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
                     .json(&serde_json::json!({
                         "hashes": page,
                         "chunk_batch_protocol": oak_core::protocol::CHUNK_BATCH_PROTOCOL,
+                        "pack_ranges": oak_core::protocol::PACK_RANGES_PROTOCOL,
                     })),
                 api_key,
             );
@@ -612,12 +614,20 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
             }
             dl_result.chunks.extend(page.chunks);
             dl_result.restricted.extend(page.restricted);
+            dl_result.pack_ranges.extend(page.pack_ranges);
         }
 
         let total_bytes: u64 = dl_result
             .chunks
             .iter()
-            .map(|c| *all_missing_sizes.get(&c.hash).unwrap_or(&0) as u64)
+            .map(|c| c.hash.as_str())
+            .chain(
+                dl_result
+                    .pack_ranges
+                    .iter()
+                    .flat_map(|range| range.files.iter().map(|file| file.hash.as_str())),
+            )
+            .map(|hash| *all_missing_sizes.get(hash).unwrap_or(&0) as u64)
             .sum();
 
         let pb = indicatif::ProgressBar::new(total_bytes);
@@ -660,6 +670,32 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
             "pull: downloading {chunk_count} chunk(s) ({inline_count} inline), concurrency={concurrency}, batch_endpoint={}",
             batch_url.is_some()
         ));
+
+        // Files the server keeps packed together come down a range at a
+        // time, each range cut into its files (`pack_ranges`).
+        let mut range_set: JoinSet<Result<crate::pack_ranges::RangeFiles>> = JoinSet::new();
+        if !dl_result.pack_ranges.is_empty() {
+            output::vlog(&format!(
+                "pull: {} packed file(s) in {} range(s)",
+                dl_result
+                    .pack_ranges
+                    .iter()
+                    .map(|range| range.files.len())
+                    .sum::<usize>(),
+                dl_result.pack_ranges.len()
+            ));
+        }
+        for range in std::mem::take(&mut dl_result.pack_ranges) {
+            let client = dl_client.clone();
+            let sem = semaphore.clone();
+            range_set.spawn(async move {
+                let _permit = sem
+                    .acquire_owned()
+                    .await
+                    .map_err(|e| OakError::Http(e.to_string()))?;
+                crate::pack_ranges::fetch(&client, &range).await
+            });
+        }
 
         for chunk_info in dl_result.chunks {
             let chunk_size = *all_missing_sizes.get(&chunk_info.hash).unwrap_or(&0) as u64;
@@ -920,9 +956,22 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
             }
             Ok::<(), OakError>(())
         };
-        let (large_res, batch_res) = tokio::join!(drain_large, drain_batches);
+        let drain_ranges = async {
+            while let Some(res) = range_set.join_next().await {
+                let files =
+                    res.map_err(|e| OakError::Http(format!("Range task panicked: {e}")))??;
+                for (hash, data) in files {
+                    pb.inc(u64::from(*all_missing_sizes.get(&hash).unwrap_or(&0)));
+                    store_chunk_flushing(Hash(hash), data)?;
+                }
+            }
+            Ok::<(), OakError>(())
+        };
+        let (large_res, batch_res, range_res) =
+            tokio::join!(drain_large, drain_batches, drain_ranges);
         large_res?;
         batch_res?;
+        range_res?;
         bytes_since_flush = bytes_cell.get();
 
         // Integrity gate: every chunk we set out to download must now be in

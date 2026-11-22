@@ -179,6 +179,7 @@ struct BlobInfoResponse {
 struct ChunkDownloadRequest<'a> {
     hashes: &'a [String],
     chunk_batch_protocol: &'static str,
+    pack_ranges: &'static str,
 }
 
 #[derive(Deserialize)]
@@ -194,6 +195,9 @@ struct ChunkDownloadResponse {
     /// Requested chunk hashes withheld under path-based permissions.
     #[serde(default)]
     restricted: Vec<String>,
+    /// Requested chunks the server keeps packed with others, as ranges.
+    #[serde(default)]
+    pack_ranges: Vec<oak_core::protocol::PackRange>,
 }
 
 fn with_auth(builder: reqwest::RequestBuilder, api_key: Option<&str>) -> reqwest::RequestBuilder {
@@ -873,6 +877,7 @@ async fn ensure_blobs_local_with_legacy_branch(
         let mut dl = ChunkDownloadResponse {
             chunks: Vec::new(),
             restricted: Vec::new(),
+            pack_ranges: Vec::new(),
         };
         for hashes in needed_chunk_hashes.chunks(oak_core::protocol::CHUNK_BATCH_MAX_HASHES) {
             let requested_page = hashes.to_vec();
@@ -880,6 +885,7 @@ async fn ensure_blobs_local_with_legacy_branch(
                 client.post(&dl_url).json(&ChunkDownloadRequest {
                     hashes,
                     chunk_batch_protocol: oak_core::protocol::CHUNK_BATCH_PROTOCOL,
+                    pack_ranges: oak_core::protocol::PACK_RANGES_PROTOCOL,
                 }),
                 api_key,
             );
@@ -906,9 +912,15 @@ async fn ensure_blobs_local_with_legacy_branch(
                 page.chunks
                     .iter()
                     .map(|chunk| chunk.hash.as_str())
-                    .chain(page.restricted.iter().map(String::as_str)),
+                    .chain(page.restricted.iter().map(String::as_str))
+                    .chain(
+                        page.pack_ranges
+                            .iter()
+                            .flat_map(|range| range.files.iter().map(|file| file.hash.as_str())),
+                    ),
                 "chunk download response",
             )?;
+            dl.pack_ranges.extend(page.pack_ranges);
             dl.chunks.extend(page.chunks);
             dl.restricted.extend(page.restricted);
         }
@@ -1004,12 +1016,35 @@ async fn ensure_blobs_local_with_legacy_branch(
             }
         }
 
+        // Chunks the server keeps packed together: one download per range.
+        let mut range_tasks: JoinSet<Result<crate::pack_ranges::RangeFiles>> = JoinSet::new();
+        for range in dl.pack_ranges {
+            let client = dl_client.clone();
+            let sem = semaphore.clone();
+            range_tasks.spawn(async move {
+                let _permit = sem
+                    .acquire_owned()
+                    .await
+                    .map_err(|e| OakError::Http(e.to_string()))?;
+                crate::pack_ranges::fetch(&client, &range).await
+            });
+        }
+
         while let Some(result) = tasks.join_next().await {
             let (chunk_hash, data) =
                 result.map_err(|e| OakError::Http(format!("chunk task panicked: {e}")))??;
             let chunk_hash = Hash(chunk_hash);
             let data = oak_core::chunk_decode(data, &chunk_hash);
             repo.store_chunk(&chunk_hash, &data)?;
+        }
+        while let Some(result) = range_tasks.join_next().await {
+            let files =
+                result.map_err(|e| OakError::Http(format!("range task panicked: {e}")))??;
+            for (chunk_hash, data) in files {
+                let chunk_hash = Hash(chunk_hash);
+                let data = oak_core::chunk_decode(data, &chunk_hash);
+                repo.store_chunk(&chunk_hash, &data)?;
+            }
         }
     }
 

@@ -536,9 +536,10 @@ pub async fn run(options: &ImportOptions) -> Result<ImportOutcome> {
         let fresh_bytes: u64 = window.fresh.blobs.iter().map(|(_, size)| size).sum();
         let fresh_trees = window.fresh.trees.len();
         output::vlog(&format!(
-            "import: window {} has {window_commits} commits, {fresh_trees} new trees, {} new blobs ({fresh_bytes} bytes), converted in {:.1}s ({:.1}s prefetching blobs){}",
+            "import: window {} has {window_commits} commits, {fresh_trees} new trees, {} new blobs ({fresh_bytes} bytes, {} only in history), converted in {:.1}s ({:.1}s prefetching blobs){}",
             outcome.windows + 1,
             blob_hashes.len(),
+            window.fresh.history_only.len(),
             window.convert_secs,
             window.prefetch_secs,
             if preloaded.is_some() { ", blobs already sent" } else { "" }
@@ -564,6 +565,7 @@ pub async fn run(options: &ImportOptions) -> Result<ImportOutcome> {
                         api_key.as_deref(),
                         expected_head.clone(),
                         window.fresh.blobs.clone(),
+                        &window.fresh.history_only,
                         check_remote_blobs,
                         &transfer,
                     )
@@ -611,6 +613,7 @@ pub async fn run(options: &ImportOptions) -> Result<ImportOutcome> {
                         api_key.as_deref(),
                         tip.clone(),
                         next_window.fresh.blobs.clone(),
+                        &next_window.fresh.history_only,
                         false,
                         &next_transfer,
                     );
@@ -786,6 +789,12 @@ impl ConversionJob {
         // every core during the prefetch, and the rows are a third the size
         // to write (and to checkpoint out of the WAL).
         let mut ctx = TreeConversion::new(&git, report, true);
+        // The files of the history's last tree stay objects of their own;
+        // files only earlier commits name are sent to be packed.
+        if let Some(last) = self.order.last() {
+            let final_tree = git_clone::commit_tree_ids(&git, &[*last])?;
+            ctx.keep_tree_loose(final_tree[0])?;
+        }
         let mut group = self.group;
         let mut next = self.next;
         let limit = self.max_commits.map_or(self.order.len(), |max| {

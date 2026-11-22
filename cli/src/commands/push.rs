@@ -2103,6 +2103,7 @@ pub(crate) async fn publish_import_window(
         api_key,
         expected_head.clone(),
         blobs,
+        &[],
         check_remote_blobs,
         transfer,
     )
@@ -2177,6 +2178,7 @@ pub(crate) async fn upload_import_blobs(
     api_key: Option<&str>,
     expected_head: Option<Hash>,
     blobs: Vec<(Hash, u64)>,
+    history_only: &[(String, Hash)],
     check_remote_blobs: bool,
     transfer: &Arc<TransferSession>,
 ) -> Result<ImportWindowSent> {
@@ -2213,23 +2215,105 @@ pub(crate) async fn upload_import_blobs(
         sent.blob_bytes = planned
             .iter()
             .fold(0u64, |total, blob| total.saturating_add(blob.size));
-        let batches = split_ordinary_preload_batches(planned).map_err(|reason| {
-            OakError::InvalidArgument(format!("import window can't upload its blobs: {reason}"))
-        })?;
-        preload_blobs_headless(
-            &client,
-            repo,
-            remote,
-            endpoint_path,
-            api_key,
-            expected_head.clone(),
-            batches,
-            transfer,
-        )
-        .await?;
+        // Small files that only history names go up together, in path
+        // order, for the server to keep as packs; the rest (the files of the
+        // final tree, and anything large) as objects of their own.
+        let (packed, loose) = split_history_only(planned, history_only);
+        if !loose.is_empty() {
+            let batches = split_ordinary_preload_batches(loose).map_err(|reason| {
+                OakError::InvalidArgument(format!("import window can't upload its blobs: {reason}"))
+            })?;
+            preload_blobs_headless(
+                &client,
+                repo,
+                remote,
+                endpoint_path,
+                api_key,
+                expected_head.clone(),
+                batches,
+                false,
+                transfer,
+            )
+            .await?;
+        }
+        if !packed.is_empty() {
+            preload_blobs_headless(
+                &client,
+                repo,
+                remote,
+                endpoint_path,
+                api_key,
+                expected_head.clone(),
+                split_pack_batches(packed),
+                true,
+                transfer,
+            )
+            .await?;
+        }
     }
 
     Ok(sent)
+}
+
+/// The largest file sent to be packed: one the server keeps as a single
+/// chunk with no chunk list.
+const PACK_FILE_MAX_BYTES: u64 = 256 * 1024;
+/// A request of files to pack carries at most this many, and this much
+/// declared content. The server writes one pack per request, so these are
+/// what bound a pack. The byte limit stays under the size past which a
+/// request's small files stop travelling inline ([`map_outgoing_blobs`]):
+/// only inline files can be packed.
+const PACK_BATCH_BLOBS: usize = 8192;
+const PACK_BATCH_BYTES: u64 = 14 * 1024 * 1024;
+
+/// Split an import window's blobs into the ones to send for packing (small,
+/// and named by `history_only`), ordered by the path each was first seen at
+/// so a folder's files sit together in the pack, and the rest.
+fn split_history_only(
+    planned: Vec<PlannedBlob>,
+    history_only: &[(String, Hash)],
+) -> (Vec<PlannedBlob>, Vec<PlannedBlob>) {
+    if history_only.is_empty() || std::env::var("OAK_IMPORT_NO_PACKS").is_ok_and(|v| v == "1") {
+        return (Vec::new(), planned);
+    }
+    let mut paths: std::collections::HashMap<&Hash, &str> = std::collections::HashMap::new();
+    for (path, hash) in history_only {
+        paths.entry(hash).or_insert(path.as_str());
+    }
+    let mut packed: Vec<(&str, PlannedBlob)> = Vec::new();
+    let mut loose = Vec::new();
+    for blob in planned {
+        match paths.get(&blob.hash) {
+            Some(path) if blob.size > 0 && blob.size <= PACK_FILE_MAX_BYTES => {
+                packed.push((*path, blob));
+            }
+            _ => loose.push(blob),
+        }
+    }
+    packed.sort_by(|left, right| left.0.cmp(right.0));
+    (packed.into_iter().map(|(_, blob)| blob).collect(), loose)
+}
+
+/// Cut files to pack into requests, keeping their order.
+fn split_pack_batches(blobs: Vec<PlannedBlob>) -> Vec<Vec<PlannedBlob>> {
+    let mut batches = Vec::new();
+    let mut current: Vec<PlannedBlob> = Vec::new();
+    let mut current_bytes = 0u64;
+    for blob in blobs {
+        if !current.is_empty()
+            && (current.len() == PACK_BATCH_BLOBS
+                || current_bytes.saturating_add(blob.size) > PACK_BATCH_BYTES)
+        {
+            batches.push(std::mem::take(&mut current));
+            current_bytes = 0;
+        }
+        current_bytes = current_bytes.saturating_add(blob.size);
+        current.push(blob);
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    batches
 }
 
 /// Upload the chunks of `blobs` through the one uploader and record the
@@ -2353,6 +2437,7 @@ async fn preload_blobs_headless(
     api_key: Option<&str>,
     repo_head: Option<Hash>,
     batches: Vec<Vec<PlannedBlob>>,
+    pack_blobs: bool,
     transfer: &Arc<TransferSession>,
 ) -> Result<()> {
     use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -2376,6 +2461,7 @@ async fn preload_blobs_headless(
         // Shared so a head observed by one request guards the others too.
         repo_head: std::sync::Mutex::new(repo_head),
         total_requests,
+        pack_blobs,
         transfer,
     };
     // The first request runs alone as the admission probe (below), so send
@@ -2480,7 +2566,19 @@ struct PreloadRequestContext<'a> {
     request_path: String,
     repo_head: std::sync::Mutex<Option<Hash>>,
     total_requests: usize,
+    /// Ask the server to keep the batch's small files together as packs
+    /// (an import's history-only files). A server that doesn't know the
+    /// field stores them as objects of their own.
+    pack_blobs: bool,
     transfer: &'a Arc<TransferSession>,
+}
+
+/// A blob-only push request with the `pack_blobs` field set.
+#[derive(serde::Serialize)]
+struct PackedPushRequest<'a> {
+    #[serde(flatten)]
+    request: &'a PushRequest,
+    pack_blobs: bool,
 }
 
 /// One headless preload request: upload the batch's chunks through the one
@@ -2501,6 +2599,7 @@ async fn preload_one_batch(
         request_path,
         repo_head,
         total_requests,
+        pack_blobs,
         transfer,
     } = context;
     let batch_blobs = batch.len();
@@ -2543,7 +2642,15 @@ async fn preload_one_batch(
             blobs,
             trees: Vec::new(),
         };
-        let body = serde_json::to_vec(&request).map_err(|_| {
+        let encoded = if *pack_blobs {
+            serde_json::to_vec(&PackedPushRequest {
+                request: &request,
+                pack_blobs: true,
+            })
+        } else {
+            serde_json::to_vec(&request)
+        };
+        let body = encoded.map_err(|_| {
             OakError::InvalidArgument("could not encode the blob preload request".to_string())
         })?;
         blobs = request.blobs;
@@ -5158,6 +5265,7 @@ async fn push_async_with_endpoint_outcome(
                     api_key,
                     repo_head.clone(),
                     decision.preload_batches,
+                    false,
                     &transfer_session,
                 )
                 .await?;

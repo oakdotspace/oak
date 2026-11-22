@@ -13,6 +13,7 @@ pub mod materialize;
 #[cfg(test)]
 mod no_ui_in_tests;
 pub mod output;
+mod pack_ranges;
 pub mod pathutil;
 pub mod publication_state;
 pub mod remote_head;

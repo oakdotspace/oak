@@ -745,6 +745,11 @@ pub(crate) struct TreeConversion<'a> {
     prefetched: HashMap<ObjectId, (Hash, u64)>,
     /// Git trees whose blobs a prefetch has already collected.
     walked: HashSet<ObjectId>,
+    /// The git blobs of the tree the import ends at
+    /// ([`TreeConversion::keep_tree_loose`]). A blob stored for the first
+    /// time that isn't one of them is recorded in
+    /// [`FreshObjects::history_only`].
+    final_blobs: Option<HashSet<ObjectId>>,
 }
 
 /// The blobs (with their sizes) and trees one window of an import stored for
@@ -753,6 +758,10 @@ pub(crate) struct TreeConversion<'a> {
 pub(crate) struct FreshObjects {
     pub blobs: Vec<(Hash, u64)>,
     pub trees: Vec<Hash>,
+    /// Of `blobs`, the ones no file of the import's final tree holds, with
+    /// the path each was first seen at: files only history names. Empty
+    /// unless [`TreeConversion::keep_tree_loose`] was called.
+    pub history_only: Vec<(String, Hash)>,
 }
 
 impl<'a> TreeConversion<'a> {
@@ -771,7 +780,40 @@ impl<'a> TreeConversion<'a> {
             fresh: record_fresh.then(FreshObjects::default),
             prefetched: HashMap::new(),
             walked: HashSet::new(),
+            final_blobs: None,
         }
+    }
+
+    /// Name the tree the import ends at (the git head's). From then on, a
+    /// fresh blob that tree doesn't hold is also recorded as history-only,
+    /// which is what lets the upload send those together as packs and leave
+    /// the files of the final tree as objects of their own.
+    pub(crate) fn keep_tree_loose(&mut self, tree_id: ObjectId) -> Result<()> {
+        let mut blobs = HashSet::new();
+        let mut seen = HashSet::new();
+        let mut stack = vec![tree_id];
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let tree = self
+                .git
+                .find_object(id)
+                .map_err(|e| OakError::Git(e.to_string()))?
+                .try_into_tree()
+                .map_err(|e| OakError::Git(e.to_string()))?;
+            for entry in tree.iter() {
+                let entry = entry.map_err(|e| OakError::Git(e.to_string()))?;
+                let mode = entry.mode();
+                if mode.is_tree() {
+                    stack.push(entry.id().detach());
+                } else if !mode.is_commit() {
+                    blobs.insert(entry.id().detach());
+                }
+            }
+        }
+        self.final_blobs = Some(blobs);
+        Ok(())
     }
 
     /// Read, hash and encode, on every core, the blobs under the git trees
@@ -1141,6 +1183,13 @@ impl TreeConversion<'_> {
                     self.blob_map.insert(blob_oid, h.clone());
                     if let Some(fresh) = &mut self.fresh {
                         fresh.blobs.push((h.clone(), size));
+                        if self
+                            .final_blobs
+                            .as_ref()
+                            .is_some_and(|kept| !kept.contains(&blob_oid))
+                        {
+                            fresh.history_only.push((path.clone(), h.clone()));
+                        }
                     }
                     h
                 };

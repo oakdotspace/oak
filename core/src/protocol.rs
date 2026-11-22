@@ -764,6 +764,34 @@ pub struct ChunkDownloadRequest {
     /// See [`ChunkCheckRequest::chunk_batch_protocol`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chunk_batch_protocol: Option<String>,
+    /// [`PACK_RANGES_PROTOCOL`] from a client that reads
+    /// [`ChunkDownloadResponse::pack_ranges`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pack_ranges: Option<String>,
+}
+
+/// What a client sends as `pack_ranges` in a chunk download request to say it
+/// downloads packed files as byte ranges.
+pub const PACK_RANGES_PROTOCOL: &str = "v1";
+
+/// One download that carries several files: a byte range of an object in
+/// which the server keeps many small files end to end.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PackRange {
+    pub download_url: String,
+    /// Bytes the URL answers with.
+    pub len: u64,
+    pub files: Vec<PackRangeFile>,
+}
+
+/// One file's stored bytes inside a [`PackRange`]: what a chunk's own
+/// download would answer with, to be decoded and checked the same way.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PackRangeFile {
+    pub hash: String,
+    /// From the start of the range.
+    pub offset: u64,
+    pub len: u32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -791,6 +819,12 @@ pub struct ChunkDownloadResponse {
     /// the field.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub restricted: Vec<String>,
+    /// Requested chunks the server keeps packed with others, as ranges to
+    /// download once each. Only sent to a client that asked
+    /// ([`ChunkDownloadRequest::pack_ranges`]); those chunks are then not in
+    /// `chunks`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pack_ranges: Vec<PackRange>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1430,9 +1464,11 @@ mod tests {
         let download = serde_json::to_value(ChunkDownloadRequest {
             hashes: vec!["ab".repeat(32)],
             chunk_batch_protocol: Some("bounded_v1".to_string()),
+            pack_ranges: Some(PACK_RANGES_PROTOCOL.to_string()),
         })
         .unwrap();
         assert_eq!(download["chunk_batch_protocol"], "bounded_v1");
+        assert_eq!(download["pack_ranges"], "v1");
     }
 
     fn sample_tree() -> Tree {
