@@ -37,6 +37,7 @@ use super::export::check_git_branch_name;
 pub struct BranchOutcome {
     pub name: String,
     /// `written`, `brought_in` (git's commits went into the Oak branch),
+    /// `created_in_oak` (a pull request opened in git got an Oak branch),
     /// `unchanged`, `skipped`, `closed_in_oak` or `closed_in_git`.
     pub action: &'static str,
     /// Why, for `skipped` and the two closes.
@@ -132,6 +133,21 @@ impl GitHub {
             return Err(Self::refusal("list pull requests", status, &body));
         }
         Ok(body.as_array().and_then(|list| list.first().cloned()))
+    }
+
+    /// The open pull requests into `base` (the first hundred).
+    async fn list_open(&self, base: &str) -> Result<Vec<Value>> {
+        let (status, body) = self
+            .send(self.request(reqwest::Method::GET, "/pulls").query(&[
+                ("state", "open"),
+                ("base", base),
+                ("per_page", "100"),
+            ]))
+            .await?;
+        if status != 200 {
+            return Err(Self::refusal("list pull requests", status, &body));
+        }
+        Ok(body.as_array().cloned().unwrap_or_default())
     }
 
     async fn get(&self, number: u64) -> Result<Value> {
@@ -313,6 +329,8 @@ struct Incoming<'a> {
     git_tip: &'a str,
     /// The git branch that goes with `main`, as a ref in the cache.
     main_ref: &'a str,
+    /// The git commit of Oak's `main` head.
+    main_git: &'a str,
     /// Take Oak's files and keep the git commits only as history.
     prefer_oak: bool,
 }
@@ -381,6 +399,47 @@ fn safe_path(path: &str) -> bool {
         })
 }
 
+/// Write git's version of each changed file into a checkout.
+fn apply_changes(
+    cache: &super::bridge::GitCache,
+    checkout: &Path,
+    changes: &[GitChange],
+) -> Result<()> {
+    for change in changes {
+        let target = checkout.join(&change.path);
+        match &change.mode_and_blob {
+            None => {
+                let _ = std::fs::remove_file(&target);
+            }
+            Some((mode, blob)) => {
+                let content = cache.run("cat-file", &["cat-file", "blob", blob])?;
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let _ = std::fs::remove_file(&target);
+                if mode == "120000" {
+                    #[cfg(unix)]
+                    std::os::unix::fs::symlink(
+                        String::from_utf8_lossy(&content).into_owned(),
+                        &target,
+                    )?;
+                    #[cfg(not(unix))]
+                    std::fs::write(&target, &content)?;
+                } else {
+                    std::fs::write(&target, &content)?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let bits = if mode == "100755" { 0o755 } else { 0o644 };
+                        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(bits))?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Bring the commits a git branch gained into its Oak branch: the files they
 /// changed are written over the Oak branch's head as one Oak commit, by the
 /// last git commit's author. `Err(reason)` leaves both sides as they are.
@@ -394,9 +453,10 @@ async fn bring_in(incoming: Incoming<'_>) -> Result<std::result::Result<BroughtI
         state,
         git_tip,
         main_ref,
+        main_git,
         prefer_oak,
     } = incoming;
-    let git_branch = git_branch_of(name);
+    let git_branch = git_branch_of(name, Some(state));
     if prefer_oak {
         // The git commits stay as history; Oak's files go on top of them.
         return Ok(Ok(BroughtIn {
@@ -417,12 +477,29 @@ async fn bring_in(incoming: Incoming<'_>) -> Result<std::result::Result<BroughtI
     // changes as well as the branch's own.
     let base_before = cache.run_text("merge-base", &["merge-base", &state.git_tip, main_ref])?;
     let base_after = cache.run_text("merge-base", &["merge-base", git_tip, main_ref])?;
-    if base_before != base_after {
+    // Then Oak merges the same main into the Oak branch, and the branch's
+    // files are made the git tip's. That needs Oak's main to be the commit
+    // git merged, and the Oak branch not to have moved as well.
+    let main_merged = base_before != base_after;
+    if main_merged && oak_head != state.oak_head {
         return Ok(Err(format!(
-            "main was merged into the git branch {git_branch}, which isn't brought into Oak yet. Merge main into the Oak branch with `oak pull` there. {take_oak}"
+            "main was merged into the git branch {git_branch} and the Oak branch changed too. {take_oak}"
         )));
     }
-    let changes = git_changes(cache, &state.git_tip, git_tip)?;
+    if main_merged && base_after != main_git {
+        return Ok(Err(format!(
+            "main was merged into the git branch {git_branch} at {}, and Oak's main is at {} there. It will be brought in once both mains are at the same commit",
+            short(&base_after),
+            short(main_git)
+        )));
+    }
+    // What the branch holds that main doesn't, or what the new commits
+    // changed.
+    let mut changes = if main_merged {
+        git_changes(cache, &base_after, git_tip)?
+    } else {
+        git_changes(cache, &state.git_tip, git_tip)?
+    };
     if let Some(bad) = changes.iter().find(|c| {
         !safe_path(&c.path) || matches!(&c.mode_and_blob, Some((mode, _)) if mode == "160000")
     }) {
@@ -472,62 +549,73 @@ async fn bring_in(incoming: Incoming<'_>) -> Result<std::result::Result<BroughtI
     let (owner, repo_name) = super::read_repo_identity(repo)?;
     let temp = tempfile::Builder::new().prefix("oak-bridge-").tempdir()?;
     let checkout = temp.path().join("branch");
-    let cloned = oak_json(
-        temp.path(),
-        &[
-            "clone",
-            &format!("{remote}/{owner}/{repo_name}"),
-            "branch",
-            "--branch",
-            name,
-            "--shallow",
-            "--json",
-        ],
-    );
-    match cloned {
+    let url = format!("{remote}/{owner}/{repo_name}");
+    let seed = cwd.to_string_lossy();
+    // Merging main needs the branch's history, which this checkout's store
+    // can supply; writing files over the head doesn't.
+    let depth: &[&str] = if main_merged {
+        &["--from", seed.as_ref()]
+    } else {
+        &["--shallow"]
+    };
+    let mut clone_args = vec!["clone", url.as_str(), "branch", "--branch", name];
+    clone_args.extend_from_slice(depth);
+    clone_args.push("--json");
+    match oak_json(temp.path(), &clone_args) {
         Ok(receipt) if receipt["result"]["head"].as_str() == Some(oak_head) => {}
         Ok(_) => return Ok(Err("it moved while the bridge was running".to_string())),
         Err(e) => return Ok(Err(format!("the Oak branch couldn't be checked out: {e}"))),
     }
-    for change in &changes {
-        let target = checkout.join(&change.path);
-        match &change.mode_and_blob {
-            None => {
-                let _ = std::fs::remove_file(&target);
+    if main_merged {
+        if let Err(e) = oak_json(&checkout, &["pull", "--json"]) {
+            return Ok(Err(format!(
+                "main was merged into the git branch {git_branch}, and merging main into the Oak branch didn't go through cleanly ({e}). Merge main into the Oak branch by hand. {take_oak}"
+            )));
+        }
+        // A file the Oak branch changed and the git tip no longer does goes
+        // back to main's version.
+        let exe = std::env::current_exe()?;
+        let listed = Command::new(exe)
+            .args(["diff", "--branch", "--name-only"])
+            .current_dir(&checkout)
+            .stdin(Stdio::null())
+            .output()?;
+        let branch_paths: Vec<String> = String::from_utf8_lossy(&listed.stdout)
+            .lines()
+            .map(|line| line.trim().to_string())
+            .filter(|line| !line.is_empty() && safe_path(line))
+            .collect();
+        for path in branch_paths {
+            if changes.iter().any(|c| c.path == path) {
+                continue;
             }
-            Some((mode, blob)) => {
-                let content = cache.run("cat-file", &["cat-file", "blob", blob])?;
-                if let Some(parent) = target.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                let _ = std::fs::remove_file(&target);
-                if mode == "120000" {
-                    #[cfg(unix)]
-                    std::os::unix::fs::symlink(
-                        String::from_utf8_lossy(&content).into_owned(),
-                        &target,
-                    )?;
-                    #[cfg(not(unix))]
-                    std::fs::write(&target, &content)?;
-                } else {
-                    std::fs::write(&target, &content)?;
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let bits = if mode == "100755" { 0o755 } else { 0o644 };
-                        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(bits))?;
-                    }
-                }
-            }
+            // "<mode> blob <id>\t<path>", or nothing when main has no such
+            // file.
+            let entry = cache.run_text("ls-tree", &["ls-tree", &base_after, "--", &path])?;
+            let mode_and_blob = entry.split_once('\t').and_then(|(meta, _)| {
+                let mut parts = meta.split(' ');
+                Some((parts.next()?.to_string(), parts.nth(1)?.to_string()))
+            });
+            changes.push(GitChange {
+                path,
+                mode_and_blob,
+            });
         }
     }
+    apply_changes(cache, &checkout, &changes)?;
     // The Oak commit is by whoever made the last git commit.
     let author = cache.run_text("log", &["log", "-1", "--format=%an <%ae>", git_tip])?;
-    if let Err(e) = oak_json_env(
-        &checkout,
-        &["commit", "--push", "--json"],
-        &[("OAK_AUTHOR", author.as_str())],
-    ) {
+    // With nothing left to commit (the merge of main was all there was),
+    // only the push remains.
+    let dirty = oak_json(&checkout, &["status", "--json"])?["working_changes"]["changes"]
+        .as_array()
+        .is_some_and(|changes| !changes.is_empty());
+    let publish: &[&str] = if dirty {
+        &["commit", "--push", "--json"]
+    } else {
+        &["push", "--json"]
+    };
+    if let Err(e) = oak_json_env(&checkout, publish, &[("OAK_AUTHOR", author.as_str())]) {
         return Ok(Err(format!(
             "git's commits couldn't be published to the Oak branch: {e}"
         )));
@@ -542,8 +630,167 @@ async fn bring_in(incoming: Incoming<'_>) -> Result<std::result::Result<BroughtI
     }))
 }
 
-fn git_branch_of(name: &str) -> String {
-    format!("{BRANCH_PREFIX}{name}")
+/// A pull request that was opened in git, to make an Oak branch for.
+struct GitPullRequest<'a> {
+    cache: &'a super::bridge::GitCache,
+    repo: &'a oak_core::SqliteRepository,
+    /// The git branch, which is also the Oak branch's name.
+    head_ref: &'a str,
+    number: u64,
+    title: &'a str,
+    body: &'a str,
+    main_ref: &'a str,
+    main_git: &'a str,
+}
+
+/// Make the Oak branch for a pull request opened in git: a branch from
+/// main's head holding the pull request's own changes, described by its
+/// title and body, by the author of its last commit.
+fn adopt_pull_request(pr: GitPullRequest<'_>) -> Result<std::result::Result<BranchState, String>> {
+    let GitPullRequest {
+        cache,
+        repo,
+        head_ref,
+        number,
+        title,
+        body,
+        main_ref,
+        main_git,
+    } = pr;
+    let Some(tip) = cache.resolve(&format!("refs/heads/{head_ref}"))? else {
+        return Ok(Err("its git branch couldn't be fetched".to_string()));
+    };
+    let base = cache.run_text("merge-base", &["merge-base", &tip, main_ref])?;
+    let changes = git_changes(cache, &base, &tip)?;
+    if let Some(bad) = changes.iter().find(|c| {
+        !safe_path(&c.path) || matches!(&c.mode_and_blob, Some((mode, _)) if mode == "160000")
+    }) {
+        return Ok(Err(format!(
+            "it changes '{}', which Oak can't hold",
+            bad.path
+        )));
+    }
+    // The Oak branch starts from main's head. If the pull request is based
+    // on an older main, that is only the same thing when main hasn't since
+    // changed the files it changes.
+    if base != main_git {
+        let since = git_changes(cache, &base, main_git)?;
+        let both: Vec<&str> = changes
+            .iter()
+            .map(|c| c.path.as_str())
+            .filter(|path| since.iter().any(|c| c.path == *path))
+            .take(3)
+            .collect();
+        if !both.is_empty() {
+            return Ok(Err(format!(
+                "it is behind main in file(s) it changes ({}). Update it from main in git, and it will be brought in",
+                both.join(", ")
+            )));
+        }
+    }
+
+    let remote = repo
+        .get_metadata(oak_core::MetadataKey::RemoteUrl)?
+        .map(|r| r.trim_end_matches('/').to_string())
+        .filter(|r| !r.is_empty())
+        .ok_or_else(|| {
+            OakError::InvalidArgument("this checkout isn't linked to a server".to_string())
+        })?;
+    let (owner, repo_name) = super::read_repo_identity(repo)?;
+    let temp = tempfile::Builder::new().prefix("oak-bridge-").tempdir()?;
+    let checkout = temp.path().join("branch");
+    let url = format!("{remote}/{owner}/{repo_name}");
+    if let Err(e) = oak_json(
+        temp.path(),
+        &["clone", &url, "branch", "--shallow", "--json"],
+    ) {
+        return Ok(Err(format!("main couldn't be checked out: {e}")));
+    }
+    if let Err(e) = oak_json(&checkout, &["switch", "-c", head_ref, "--json"]) {
+        return Ok(Err(format!(
+            "an Oak branch named {head_ref} couldn't be made: {e}"
+        )));
+    }
+    apply_changes(cache, &checkout, &changes)?;
+    let description = if body.trim().is_empty() {
+        title.trim().to_string()
+    } else {
+        format!("{}\n\n{}", title.trim(), body.trim())
+    };
+    let description_file = temp.path().join("description.md");
+    std::fs::write(&description_file, &description)?;
+    let description_path = description_file.to_string_lossy();
+    if let Err(e) = oak_json(
+        &checkout,
+        &["desc", "--file", description_path.as_ref(), "--json"],
+    ) {
+        return Ok(Err(format!("its description couldn't be set: {e}")));
+    }
+    let author = cache.run_text("log", &["log", "-1", "--format=%an <%ae>", &tip])?;
+    if let Err(e) = oak_json_env(
+        &checkout,
+        &["commit", "--push", "--json"],
+        &[("OAK_AUTHOR", author.as_str())],
+    ) {
+        return Ok(Err(format!(
+            "it couldn't be published as an Oak branch: {e}"
+        )));
+    }
+    let status = oak_json(&checkout, &["status", "--json"])?;
+    let Some(head) = status["head"].as_str() else {
+        return Ok(Err("the new Oak branch's head couldn't be read".to_string()));
+    };
+    Ok(Ok(BranchState {
+        oak_head: head.to_string(),
+        git_tip: tip,
+        pull_request: Some(number),
+        description: None,
+        git_branch: Some(head_ref.to_string()),
+    }))
+}
+
+/// Bring the git branches of pull requests into the cache, as they are on
+/// the remote. One that is gone there goes here too.
+fn fetch_git_branches(cache: &super::bridge::GitCache, branches: &[String]) -> Result<()> {
+    if branches.is_empty() {
+        return Ok(());
+    }
+    let mut args = vec!["ls-remote".to_string(), REMOTE_NAME.to_string()];
+    args.extend(branches.iter().map(|b| format!("refs/heads/{b}")));
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let listed = cache.run_text("ls-remote", &args)?;
+    let mut specs: Vec<String> = Vec::new();
+    for branch in branches {
+        let full = format!("refs/heads/{branch}");
+        if listed
+            .lines()
+            .any(|line| line.split('\t').nth(1) == Some(full.as_str()))
+        {
+            specs.push(format!("+{full}:{full}"));
+        } else if cache.resolve(&full)?.is_some() {
+            cache.run("update-ref", &["update-ref", "-d", &full])?;
+        }
+    }
+    if specs.is_empty() {
+        return Ok(());
+    }
+    let mut args = vec![
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--filter=blob:none",
+        REMOTE_NAME,
+    ];
+    args.extend(specs.iter().map(String::as_str));
+    cache.run("fetch", &args)?;
+    Ok(())
+}
+
+/// The git branch of an Oak branch: the one it started from in git, or
+/// `oak/<name>`.
+fn git_branch_of(name: &str, st: Option<&BranchState>) -> String {
+    st.and_then(|st| st.git_branch.clone())
+        .unwrap_or_else(|| format!("{BRANCH_PREFIX}{name}"))
 }
 
 /// `oak bridge branches`.
@@ -601,6 +848,17 @@ pub async fn sync(
         (None, None) => Some("no git repository is linked".to_string()),
     };
 
+    // Branches that started in git aren't under `oak/`, so they are fetched
+    // by name.
+    let linked: Vec<String> = state
+        .branches
+        .values()
+        .filter_map(|st| st.git_branch.clone())
+        .collect();
+    if link.git.is_some() {
+        fetch_git_branches(&cache, &linked)?;
+    }
+
     let mut outcomes: Vec<BranchOutcome> = Vec::new();
     let mut push_specs: Vec<String> = Vec::new();
     let open_names: std::collections::HashSet<&str> =
@@ -611,7 +869,7 @@ pub async fn sync(
                 name: name.to_string(),
                 action,
                 reason,
-                git_branch: git_branch_of(name),
+                git_branch: git_branch_of(name, st),
                 git_tip: st.map(|s| s.git_tip.clone()),
                 pull_request: st.and_then(|s| s.pull_request),
                 pull_request_url: None,
@@ -673,7 +931,7 @@ pub async fn sync(
         .collect();
     for name in gone {
         let st = state.branches.remove(&name).expect("listed");
-        let git_branch = git_branch_of(&name);
+        let git_branch = git_branch_of(&name, Some(&st));
         let reason = "the Oak branch was merged or closed".to_string();
         if let (Some(github), Some(number)) = (&github, st.pull_request) {
             let pr = github.get(number).await?;
@@ -687,13 +945,87 @@ pub async fn sync(
                 github.update(number, json!({ "state": "closed" })).await?;
             }
         }
-        if cache
-            .resolve(&format!("refs/heads/{git_branch}"))?
-            .is_some()
+        // Only a git branch the bridge made is removed; one that started
+        // in git is its author's.
+        if st.git_branch.is_none()
+            && cache
+                .resolve(&format!("refs/heads/{git_branch}"))?
+                .is_some()
         {
             push_specs.push(format!(":refs/heads/{git_branch}"));
         }
         outcomes.push(outcome(&name, "closed_in_git", Some(reason), Some(&st)));
+    }
+
+    // Pull requests opened in git become Oak branches.
+    if let Some(github) = &github {
+        let listed = github.list_open(&link.git_branch).await?;
+        let candidates: Vec<&Value> = listed
+            .iter()
+            .filter(|pr| {
+                let head = pr["head"]["ref"].as_str().unwrap_or_default();
+                !head.is_empty()
+                    && !head.starts_with(BRANCH_PREFIX)
+                    && !state
+                        .branches
+                        .values()
+                        .any(|st| st.git_branch.as_deref() == Some(head))
+            })
+            .collect();
+        let refs: Vec<String> = candidates
+            .iter()
+            .filter_map(|pr| pr["head"]["ref"].as_str().map(str::to_string))
+            .collect();
+        fetch_git_branches(&cache, &refs)?;
+        for pr in candidates {
+            let head_ref = pr["head"]["ref"].as_str().unwrap_or_default();
+            let number = pr["number"].as_u64().unwrap_or_default();
+            let skip = |reason: String| BranchOutcome {
+                name: head_ref.to_string(),
+                action: "skipped",
+                reason: Some(reason),
+                git_branch: head_ref.to_string(),
+                git_tip: None,
+                pull_request: Some(number),
+                pull_request_url: pr["html_url"].as_str().map(str::to_string),
+            };
+            if pr["head"]["repo"]["full_name"].as_str() != Some(github.repo.as_str()) {
+                outcomes.push(skip(
+                    "its pull request comes from a fork, which isn't brought into Oak yet"
+                        .to_string(),
+                ));
+                continue;
+            }
+            if open_names.contains(head_ref) {
+                outcomes.push(skip(format!(
+                    "an Oak branch named {head_ref} already exists and isn't linked to this pull request"
+                )));
+                continue;
+            }
+            if super::branch::validate_branch_name(head_ref).is_err() {
+                outcomes.push(skip("its name can't be an Oak branch name".to_string()));
+                continue;
+            }
+            let adopted = adopt_pull_request(GitPullRequest {
+                cache: &cache,
+                repo: &repo,
+                head_ref,
+                number,
+                title: pr["title"].as_str().unwrap_or(head_ref),
+                body: pr["body"].as_str().unwrap_or_default(),
+                main_ref: &format!("refs/heads/{}", link.git_branch),
+                main_git: &main_git,
+            })?;
+            match adopted {
+                Ok(st) => {
+                    let mut row = outcome(head_ref, "created_in_oak", None, Some(&st));
+                    row.pull_request_url = pr["html_url"].as_str().map(str::to_string);
+                    outcomes.push(row);
+                    state.branches.insert(head_ref.to_string(), st);
+                }
+                Err(reason) => outcomes.push(skip(reason)),
+            }
+        }
     }
 
     // 3. Open Oak branches go out as git branches.
@@ -705,9 +1037,9 @@ pub async fn sync(
         let Some(mut oak_head) = branch.head.clone() else {
             continue;
         };
-        let git_branch = git_branch_of(name);
-        let git_ref = format!("refs/heads/{git_branch}");
         let mut previous = state.branches.get(name).cloned();
+        let git_branch = git_branch_of(name, previous.as_ref());
+        let git_ref = format!("refs/heads/{git_branch}");
         if check_git_branch_name(&git_branch).is_err() {
             outcomes.push(outcome(
                 name,
@@ -732,6 +1064,7 @@ pub async fn sync(
                     state: &st,
                     git_tip: tip,
                     main_ref: &format!("refs/heads/{}", link.git_branch),
+                    main_git: &main_git,
                     prefer_oak: prefer_oak.iter().any(|n| n == name),
                 };
                 match bring_in(incoming).await? {
@@ -748,6 +1081,7 @@ pub async fn sync(
                             git_tip: tip.clone(),
                             pull_request: st.pull_request,
                             description: st.description.clone(),
+                            git_branch: st.git_branch.clone(),
                         };
                         state.branches.insert(name.to_string(), updated.clone());
                         previous = Some(updated);
@@ -867,6 +1201,7 @@ pub async fn sync(
             git_tip: written,
             pull_request: previous.as_ref().and_then(|p| p.pull_request),
             description: previous.as_ref().and_then(|p| p.description.clone()),
+            git_branch: previous.as_ref().and_then(|p| p.git_branch.clone()),
         };
         outcomes.push(outcome(name, "written", None, Some(&st)));
         state.branches.insert(name.to_string(), st);
@@ -890,9 +1225,21 @@ pub async fn sync(
             let Some(st) = state.branches.get(name).cloned() else {
                 continue;
             };
+            // A pull request that was opened in git is its author's to
+            // title and describe.
+            if st.git_branch.is_some() {
+                if let (Some(o), Some(number)) = (
+                    outcomes.iter_mut().find(|o| o.name == name),
+                    st.pull_request,
+                ) {
+                    o.pull_request_url =
+                        Some(format!("https://github.com/{}/pull/{number}", github.repo));
+                }
+                continue;
+            }
             let (title, body) = title_and_body(name, branch.description.as_deref());
             let wanted = format!("{title}\n{body}");
-            let git_branch = git_branch_of(name);
+            let git_branch = git_branch_of(name, Some(&st));
             let mut st = st;
             let mut url = None;
             match st.pull_request {

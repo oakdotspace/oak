@@ -200,9 +200,24 @@ pull request for it.
   in and then Oak's head goes out on top of git's tip. If they changed the
   same file, nothing is guessed: both are left as they are and the run names
   the files. The same goes for a git branch that was rewritten (a force
-  push) or had `main` merged into it, since those commits hold more than the
-  branch's own changes. `--prefer-oak <name>` is the way out: Oak's files go
-  on top of whatever the git branch holds, and git's commits stay as history.
+  push). `--prefer-oak <name>` is the way out: Oak's files go on top of
+  whatever the git branch holds, and git's commits stay as history.
+- **`main` merged into the git branch** (GitHub's "Update branch"). Those
+  commits hold `main`'s changes as well as the branch's own, so they aren't
+  applied as a diff. The bridge merges `main` into the Oak branch (`oak pull`
+  in a throwaway clone seeded from its own store), then makes the branch's
+  files the git tip's: what the tip holds beyond `main` is written, and a file
+  the Oak branch changed that the tip no longer does goes back to `main`'s.
+  This needs Oak's `main` to be at the commit git merged and the Oak branch
+  not to have moved too; otherwise the branch waits, with the reason.
+- **Pull requests opened in git.** An open pull request into the linked
+  branch whose head isn't `oak/...` gets an Oak branch of the same name: a
+  branch from `main`'s head holding the pull request's own changes, described
+  by its title and body, by the author of its last commit. The link records
+  the git branch, so later runs sync that branch both ways like any other,
+  but the bridge never retitles the pull request or deletes the branch,
+  which are its author's. A pull request based on an older `main` is taken
+  only if `main` hasn't since changed the files it changes. Forks are skipped.
 - **The map follows git.** When git's branch is ahead of the last sync and
   Oak has the same commits (they came in through `oak bridge pull`), the
   bridge pairs them the way it takes up an imported history. When git is
@@ -232,10 +247,10 @@ Phases:
 1. Done: shared conversion, the one-way mirror, taking up an imported git
    repository, the link with its leader, and `main` following git.
 2. Two-way with a forge while git leads `main`. Done: Oak branches as git
-   branches and pull requests, GitHub App sign-in, and commits made on a
-   pull request's git branch coming back into the Oak branch. Still to
-   build: `main` merged into a pull request's git branch, pull requests
-   opened in git becoming Oak branches, `oak merge`
+   branches and pull requests, GitHub App sign-in, commits made on a pull
+   request's git branch coming back into the Oak branch (`main` merged in
+   git included), and pull requests opened in git becoming Oak branches.
+   Still to build: pull requests from forks, `oak merge`
    merging the pull request, webhooks so a run starts on a push instead of a
    schedule, a service account as the bridge's identity in place of an
    owner's credential, and a hosted runner.

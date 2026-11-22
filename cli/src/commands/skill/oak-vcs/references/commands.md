@@ -1102,11 +1102,14 @@ description. A pull request merged or closed on GitHub closes its Oak branch;
 an Oak branch merged or closed closes its pull request and removes its git
 branch. Commits pushed to `oak/NAME` in git come back: the files they changed
 become one commit on the Oak branch by the last git commit's author
-(`brought_in`). A branch is skipped, with the reason, when both sides changed
-the same file, the git branch was rewritten, or main was merged into it;
-`--prefer-oak BRANCH` then puts Oak's files on top of git's commits. Receipt
+(`brought_in`), and main merged into the git branch (GitHub's "Update
+branch") is merged into the Oak branch too. A pull request opened in git
+gets an Oak branch of the same name (`created_in_oak`), which then syncs with
+that git branch. A branch is skipped, with the reason, when both sides
+changed the same file or the git branch was rewritten; `--prefer-oak BRANCH`
+then puts Oak's files on top of git's commits. Receipt
 `kind: bridge_branches`: `branches[]` with `action` (`written`, `brought_in`,
-`unchanged`, `skipped`, `closed_in_oak`, `closed_in_git`), `reason`, `git_branch`, `pull_request`, `pull_request_url`.
+`created_in_oak`, `unchanged`, `skipped`, `closed_in_oak`, `closed_in_git`), `reason`, `git_branch`, `pull_request`, `pull_request_url`.
 
 ### oak bridge lead [git|oak|off] --repo ORG/REPO [--git GIT_URL] [--git-branch NAME] [--json]
 Show (no value) or set which side leads `main` for a repo linked to a git

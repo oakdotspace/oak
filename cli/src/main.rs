@@ -2474,6 +2474,10 @@ fn main() {
                             "{} is on git branch {}{pull_request}{reason}",
                             branch.name, branch.git_branch
                         )),
+                        "created_in_oak" => output::success(&format!(
+                            "Made Oak branch {} for the pull request from git branch {}{pull_request}",
+                            branch.name, branch.git_branch
+                        )),
                         "brought_in" => output::success(&format!(
                             "{} took the commits made on git branch {}{pull_request}",
                             branch.name, branch.git_branch

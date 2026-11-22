@@ -497,6 +497,10 @@ pub(crate) struct BranchState {
     /// The title and body last sent to the pull request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// The git branch, for a branch that started as a pull request in git.
+    /// `None` is `oak/<name>`, which the bridge made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_branch: Option<String>,
 }
 
 fn hex(bytes: &[u8]) -> String {
