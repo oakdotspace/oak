@@ -1268,10 +1268,12 @@ fn bridge_push_takes_up_a_git_history_with_oak_commits_already_on_top() {
     assert_eq!(after[2..], original[..]);
 }
 
-/// A git branch that is nearly the imported history, but not it, is refused.
+/// When git has moved on since the import, there is nothing for Oak to send
+/// and nothing is written: the message says git is ahead and how its commits
+/// come in.
 #[cfg(unix)]
 #[test]
-fn bridge_push_refuses_a_git_history_that_differs_from_the_import() {
+fn bridge_push_stops_when_git_is_ahead_of_what_oak_imported() {
     let sb = Sandbox::new();
     let source = sb.path("source");
     rich_git_repo(&sb, &source);
@@ -1310,7 +1312,8 @@ fn bridge_push_refuses_a_git_history_that_differs_from_the_import() {
     );
     assert!(!out.status.success());
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("didn't come from this Oak branch"),
+        String::from_utf8_lossy(&out.stderr).contains("has commits Oak's")
+            && String::from_utf8_lossy(&out.stderr).contains("oak bridge pull"),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );

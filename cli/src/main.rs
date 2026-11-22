@@ -2382,11 +2382,14 @@ fn main() {
                 if json {
                     output::route_narration_to_stderr();
                 }
-                let options = commands::bridge::PushOptions {
+                let mut options = commands::bridge::PushOptions {
                     git,
                     branch,
                     git_branch,
+                    github_token: None,
                 };
+                options.github_token =
+                    rt.block_on(commands::bridge::github_token_for(&cwd, &options))?;
                 // `main` is a copy of the server's: bring it up to date
                 // first, so the mirror gets what was merged.
                 if !no_fetch && commands::bridge::planned_oak_branch(&cwd, &options)? == "main" {
@@ -2430,6 +2433,57 @@ fn main() {
                         "No git remote is linked; the mirror is in {}",
                         outcome.cache.display()
                     )),
+                }
+                Ok(())
+            })(),
+            BridgeCommands::Branches { no_fetch, json } => (|| {
+                if json {
+                    output::route_narration_to_stderr();
+                }
+                let mut options = commands::bridge::PushOptions::default();
+                options.github_token =
+                    rt.block_on(commands::bridge::github_token_for(&cwd, &options))?;
+                if !no_fetch && commands::bridge::planned_oak_branch(&cwd, &options)? == "main" {
+                    rt.block_on(commands::fetch::run(&cwd, None))?;
+                }
+                let outcome = rt.block_on(commands::bridge_branches::sync(&cwd, &options))?;
+                if json {
+                    return print_receipt("bridge_branches", outcome.to_json());
+                }
+                if outcome.branches.is_empty() {
+                    output::success("No open branches to send");
+                }
+                for branch in &outcome.branches {
+                    let pull_request = branch
+                        .pull_request_url
+                        .as_ref()
+                        .map(|url| format!(" ({url})"))
+                        .unwrap_or_default();
+                    let reason = branch
+                        .reason
+                        .as_ref()
+                        .map(|r| format!(": {r}"))
+                        .unwrap_or_default();
+                    match branch.action {
+                        "written" => output::success(&format!(
+                            "{} is on git branch {}{pull_request}{reason}",
+                            branch.name, branch.git_branch
+                        )),
+                        "unchanged" => {
+                            output::item(&format!("{} is unchanged{pull_request}", branch.name))
+                        }
+                        "closed_in_oak" => {
+                            output::success(&format!("Closed Oak branch {}{reason}", branch.name))
+                        }
+                        "closed_in_git" => output::success(&format!(
+                            "Closed the pull request and removed git branch {}{reason}",
+                            branch.git_branch
+                        )),
+                        _ => output::warning(&format!("{} was left alone{reason}", branch.name)),
+                    }
+                }
+                if let Some(note) = &outcome.pull_requests_note {
+                    output::info(note);
                 }
                 Ok(())
             })(),

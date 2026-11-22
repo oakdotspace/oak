@@ -15,6 +15,7 @@ branch review	json
 branch show	json	
 branch triage	json	
 branch wait	json	
+bridge branches	json	
 bridge lead	json	
 bridge pull	json	
 bridge push	json	

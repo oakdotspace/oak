@@ -44,9 +44,13 @@ use super::export::{
 };
 
 /// Where the bridge keeps its state in the git repository.
-const STATE_REF: &str = "refs/oak/bridge";
+pub(crate) const STATE_REF: &str = "refs/oak/bridge";
+/// Where Oak branches go in the git repository: Oak branch `x` is git branch
+/// `oak/x`.
+pub(crate) const BRANCH_PREFIX: &str = "oak/";
+const BRANCH_PREFIX_REF: &str = "refs/heads/oak/";
 /// The git remote name the cache uses for the mirror.
-const REMOTE_NAME: &str = "mirror";
+pub(crate) const REMOTE_NAME: &str = "mirror";
 /// Commit pairs per map segment file. Only the last segment changes on a
 /// sync, so a push sends at most one segment's worth of map.
 const SEGMENT_RECORDS: usize = 16_384;
@@ -56,17 +60,17 @@ const OAK_HASH_BYTES: usize = 32;
 /// The link between this checkout and a git repository, kept in
 /// `.oak/bridge/link.json` so later runs need no arguments.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-struct Link {
+pub(crate) struct Link {
     /// The git remote: a URL or a path. `None` keeps the mirror in the cache
     /// only.
-    git: Option<String>,
-    git_branch: String,
-    oak_branch: String,
+    pub git: Option<String>,
+    pub git_branch: String,
+    pub oak_branch: String,
 }
 
 /// The cursor stored in `refs/oak/bridge:cursor.json`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-struct Cursor {
+pub(crate) struct Cursor {
     version: u32,
     oak_branch: String,
     oak_head: String,
@@ -78,6 +82,28 @@ struct Cursor {
     commits: u64,
 }
 
+impl Cursor {
+    /// The cursor for the state as it stands, with `oak_head` mirrored as
+    /// `git_head`.
+    pub(crate) fn for_state(
+        link: &Link,
+        oak_head: &Hash,
+        git_head: &str,
+        cache: &GitCache,
+        state: &State,
+    ) -> Result<Self> {
+        Ok(Cursor {
+            version: 1,
+            oak_branch: link.oak_branch.clone(),
+            oak_head: oak_head.as_str().to_string(),
+            git_branch: link.git_branch.clone(),
+            git_head: git_head.to_string(),
+            git_object_format: cache.object_format()?,
+            commits: state.git_of.len() as u64,
+        })
+    }
+}
+
 /// What `oak bridge push` is asked to do.
 #[derive(Debug, Clone, Default)]
 pub struct PushOptions {
@@ -87,6 +113,9 @@ pub struct PushOptions {
     pub branch: Option<String>,
     /// The git branch to write. `None` uses the linked one, or `main`.
     pub git_branch: Option<String>,
+    /// A GitHub token for git over HTTPS and the API, from
+    /// [`github_token_for`].
+    pub github_token: Option<String>,
 }
 
 /// What `oak bridge push` did.
@@ -233,24 +262,28 @@ fn resolve_link(oak_dir: &Path, options: &PushOptions) -> Result<Link> {
 }
 
 /// A bare git repository the bridge owns.
-struct GitCache {
-    dir: PathBuf,
+pub(crate) struct GitCache {
+    pub dir: PathBuf,
+    /// Environment for every git run: how a GitHub token reaches git
+    /// without appearing in a command line.
+    pub env: Vec<(String, String)>,
 }
 
 impl GitCache {
-    fn command(&self) -> Command {
+    pub(crate) fn command(&self) -> Command {
         let mut cmd = Command::new("git");
         cmd.arg("-C")
             .arg(&self.dir)
             // Never wait on a terminal for credentials: a bridge run is
             // unattended, and a missing credential should be an error.
             .env("GIT_TERMINAL_PROMPT", "0")
+            .envs(self.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .stdin(Stdio::null());
         cmd
     }
 
     /// Run git, returning stdout. A failure carries git's own words.
-    fn run(&self, what: &str, args: &[&str]) -> Result<Vec<u8>> {
+    pub(crate) fn run(&self, what: &str, args: &[&str]) -> Result<Vec<u8>> {
         let out = self
             .command()
             .args(args)
@@ -266,7 +299,7 @@ impl GitCache {
         }
     }
 
-    fn run_text(&self, what: &str, args: &[&str]) -> Result<String> {
+    pub(crate) fn run_text(&self, what: &str, args: &[&str]) -> Result<String> {
         Ok(String::from_utf8_lossy(&self.run(what, args)?)
             .trim()
             .to_string())
@@ -297,7 +330,7 @@ impl GitCache {
     }
 
     /// The commit a ref names, when the ref exists.
-    fn resolve(&self, rev: &str) -> Result<Option<String>> {
+    pub(crate) fn resolve(&self, rev: &str) -> Result<Option<String>> {
         let out = self
             .command()
             .args(["rev-parse", "--verify", "--quiet"])
@@ -310,7 +343,7 @@ impl GitCache {
             .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()))
     }
 
-    fn is_ancestor(&self, ancestor: &str, descendant: &str) -> Result<bool> {
+    pub(crate) fn is_ancestor(&self, ancestor: &str, descendant: &str) -> Result<bool> {
         let status = self
             .command()
             .args(["merge-base", "--is-ancestor", ancestor, descendant])
@@ -346,7 +379,10 @@ fn open_cache(oak_dir: &Path, git_branch: &str) -> Result<GitCache> {
             )));
         }
     }
-    Ok(GitCache { dir })
+    Ok(GitCache {
+        dir,
+        env: Vec::new(),
+    })
 }
 
 /// Bring the mirror's branch and bridge state into the cache.
@@ -376,12 +412,19 @@ fn fetch_mirror(cache: &GitCache, url: &str, git_branch: &str) -> Result<()> {
     if has(STATE_REF) {
         specs.push(format!("+{STATE_REF}:{STATE_REF}"));
     }
-    if specs.is_empty() {
-        return Ok(());
-    }
+    // The branches the bridge writes for Oak branches. The remote is the
+    // truth for these: one deleted there (a merged pull request) goes here
+    // too.
+    specs.push(format!("+{BRANCH_PREFIX_REF}*:{BRANCH_PREFIX_REF}*"));
     // File contents aren't needed to append commits, so they aren't fetched
     // where the remote allows that. The bridge's own state is always whole.
-    let mut args = vec!["fetch", "--quiet", "--no-tags", "--filter=blob:none"];
+    let mut args = vec![
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--prune",
+        "--filter=blob:none",
+    ];
     args.push(REMOTE_NAME);
     args.extend(specs.iter().map(String::as_str));
     cache.run("fetch", &args)?;
@@ -410,13 +453,13 @@ fn fetch_mirror(cache: &GitCache, url: &str, git_branch: &str) -> Result<()> {
     Ok(())
 }
 
-fn short(oid: &str) -> &str {
+pub(crate) fn short(oid: &str) -> &str {
     &oid[..oid.len().min(12)]
 }
 
 /// The error for "the two sides no longer line up". The bridge never
 /// rewrites either side, so a person decides what happens next.
-fn diverged(what: String) -> OakError {
+pub(crate) fn diverged(what: String) -> OakError {
     OakError::Git(format!(
         "{what}. The bridge only moves the git branch forward and has changed nothing. To start a new mirror, point `oak bridge push` at an empty git repository or another --git-branch."
     ))
@@ -424,15 +467,36 @@ fn diverged(what: String) -> OakError {
 
 /// The bridge's stored state: the cursor and the commit map.
 #[derive(Default)]
-struct State {
-    cursor: Option<Cursor>,
+pub(crate) struct State {
+    pub cursor: Option<Cursor>,
     /// Oak commit to git commit, for every mirrored Oak commit.
-    git_of: HashMap<Hash, String>,
+    pub git_of: HashMap<Hash, String>,
     /// The map in the order it was written, as raw records.
     records: Vec<u8>,
     /// The git blob of every full segment already stored, by file name.
     stored_segments: Vec<(String, String)>,
     oid_bytes: usize,
+    /// Oak commits known to be on the mirrored line besides the cursor's:
+    /// where a pairing with existing git history started.
+    anchors: HashSet<Hash>,
+    /// Linked branches, from `branches.json`.
+    pub branches: std::collections::BTreeMap<String, BranchState>,
+}
+
+/// What the bridge last did with one Oak branch (`branches.json` in the
+/// state ref).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct BranchState {
+    /// The Oak head that was written to git.
+    pub oak_head: String,
+    /// The git commit it was written as.
+    pub git_tip: String,
+    /// The pull request opened for it, when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_request: Option<u64>,
+    /// The title and body last sent to the pull request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -534,12 +598,26 @@ fn read_state(cache: &GitCache) -> Result<State> {
         )));
     }
     state.cursor = Some(cursor);
+    let branches_spec = format!("{STATE_REF}:branches.json");
+    let has_branches = cache
+        .command()
+        .args(["cat-file", "-e", &branches_spec])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(git_spawn_error)?
+        .success();
+    if has_branches {
+        let bytes = cache.run("cat-file", &["cat-file", "blob", &branches_spec])?;
+        state.branches = serde_json::from_slice(&bytes)
+            .map_err(|e| OakError::Git(format!("{branches_spec} can't be read: {e}")))?;
+    }
     Ok(state)
 }
 
 /// Write the cursor and the map to `refs/oak/bridge` as one parentless
 /// commit. Full segments already stored are reused by id.
-fn write_state(cache: &GitCache, state: &State, cursor: &Cursor) -> Result<()> {
+pub(crate) fn write_state(cache: &GitCache, state: &State, cursor: &Cursor) -> Result<()> {
     let record = state.oid_bytes + OAK_HASH_BYTES;
     let segment_bytes = SEGMENT_RECORDS * record;
     let mut map_tree = String::new();
@@ -560,7 +638,18 @@ fn write_state(cache: &GitCache, state: &State, cursor: &Cursor) -> Result<()> {
         &["hash-object", "-w", "--stdin"],
         &cursor_body,
     )?;
-    let root = format!("100644 blob {cursor_oid}\tcursor.json\n040000 tree {map_oid}\tmap\n");
+    let mut root = String::new();
+    if !state.branches.is_empty() {
+        let mut body = serde_json::to_vec_pretty(&state.branches).map_err(|e| {
+            OakError::Server(format!("the bridge's branch list can't be written: {e}"))
+        })?;
+        body.push(b'\n');
+        let oid = cache.run_with_input("hash-object", &["hash-object", "-w", "--stdin"], &body)?;
+        root.push_str(&format!("100644 blob {oid}\tbranches.json\n"));
+    }
+    root.push_str(&format!(
+        "100644 blob {cursor_oid}\tcursor.json\n040000 tree {map_oid}\tmap\n"
+    ));
     let root_oid = cache.run_with_input("mktree", &["mktree"], root.as_bytes())?;
 
     // A fixed identity and date: the same state is the same commit.
@@ -621,7 +710,7 @@ fn collect_pending(repo: &SqliteRepository, head: &Hash, state: &State) -> Resul
     let mut stack = vec![head.clone()];
     while let Some(hash) = stack.pop() {
         if state.git_of.contains_key(&hash) {
-            reached_cursor |= cursor_head == Some(hash.as_str());
+            reached_cursor |= cursor_head == Some(hash.as_str()) || state.anchors.contains(&hash);
             continue;
         }
         if commits.contains_key(&hash) {
@@ -680,7 +769,7 @@ struct Written {
     commits_unchanged: usize,
 }
 
-fn load_files(repo: &SqliteRepository, commit: &Commit) -> Result<FileMap> {
+pub(crate) fn load_files(repo: &SqliteRepository, commit: &Commit) -> Result<FileMap> {
     let manifest = repo.get_manifest(&commit.manifest_hash)?.ok_or_else(|| {
         OakError::Server(format!(
             "the tree of commit {} isn't stored locally",
@@ -932,10 +1021,20 @@ struct GitCommitFacts {
 }
 
 /// Every commit reachable from `tip`, by id.
-fn read_git_history(cache: &GitCache, tip: &str) -> Result<HashMap<String, GitCommitFacts>> {
+fn read_git_history(
+    cache: &GitCache,
+    tip: &str,
+    known: Option<&str>,
+) -> Result<HashMap<String, GitCommitFacts>> {
     // One NUL-terminated record per commit: id, parents, committer time,
-    // then the raw message.
-    let out = cache.run("log", &["log", "-z", "--format=%H%n%P%n%ct%n%B", tip])?;
+    // then the raw message. Commits reachable from `known` are already
+    // paired and aren't read again.
+    let mut args = vec!["log", "-z", "--format=%H%n%P%n%ct%n%B", tip];
+    let exclude = known.map(|known| format!("^{known}"));
+    if let Some(exclude) = &exclude {
+        args.push(exclude);
+    }
+    let out = cache.run("log", &args)?;
     let mut history = HashMap::new();
     for record in out.split(|b| *b == 0).filter(|r| !r.is_empty()) {
         let text = String::from_utf8_lossy(record);
@@ -982,17 +1081,24 @@ fn same_commit(oak: &Commit, git: &GitCommitFacts) -> bool {
 /// the two histories must be the same shape, commit for commit, with the same
 /// times and messages, and the same files at the tip. Then every pair goes in
 /// the map and the bridge carries on from the tip, leaving the git history
-/// exactly as it is. Returns whether the branch was adopted.
+/// exactly as it is.
+///
+/// The same pairing keeps the map current when git's branch has moved ahead
+/// of the last sync and Oak's has the same commits (they arrived through
+/// `oak bridge pull`, or an earlier run stopped before recording them): it
+/// stops at commits already in the map. Returns how many pairs were added,
+/// or `None` when the histories don't match.
 fn adopt_git_history(
     repo: &SqliteRepository,
     cache: &GitCache,
     head: &Hash,
     git_tip: &str,
     state: &mut State,
-) -> Result<bool> {
-    let history = read_git_history(cache, git_tip)?;
+) -> Result<Option<usize>> {
+    let known = state.cursor.as_ref().map(|c| c.git_head.clone());
+    let history = read_git_history(cache, git_tip, known.as_deref())?;
     let Some(tip_facts) = history.get(git_tip) else {
-        return Ok(false);
+        return Ok(None);
     };
 
     // The Oak commit the git tip is: the newest on the first-parent line
@@ -1009,11 +1115,38 @@ fn adopt_git_history(
         }
         cursor = commit.parent_hash.clone();
     }
-    let Some(start) = start else {
-        return Ok(false);
+    // Or git is ahead: Oak's head is a commit further down git's
+    // first-parent line (git leads, and its newest commits haven't been
+    // brought in yet). Then the pairing starts there.
+    let mut git_start = git_tip.to_string();
+    let start = match start {
+        Some(start) => start,
+        None => {
+            let Some(head_commit) = repo.get_commit(head)? else {
+                return Ok(None);
+            };
+            let mut at = Some(git_tip.to_string());
+            let mut found = None;
+            while let Some(oid) = at {
+                let Some(facts) = history.get(&oid) else {
+                    break;
+                };
+                if same_commit(&head_commit, facts) {
+                    found = Some(oid);
+                    break;
+                }
+                at = facts.parents.first().cloned();
+            }
+            let Some(found) = found else {
+                return Ok(None);
+            };
+            git_start = found;
+            head_commit
+        }
     };
+    let git_tip = git_start.as_str();
     if check_trees(repo, cache, &start, git_tip).is_err() {
-        return Ok(false);
+        return Ok(None);
     }
 
     let mut pairs: Vec<(Hash, String)> = Vec::new();
@@ -1022,7 +1155,14 @@ fn adopt_git_history(
     while let Some((oak_hash, git_oid)) = stack.pop() {
         if let Some(paired) = seen.get(&oak_hash) {
             if *paired != git_oid {
-                return Ok(false);
+                return Ok(None);
+            }
+            continue;
+        }
+        // Already in the map: the pairing has reached known ground.
+        if let Some(mapped) = state.git_of.get(&oak_hash) {
+            if *mapped != git_oid {
+                return Ok(None);
             }
             continue;
         }
@@ -1032,10 +1172,10 @@ fn adopt_git_history(
             continue;
         };
         let Some(git) = history.get(&git_oid) else {
-            return Ok(false);
+            return Ok(None);
         };
         if !same_commit(&oak, git) {
-            return Ok(false);
+            return Ok(None);
         }
         seen.insert(oak_hash.clone(), git_oid.clone());
         pairs.push((oak_hash, git_oid));
@@ -1046,7 +1186,7 @@ fn adopt_git_history(
             }
             // Oak's history is cut here; git's goes on.
             (None, _) => {}
-            (Some(_), None) => return Ok(false),
+            (Some(_), None) => return Ok(None),
         }
         match (mirrored_merge_parent(repo, &oak)?, git.parents.get(1)) {
             (Some(oak_merge), Some(git_merge)) => stack.push((oak_merge, git_merge.clone())),
@@ -1054,22 +1194,36 @@ fn adopt_git_history(
             // A second git parent the Oak commit doesn't have is fine only
             // where Oak's history is cut.
             (None, Some(_)) if oak.parent_hash.is_none() => {}
-            _ => return Ok(false),
+            _ => return Ok(None),
         }
     }
 
     // Parents first, like the rest of the map.
+    let added = pairs.len();
     for (oak, git) in pairs.into_iter().rev() {
         state.records.extend_from_slice(&unhex(&git)?);
         state.records.extend_from_slice(&unhex(oak.as_str())?);
         state.git_of.insert(oak, git);
     }
-    Ok(true)
+    state.anchors.insert(start.hash.clone());
+    Ok(Some(added))
 }
 
-/// `oak bridge push`: append what is new on the Oak branch to the git branch
-/// and push it.
-pub fn push(cwd: &Path, options: &PushOptions) -> Result<PushOutcome> {
+/// The checkout, the git cache and the bridge's state, read and brought up
+/// to date with what the git repository holds.
+pub(crate) struct Mirror {
+    pub repo: SqliteRepository,
+    pub link: Link,
+    pub cache: GitCache,
+    pub state: State,
+    /// The Oak branch's head and its commit.
+    pub head: Hash,
+    pub head_commit: Commit,
+    /// Git commits paired with Oak commits by this run.
+    pub adopted: u64,
+}
+
+pub(crate) fn open_mirror(cwd: &Path, options: &PushOptions) -> Result<Mirror> {
     let ctx = crate::resolve::resolve(cwd)?;
     let repo = SqliteRepository::open(&ctx.db_path()?)?;
     let link = resolve_link(&ctx.oak_dir, options)?;
@@ -1085,8 +1239,9 @@ pub fn push(cwd: &Path, options: &PushOptions) -> Result<PushOutcome> {
         .get_commit(&head)?
         .ok_or_else(|| OakError::Server(format!("commit {} isn't stored locally", head.short())))?;
 
-    let cache = open_cache(&ctx.oak_dir, &link.git_branch)?;
+    let mut cache = open_cache(&ctx.oak_dir, &link.git_branch)?;
     if let Some(url) = &link.git {
+        cache.env = github_git_env(url, options.github_token.as_deref());
         fetch_mirror(&cache, url, &link.git_branch)?;
     }
     let mut state = read_state(&cache)?;
@@ -1102,20 +1257,49 @@ pub fn push(cwd: &Path, options: &PushOptions) -> Result<PushOutcome> {
     write_link(&ctx.oak_dir, &link)?;
 
     let branch_ref = format!("refs/heads/{}", link.git_branch);
-    // A git branch with history and no bridge state: it may be the history
-    // this Oak branch was imported from.
+    // A git branch holding commits the map doesn't have: with no state at
+    // all it may be the history this Oak branch was imported from, and with
+    // state it may have gained commits Oak has too. Either way they are
+    // paired, never written again.
     let mut adopted = 0u64;
-    if state.cursor.is_none() {
-        if let Some(tip) = cache.resolve(&branch_ref)? {
-            if !adopt_git_history(&repo, &cache, &head, &tip, &mut state)? {
-                return Err(diverged(format!(
-                    "the git branch '{}' holds commits that didn't come from this Oak branch",
-                    link.git_branch
-                )));
+    if let Some(tip) = cache.resolve(&branch_ref)? {
+        let recorded = state.cursor.as_ref().map(|c| c.git_head.as_str());
+        if recorded != Some(tip.as_str()) {
+            match adopt_git_history(&repo, &cache, &head, &tip, &mut state)? {
+                Some(added) => adopted = added as u64,
+                None => {
+                    return Err(diverged(format!(
+                        "the git branch '{}' holds commits that didn't come from this Oak branch",
+                        link.git_branch
+                    )));
+                }
             }
-            adopted = state.git_of.len() as u64;
         }
     }
+    Ok(Mirror {
+        repo,
+        link,
+        cache,
+        state,
+        head,
+        head_commit,
+        adopted,
+    })
+}
+
+/// `oak bridge push`: append what is new on the Oak branch to the git branch
+/// and push it.
+pub fn push(cwd: &Path, options: &PushOptions) -> Result<PushOutcome> {
+    let Mirror {
+        repo,
+        link,
+        cache,
+        mut state,
+        head,
+        head_commit,
+        adopted,
+    } = open_mirror(cwd, options)?;
+    let branch_ref = format!("refs/heads/{}", link.git_branch);
     let pending = collect_pending(&repo, &head, &state)?;
     let up_to_date = pending.order.is_empty();
     let (commits_written, commits_unchanged) = if up_to_date {
@@ -1143,6 +1327,15 @@ pub fn push(cwd: &Path, options: &PushOptions) -> Result<PushOutcome> {
     // someone else's commits are on it.
     match cache.resolve(&branch_ref)? {
         Some(tip) if tip == git_head => {}
+        Some(tip) if cache.is_ancestor(&git_head, &tip)? => {
+            return Err(OakError::Git(format!(
+                "the git branch '{}' has commits Oak's '{}' doesn't have yet (git is at {}, Oak's head is {} there). If git leads main, bring them in with `oak bridge pull`; nothing was changed",
+                link.git_branch,
+                link.oak_branch,
+                short(&tip),
+                short(&git_head)
+            )));
+        }
         Some(tip) => {
             return Err(diverged(format!(
                 "the git branch '{}' is at {}, which isn't the commit of the Oak head ({})",
@@ -1172,6 +1365,7 @@ pub fn push(cwd: &Path, options: &PushOptions) -> Result<PushOutcome> {
     if state.cursor.as_ref() != Some(&cursor) {
         write_state(&cache, &state, &cursor)?;
     }
+    state.cursor = Some(cursor.clone());
 
     let mut pushed = false;
     if link.git.is_some() {
@@ -1250,7 +1444,10 @@ pub fn status(cwd: &Path) -> Result<StatusOutcome> {
     if stored.is_none() || !cache_dir.join("HEAD").exists() {
         return Ok(outcome);
     }
-    let cache = GitCache { dir: cache_dir };
+    let cache = GitCache {
+        dir: cache_dir,
+        env: Vec::new(),
+    };
     let state = read_state(&cache)?;
     if let Some(cursor) = &state.cursor {
         outcome.mirrored_oak_head = Some(cursor.oak_head.clone());
@@ -1356,5 +1553,410 @@ pub fn pull_error(error: OakError, repo: &str) -> OakError {
         OakError::Http(detail) => OakError::Http(reword(detail)),
         OakError::InvalidArgument(detail) => OakError::InvalidArgument(reword(detail)),
         other => other,
+    }
+}
+
+/// A GitHub token from the environment, for the API and for git over HTTPS.
+fn github_env_token() -> Option<String> {
+    ["OAK_GITHUB_TOKEN", "GITHUB_TOKEN", "GH_TOKEN"]
+        .iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .map(|value| value.trim().to_string())
+        .find(|value| !value.is_empty())
+}
+
+/// The GitHub API's address.
+pub(crate) fn github_api() -> String {
+    std::env::var("OAK_GITHUB_API_URL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| v.trim().trim_end_matches('/').to_string())
+        .unwrap_or_else(|| "https://api.github.com".to_string())
+}
+
+/// The GitHub token this run uses for the linked repository, if any: a
+/// token from the environment, or one made for a GitHub App
+/// (`OAK_GITHUB_APP_ID` and `OAK_GITHUB_APP_KEY`, the app's id and the path
+/// of its private key) installed on the repository. An app's token lasts an
+/// hour and is never stored.
+pub async fn github_token_for(cwd: &Path, options: &PushOptions) -> Result<Option<String>> {
+    if let Some(token) = github_env_token() {
+        return Ok(Some(token));
+    }
+    let app_id = std::env::var("OAK_GITHUB_APP_ID")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let key_path = std::env::var("OAK_GITHUB_APP_KEY")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let (app_id, key_path) = match (app_id, key_path) {
+        (Some(app_id), Some(key_path)) => (app_id, key_path),
+        (None, None) => return Ok(None),
+        _ => {
+            return Err(OakError::InvalidArgument(
+                "set both OAK_GITHUB_APP_ID and OAK_GITHUB_APP_KEY (the path of the app's private key), or neither"
+                    .to_string(),
+            ))
+        }
+    };
+    let ctx = crate::resolve::resolve(cwd)?;
+    let link = resolve_link(&ctx.oak_dir, options)?;
+    let Some(repo) = link.git.as_deref().and_then(github_repo) else {
+        return Ok(None);
+    };
+    let pem = fs::read_to_string(&key_path).map_err(|e| {
+        OakError::InvalidArgument(format!(
+            "OAK_GITHUB_APP_KEY ({key_path}) can't be read: {e}"
+        ))
+    })?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default();
+    let jwt = github_app_jwt(&app_id, &pem, now)?;
+
+    let api = github_api();
+    let client = reqwest::Client::builder()
+        .user_agent("oak-cli")
+        .build()
+        .map_err(|e| OakError::Http(e.to_string()))?;
+    let call = |request: reqwest::RequestBuilder| async {
+        let response = request
+            .header("authorization", format!("Bearer {jwt}"))
+            .header("accept", "application/vnd.github+json")
+            .header("x-github-api-version", "2022-11-28")
+            .send()
+            .await
+            .map_err(|e| OakError::Http(format!("GitHub couldn't be reached: {e}")))?;
+        let status = response.status().as_u16();
+        let body = response
+            .json::<serde_json::Value>()
+            .await
+            .unwrap_or(serde_json::Value::Null);
+        Ok::<_, OakError>((status, body))
+    };
+    let (status, body) = call(client.get(format!("{api}/repos/{repo}/installation"))).await?;
+    let Some(installation) = body["id"].as_u64().filter(|_| status == 200) else {
+        return Err(OakError::Server(format!(
+            "the GitHub App {app_id} isn't installed on {repo}, or its key was refused ({status} {})",
+            body["message"].as_str().unwrap_or("no message")
+        )));
+    };
+    let (status, body) = call(client.post(format!(
+        "{api}/app/installations/{installation}/access_tokens"
+    )))
+    .await?;
+    match body["token"].as_str() {
+        Some(token) if status == 201 => Ok(Some(token.to_string())),
+        _ => Err(OakError::Server(format!(
+            "GitHub didn't give the app a token for {repo} ({status} {})",
+            body["message"].as_str().unwrap_or("no message")
+        ))),
+    }
+}
+
+fn base64url(input: &[u8]) -> String {
+    base64(input)
+        .trim_end_matches('=')
+        .replace('+', "-")
+        .replace('/', "_")
+}
+
+fn unbase64(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let mut buffer = 0u32;
+    let mut bits = 0u8;
+    for c in text.bytes() {
+        let value = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\n' | b'\r' | b' ' | b'\t' => continue,
+            _ => return None,
+        };
+        buffer = (buffer << 6) | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) as u8);
+            buffer &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
+/// The token a GitHub App signs in with: a JWT naming the app, good for a
+/// few minutes, signed with the app's RSA key (RS256).
+fn github_app_jwt(app_id: &str, pem: &str, now: u64) -> Result<String> {
+    let bad_key = |why: &str| {
+        OakError::InvalidArgument(format!(
+            "the GitHub App's private key can't be used ({why}); it should be the .pem file GitHub gave you"
+        ))
+    };
+    let pkcs8 = pem.contains("BEGIN PRIVATE KEY");
+    let body: String = pem
+        .lines()
+        .filter(|line| !line.starts_with("-----"))
+        .collect();
+    let der = unbase64(&body).ok_or_else(|| bad_key("it isn't a PEM file"))?;
+    let key = if pkcs8 {
+        ring::signature::RsaKeyPair::from_pkcs8(&der)
+    } else {
+        ring::signature::RsaKeyPair::from_der(&der)
+    }
+    .map_err(|e| bad_key(&e.to_string()))?;
+
+    let header = base64url(br#"{"alg":"RS256","typ":"JWT"}"#);
+    // Issued a minute ago, in case this clock runs ahead of GitHub's.
+    let claims = serde_json::json!({
+        "iat": now.saturating_sub(60),
+        "exp": now + 540,
+        "iss": app_id,
+    });
+    let signing_input = format!("{header}.{}", base64url(claims.to_string().as_bytes()));
+    let mut signature = vec![0u8; key.public().modulus_len()];
+    key.sign(
+        &ring::signature::RSA_PKCS1_SHA256,
+        &ring::rand::SystemRandom::new(),
+        signing_input.as_bytes(),
+        &mut signature,
+    )
+    .map_err(|_| bad_key("signing failed"))?;
+    Ok(format!("{signing_input}.{}", base64url(&signature)))
+}
+
+fn base64(input: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// `owner/name` for the GitHub API. A github.com URL names it. With
+/// `OAK_GITHUB_API_URL` set (GitHub Enterprise Server, or a test), any git
+/// URL does, by its last two path segments.
+pub(crate) fn github_repo(url: &str) -> Option<String> {
+    if let Some(repo) = github_dot_com_repo(url) {
+        return Some(repo);
+    }
+    std::env::var("OAK_GITHUB_API_URL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())?;
+    let path = url.trim_end_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let mut segments = path.rsplit(['/', ':']);
+    let name = segments.next().filter(|s| !s.is_empty())?;
+    let owner = segments.next().filter(|s| !s.is_empty())?;
+    Some(format!("{owner}/{name}"))
+}
+
+/// `owner/name` when `url` is a github.com repository.
+fn github_dot_com_repo(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("https://github.com/")
+        .or_else(|| url.strip_prefix("git@github.com:"))
+        .or_else(|| url.strip_prefix("ssh://git@github.com/"))?;
+    let rest = rest.trim_end_matches('/');
+    let rest = rest.strip_suffix(".git").unwrap_or(rest);
+    let (owner, name) = rest.split_once('/')?;
+    (!owner.is_empty() && !name.is_empty() && !name.contains('/'))
+        .then(|| format!("{owner}/{name}"))
+}
+
+/// The environment that lets git use a GitHub token for an HTTPS GitHub
+/// remote. The token travels in git's configuration environment, never on
+/// a command line or in the cache's config file.
+fn github_git_env(url: &str, token: Option<&str>) -> Vec<(String, String)> {
+    if !url.starts_with("https://github.com/") {
+        return Vec::new();
+    }
+    let Some(token) = token else {
+        return Vec::new();
+    };
+    let credential = base64(format!("x-access-token:{token}").as_bytes());
+    vec![
+        ("GIT_CONFIG_COUNT".to_string(), "1".to_string()),
+        (
+            "GIT_CONFIG_KEY_0".to_string(),
+            "http.https://github.com/.extraheader".to_string(),
+        ),
+        (
+            "GIT_CONFIG_VALUE_0".to_string(),
+            format!("AUTHORIZATION: basic {credential}"),
+        ),
+    ]
+}
+
+/// Write one commit on `refname` in the cache: `commit`'s files as changes
+/// to `base`, on `parents` (git ids). Returns the new git commit.
+pub(crate) fn write_one_commit(
+    repo: &SqliteRepository,
+    cache: &GitCache,
+    refname: &str,
+    commit: &Commit,
+    parents: &[String],
+    base: &FileMap,
+    current: &FileMap,
+) -> Result<String> {
+    let marks_path = cache.dir.join("oak-bridge-marks");
+    let _ = fs::remove_file(&marks_path);
+    let mut child = cache
+        .command()
+        .args(["fast-import", "--quiet", "--done"])
+        .arg(format!("--export-marks={}", marks_path.display()))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(git_spawn_error)?;
+    let mut w = BufWriter::new(child.stdin.take().expect("piped stdin"));
+    let parents: Vec<GitParent> = parents.iter().cloned().map(GitParent::Oid).collect();
+    let mut marks = FastImportMarks::default();
+    let written = write_commit(
+        repo, &mut w, &mut marks, refname, commit, &parents, base, current,
+    )
+    .and_then(|mark| {
+        writeln!(w, "done")?;
+        w.flush()?;
+        Ok(mark)
+    });
+    drop(w);
+    let out = child.wait_with_output()?;
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let mark = match written {
+        Err(OakError::Io(e)) if e.kind() == std::io::ErrorKind::BrokenPipe => {
+            return Err(OakError::Git(format!(
+                "`git fast-import` stopped: {stderr}"
+            )));
+        }
+        Err(e) => return Err(e),
+        Ok(_) if !out.status.success() => {
+            return Err(OakError::Git(format!("`git fast-import` failed: {stderr}")));
+        }
+        Ok(mark) => mark,
+    };
+    let marks_text = fs::read_to_string(&marks_path)?;
+    let _ = fs::remove_file(&marks_path);
+    marks_text
+        .lines()
+        .find_map(|line| {
+            let (m, oid) = line.split_once(' ')?;
+            (m.trim_start_matches(':').parse::<u64>().ok()? == mark).then(|| oid.to_string())
+        })
+        .ok_or_else(|| OakError::Git("`git fast-import` didn't report the commit".to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_matches_the_standard_alphabet_and_padding() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64(b"x-access-token:abc"), "eC1hY2Nlc3MtdG9rZW46YWJj");
+    }
+
+    #[test]
+    fn base64_round_trips() {
+        for input in [&b""[..], b"f", b"fo", b"foo", b"\x00\xff\x10 binary"] {
+            assert_eq!(unbase64(&base64(input)).as_deref(), Some(input));
+        }
+        assert_eq!(base64url(&[0xfb, 0xff]), "-_8");
+        assert_eq!(unbase64("not base64!"), None);
+    }
+
+    /// The app's sign-in token is three base64url parts, names the app, and
+    /// carries a signature its own public key accepts.
+    #[cfg(unix)]
+    #[test]
+    fn a_github_app_jwt_is_signed_with_the_apps_key() {
+        let key = std::process::Command::new("openssl")
+            .args(["genrsa", "2048"])
+            .output();
+        let Ok(key) = key else {
+            eprintln!("openssl isn't installed; skipping");
+            return;
+        };
+        assert!(key.status.success());
+        let pem = String::from_utf8(key.stdout).unwrap();
+        let jwt = github_app_jwt("12345", &pem, 1_700_000_000).unwrap();
+        let parts: Vec<&str> = jwt.split('.').collect();
+        assert_eq!(parts.len(), 3);
+        let unurl = |part: &str| unbase64(&part.replace('-', "+").replace('_', "/")).unwrap();
+        let claims: serde_json::Value = serde_json::from_slice(&unurl(parts[1])).unwrap();
+        assert_eq!(claims["iss"], "12345");
+        assert_eq!(claims["iat"], 1_699_999_940u64);
+        assert_eq!(claims["exp"], 1_700_000_540u64);
+
+        let body: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
+        let der = unbase64(&body).unwrap();
+        let pair = if pem.contains("BEGIN PRIVATE KEY") {
+            ring::signature::RsaKeyPair::from_pkcs8(&der)
+        } else {
+            ring::signature::RsaKeyPair::from_der(&der)
+        }
+        .unwrap();
+        let public = ring::signature::UnparsedPublicKey::new(
+            &ring::signature::RSA_PKCS1_2048_8192_SHA256,
+            pair.public().as_ref().to_vec(),
+        );
+        public
+            .verify(
+                format!("{}.{}", parts[0], parts[1]).as_bytes(),
+                &unurl(parts[2]),
+            )
+            .expect("the signature verifies");
+
+        assert!(github_app_jwt("12345", "not a key", 0).is_err());
+    }
+
+    #[test]
+    fn github_repositories_are_recognised_from_their_urls() {
+        for url in [
+            "https://github.com/acme/web.git",
+            "https://github.com/acme/web",
+            "git@github.com:acme/web.git",
+            "ssh://git@github.com/acme/web.git",
+        ] {
+            assert_eq!(
+                github_dot_com_repo(url).as_deref(),
+                Some("acme/web"),
+                "{url}"
+            );
+        }
+        for url in [
+            "https://gitlab.com/acme/web.git",
+            "/srv/git/web.git",
+            "https://github.com/acme",
+            "https://github.com/acme/web/tree/main",
+        ] {
+            assert_eq!(github_dot_com_repo(url), None, "{url}");
+        }
     }
 }

@@ -1406,6 +1406,33 @@ pub(super) enum BridgeCommands {
         json: bool,
     },
 
+    /// Send open branches to git, with pull requests on GitHub
+    ///
+    /// Each open Oak branch becomes the git branch oak/NAME in the linked
+    /// git repository. Run it in the checkout `oak bridge push` uses, after
+    /// main is in step. A branch goes as the files at its head: each run
+    /// adds one git commit holding the branch's changes against the commit
+    /// on main it is based on, so the git branch only moves forward.
+    ///
+    /// On github.com, with a token in OAK_GITHUB_TOKEN, GITHUB_TOKEN or
+    /// GH_TOKEN, each branch gets a pull request whose title and body are the
+    /// branch's description. A pull request merged or closed on GitHub
+    /// closes its Oak branch, and an Oak branch merged or closed in Oak
+    /// closes its pull request and removes its git branch.
+    ///
+    /// Commits pushed to oak/NAME in git aren't brought into Oak yet; such a
+    /// branch is left alone and reported.
+    Branches {
+        /// Use what this clone already has, without asking the server for
+        /// main's latest commits first.
+        #[arg(long)]
+        no_fetch: bool,
+
+        /// Emit one JSON receipt on stdout; progress goes to stderr.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Bring new git commits onto main
     ///
     /// For a repository that was imported from git with `oak import` and

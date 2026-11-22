@@ -166,6 +166,43 @@ Limits of this step:
 - Branches and pull requests aren't linked. A branch pushed to Oak stays in
   Oak.
 
+## What exists: branches as pull requests
+
+`oak bridge branches`, run in the checkout `oak bridge push` uses, sends every
+open Oak branch to the git repository as `oak/<name>`, and on GitHub opens a
+pull request for it.
+
+- **Tip to tip.** A branch is sent as the files at its head. Each run writes
+  one git commit: the branch's changes against the `main` commit it forks
+  from. Its parents are that commit's git commit and the git branch's previous
+  tip. So the git branch only moves forward, a merge of `main` into the Oak
+  branch needs no special handling, and the pull request's diff is the
+  branch's own changes.
+- **State.** `refs/oak/bridge` gains `branches.json`: for each linked branch,
+  the Oak head that was sent, the git commit it was sent as, the pull request
+  number and the description last sent.
+- **Pull requests** need a GitHub repository and a token: `OAK_GITHUB_TOKEN`
+  (or `GITHUB_TOKEN`, `GH_TOKEN`, which is what a GitHub Action has), or a
+  GitHub App through `OAK_GITHUB_APP_ID` and `OAK_GITHUB_APP_KEY`. For an app
+  the CLI signs a short-lived token with the app's key and exchanges it for
+  an installation token for the repository, which also authenticates git over
+  HTTPS. The token is passed to git in its environment, never on a command
+  line, and is never written down.
+- **Ending a branch on either side ends it on the other.** A pull request
+  merged or closed on GitHub closes its Oak branch. An Oak branch merged or
+  closed closes its pull request, with a comment, and removes its git branch.
+- **Git wins nothing silently.** A git branch `oak/<name>` that moved without
+  the bridge (someone pushed to the pull request) is left alone and reported.
+  Bringing those commits into the Oak branch is the next piece.
+- **The map follows git.** When git's branch is ahead of the last sync and
+  Oak has the same commits (they came in through `oak bridge pull`), the
+  bridge pairs them the way it takes up an imported history. When git is
+  ahead of Oak, it pairs up to Oak's head and writes nothing to `main`.
+
+Tried against a GitHub repository on 2026-11-22: an imported repository was
+taken up, the state ref was accepted under `refs/oak/bridge`, and an Oak
+branch arrived as a pull request with its one changed file.
+
 ## What comes next
 
 The aim is a two-way bridge with a forge such as GitHub, so that adopting Oak
@@ -185,10 +222,12 @@ Phases:
 
 1. Done: shared conversion, the one-way mirror, taking up an imported git
    repository, the link with its leader, and `main` following git.
-2. Two-way with a forge while git leads `main`. Still to build: branch and
-   pull request sync (an Oak branch as a git branch with a pull request, and
-   `oak merge` merging that pull request), a forge app for credentials and
-   webhooks, a service account as the bridge's identity in place of an
+2. Two-way with a forge while git leads `main`. Done: Oak branches as git
+   branches and pull requests, and GitHub App sign-in. Still to build:
+   commits made on a pull request's git branch coming back into the Oak
+   branch, pull requests opened in git becoming Oak branches, `oak merge`
+   merging the pull request, webhooks so a run starts on a push instead of a
+   schedule, a service account as the bridge's identity in place of an
    owner's credential, and a hosted runner.
 3. Oak leads `main`, and detach.
 4. By demand: other forges, large files through LFS pointers, keeping raw git
