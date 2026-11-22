@@ -4,43 +4,32 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
 use dialoguer::Confirm;
-use minisign_verify::{PublicKey, Signature};
+use oak_core::release_signature::{self, RELEASE_SIGNERS};
 use oak_core::{OakError, Result};
 
 use crate::output;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Minisign public key that release binaries are signed against. The matching
-/// secret key signs each binary at release time (the release
-/// tooling's `sign` step, run by the release Mac's daily release with
-/// the `MINISIGN_SECKEY` secret) and is held OFF the distribution
-/// server — it never touches oak.space. So even if a served release is
-/// tampered with, a forged binary cannot pass this check. This signature is the
-/// integrity AND authenticity check for `oak upgrade`.
-///
-/// Production key, generated passwordless with `minisign -G -W` (its secret half
-/// lives only in the `MINISIGN_SECKEY` release secret). To rotate: generate a
-/// new keypair, update `MINISIGN_SECKEY`, and ship a normal signed release with
-/// the new value here — clients on the old binary keep verifying against the
-/// old key until they upgrade.
-pub(crate) const RELEASE_PUBKEY: &str = "RWQvvXyHZKQ0v5iV/R3Vb+kNbG+dz2Ttu+OWJ493mIhtaXRequka1FhR";
-
-/// Verify a minisign `signature` over `data` against `pubkey_b64` (the bare
-/// base64 line from a minisign `.pub` file). Returns an error if the key or
-/// signature is malformed or the signature doesn't match.
-pub(crate) fn verify_release_signature(
-    pubkey_b64: &str,
+/// Check a release's signed manifest and the downloaded `platform` binary
+/// against it. The manifest lists every binary's SHA-256 and is signed with a
+/// security key held by the people who release (`RELEASE_SIGNERS`), never by
+/// oak.space, so a tampered binary or manifest fails here even if the server
+/// that serves them is compromised.
+pub(crate) fn verify_release(
+    manifest: &str,
     signature: &str,
-    data: &[u8],
+    version: &str,
+    platform: &str,
+    binary: &[u8],
+    signers: &[&str],
 ) -> Result<()> {
-    let public_key = PublicKey::from_base64(pubkey_b64)
-        .map_err(|e| OakError::Server(format!("Invalid release public key: {e}")))?;
-    let sig = Signature::decode(signature)
-        .map_err(|e| OakError::Server(format!("Malformed release signature: {e}")))?;
-    public_key
-        .verify(data, &sig, false)
-        .map_err(|e| OakError::Server(format!("Release signature verification failed: {e}")))
+    let (manifest, _signer) =
+        release_signature::verify_manifest(manifest, signature, version, signers)
+            .map_err(|e| OakError::Server(format!("Release signature verification failed: {e}")))?;
+    manifest
+        .check_binary(platform, binary)
+        .map_err(|e| OakError::Server(format!("Release verification failed: {e}")))
 }
 
 /// Base URL of the oak.space release API every `oak upgrade` path, the daily
@@ -54,8 +43,7 @@ pub(crate) fn release_base_url() -> String {
         .unwrap_or_else(|| "https://oak.space".to_string())
 }
 
-/// The `platform` binary of release `version` (`v0.106.0`). Its signature is
-/// at `<url>/minisig`.
+/// The `platform` binary of release `version` (`v0.106.0`).
 pub(crate) fn release_url(version: &str, platform: &str) -> String {
     format!("{}/api/releases/{version}/{platform}", release_base_url())
 }
@@ -148,13 +136,9 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
     latest_v > current_v
 }
 
-/// Download release `version`'s binary for `platform` and its `.minisig`,
-/// verify the signature against [`RELEASE_PUBKEY`], and return the verified
-/// bytes.
-///
-/// The signing key lives off the distribution server, so a valid signature is
-/// what proves the bytes are a genuine Oak release. Fails closed — a missing or
-/// bad signature aborts.
+/// Download release `version`'s binary for `platform` and its signed
+/// manifest, verify both (see [`verify_release`]), and return the verified
+/// bytes. Fails closed: a missing or bad signature aborts.
 async fn download_and_verify(
     client: &reqwest::Client,
     version: &str,
@@ -164,27 +148,39 @@ async fn download_and_verify(
     let binary_data = download_binary(client, &url, version, platform).await?;
 
     output::info("Verifying signature...");
-    let sig_resp = client
-        .get(format!("{url}/minisig"))
-        .send()
-        .await
-        .map_err(|e| OakError::Http(e.to_string()))?;
-
-    if !sig_resp.status().is_success() {
-        return Err(OakError::Server(format!(
-            "Release {version} for {platform} has no signature — refusing to upgrade."
-        )));
-    }
-
-    let signature = sig_resp
-        .text()
-        .await
-        .map_err(|e| OakError::Http(e.to_string()))?;
-
-    verify_release_signature(RELEASE_PUBKEY, &signature, &binary_data)?;
+    let manifest_url = format!("{}/api/releases/{version}/manifest", release_base_url());
+    let manifest = fetch_release_text(client, &manifest_url, version).await?;
+    let signature = fetch_release_text(client, &format!("{manifest_url}.sig"), version).await?;
+    verify_release(
+        &manifest,
+        &signature,
+        version,
+        platform,
+        &binary_data,
+        RELEASE_SIGNERS,
+    )?;
     output::success("Signature verified!");
 
     Ok(binary_data)
+}
+
+/// A release's manifest or its signature.
+async fn fetch_release_text(client: &reqwest::Client, url: &str, version: &str) -> Result<String> {
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| OakError::Http(e.to_string()))?;
+    if !resp.status().is_success() {
+        return Err(OakError::Server(format!(
+            "Release {version} has no signed manifest (HTTP {}), refusing to upgrade. \
+             Reinstall with the installer if this persists.",
+            resp.status()
+        )));
+    }
+    let bytes = crate::http::bytes_capped(resp, 64 * 1024, "release manifest").await?;
+    String::from_utf8(bytes)
+        .map_err(|_| OakError::Server(format!("Release {version}'s manifest isn't text")))
 }
 
 /// Download the binary of `release` for `platform` from `url`.
@@ -322,38 +318,90 @@ pub async fn run(force: bool) -> Result<()> {
 mod tests {
     use super::*;
 
-    // A real minisign keypair + signature produced with `rsign` (minisign-
-    // compatible). Signed payload is exactly b"hello-oak-minisign\n". These
-    // pin down that verify_release_signature accepts a genuine signature and
-    // rejects tampered data — independent of the production RELEASE_PUBKEY.
-    const TEST_PUBKEY: &str = "RWTQfszCQoIlhp/XG+dV3JXg8Yibl4e8ANvI0CgF2Ftar2OCf0JUb83E";
-    const TEST_SIG: &str = "untrusted comment: signature from rsign secret key\n\
-RUTQfszCQoIlhpRZsuBtFg5Cb2qOeYcydBkDdO5YKHGf8/T6sKuZG4ttlPEKSRcAIm5SrqyG14fVF5gUBayZBlaJIJhFxH5hXwA=\n\
-trusted comment: timestamp:1780211915\tfile:testfile\tprehashed\n\
-jxJE7ZGdfjP6hE9SCW/HPmkcGivAlIeMIZLWuQIlhLko+CuS6at3uYq6HeFkYquKaZoZps2P1tjOBwE+ZIpBBg==\n";
-    const TEST_DATA: &[u8] = b"hello-oak-minisign\n";
+    // A manifest signed with `ssh-keygen -Y sign -n oak-cli-release` by a
+    // throwaway (non-hardware) Ed25519 key; `binary` is the payload it lists
+    // for darwin-arm64.
+    const TEST_KEY: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDmjDd/AVsbhdlxagnaBbXjk61r+ogVbRRfaJdQA9Kzm test";
 
-    #[test]
-    fn accepts_valid_signature() {
-        verify_release_signature(TEST_PUBKEY, TEST_SIG, TEST_DATA)
-            .expect("a genuine signature over the exact payload must verify");
+    fn fixture() -> (String, String) {
+        (
+            include_str!("upgrade/test-manifest.txt").to_string(),
+            include_str!("upgrade/test-manifest.txt.sig").to_string(),
+        )
     }
 
     #[test]
-    fn rejects_tampered_data() {
-        assert!(verify_release_signature(TEST_PUBKEY, TEST_SIG, b"tampered payload").is_err());
+    fn accepts_a_signed_manifest_and_its_binary() {
+        let (manifest, sig) = fixture();
+        verify_release(
+            &manifest,
+            &sig,
+            "v9.9.9",
+            "darwin-arm64",
+            b"binary\n",
+            &[TEST_KEY],
+        )
+        .expect("a genuine signature and binary must verify");
     }
 
     #[test]
-    fn rejects_wrong_key() {
-        // Flip the key: a different (valid-format) pubkey must not verify.
-        let other = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
-        assert!(verify_release_signature(other, TEST_SIG, TEST_DATA).is_err());
+    fn rejects_a_binary_the_manifest_doesnt_list() {
+        let (manifest, sig) = fixture();
+        assert!(verify_release(
+            &manifest,
+            &sig,
+            "v9.9.9",
+            "darwin-arm64",
+            b"tampered",
+            &[TEST_KEY]
+        )
+        .is_err());
+        assert!(verify_release(
+            &manifest,
+            &sig,
+            "v9.9.9",
+            "linux-x86_64",
+            b"binary\n",
+            &[TEST_KEY]
+        )
+        .is_err());
     }
 
     #[test]
-    fn rejects_malformed_signature() {
-        assert!(verify_release_signature(TEST_PUBKEY, "not a signature", TEST_DATA).is_err());
+    fn rejects_other_signers_versions_and_edits() {
+        let (manifest, sig) = fixture();
+        assert!(
+            verify_release(&manifest, &sig, "v9.9.9", "darwin-arm64", b"binary\n", &[]).is_err()
+        );
+        assert!(verify_release(
+            &manifest,
+            &sig,
+            "v9.9.8",
+            "darwin-arm64",
+            b"binary\n",
+            &[TEST_KEY]
+        )
+        .is_err());
+        let edited = manifest.replace("v9.9.9", "v9.9.9 ");
+        assert!(verify_release(
+            &edited,
+            &sig,
+            "v9.9.9",
+            "darwin-arm64",
+            b"binary\n",
+            &[TEST_KEY]
+        )
+        .is_err());
+        assert!(verify_release(
+            &manifest,
+            "not a signature",
+            "v9.9.9",
+            "darwin-arm64",
+            b"binary\n",
+            &[TEST_KEY]
+        )
+        .is_err());
     }
 
     #[test]

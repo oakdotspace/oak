@@ -1311,8 +1311,8 @@ Shell completions: print the script, or `--install` it into the shell's
 completions directory (bash, zsh, fish; shell from `$SHELL` if not named),
 printing any startup-file line still needed without editing the file.
 Self-upgrade: `oak upgrade` installs the latest release from oak.space
-(`OAK_URL`), after checking its signature. There is one release line,
-released daily; `-f` skips the confirmation.
+(`OAK_URL`), after checking its signature. There is one release line;
+`-f` skips the confirmation.
 
 ### oak skill install [--global]
 Install this agent skill into the repo's `.claude/skills/` (or

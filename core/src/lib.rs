@@ -10,6 +10,8 @@ pub mod merge;
 /// CLI client and the hosted server). Not gated behind
 /// `local-repo` — server-side consumers need it with `default-features = false`.
 pub mod protocol;
+#[cfg(feature = "release-signature")]
+pub mod release_signature;
 /// Sparse-checkout cone matching (Perforce-style partial clones). Pure path
 /// logic with no I/O, so it is available to both the CLI client and any
 /// server-side consumer without the `local-repo` feature.

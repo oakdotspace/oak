@@ -465,6 +465,7 @@ pub(crate) const EXPORTED: &[(&str, &str)] = &[
 #[cfg(test)]
 pub(crate) const TEST_ONLY: &[&str] = &[
     "OAK_SOMETHING_NEW",
+    "OAK_SSHSIG_FIXTURE_DIR",
     "OAK_TEST_ISOLATE_REAL_HOME",
     "OAK_MERGE_BASE_PROPERTY_SEEDS",
     "OAK_WDLOCK_CONTENTION_CHILD",

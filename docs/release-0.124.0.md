@@ -8,7 +8,7 @@ into mark logs. `oak start` now always works in a new worktree.
 Object hashes are unchanged and there's no SQLite migration. Some commands and
 one JSON surface changed; they are listed under "Changed and removed".
 
-Released source: oak/oak main at the version-bump commit. The previous release,
+Released source: oak/oak main after the version bump. The previous release,
 0.123.0, was built from oak/oak main `f61129c5`.
 
 ## Git bridge
@@ -36,6 +36,11 @@ what is still to come, is in `docs/git-bridge.md`.
   `GITHUB_TOKEN` or `GH_TOKEN`, or a GitHub App (`OAK_GITHUB_APP_ID`,
   `OAK_GITHUB_APP_KEY`). The token reaches git through its environment and is
   never stored.
+- Commits made on a pull request's git branch come back into the Oak branch
+  as one Oak commit by the last git commit's author. When both sides changed
+  the same file, or the git branch was rewritten, nothing is guessed: the run
+  names the files and leaves both alone. `oak bridge branches --prefer-oak
+  BRANCH` puts Oak's files on top of the git branch in that case.
 
 ## Importing large histories
 

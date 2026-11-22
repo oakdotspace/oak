@@ -40,14 +40,19 @@ zstd = { version = "0.14", optional = true }
 sha2 = { version = "0.11", optional = true }
 # Parallel hashing/encoding for batched blob writes in the SQLite backend.
 rayon = { workspace = true, optional = true }
+# Ed25519 for release signatures (SSH signatures from a security key).
+ed25519-dalek = { version = "2", default-features = false, features = ["alloc"], optional = true }
 
 [features]
-default = ["local-repo"]
+default = ["local-repo", "release-signature"]
 # The local client-side repository: the synchronous `Repository` trait and its
 # local SQLite backend. Enabled by default — this is
 # what the `oak` CLI uses. Depend with `default-features = false` to get only
 # the data model + hashing (no rusqlite), which is what the Oak server does.
 local-repo = ["dep:rusqlite", "dep:zstd", "dep:rayon", "dep:sha2", "dep:libc"]
+# Verifying release manifests signed with `ssh-keygen -Y sign` on a security
+# key (`release_signature`).
+release-signature = ["dep:sha2", "dep:ed25519-dalek"]
 
 [dev-dependencies]
 tempfile = "3.27"
