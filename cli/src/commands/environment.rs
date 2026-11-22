@@ -164,6 +164,20 @@ pub(crate) const REGISTRY: &[EnvVar] = &[
     },
     EnvVar {
         read_by: "oak",
+        name: "OAK_IMPORT_SERIAL_UPLOAD",
+        category: "network",
+        policy: ValuePolicy::Shown,
+        description: "1 makes `oak import` send each window's files only after the previous window published, instead of overlapping them (for measuring).",
+    },
+    EnvVar {
+        read_by: "oak",
+        name: "OAK_IMPORT_NO_PACKS",
+        category: "network",
+        policy: ValuePolicy::Shown,
+        description: "1 makes `oak import` send history-only file versions one by one instead of asking the server to pack them.",
+    },
+    EnvVar {
+        read_by: "oak",
         name: "OAK_DOWNLOAD_CONCURRENCY",
         category: "network",
         policy: ValuePolicy::Shown,
@@ -450,6 +464,7 @@ pub(crate) const EXPORTED: &[(&str, &str)] = &[
 /// Read only by Oak's own test suite; never consulted by user commands.
 #[cfg(test)]
 pub(crate) const TEST_ONLY: &[&str] = &[
+    "OAK_SOMETHING_NEW",
     "OAK_TEST_ISOLATE_REAL_HOME",
     "OAK_MERGE_BASE_PROPERTY_SEEDS",
     "OAK_WDLOCK_CONTENTION_CHILD",
