@@ -2260,11 +2260,13 @@ pub(crate) async fn upload_import_blobs(
 const PACK_FILE_MAX_BYTES: u64 = 256 * 1024;
 /// A request of files to pack carries at most this many, and this much
 /// declared content. The server writes one pack per request, so these are
-/// what bound a pack. The byte limit stays under the size past which a
-/// request's small files stop travelling inline ([`map_outgoing_blobs`]):
-/// only inline files can be packed.
-const PACK_BATCH_BLOBS: usize = 8192;
-const PACK_BATCH_BYTES: u64 = 14 * 1024 * 1024;
+/// what bound a pack. The byte limit is small on purpose: the server holds a
+/// request's whole body in memory, as JSON several times the size of the
+/// content, and an import sends a few of these at once. It is also well
+/// under the size past which a request's small files stop travelling inline
+/// ([`map_outgoing_blobs`]); only inline files can be packed.
+const PACK_BATCH_BLOBS: usize = 2048;
+const PACK_BATCH_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Split an import window's blobs into the ones to send for packing (small,
 /// and named by `history_only`), ordered by the path each was first seen at
