@@ -87,6 +87,9 @@ pub struct ImportOutcome {
     pub timings: ImportTimings,
     pub dry_run: bool,
     pub report: ImportReport,
+    /// Where the git-to-Oak commit map was kept (`GIT_OID OAK_HASH` per
+    /// line, in publication order), once a real import finishes.
+    pub commit_map: Option<PathBuf>,
 }
 
 impl ImportOutcome {
@@ -112,6 +115,7 @@ impl ImportOutcome {
                 "upload": (self.timings.upload * 10.0).round() / 10.0,
             },
             "git_import": report,
+            "commit_map": self.commit_map.as_ref().map(|path| path.display().to_string()),
             "recommended_next_commands": [format!("oak clone {} --shallow", self.repo)],
         })
     }
@@ -153,6 +157,16 @@ pub fn default_scratch_dir(remote: &str, repo: &str) -> Result<PathBuf> {
         })
         .collect();
     Ok(base.join("oak").join("import").join(slug))
+}
+
+/// Where a finished import keeps its commit map: beside the scratch
+/// directory, which is removed.
+fn commit_map_path(scratch: &Path) -> PathBuf {
+    let name = scratch
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "import".to_string());
+    scratch.with_file_name(format!("{name}.commits"))
 }
 
 /// Git commits this import has published, in order, with their Oak hashes.
@@ -395,7 +409,11 @@ pub async fn run(options: &ImportOptions) -> Result<ImportOutcome> {
         options.git_path.display()
     ));
     let history_started = Instant::now();
-    let (order, ends) = git_clone::mainline_groups(&git, head, &shallow)?;
+    let git_clone::MainlineGroups {
+        order,
+        ends,
+        octopus_only,
+    } = git_clone::mainline_groups(&git, head, &shallow)?;
     let history_secs = history_started.elapsed().as_secs_f64();
     let total = order.len();
 
@@ -482,9 +500,23 @@ pub async fn run(options: &ImportOptions) -> Result<ImportOutcome> {
         },
         dry_run: options.dry_run,
         report: ImportReport::default(),
+        commit_map: None,
     };
     let mut failure: Option<OakError> = None;
-    while let Some(window) = receiver.recv().await {
+    // The next window, received early so its blobs could go up while this
+    // one published, and what that upload sent.
+    let mut lookahead: Option<(
+        Result<ConvertedWindow>,
+        Option<Result<push::ImportWindowSent>>,
+    )> = None;
+    loop {
+        let (window, preloaded) = match lookahead.take() {
+            Some(next) => next,
+            None => match receiver.recv().await {
+                Some(window) => (window, None),
+                None => break,
+            },
+        };
         let window = match window {
             Ok(window) => window,
             Err(error) => {
@@ -504,11 +536,12 @@ pub async fn run(options: &ImportOptions) -> Result<ImportOutcome> {
         let fresh_bytes: u64 = window.fresh.blobs.iter().map(|(_, size)| size).sum();
         let fresh_trees = window.fresh.trees.len();
         output::vlog(&format!(
-            "import: window {} has {window_commits} commits, {fresh_trees} new trees, {} new blobs ({fresh_bytes} bytes), converted in {:.1}s ({:.1}s prefetching blobs)",
+            "import: window {} has {window_commits} commits, {fresh_trees} new trees, {} new blobs ({fresh_bytes} bytes), converted in {:.1}s ({:.1}s prefetching blobs){}",
             outcome.windows + 1,
             blob_hashes.len(),
             window.convert_secs,
-            window.prefetch_secs
+            window.prefetch_secs,
+            if preloaded.is_some() { ", blobs already sent" } else { "" }
         ));
         if options.dry_run {
             outcome.blobs += blob_hashes.len();
@@ -517,8 +550,43 @@ pub async fn run(options: &ImportOptions) -> Result<ImportOutcome> {
         } else {
             let upload_started = Instant::now();
             PublishedMap::write_pending(&scratch, &window.lines)?;
-            let transfer = TransferSession::new();
-            let sent = push::publish_import_window(
+            let window_start = window.next - window_commits;
+            // This window's blobs: sent already, while the previous window
+            // published, or now.
+            let blobs_sent = match preloaded {
+                Some(result) => result,
+                None => {
+                    let transfer = TransferSession::new();
+                    let result = push::upload_import_blobs(
+                        &store,
+                        &remote,
+                        &spec,
+                        api_key.as_deref(),
+                        expected_head.clone(),
+                        window.fresh.blobs.clone(),
+                        check_remote_blobs,
+                        &transfer,
+                    )
+                    .await;
+                    transfer.finish_progress();
+                    result
+                }
+            };
+            let blobs_sent = match blobs_sent {
+                Ok(sent) => sent,
+                Err(error) => {
+                    failure = Some(window_error(error, &spec, window_start, total));
+                    break;
+                }
+            };
+            // Publish this window's trees and commits; if the next window is
+            // already converted, send its blobs at the same time. Blobs are
+            // content-addressed and move no head, so they don't depend on
+            // this publication, and a failure here leaves them as harmless
+            // unreferenced content that a resume checks for.
+            let next = receiver.try_recv().ok();
+            let publish_transfer = TransferSession::new();
+            let publish = push::publish_import_window(
                 &store,
                 &scratch,
                 &remote,
@@ -527,30 +595,48 @@ pub async fn run(options: &ImportOptions) -> Result<ImportOutcome> {
                 expected_head.clone(),
                 ImportWindow {
                     commits: window.commits,
-                    blobs: window.fresh.blobs,
+                    blobs: Vec::new(),
                     trees: window.fresh.trees,
-                    check_remote_blobs,
+                    check_remote_blobs: false,
                 },
-                &transfer,
-            )
-            .await;
-            transfer.finish_progress();
-            let sent = match sent {
+                &publish_transfer,
+            );
+            let published_window = match next {
+                Some(Ok(next_window)) if !overlap_disabled() => {
+                    let next_transfer = TransferSession::new();
+                    let next_blobs = push::upload_import_blobs(
+                        &store,
+                        &remote,
+                        &spec,
+                        api_key.as_deref(),
+                        tip.clone(),
+                        next_window.fresh.blobs.clone(),
+                        false,
+                        &next_transfer,
+                    );
+                    let (published_window, next_sent) = tokio::join!(publish, next_blobs);
+                    next_transfer.finish_progress();
+                    lookahead = Some((Ok(next_window), Some(next_sent)));
+                    published_window
+                }
+                Some(next) => {
+                    lookahead = Some((next, None));
+                    publish.await
+                }
+                None => publish.await,
+            };
+            publish_transfer.finish_progress();
+            let sent = match published_window {
                 Ok(sent) => sent,
                 Err(error) => {
-                    failure = Some(window_error(
-                        error,
-                        &spec,
-                        window.next - window_commits,
-                        total,
-                    ));
+                    failure = Some(window_error(error, &spec, window_start, total));
                     break;
                 }
             };
             published.promote_pending(&scratch)?;
             outcome.timings.upload += upload_started.elapsed().as_secs_f64();
-            outcome.blobs += sent.blobs;
-            outcome.blob_bytes += sent.blob_bytes;
+            outcome.blobs += blobs_sent.blobs;
+            outcome.blob_bytes += blobs_sent.blob_bytes;
             outcome.trees += sent.trees;
         }
         // The server has this window's file content (or, in a dry run, it
@@ -597,12 +683,27 @@ pub async fn run(options: &ImportOptions) -> Result<ImportOutcome> {
     }
     let mut report = report?;
     report.commits = total;
+    report.octopus_only_commits = octopus_only;
     outcome.head = expected_head;
     outcome.report = report;
     outcome.elapsed_secs = started.elapsed().as_secs_f64();
 
-    // Everything is on the server; the scratch store has done its job.
+    // Everything is on the server; the scratch store has done its job. The
+    // git-to-Oak commit map is worth keeping (to check the import, or to
+    // translate commit ids found in messages and tools), so it moves next to
+    // the scratch directory before that goes.
     drop(store);
+    if !options.dry_run {
+        let kept = commit_map_path(&scratch);
+        match fs::rename(scratch.join(MAP_FILE), &kept) {
+            Ok(()) => outcome.commit_map = Some(kept),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => output::warning(&format!(
+                "Couldn't keep the commit map at {}: {e}",
+                kept.display()
+            )),
+        }
+    }
     if scratch.join(STATE_FILE).exists() {
         if let Err(e) = fs::remove_dir_all(&scratch) {
             output::warning(&format!(
@@ -612,6 +713,12 @@ pub async fn run(options: &ImportOptions) -> Result<ImportOutcome> {
         }
     }
     Ok(outcome)
+}
+
+/// `OAK_IMPORT_SERIAL_UPLOAD=1` sends each window's blobs only after the
+/// previous window published: a baseline for measuring the overlap.
+fn overlap_disabled() -> bool {
+    std::env::var("OAK_IMPORT_SERIAL_UPLOAD").is_ok_and(|v| v == "1")
 }
 
 /// One converted window, handed from the converter thread to the uploader.

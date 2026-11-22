@@ -129,6 +129,13 @@ pub(crate) const REGISTRY: &[EnvVar] = &[
     },
     EnvVar {
         read_by: "oak",
+        name: "OAK_PUSH_COMPRESSION",
+        category: "network",
+        policy: ValuePolicy::Shown,
+        description: "off/0/false/no sends large push bodies uncompressed (default: zstd, falling back to uncompressed when the server can't read it).",
+    },
+    EnvVar {
+        read_by: "oak",
         name: "OAK_DOWNLOAD_CONCURRENCY",
         category: "network",
         policy: ValuePolicy::Shown,

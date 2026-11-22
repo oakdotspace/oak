@@ -1159,3 +1159,85 @@ mod tests {
         );
     }
 }
+
+/// Remotes that refused a compressed push body: servers from before
+/// `Content-Encoding: zstd` was accepted on `/push`. Kept for the process.
+static PLAIN_PUSH_BODY_REMOTES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Push bodies smaller than this go uncompressed: the saving is too small to
+/// matter, and small pushes stay readable on the wire for debugging.
+const COMPRESS_PUSH_BODY_MIN_BYTES: usize = 64 * 1024;
+
+/// The zstd form of a push request body, or `None` to send it as it is.
+///
+/// A push is JSON that carries small files' content as arrays of numbers,
+/// about 3.3 bytes per content byte for source code. Compressed at level 3,
+/// a batch of kernel sources came to 0.27 bytes per content byte, so a large
+/// upload that is bound by the uplink sends about a twelfth of the bytes.
+/// `OAK_PUSH_COMPRESSION=off` turns it off.
+pub(crate) fn compress_push_body(remote: &str, body: &[u8]) -> Option<Vec<u8>> {
+    if body.len() < COMPRESS_PUSH_BODY_MIN_BYTES
+        || std::env::var("OAK_PUSH_COMPRESSION").is_ok_and(|value| {
+            matches!(
+                value.to_ascii_lowercase().as_str(),
+                "off" | "0" | "false" | "no"
+            )
+        })
+        || PLAIN_PUSH_BODY_REMOTES
+            .lock()
+            .expect("push body compression set poisoned")
+            .contains(remote)
+    {
+        return None;
+    }
+    zstd::bulk::compress(body, 3).ok()
+}
+
+/// Remember that `remote` reads only uncompressed push bodies.
+pub(crate) fn disable_push_body_compression(remote: &str) {
+    PLAIN_PUSH_BODY_REMOTES
+        .lock()
+        .expect("push body compression set poisoned")
+        .insert(remote.to_string());
+}
+
+/// Whether a 400 body is the JSON extractor refusing what it was sent, which
+/// is how a server that predates compressed push bodies answers one.
+pub(crate) fn is_json_body_refusal(body: &str) -> bool {
+    body.contains("Failed to parse the request body as JSON")
+        || body.contains("Failed to deserialize the JSON body")
+}
+
+#[cfg(test)]
+mod push_body_compression_tests {
+    use super::*;
+
+    #[test]
+    fn small_bodies_stay_plain() {
+        assert!(compress_push_body("https://small.example", b"{}").is_none());
+    }
+
+    #[test]
+    fn large_bodies_compress_until_the_remote_refuses() {
+        let remote = "https://compress.example";
+        let body = serde_json::to_vec(&serde_json::json!({
+            "blobs": [{"content": b"int main(void) { return 0; }\n".repeat(4096)}]
+        }))
+        .unwrap();
+        let compressed = compress_push_body(remote, &body).expect("compressed");
+        assert!(compressed.len() * 10 < body.len());
+        assert_eq!(zstd::decode_all(&compressed[..]).unwrap(), body);
+        disable_push_body_compression(remote);
+        assert!(compress_push_body(remote, &body).is_none());
+    }
+
+    #[test]
+    fn recognizes_the_json_extractor_refusal() {
+        assert!(is_json_body_refusal(
+            "Failed to parse the request body as JSON: expected value at line 1 column 1"
+        ));
+        assert!(!is_json_body_refusal("repository is archived"));
+    }
+}

@@ -291,6 +291,11 @@ pub struct ImportReport {
     pub skipped_submodules: BTreeSet<String>,
     /// Commits that had three or more parents; Oak keeps the first two.
     pub octopus_merges: usize,
+    /// Commits reachable only through a third or later parent of an octopus
+    /// merge. With that parent dropped, nothing in the imported history
+    /// leads to them, so a direct import (`oak import`) leaves them out;
+    /// the merge's own tree still holds what they changed.
+    pub octopus_only_commits: usize,
     /// The git repository was a shallow clone, so the oldest imported
     /// commits have no parents.
     pub shallow: bool,
@@ -334,6 +339,12 @@ impl ImportReport {
                 self.octopus_merges
             ));
         }
+        if self.octopus_only_commits > 0 {
+            output::warning(&format!(
+                "{} commit(s) were reachable only through those dropped parents and were left out; the merges' trees still hold their changes.",
+                self.octopus_only_commits
+            ));
+        }
         if self.checked_out_files > 0 {
             output::info(&format!(
                 "Wrote {} file(s) git had never checked out into the working tree.",
@@ -358,6 +369,7 @@ impl ImportReport {
                 .collect::<Vec<_>>(),
             "skipped_submodules": self.skipped_submodules.iter().collect::<Vec<_>>(),
             "octopus_merge_count": self.octopus_merges,
+            "octopus_only_commit_count": self.octopus_only_commits,
             "shallow_git_history": self.shallow,
             "checked_out_file_count": self.checked_out_files,
         })
@@ -920,6 +932,12 @@ const PREFETCH_BATCH_BYTES: u64 = 256 * 1024 * 1024;
 
 /// The commits reachable from `head`, in an order that publishes in windows.
 ///
+/// Reachable means through the parents Oak keeps: the first two. A commit
+/// that only an octopus merge's third or later parent leads to is not part of
+/// the imported history (the server takes each window only if its tip
+/// descends from every commit in it), and is counted in the returned
+/// `octopus_only` instead.
+///
 /// Returns every commit with parents before children, plus the end index of
 /// each group. Group `i` is the commits that first become reachable at the
 /// `i`-th commit of `head`'s first-parent line (oldest first): that commit's
@@ -933,7 +951,7 @@ pub(crate) fn mainline_groups(
     git: &gix::Repository,
     head: ObjectId,
     shallow: &HashSet<ObjectId>,
-) -> Result<(Vec<ObjectId>, Vec<usize>)> {
+) -> Result<MainlineGroups> {
     // git's commit-graph file, when there is one, has every commit's
     // parents without inflating the commit objects.
     let graph = git.commit_graph_if_enabled().ok().flatten();
@@ -972,6 +990,9 @@ pub(crate) fn mainline_groups(
     let mut visited: HashSet<ObjectId> = HashSet::new();
     let mut order: Vec<ObjectId> = Vec::new();
     let mut ends: Vec<usize> = Vec::with_capacity(mainline.len());
+    // Third and later parents of octopus merges: dropped, like the
+    // conversion drops them.
+    let mut dropped: Vec<ObjectId> = Vec::new();
     for tip in mainline {
         // Post-order DFS from this first-parent commit over commits no
         // earlier group holds: parents are emitted before children and the
@@ -986,7 +1007,11 @@ pub(crate) fn mainline_groups(
                 continue;
             }
             stack.push((oid, true));
-            for parent in parents_of(oid)?.into_iter().rev() {
+            let mut parents = parents_of(oid)?;
+            if parents.len() > 2 {
+                dropped.extend(parents.drain(2..));
+            }
+            for parent in parents.into_iter().rev() {
                 if !visited.contains(&parent) {
                     stack.push((parent, false));
                 }
@@ -994,7 +1019,31 @@ pub(crate) fn mainline_groups(
         }
         ends.push(order.len());
     }
-    Ok((order, ends))
+
+    // Count what only the dropped parents lead to.
+    let mut octopus_only = 0usize;
+    while let Some(oid) = dropped.pop() {
+        if !visited.insert(oid) {
+            continue;
+        }
+        octopus_only += 1;
+        dropped.extend(parents_of(oid)?);
+    }
+    Ok(MainlineGroups {
+        order,
+        ends,
+        octopus_only,
+    })
+}
+
+/// The output of [`mainline_groups`].
+pub(crate) struct MainlineGroups {
+    /// Every imported commit, parents before children.
+    pub order: Vec<ObjectId>,
+    /// The end index (exclusive) of each group in `order`.
+    pub ends: Vec<usize>,
+    /// Commits reachable only through octopus parents Oak drops.
+    pub octopus_only: usize,
 }
 
 impl TreeConversion<'_> {

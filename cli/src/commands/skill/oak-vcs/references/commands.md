@@ -1065,6 +1065,12 @@ a time, with no local Oak copy (disk stays around one window). Re-run the same
 command to resume after an interruption. The repo must have no history of its
 own. Then `oak clone ORG/REPO --shallow`. `--dry-run` converts and reports
 what would be sent, with per-phase timings, without contacting the server.
+When it finishes, the git-to-Oak commit map (`GIT_OID OAK_HASH` per line) is
+kept beside the scratch directory (`commit_map` in the receipt). Oak keeps a
+merge's first two parents, so commits reachable only through an octopus
+merge's later parents are left out (`octopus_only_commit_count`). Large
+uploads are sent zstd-compressed (`OAK_PUSH_COMPRESSION=off` to disable);
+servers that can't read that get them uncompressed.
 
 ### oak export DEST [-b BRANCH] [--git-branch NAME] [-f]
 Write the branch's history into a new **git** repo (via `git fast-import`)

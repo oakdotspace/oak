@@ -2420,6 +2420,9 @@ fn main() {
                         "Imported {} commit(s) into {} in {:.0}s",
                         outcome.total_commits, outcome.repo, outcome.elapsed_secs
                     ));
+                    if let Some(map) = &outcome.commit_map {
+                        output::item(&format!("Git-to-Oak commit map: {}", map.display()));
+                    }
                     output::item(&format!("Next: oak clone {} --shallow", outcome.repo));
                 }
                 Ok(())

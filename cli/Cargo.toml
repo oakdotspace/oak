@@ -82,6 +82,8 @@ rayon = { workspace = true }
 # added/removed lines of each commit's diff.
 regex = { workspace = true }
 libc = "0.2"
+# Compresses large push bodies (`Content-Encoding: zstd`).
+zstd = "0.14"
 
 # Used by `oak clone <git-url>` to walk the cloned git history and replay it
 # as oak commits (also `oak init` inside a git checkout).
@@ -105,5 +107,3 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 # HTTP-level tests (blob_fetch, push, ...) run the real reqwest client
 # against a wiremock server, with no real Oak server needed.
 wiremock = "0.6"
-# Blob-verification tests forge the compressed frames a skewed server ships.
-zstd = "0.14"

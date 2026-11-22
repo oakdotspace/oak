@@ -2087,7 +2087,6 @@ pub(crate) async fn publish_import_window(
     window: ImportWindow,
     transfer: &Arc<TransferSession>,
 ) -> Result<ImportWindowSent> {
-    let client = crate::http::api_client();
     let ImportWindow {
         commits,
         blobs,
@@ -2097,55 +2096,17 @@ pub(crate) async fn publish_import_window(
     let Some(tip) = commits.last().map(|commit| commit.hash.clone()) else {
         return Ok(ImportWindowSent::default());
     };
-    let mut sent = ImportWindowSent::default();
-
-    // Blobs.
-    let mut unique = std::collections::HashSet::new();
-    let hashes: Vec<Hash> = blobs
-        .into_iter()
-        .filter(|(hash, _)| unique.insert(hash.clone()))
-        .map(|(hash, _)| hash)
-        .collect();
-    let refs: Vec<&Hash> = hashes.iter().collect();
-    let mut planned = Vec::with_capacity(hashes.len());
-    for (hash, descriptor) in hashes.iter().zip(repo.blob_descriptors(&refs)?) {
-        let (size, chunk_refs) = descriptor.ok_or_else(|| {
-            OakError::InvalidArgument(format!(
-                "import window lost local blob {hash} before upload; no remote state was mutated by this window"
-            ))
-        })?;
-        planned.push(PlannedBlob {
-            hash: hash.clone(),
-            size,
-            chunk_refs,
-        });
-    }
-    if check_remote_blobs && !planned.is_empty() {
-        let missing =
-            remote_missing_staged_blobs(&client, remote, endpoint_path, api_key, &planned, false)
-                .await?;
-        planned.retain(|blob| missing.contains(&blob.hash));
-    }
-    if !planned.is_empty() {
-        sent.blobs = planned.len();
-        sent.blob_bytes = planned
-            .iter()
-            .fold(0u64, |total, blob| total.saturating_add(blob.size));
-        let batches = split_ordinary_preload_batches(planned).map_err(|reason| {
-            OakError::InvalidArgument(format!("import window can't upload its blobs: {reason}"))
-        })?;
-        preload_blobs_headless(
-            &client,
-            repo,
-            remote,
-            endpoint_path,
-            api_key,
-            expected_head.clone(),
-            batches,
-            transfer,
-        )
-        .await?;
-    }
+    let mut sent = upload_import_blobs(
+        repo,
+        remote,
+        endpoint_path,
+        api_key,
+        expected_head.clone(),
+        blobs,
+        check_remote_blobs,
+        transfer,
+    )
+    .await?;
 
     // Trees, as object-only requests that move no head. They name no
     // branch: the server treats any request naming `main` as a push to it,
@@ -2201,6 +2162,73 @@ pub(crate) async fn publish_import_window(
         false,
     ))
     .await?;
+    Ok(sent)
+}
+
+/// Upload one import window's new blobs: concurrent blob-only requests that
+/// move no head (see [`publish_import_window`]). An import runs this for the
+/// next window while the current one publishes its trees and commits, since
+/// blobs are content-addressed and depend on nothing the publication does.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn upload_import_blobs(
+    repo: &SqliteRepository,
+    remote: &str,
+    endpoint_path: &str,
+    api_key: Option<&str>,
+    expected_head: Option<Hash>,
+    blobs: Vec<(Hash, u64)>,
+    check_remote_blobs: bool,
+    transfer: &Arc<TransferSession>,
+) -> Result<ImportWindowSent> {
+    let client = crate::http::api_client();
+    let mut sent = ImportWindowSent::default();
+    let mut unique = std::collections::HashSet::new();
+    let hashes: Vec<Hash> = blobs
+        .into_iter()
+        .filter(|(hash, _)| unique.insert(hash.clone()))
+        .map(|(hash, _)| hash)
+        .collect();
+    let refs: Vec<&Hash> = hashes.iter().collect();
+    let mut planned = Vec::with_capacity(hashes.len());
+    for (hash, descriptor) in hashes.iter().zip(repo.blob_descriptors(&refs)?) {
+        let (size, chunk_refs) = descriptor.ok_or_else(|| {
+            OakError::InvalidArgument(format!(
+                "import window lost local blob {hash} before upload; no remote state was mutated by this window"
+            ))
+        })?;
+        planned.push(PlannedBlob {
+            hash: hash.clone(),
+            size,
+            chunk_refs,
+        });
+    }
+    if check_remote_blobs && !planned.is_empty() {
+        let missing =
+            remote_missing_staged_blobs(&client, remote, endpoint_path, api_key, &planned, false)
+                .await?;
+        planned.retain(|blob| missing.contains(&blob.hash));
+    }
+    if !planned.is_empty() {
+        sent.blobs = planned.len();
+        sent.blob_bytes = planned
+            .iter()
+            .fold(0u64, |total, blob| total.saturating_add(blob.size));
+        let batches = split_ordinary_preload_batches(planned).map_err(|reason| {
+            OakError::InvalidArgument(format!("import window can't upload its blobs: {reason}"))
+        })?;
+        preload_blobs_headless(
+            &client,
+            repo,
+            remote,
+            endpoint_path,
+            api_key,
+            expected_head.clone(),
+            batches,
+            transfer,
+        )
+        .await?;
+    }
+
     Ok(sent)
 }
 
@@ -2519,19 +2547,27 @@ async fn preload_one_batch(
             OakError::InvalidArgument("could not encode the blob preload request".to_string())
         })?;
         blobs = request.blobs;
+        let json_bytes = body.len();
+        let compressed = crate::http::compress_push_body(remote, &body);
+        let (body, encoding) = match compressed {
+            Some(compressed) => (compressed, Some("zstd")),
+            None => (body, None),
+        };
         output::vlog(&format!(
-            "push: POST {request_path} (headless blob preload {ordinal}/{total_requests}: 0 commit(s), {batch_blobs} blob(s), 0 tree(s))"
+            "push: POST {request_path} (headless blob preload {ordinal}/{total_requests}: 0 commit(s), {batch_blobs} blob(s), 0 tree(s), {} body bytes{})",
+            body.len(),
+            if encoding.is_some() { format!(" zstd from {json_bytes}") } else { String::new() }
         ));
         let started = std::time::Instant::now();
+        let mut builder = client
+            .post(request_path)
+            .header("x-oak-user", super::commit::get_author())
+            .header(reqwest::header::CONTENT_TYPE, "application/json");
+        if let Some(encoding) = encoding {
+            builder = builder.header(reqwest::header::CONTENT_ENCODING, encoding);
+        }
         let response = crate::http::send_idempotent_with_retry_until(
-            with_auth(
-                client
-                    .post(request_path)
-                    .header("x-oak-user", super::commit::get_author())
-                    .header(reqwest::header::CONTENT_TYPE, "application/json")
-                    .body(body),
-                *api_key,
-            ),
+            with_auth(builder.body(body), *api_key),
             "blob preload",
             tokio::time::Instant::now() + PRELOAD_REQUEST_TIMEOUT,
         )
@@ -2541,6 +2577,18 @@ async fn preload_one_batch(
             "push: headless blob preload {ordinal}/{total_requests} returned {status} in {:.3}s",
             started.elapsed().as_secs_f64()
         ));
+        // A server that predates compressed push bodies tries to read the
+        // zstd bytes as JSON and refuses them. Nothing was stored; resend
+        // this request, and every later one to this server, uncompressed.
+        if encoding.is_some() && status.as_u16() == 400 {
+            let text = response.text().await.unwrap_or_default();
+            if crate::http::is_json_body_refusal(&text) {
+                crate::http::disable_push_body_compression(remote);
+                output::vlog("push: the server doesn't read compressed push bodies; sending them uncompressed");
+                continue;
+            }
+            return Err(preload_refused(format!("HTTP {status}")));
+        }
         if status.is_redirection() {
             return Err(crate::http::server_error(response).await);
         }
