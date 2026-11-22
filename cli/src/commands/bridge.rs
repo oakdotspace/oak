@@ -1265,3 +1265,96 @@ pub fn status(cwd: &Path) -> Result<StatusOutcome> {
     }
     Ok(outcome)
 }
+
+/// `oak bridge lead`: show, set or remove a repository's git link on the
+/// server. Returns the link as the server describes it.
+pub async fn lead(
+    remote: &str,
+    repo: &str,
+    leader: Option<&str>,
+    git: Option<&str>,
+    git_branch: Option<&str>,
+) -> Result<serde_json::Value> {
+    let (owner, name) = super::parse_owner_repo(repo).map_err(|err| {
+        OakError::InvalidArgument(format!(
+            "Invalid --repo value '{repo}'. Use ORG/REPO. {err}"
+        ))
+    })?;
+    let remote = remote.trim_end_matches('/');
+    let url = format!("{remote}/api/{owner}/{name}/git-link");
+    let api_key = super::credentials::effective_token(remote);
+    let client = crate::http::api_client();
+    let with_auth = |request: reqwest::RequestBuilder| match &api_key {
+        Some(key) => request.header("authorization", format!("Bearer {key}")),
+        None => request,
+    };
+    let read = |response: reqwest::Response| async move {
+        if !response.status().is_success() {
+            return Err(crate::http::server_error(response).await);
+        }
+        response
+            .json::<serde_json::Value>()
+            .await
+            .map_err(|e| OakError::Http(e.to_string()))
+    };
+    let send = |request: reqwest::RequestBuilder| async move {
+        request
+            .send()
+            .await
+            .map_err(|e| OakError::Http(e.to_string()))
+    };
+
+    let current = read(send(with_auth(client.get(&url))).await?).await?;
+    let Some(leader) = leader else {
+        return Ok(current);
+    };
+    if leader == "off" {
+        return read(send(with_auth(client.delete(&url))).await?).await;
+    }
+    // The URL and branch stay as they are unless given.
+    let git_url = git
+        .map(str::to_string)
+        .or_else(|| current["git_url"].as_str().map(str::to_string))
+        .ok_or_else(|| {
+            OakError::InvalidArgument(
+                "this repository has no git link yet; pass the git repository with --git <GIT_URL>"
+                    .to_string(),
+            )
+        })?;
+    let git_branch = git_branch
+        .map(str::to_string)
+        .or_else(|| current["git_branch"].as_str().map(str::to_string))
+        .unwrap_or_else(|| "main".to_string());
+    let body = serde_json::json!({
+        "git_url": git_url,
+        "git_branch": git_branch,
+        "leader": leader,
+    });
+    read(send(with_auth(client.put(&url)).json(&body)).await?).await
+}
+
+/// Reword a failed `oak bridge pull`: the work is import's, so its errors
+/// name `oak import`, and a refusal to move `main` usually means the
+/// repository isn't following git.
+pub fn pull_error(error: OakError, repo: &str) -> OakError {
+    let reword = |detail: String| {
+        let detail = detail.replace("The import stopped before", "The run stopped before");
+        let detail = detail.replace(
+            "Run the same `oak import` again to resume",
+            "Run the same command again to carry on",
+        );
+        if detail.contains("403") {
+            format!(
+                "{detail}. The server takes git's commits onto main only while git leads it and only from an organization owner or admin: see `oak bridge lead --repo {repo}`"
+            )
+        } else {
+            detail
+        }
+    };
+    match error {
+        OakError::Server(detail) => OakError::Server(reword(detail)),
+        OakError::Http(detail) => OakError::Http(reword(detail)),
+        OakError::InvalidArgument(detail) => OakError::InvalidArgument(reword(detail)),
+        other => other,
+    }
+}

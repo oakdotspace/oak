@@ -54,6 +54,11 @@ pub struct ImportOptions {
     pub dry_run: bool,
     /// Stop after this many commits (dry runs only), for measuring.
     pub max_commits: Option<usize>,
+    /// Carry on a repository an earlier run imported: publish the commits
+    /// git has gained since, starting from the commit map that run kept.
+    /// The repository may have other branches by now, so the server must
+    /// be letting this history lead `main` (`oak bridge lead git`).
+    pub follow: bool,
 }
 
 /// Wall time spent in each phase, in seconds.
@@ -369,7 +374,18 @@ pub async fn run(options: &ImportOptions) -> Result<ImportOutcome> {
         Ok(bytes) => {
             let existing: ImportState = serde_json::from_slice(&bytes)
                 .map_err(|e| OakError::Config(format!("{}: {e}", state_path.display())))?;
-            if existing != state {
+            // Following: the git head is expected to have moved since the
+            // run that left this directory.
+            let same_import = existing.git_path == state.git_path
+                && existing.remote == state.remote
+                && existing.repo == state.repo;
+            if options.follow && same_import && existing != state {
+                crate::atomic_file::write_atomic(
+                    &state_path,
+                    serde_json::to_vec_pretty(&state)
+                        .map_err(|e| OakError::Config(e.to_string()))?,
+                )?;
+            } else if existing != state {
                 return Err(OakError::InvalidArgument(format!(
                     "{} holds a different import ({} at {} into {}); finish it, or delete that directory to start over",
                     scratch.display(),
@@ -390,6 +406,14 @@ pub async fn run(options: &ImportOptions) -> Result<ImportOutcome> {
                 &state_path,
                 serde_json::to_vec_pretty(&state).map_err(|e| OakError::Config(e.to_string()))?,
             )?;
+            // Following: start from the commit map the last run kept.
+            if options.follow {
+                match fs::rename(commit_map_path(&scratch), scratch.join(MAP_FILE)) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
         }
         Err(e) => return Err(e.into()),
     }
@@ -400,7 +424,15 @@ pub async fn run(options: &ImportOptions) -> Result<ImportOutcome> {
     let (server_head, mut published) = if options.dry_run {
         (None, PublishedMap::default())
     } else {
-        server_state(&client, &remote, &spec, api_key.as_deref(), &scratch).await?
+        server_state(
+            &client,
+            &remote,
+            &spec,
+            api_key.as_deref(),
+            &scratch,
+            options.follow,
+        )
+        .await?
     };
     let resumed_commits = published.order.len();
 
@@ -907,6 +939,7 @@ async fn server_state(
     spec: &str,
     api_key: Option<&str>,
     scratch: &Path,
+    follow: bool,
 ) -> Result<(Option<Hash>, PublishedMap)> {
     let client = client.clone();
     let remote = remote.to_string();
@@ -928,7 +961,14 @@ async fn server_state(
     .await?;
     // The server takes direct pushes to `main` only while no other branch
     // has a head, so a repository with any other branch is refused up front.
-    if let Some(branch) = branch_with_history(&client, &remote, &spec, api_key.as_deref()).await? {
+    // When following, other branches are expected, and the server decides
+    // whether this history may still move `main`.
+    let other_branch = if follow {
+        None
+    } else {
+        branch_with_history(&client, &remote, &spec, api_key.as_deref()).await?
+    };
+    if let Some(branch) = other_branch {
         return Err(OakError::InvalidArgument(format!(
             "{spec} already has history this import didn't write (branch '{branch}'); import into a new repository"
         )));
@@ -941,6 +981,12 @@ async fn server_state(
         (None, Some(_)) => {
             return Err(OakError::InvalidArgument(format!(
                 "{spec} has no history, but {} records an earlier import into it; delete that directory to start over",
+                scratch.display()
+            )))
+        }
+        (Some(_), _) if follow => {
+            return Err(OakError::InvalidArgument(format!(
+                "{spec}'s main isn't where the last run from this git repository left it. Either something else has written main (while git leads, only this command should), or the commit map from the last run isn't at {}.commits",
                 scratch.display()
             )))
         }

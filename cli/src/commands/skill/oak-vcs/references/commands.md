@@ -1091,6 +1091,25 @@ clone holds gets no git commit (`commits_unchanged`). Receipt
 `kind: bridge_push`: `oak_head`, `git_head`, `commits_written`,
 `commits_mapped`, `pushed`.
 
+### oak bridge lead [git|oak|off] --repo ORG/REPO [--git GIT_URL] [--git-branch NAME] [--json]
+Show (no value) or set which side leads `main` for a repo linked to a git
+repository. `git`: main follows the git branch; `oak bridge pull` brings its
+commits in and merges, uploads and reverts on the server are refused (409),
+so the two can't diverge. `oak`: main is made in Oak and `oak bridge push`
+sends it out. `off` removes the link. Setting takes an org owner or admin;
+`--git` is needed the first time. Receipt `kind: bridge_lead`: `linked`,
+`leader`, `git_url`, `git_branch`.
+
+### oak bridge pull PATH --repo ORG/REPO [-r REMOTE] [--scratch DIR] [--json]
+For a repo imported with `oak import` whose main follows git
+(`oak bridge lead git`): publish the commits the git repository at PATH has
+gained since the last run onto main, one Oak commit per git commit, as the
+import did. `git fetch` first; it reads PATH's HEAD. It starts from the commit
+map the import (or the last run) kept, so run it where the import ran or pass
+that `--scratch`. Needs an org owner or admin's credential. A run with nothing
+new publishes nothing. Receipt `kind: bridge_pull` with import's fields
+(`published_commit_count`, `total_commit_count`, `head`).
+
 ### oak bridge status [--json]
 The linked git repository, the last mirrored pair and `commits_pending`, from
 local state only (`kind: bridge_status`; `problem` says why pending can't be

@@ -1406,6 +1406,86 @@ pub(super) enum BridgeCommands {
         json: bool,
     },
 
+    /// Bring new git commits onto main
+    ///
+    /// For a repository that was imported from git with `oak import` and
+    /// whose main follows that git repository (`oak bridge lead git`):
+    /// publishes the commits the git branch has gained since the last run,
+    /// one Oak commit per git commit, the way the import did. Fetch the git
+    /// repository first; this reads its HEAD.
+    ///
+    /// It starts from the commit map the import (or the last run) kept, so
+    /// run it on the machine that ran the import, or pass that directory
+    /// with --scratch.
+    Pull {
+        /// The git repository (a working tree or a bare repository).
+        path: PathBuf,
+
+        /// The repository on the server, as ORG/REPO.
+        #[arg(long, value_name = "ORG/REPO")]
+        repo: String,
+
+        /// Remote server URL (overrides OAK_REMOTE).
+        #[arg(
+            long = "server",
+            short_alias = 'r',
+            alias = "remote",
+            value_name = "URL"
+        )]
+        remote: Option<String>,
+
+        /// Directory for the run's working files and commit map (default:
+        /// the one `oak import` used for this repository).
+        #[arg(long, value_name = "DIR")]
+        scratch: Option<PathBuf>,
+
+        /// Emit one JSON receipt on stdout; progress goes to stderr.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Show or set which side leads main
+    ///
+    /// `git`: the git repository's branch is the source of main. `oak
+    /// bridge pull` brings its commits in, and merges, uploads and reverts
+    /// on the server are refused, so the two can't go separate ways. Use
+    /// this while a team still merges in git.
+    ///
+    /// `oak`: main is made here, and `oak bridge push` sends it to git.
+    ///
+    /// `off`: remove the link. With no value, shows the current link.
+    /// Setting it takes an organization owner or admin.
+    Lead {
+        /// git, oak or off. Omit to show the current link.
+        #[arg(value_parser = ["git", "oak", "off"])]
+        leader: Option<String>,
+
+        /// The repository on the server, as ORG/REPO.
+        #[arg(long, value_name = "ORG/REPO")]
+        repo: String,
+
+        /// The git repository's URL. Needed the first time.
+        #[arg(long, value_name = "GIT_URL")]
+        git: Option<String>,
+
+        /// The git branch that goes with main (default: main).
+        #[arg(long = "git-branch", value_name = "NAME")]
+        git_branch: Option<String>,
+
+        /// Remote server URL (overrides OAK_REMOTE).
+        #[arg(
+            long = "server",
+            short_alias = 'r',
+            alias = "remote",
+            value_name = "URL"
+        )]
+        remote: Option<String>,
+
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Show the linked git repository and how far it has been sent
     ///
     /// Reads local state only: the link, the last Oak commit sent and its git

@@ -2433,6 +2433,90 @@ fn main() {
                 }
                 Ok(())
             })(),
+            BridgeCommands::Pull {
+                path,
+                repo,
+                remote,
+                scratch,
+                json,
+            } => (|| {
+                if json {
+                    output::route_narration_to_stderr();
+                }
+                let remote = remote_arg_or_env_or_default(remote.as_deref())?;
+                let options = commands::import::ImportOptions {
+                    git_path: if path.is_absolute() {
+                        path
+                    } else {
+                        cwd.join(path)
+                    },
+                    repo,
+                    remote,
+                    scratch,
+                    window_commits: commands::import::DEFAULT_WINDOW_COMMITS,
+                    window_bytes: commands::import::DEFAULT_WINDOW_BYTES,
+                    window_trees: commands::import::DEFAULT_WINDOW_TREES,
+                    dry_run: false,
+                    max_commits: None,
+                    follow: true,
+                };
+                let spec = options.repo.clone();
+                let outcome = rt
+                    .block_on(commands::import::run(&options))
+                    .map_err(|error| commands::bridge::pull_error(error, &spec))?;
+                if json {
+                    return print_receipt("bridge_pull", outcome.to_json());
+                }
+                outcome.report.warn_about_skips();
+                if outcome.published_commits == 0 {
+                    output::success(&format!(
+                        "{}'s main is up to date with the git repository",
+                        outcome.repo
+                    ));
+                } else {
+                    output::success(&format!(
+                        "Brought {} new commit(s) from git onto {}'s main",
+                        outcome.published_commits, outcome.repo
+                    ));
+                }
+                Ok(())
+            })(),
+            BridgeCommands::Lead {
+                leader,
+                repo,
+                git,
+                git_branch,
+                remote,
+                json,
+            } => (|| {
+                let remote = remote_arg_or_env_or_default(remote.as_deref())?;
+                let outcome = rt.block_on(commands::bridge::lead(
+                    &remote,
+                    &repo,
+                    leader.as_deref(),
+                    git.as_deref(),
+                    git_branch.as_deref(),
+                ))?;
+                if json {
+                    return print_receipt("bridge_lead", outcome);
+                }
+                match outcome["leader"].as_str() {
+                    Some("git") => output::success(&format!(
+                        "{repo}'s main follows the git repository: `oak bridge pull` brings its commits in, and merges here are refused"
+                    )),
+                    Some("oak") => output::success(&format!(
+                        "{repo}'s main leads: merge here, and `oak bridge push` sends main to the git repository"
+                    )),
+                    _ => output::success(&format!("{repo} has no git link")),
+                }
+                if let Some(git) = outcome["git_url"].as_str() {
+                    output::item(&format!(
+                        "Git repository: {git} (branch {})",
+                        outcome["git_branch"].as_str().unwrap_or("main")
+                    ));
+                }
+                Ok(())
+            })(),
             BridgeCommands::Status { json } => (|| {
                 let outcome = commands::bridge::status(&cwd)?;
                 if json {
@@ -2504,6 +2588,7 @@ fn main() {
                 window_trees: commands::import::DEFAULT_WINDOW_TREES,
                 dry_run,
                 max_commits,
+                follow: false,
             };
             let mut attempt = 0;
             let outcome = loop {

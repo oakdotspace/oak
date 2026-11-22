@@ -119,6 +119,53 @@ head commit id equal to `oak export --branch main`. The cache was 101 MB.
   That is fine into the low millions of commits and wants an index beyond.
 - Nothing runs it for you yet: it is a command, to put in a scheduled job.
 
+## What exists: following a git repository
+
+The other direction, for a team that still merges in git. The repository is
+imported with `oak import`, an organization owner or admin says git leads
+`main`, and new git commits are brought in as they land:
+
+```bash
+git clone --mirror git@example.com:team/repo.git repo.git
+oak import repo.git --repo ORG/REPO
+oak bridge lead git --repo ORG/REPO --git git@example.com:team/repo.git
+
+git -C repo.git fetch
+oak bridge pull repo.git --repo ORG/REPO
+```
+
+- **`oak bridge pull` is the import, carried on.** It reads the git history,
+  skips what the commit map says is already published, converts the rest one
+  commit at a time and publishes it onto `main` in the import's windows. The
+  commits are the ones a fresh import of the longer history would make. The
+  map is the file the import keeps when it finishes; each run picks it up and
+  leaves it again.
+- **The link is one row on the server**: the git URL, the git branch, and
+  which side leads. `oak bridge lead` shows and sets it.
+- **While git leads, only the bridge writes `main`.** A push that advances
+  `main` is accepted from an organization owner or admin, with the same proof
+  an import's later windows give (the pushed commits lead from the current
+  head). Merges, uploads and reverts are refused with a message that says
+  changes land in git. So `main` can't diverge: one side writes it first.
+- **While Oak leads, the link is a record.** Merges work, git's commits are
+  refused as before, and `oak bridge push` sends `main` out. Because push
+  takes up the history Oak was imported from, it can write to the same git
+  repository the import came from.
+- **Switching leader** is a person's call, to be made when both sides are at
+  the same commit. The server doesn't check that yet.
+
+Limits of this step:
+
+- Two maps. `oak bridge pull` keeps the import's text map beside its scratch
+  directory, on the machine that runs it; `oak bridge push` keeps its map in
+  the git repository. One map, kept in one place, comes with the hosted
+  runner.
+- While git leads, everything on `main` comes from git. Folders that exist
+  only in Oak (hidden from the git side by a path rule) aren't supported in
+  this mode yet: a commit from git would not carry them.
+- Branches and pull requests aren't linked. A branch pushed to Oak stays in
+  Oak.
+
 ## What comes next
 
 The aim is a two-way bridge with a forge such as GitHub, so that adopting Oak
@@ -136,12 +183,13 @@ is a trial and not a migration. The design rests on three rules.
 
 Phases:
 
-1. Done: shared conversion, the one-way mirror.
-2. Two-way with a forge while git leads `main`. Needs a narrow server rule
-   that lets a link's account append to `main` (today only a new repository's
-   first import may), git-to-Oak conversion one commit at a time (the import
-   code already does this in windows), branch and pull request sync, a forge
-   app for credentials and webhooks, and a hosted runner.
+1. Done: shared conversion, the one-way mirror, taking up an imported git
+   repository, the link with its leader, and `main` following git.
+2. Two-way with a forge while git leads `main`. Still to build: branch and
+   pull request sync (an Oak branch as a git branch with a pull request, and
+   `oak merge` merging that pull request), a forge app for credentials and
+   webhooks, a service account as the bridge's identity in place of an
+   owner's credential, and a hosted runner.
 3. Oak leads `main`, and detach.
 4. By demand: other forges, large files through LFS pointers, keeping raw git
    commit headers so `oak export` reproduces every original git id after a
