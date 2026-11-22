@@ -1082,7 +1082,9 @@ run and remembered in `.oak/bridge/link.json`; without one the mirror stays in
 `.oak/bridge/git`. Needs a full clone. The last mirrored pair and the
 git-to-Oak commit map are stored in the git repository under
 `refs/oak/bridge`, so any full clone carries on from the last run. It only
-moves the git branch forward: if the branch holds commits that didn't come
+moves the git branch forward. A git branch holding the history the Oak repo
+was imported from is taken up as it is (`commits_adopted`) and Oak's newer
+commits go on top. If the branch holds other commits that didn't come
 from Oak, or Oak's history no longer contains the last mirrored commit, it
 stops with exit 1 and changes nothing. A commit that changes no file this
 clone holds gets no git commit (`commits_unchanged`). Receipt

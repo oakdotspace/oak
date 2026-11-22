@@ -103,6 +103,9 @@ pub struct PushOutcome {
     pub commits_unchanged: usize,
     /// Oak commits mirrored so far, this run included.
     pub commits_mapped: u64,
+    /// Git commits that were already there and were paired with the Oak
+    /// commits imported from them, on the first run against such a branch.
+    pub commits_adopted: u64,
     /// Whether this run found nothing new to write.
     pub up_to_date: bool,
     /// The git remote, when there is one.
@@ -123,6 +126,7 @@ impl PushOutcome {
             "commits_written": self.commits_written,
             "commits_unchanged": self.commits_unchanged,
             "commits_mapped": self.commits_mapped,
+            "commits_adopted": self.commits_adopted,
             "up_to_date": self.up_to_date,
             "git": self.git,
             "pushed": self.pushed,
@@ -920,6 +924,149 @@ fn tree_mismatch(oak_commit: &Commit, git_commit: &str, what: &str) -> OakError 
     ))
 }
 
+/// One git commit as the pairing reads it.
+struct GitCommitFacts {
+    parents: Vec<String>,
+    committer_time: i64,
+    message: String,
+}
+
+/// Every commit reachable from `tip`, by id.
+fn read_git_history(cache: &GitCache, tip: &str) -> Result<HashMap<String, GitCommitFacts>> {
+    // One NUL-terminated record per commit: id, parents, committer time,
+    // then the raw message.
+    let out = cache.run("log", &["log", "-z", "--format=%H%n%P%n%ct%n%B", tip])?;
+    let mut history = HashMap::new();
+    for record in out.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+        let text = String::from_utf8_lossy(record);
+        let mut lines = text.splitn(4, '\n');
+        let (Some(oid), Some(parents), Some(time)) = (lines.next(), lines.next(), lines.next())
+        else {
+            continue;
+        };
+        let message = lines.next().unwrap_or_default();
+        history.insert(
+            oid.trim().to_string(),
+            GitCommitFacts {
+                parents: parents.split_whitespace().map(str::to_string).collect(),
+                committer_time: time.trim().parse().unwrap_or(i64::MIN),
+                message: message.trim().to_string(),
+            },
+        );
+    }
+    Ok(history)
+}
+
+fn same_commit(oak: &Commit, git: &GitCommitFacts) -> bool {
+    if oak.timestamp.timestamp() != git.committer_time {
+        return false;
+    }
+    match oak
+        .message
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
+        Some(message) => message == git.message,
+        // A commit with no message: imported from a git commit without one,
+        // or written to git by the bridge under the name export gives it.
+        None => git.message.is_empty() || git.message == format!("oak: {}", oak.hash.short()),
+    }
+}
+
+/// Take up a git branch the bridge has no state for, when it is the history
+/// this Oak branch was imported from.
+///
+/// The git tip must be a commit of the Oak branch's first-parent line (the
+/// Oak commits after it are the ones still to mirror), and from there back
+/// the two histories must be the same shape, commit for commit, with the same
+/// times and messages, and the same files at the tip. Then every pair goes in
+/// the map and the bridge carries on from the tip, leaving the git history
+/// exactly as it is. Returns whether the branch was adopted.
+fn adopt_git_history(
+    repo: &SqliteRepository,
+    cache: &GitCache,
+    head: &Hash,
+    git_tip: &str,
+    state: &mut State,
+) -> Result<bool> {
+    let history = read_git_history(cache, git_tip)?;
+    let Some(tip_facts) = history.get(git_tip) else {
+        return Ok(false);
+    };
+
+    // The Oak commit the git tip is: the newest on the first-parent line
+    // with its time and message.
+    let mut cursor = Some(head.clone());
+    let mut start: Option<Commit> = None;
+    while let Some(hash) = cursor {
+        let Some(commit) = repo.get_commit(&hash)? else {
+            break;
+        };
+        if same_commit(&commit, tip_facts) {
+            start = Some(commit);
+            break;
+        }
+        cursor = commit.parent_hash.clone();
+    }
+    let Some(start) = start else {
+        return Ok(false);
+    };
+    if check_trees(repo, cache, &start, git_tip).is_err() {
+        return Ok(false);
+    }
+
+    let mut pairs: Vec<(Hash, String)> = Vec::new();
+    let mut seen: HashMap<Hash, String> = HashMap::new();
+    let mut stack: Vec<(Hash, String)> = vec![(start.hash.clone(), git_tip.to_string())];
+    while let Some((oak_hash, git_oid)) = stack.pop() {
+        if let Some(paired) = seen.get(&oak_hash) {
+            if *paired != git_oid {
+                return Ok(false);
+            }
+            continue;
+        }
+        // An Oak clone that starts later than the git history (a shallow
+        // import) pairs what it holds.
+        let Some(oak) = repo.get_commit(&oak_hash)? else {
+            continue;
+        };
+        let Some(git) = history.get(&git_oid) else {
+            return Ok(false);
+        };
+        if !same_commit(&oak, git) {
+            return Ok(false);
+        }
+        seen.insert(oak_hash.clone(), git_oid.clone());
+        pairs.push((oak_hash, git_oid));
+
+        match (&oak.parent_hash, git.parents.first()) {
+            (Some(oak_parent), Some(git_parent)) => {
+                stack.push((oak_parent.clone(), git_parent.clone()));
+            }
+            // Oak's history is cut here; git's goes on.
+            (None, _) => {}
+            (Some(_), None) => return Ok(false),
+        }
+        match (mirrored_merge_parent(repo, &oak)?, git.parents.get(1)) {
+            (Some(oak_merge), Some(git_merge)) => stack.push((oak_merge, git_merge.clone())),
+            (None, None) => {}
+            // A second git parent the Oak commit doesn't have is fine only
+            // where Oak's history is cut.
+            (None, Some(_)) if oak.parent_hash.is_none() => {}
+            _ => return Ok(false),
+        }
+    }
+
+    // Parents first, like the rest of the map.
+    for (oak, git) in pairs.into_iter().rev() {
+        state.records.extend_from_slice(&unhex(&git)?);
+        state.records.extend_from_slice(&unhex(oak.as_str())?);
+        state.git_of.insert(oak, git);
+    }
+    Ok(true)
+}
+
 /// `oak bridge push`: append what is new on the Oak branch to the git branch
 /// and push it.
 pub fn push(cwd: &Path, options: &PushOptions) -> Result<PushOutcome> {
@@ -955,6 +1102,20 @@ pub fn push(cwd: &Path, options: &PushOptions) -> Result<PushOutcome> {
     write_link(&ctx.oak_dir, &link)?;
 
     let branch_ref = format!("refs/heads/{}", link.git_branch);
+    // A git branch with history and no bridge state: it may be the history
+    // this Oak branch was imported from.
+    let mut adopted = 0u64;
+    if state.cursor.is_none() {
+        if let Some(tip) = cache.resolve(&branch_ref)? {
+            if !adopt_git_history(&repo, &cache, &head, &tip, &mut state)? {
+                return Err(diverged(format!(
+                    "the git branch '{}' holds commits that didn't come from this Oak branch",
+                    link.git_branch
+                )));
+            }
+            adopted = state.git_of.len() as u64;
+        }
+    }
     let pending = collect_pending(&repo, &head, &state)?;
     let up_to_date = pending.order.is_empty();
     let (commits_written, commits_unchanged) = if up_to_date {
@@ -1056,6 +1217,7 @@ pub fn push(cwd: &Path, options: &PushOptions) -> Result<PushOutcome> {
         commits_written,
         commits_unchanged,
         commits_mapped: cursor.commits,
+        commits_adopted: adopted,
         up_to_date,
         git: link.git,
         pushed,

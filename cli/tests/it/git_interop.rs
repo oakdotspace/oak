@@ -1130,3 +1130,189 @@ fn bridge_push_works_from_a_cache_without_file_contents() {
         .success();
     assert!(!has_old, "the cache fetched file contents it didn't need");
 }
+
+/// A git history Oak imported is taken up as it is: the bridge pairs the
+/// existing git commits with the Oak commits imported from them, rewrites
+/// none of them, and adds Oak's new commits on top. The last git commit here
+/// has a committer and a time zone Oak doesn't keep, so writing it again from
+/// Oak would give a different id.
+#[cfg(unix)]
+#[test]
+fn bridge_push_takes_up_the_git_history_oak_was_imported_from() {
+    let sb = Sandbox::new();
+    let source = sb.path("source");
+    rich_git_repo(&sb, &source);
+    write(&source, "late.txt", "late\n");
+    sb.git(&source, &["add", "."]);
+    let out = Command::new("git")
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "-m",
+            "by two people",
+        ])
+        .current_dir(&source)
+        .env("HOME", sb.home())
+        .env("GIT_CONFIG_GLOBAL", sb.home().join(".gitconfig"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "Ada Lovelace")
+        .env("GIT_AUTHOR_EMAIL", "ada@example.com")
+        .env("GIT_AUTHOR_DATE", "1700000500 +0530")
+        .env("GIT_COMMITTER_NAME", "Grace Hopper")
+        .env("GIT_COMMITTER_EMAIL", "grace@example.com")
+        .env("GIT_COMMITTER_DATE", "1700000900 -0800")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let original = git_log(&sb, &source);
+
+    // The forge's copy, and an Oak repository imported from it.
+    let remote = sb.path("remote.git");
+    sb.git(
+        sb.temp.path(),
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            source.to_str().unwrap(),
+            remote.to_str().unwrap(),
+        ],
+    );
+    let work = sb.path("work");
+    sb.git(
+        sb.temp.path(),
+        &[
+            "clone",
+            "-q",
+            remote.to_str().unwrap(),
+            work.to_str().unwrap(),
+        ],
+    );
+    sb.oak_json(&work, &["init", "--import-git", "--json"]);
+    let branch = current_branch(&sb, &work);
+    let url = remote.to_str().unwrap();
+
+    // Nothing new in Oak yet: the branch is taken up and left alone.
+    let first = sb.oak_json(
+        &work,
+        &["bridge", "push", url, "--branch", &branch, "--json"],
+    );
+    assert_eq!(first["commits_adopted"], original.len());
+    assert_eq!(first["commits_written"], 0);
+    assert_eq!(first["git_head"], original[0].as_str());
+    assert_eq!(remote_log(&sb, &remote), original);
+
+    // Work done in Oak lands on top of the same git commits.
+    write(&work, "from-oak.txt", "made in oak\n");
+    sb.oak_ok(&work, &["commit"]);
+    let second = sb.oak_json(&work, &["bridge", "push", "--json"]);
+    assert_eq!(second["commits_written"], 1);
+    assert_eq!(second["commits_adopted"], 0);
+    let after = remote_log(&sb, &remote);
+    assert_eq!(after.len(), original.len() + 1);
+    assert_eq!(after[1..], original[..], "no git commit was rewritten");
+    assert_eq!(
+        sb.git(&remote, &["show", "main:from-oak.txt"]),
+        "made in oak"
+    );
+    // Files only git had a say over are still there.
+    assert_eq!(
+        sb.git(&remote, &["rev-parse", "main~1:late.txt"]),
+        sb.git(&remote, &["rev-parse", "main:late.txt"])
+    );
+}
+
+/// Taking up a branch also works when Oak already has commits of its own on
+/// top of the imported history.
+#[cfg(unix)]
+#[test]
+fn bridge_push_takes_up_a_git_history_with_oak_commits_already_on_top() {
+    let sb = Sandbox::new();
+    let source = sb.path("source");
+    rich_git_repo(&sb, &source);
+    let original = git_log(&sb, &source);
+    let remote = sb.path("remote.git");
+    sb.git(
+        sb.temp.path(),
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            source.to_str().unwrap(),
+            remote.to_str().unwrap(),
+        ],
+    );
+    sb.oak_json(&source, &["init", "--import-git", "--json"]);
+    let branch = current_branch(&sb, &source);
+    write(&source, "one.txt", "1\n");
+    sb.oak_ok(&source, &["commit"]);
+    write(&source, "two.txt", "2\n");
+    sb.oak_ok(&source, &["commit"]);
+
+    let receipt = sb.oak_json(
+        &source,
+        &[
+            "bridge",
+            "push",
+            remote.to_str().unwrap(),
+            "--branch",
+            &branch,
+            "--json",
+        ],
+    );
+    assert_eq!(receipt["commits_adopted"], original.len());
+    assert_eq!(receipt["commits_written"], 2);
+    let after = remote_log(&sb, &remote);
+    assert_eq!(after[2..], original[..]);
+}
+
+/// A git branch that is nearly the imported history, but not it, is refused.
+#[cfg(unix)]
+#[test]
+fn bridge_push_refuses_a_git_history_that_differs_from_the_import() {
+    let sb = Sandbox::new();
+    let source = sb.path("source");
+    rich_git_repo(&sb, &source);
+    let work = sb.path("work");
+    sb.git(
+        sb.temp.path(),
+        &[
+            "clone",
+            "-q",
+            source.to_str().unwrap(),
+            work.to_str().unwrap(),
+        ],
+    );
+    sb.oak_json(&work, &["init", "--import-git", "--json"]);
+    let branch = current_branch(&sb, &work);
+
+    // The git side moves on after the import.
+    write(&source, "later.txt", "later\n");
+    sb.git(&source, &["add", "."]);
+    sb.git_at(
+        &source,
+        1_700_009_000,
+        &["commit", "-q", "-m", "after the import"],
+    );
+    let theirs = git_log(&sb, &source);
+
+    let out = sb.oak(
+        &work,
+        &[
+            "bridge",
+            "push",
+            source.join(".git").to_str().unwrap(),
+            "--branch",
+            &branch,
+        ],
+    );
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("didn't come from this Oak branch"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(git_log(&sb, &source), theirs);
+}

@@ -2412,6 +2412,12 @@ fn main() {
                         short(&outcome.git_head)
                     ));
                 }
+                if outcome.commits_adopted > 0 {
+                    output::item(&format!(
+                        "{} git commit(s) were already there and match the history Oak imported; they were left as they are",
+                        outcome.commits_adopted
+                    ));
+                }
                 if outcome.commits_unchanged > 0 {
                     output::item(&format!(
                         "{} commit(s) changed no file this clone holds and have no git commit",

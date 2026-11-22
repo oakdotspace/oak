@@ -22,8 +22,9 @@ oak bridge status
   On `main` that is one git commit per merged branch, with the branch's
   description as its message.
 - The first run needs the git repository (a URL or a path) and remembers it
-  in `.oak/bridge/link.json`. The git branch must be empty, or one the bridge
-  wrote.
+  in `.oak/bridge/link.json`. The git branch must be empty, one the bridge
+  wrote, or the history the Oak repository was imported from (see "Taking up
+  an existing git repository").
 - A run with nothing new changes nothing, so it can run after every merge or
   on a schedule.
 - It needs a full clone, because the first run reads every commit's files.
@@ -55,11 +56,35 @@ oak bridge status
   Oak, or when the Oak branch's history no longer contains the last commit
   that was mirrored.
 - **A stopped run repairs itself.** If a run stops after writing the branch
-  and before writing the state, the next run writes the same commits again,
-  finds them already there, and records them.
+  and before writing the state, the next run finds its own commits on the
+  branch, pairs them with the Oak commits they came from, and records them.
 - **A check on every run.** After writing, the bridge compares the files of
   the Oak head with the files of its git commit (paths and modes) and refuses
   to push if they differ.
+
+### Taking up an existing git repository
+
+A team that imports its git repository into Oak wants the bridge to carry on
+in that same repository, without rewriting it. Oak doesn't keep everything a
+git commit holds (a separate committer, a time zone, a signature, a third
+parent), so writing an imported commit back out can give a different id. The
+bridge therefore never writes imported history again. On the first run
+against a git branch that has history and no bridge state, it pairs the two
+histories instead:
+
+- the git tip must be a commit on the Oak branch's first-parent line, found
+  by its time and message;
+- from there back, the two histories must have the same shape, commit for
+  commit, with the same times and messages;
+- the files at the tip must be the same paths with the same modes.
+
+If all of that holds, every pair goes in the map (`commits_adopted` in the
+receipt), the git commits stay exactly as they are, and Oak's newer commits go
+on top. If any of it fails, the bridge stops with "the git branch holds
+commits that didn't come from this Oak branch".
+
+A repository with paths Oak can't track isn't taken up yet, because the files
+at the tip then differ.
 
 ### Path rules
 
@@ -129,6 +154,5 @@ Known gaps to close before phase 2:
   and asserts that no object in the git repository holds a hidden name or
   hidden content. The unit of behaviour it depends on (no git commit for an
   unchanged tree) is tested in `cli/tests/it/git_interop.rs`.
-- Linking an existing git repository that was imported with `oak import`:
-  the import's kept commit map is the starting state, and needs converting
-  into `refs/oak/bridge`.
+- Taking up a git repository that has paths Oak can't track, or submodules
+  whose folders Oak left out.
