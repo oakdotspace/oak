@@ -226,6 +226,8 @@ pub fn list_branches_json(path: &Path, status: Option<&str>) -> Result<()> {
         branch.schema_version = None;
     }
     output::print_json(&output::BranchListJson {
+        next_cursor: None,
+        recommended_next_commands: Vec::new(),
         schema_version: output::BRANCH_LIST_SCHEMA_VERSION,
         kind: "branch_list",
         remote: false,
@@ -235,9 +237,42 @@ pub fn list_branches_json(path: &Path, status: Option<&str>) -> Result<()> {
 
 /// List branch metadata directly from the configured remote without switching
 /// or materializing any worktree files.
-pub async fn list_remote_branches_json(path: &Path, status: Option<&str>) -> Result<()> {
+/// Which part of the remote's branch list `oak branch list --remote` reads.
+pub struct RemoteListPage {
+    /// At most this many branches, or every one when `None` (`--all`).
+    pub limit: Option<usize>,
+    /// The `next_cursor` of an earlier list.
+    pub after: Option<String>,
+}
+
+pub async fn list_remote_branches_json(
+    path: &Path,
+    status: Option<&str>,
+    page: RemoteListPage,
+) -> Result<()> {
     let remote = RemoteWorkspace::open(path)?.remote;
-    let branches = fetch_remote_branches_with_status(&remote, status.unwrap_or("open")).await?;
+    let status = status.unwrap_or("open");
+    let (branches, next_cursor) = match page.limit {
+        None => (
+            fetch_remote_branches_with_status(&remote, status).await?,
+            None,
+        ),
+        Some(limit) => fetch_remote_branches_page(&remote, status, limit, page.after).await?,
+    };
+    let recommended_next_commands = next_cursor
+        .iter()
+        .map(|cursor| {
+            let mut command = String::from("oak branch list --remote");
+            if status != "open" {
+                command.push_str(&format!(" --status {status}"));
+            }
+            if let Some(limit) = page.limit.filter(|limit| *limit != 1000) {
+                command.push_str(&format!(" --limit {limit}"));
+            }
+            command.push_str(&format!(" --after {}", crate::output::shell_quote(cursor)));
+            command
+        })
+        .collect();
     output::print_json(&output::BranchListJson {
         schema_version: output::BRANCH_LIST_SCHEMA_VERSION,
         kind: "branch_list",
@@ -249,6 +284,8 @@ pub async fn list_remote_branches_json(path: &Path, status: Option<&str>) -> Res
                 ..RemoteBranchJson::from(branch)
             })
             .collect(),
+        next_cursor,
+        recommended_next_commands,
     })
 }
 
@@ -734,6 +771,40 @@ pub(crate) async fn fetch_remote_branches_with_status(
         branches.retain(|branch| branch.status == status);
     }
     Ok(branches)
+}
+
+/// Up to `limit` branches with this status, most recently active first,
+/// from `after`, and the cursor of what follows them, if anything does.
+pub(crate) async fn fetch_remote_branches_page(
+    remote: &RemoteIdentity,
+    status: &str,
+    limit: usize,
+    mut after: Option<String>,
+) -> Result<(Vec<RemoteBranchData>, Option<String>)> {
+    let mut branches = Vec::new();
+    loop {
+        let want = limit.saturating_sub(branches.len()).clamp(1, 1000);
+        let mut params = vec![("status", status.to_string()), ("limit", want.to_string())];
+        if let Some(cursor) = after.take() {
+            params.push(("after", cursor));
+        }
+        let page = fetch_remote_branch_page(remote, &params).await?;
+        let mut rows = page.branches;
+        // An older server ignores `status` and `limit` and answers every
+        // branch on one page.
+        if status != "all" {
+            rows.retain(|branch| branch.status == status);
+        }
+        branches.extend(rows);
+        match page.next_cursor {
+            Some(cursor) if branches.len() < limit => after = Some(cursor),
+            Some(cursor) => return Ok((branches, Some(cursor))),
+            None => {
+                branches.truncate(limit);
+                return Ok((branches, None));
+            }
+        }
+    }
 }
 
 /// One branch on the remote, whatever its status, or `None` when it isn't

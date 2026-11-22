@@ -1061,12 +1061,19 @@ fn main() {
                         json: list_json,
                         remote,
                         status,
+                        limit,
+                        after,
+                        all,
                     }) => {
                         if remote {
                             // `--remote` implies `--json` (see `imply_json`).
                             rt.block_on(commands::branch::list_remote_branches_json(
                                 &cwd,
                                 status.as_deref(),
+                                commands::branch::RemoteListPage {
+                                    limit: if all { None } else { Some(limit.unwrap_or(1000)) },
+                                    after,
+                                },
                             ))
                         } else if json || list_json {
                             commands::branch::list_branches_json(&cwd, status.as_deref())

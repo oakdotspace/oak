@@ -1398,6 +1398,20 @@ pub(super) enum BranchCommands {
         /// default is open
         #[arg(long)]
         status: Option<String>,
+
+        /// With --remote: list at most this many branches, most recently
+        /// active first (default 1000). The JSON names the next page's
+        /// cursor when there are more
+        #[arg(long, requires = "remote", conflicts_with = "all")]
+        limit: Option<usize>,
+
+        /// With --remote: continue from a `next_cursor` an earlier list gave
+        #[arg(long, requires = "remote", conflicts_with = "all")]
+        after: Option<String>,
+
+        /// With --remote: list every branch, however many pages that takes
+        #[arg(long, requires = "remote")]
+        all: bool,
     },
 
     /// Show one branch

@@ -59,7 +59,10 @@ is fine): `oak agent state`, `oak status --compact`, `oak log --remote`,
 failures are JSON documents too.
 
 `oak branch list --remote` and `oak branch triage` cover open branches;
-pass `--status closed` or `--status all` for the others.
+pass `--status closed` or `--status all` for the others. The remote list is
+the 1,000 most recently active (`--limit N`); when more follow it carries
+`next_cursor` and the next page's command in `recommended_next_commands`
+(`--after CURSOR`), and `--all` reads every page.
 
 List commands print one object, never a bare array: `oak log --json` is
 `{"schema_version":2,"kind":"log","commits":[…]}` and `oak branch list

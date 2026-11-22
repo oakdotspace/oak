@@ -1613,6 +1613,12 @@ pub struct BranchListJson<T: Serialize> {
     pub kind: &'static str,
     pub remote: bool,
     pub branches: Vec<T>,
+    /// `--remote` only, when more branches follow: pass it to `--after`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    /// `--remote` only, when more branches follow.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub recommended_next_commands: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
