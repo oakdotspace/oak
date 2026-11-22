@@ -2371,6 +2371,104 @@ fn main() {
             },
             json,
         ),
+        Commands::Bridge { action } => match action {
+            BridgeCommands::Push {
+                git,
+                branch,
+                git_branch,
+                no_fetch,
+                json,
+            } => (|| {
+                if json {
+                    output::route_narration_to_stderr();
+                }
+                let options = commands::bridge::PushOptions {
+                    git,
+                    branch,
+                    git_branch,
+                };
+                // `main` is a copy of the server's: bring it up to date
+                // first, so the mirror gets what was merged.
+                if !no_fetch && commands::bridge::planned_oak_branch(&cwd, &options)? == "main" {
+                    rt.block_on(commands::fetch::run(&cwd, None))?;
+                }
+                let outcome = commands::bridge::push(&cwd, &options)?;
+                if json {
+                    return print_receipt("bridge_push", outcome.to_json());
+                }
+                let short = |id: &str| id[..id.len().min(12)].to_string();
+                if outcome.up_to_date {
+                    output::success(&format!(
+                        "Git branch '{}' is up to date with '{}' at {}",
+                        outcome.git_branch,
+                        outcome.oak_branch,
+                        short(&outcome.git_head)
+                    ));
+                } else {
+                    output::success(&format!(
+                        "Wrote {} commit(s) to git branch '{}', now at {}",
+                        outcome.commits_written,
+                        outcome.git_branch,
+                        short(&outcome.git_head)
+                    ));
+                }
+                if outcome.commits_unchanged > 0 {
+                    output::item(&format!(
+                        "{} commit(s) changed no file this clone holds and have no git commit",
+                        outcome.commits_unchanged
+                    ));
+                }
+                match (&outcome.git, outcome.pushed) {
+                    (Some(git), true) => output::item(&format!("Pushed to {git}")),
+                    _ => output::item(&format!(
+                        "No git remote is linked; the mirror is in {}",
+                        outcome.cache.display()
+                    )),
+                }
+                Ok(())
+            })(),
+            BridgeCommands::Status { json } => (|| {
+                let outcome = commands::bridge::status(&cwd)?;
+                if json {
+                    return print_receipt("bridge_status", outcome.to_json());
+                }
+                if !outcome.linked {
+                    output::info(
+                        "No git repository is linked. Run `oak bridge push <GIT_URL>` to start a mirror.",
+                    );
+                    return Ok(());
+                }
+                output::info(&format!(
+                    "Oak branch '{}' is mirrored to git branch '{}'{}",
+                    outcome.oak_branch,
+                    outcome.git_branch,
+                    outcome
+                        .git
+                        .as_ref()
+                        .map(|g| format!(" at {g}"))
+                        .unwrap_or_default()
+                ));
+                match (&outcome.mirrored_oak_head, &outcome.mirrored_git_head) {
+                    (Some(oak), Some(git)) => output::item(&format!(
+                        "Last sent: Oak {} as git {} ({} commit(s) in all)",
+                        &oak[..oak.len().min(12)],
+                        &git[..git.len().min(12)],
+                        outcome.commits_mapped
+                    )),
+                    _ => output::item("Nothing has been sent yet"),
+                }
+                match (&outcome.problem, outcome.commits_pending) {
+                    (Some(problem), _) => output::warning(problem),
+                    (None, Some(0)) => output::item("Nothing is waiting"),
+                    (None, Some(n)) => {
+                        output::item(&format!("{n} commit(s) waiting; run `oak bridge push`"))
+                    }
+                    (None, None) => {}
+                }
+                Ok(())
+            })(),
+        },
+
         Commands::Import {
             path,
             repo,

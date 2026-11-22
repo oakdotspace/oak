@@ -18,7 +18,7 @@ First compiled from `oak <command> --help` at v0.101 and updated incrementally s
 - [Sites](#sites): Oak Pages
 - [Retention](#retention): retention list, set, remove; expired history versions
 - [Repo health](#repo-health): doctor, doctor blob, doctor compact
-- [More](#more): import, export, environment, open, feedback, completions, upgrade, skill
+- [More](#more): import, bridge, export, environment, open, feedback, completions, upgrade, skill
 - Elsewhere: merging, marks and branch review in [merging.md](merging.md)
 
 ## Create or get a repo
@@ -1071,6 +1071,28 @@ merge's first two parents, so commits reachable only through an octopus
 merge's later parents are left out (`octopus_only_commit_count`). Large
 uploads are sent zstd-compressed (`OAK_PUSH_COMPRESSION=off` to disable);
 servers that can't read that get them uncompressed.
+
+### oak bridge push [GIT_URL] [-b BRANCH] [--git-branch NAME] [--no-fetch] [--json]
+Keep a **git** repository following an Oak branch (`main` by default): append
+every commit the git branch doesn't have yet, one git commit per Oak commit
+with the same author, message and time (the ids `oak export` gives), then
+push. Re-run after merges or on a schedule; a run with nothing new changes
+nothing (`up_to_date: true`). `GIT_URL` (a URL or path) is needed on the first
+run and remembered in `.oak/bridge/link.json`; without one the mirror stays in
+`.oak/bridge/git`. Needs a full clone. The last mirrored pair and the
+git-to-Oak commit map are stored in the git repository under
+`refs/oak/bridge`, so any full clone carries on from the last run. It only
+moves the git branch forward: if the branch holds commits that didn't come
+from Oak, or Oak's history no longer contains the last mirrored commit, it
+stops with exit 1 and changes nothing. A commit that changes no file this
+clone holds gets no git commit (`commits_unchanged`). Receipt
+`kind: bridge_push`: `oak_head`, `git_head`, `commits_written`,
+`commits_mapped`, `pushed`.
+
+### oak bridge status [--json]
+The linked git repository, the last mirrored pair and `commits_pending`, from
+local state only (`kind: bridge_status`; `problem` says why pending can't be
+counted).
 
 ### oak export DEST [-b BRANCH] [--git-branch NAME] [-f]
 Write the branch's history into a new **git** repo (via `git fast-import`)

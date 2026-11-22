@@ -400,6 +400,7 @@ pub mod branch;
 pub mod branch_close;
 pub mod branch_target;
 pub mod branch_wait;
+pub mod bridge;
 pub mod change;
 pub mod clone_seed;
 pub mod commit;

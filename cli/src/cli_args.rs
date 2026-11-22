@@ -968,6 +968,16 @@ pub(super) enum Commands {
         json: bool,
     },
 
+    /// Keep a git repository following an Oak branch
+    ///
+    /// `oak bridge push` writes each new commit on main to a git repository
+    /// and pushes it, so tools that read git can follow a repository whose
+    /// history is made in Oak.
+    Bridge {
+        #[command(subcommand)]
+        action: BridgeCommands,
+    },
+
     /// Export history into a git repository
     ///
     /// Write a branch's history into a new git repository and check it out
@@ -1354,6 +1364,57 @@ pub(super) enum DoctorCommands {
     /// Compact the local database: convert to the compact tree/blob storage
     /// format, drop the legacy tree_entries table, and VACUUM to reclaim space.
     Compact,
+}
+
+#[derive(Subcommand)]
+pub(super) enum BridgeCommands {
+    /// Send new commits to the git repository
+    ///
+    /// Appends every commit on main that the git repository doesn't have yet
+    /// to its branch, one git commit per Oak commit with the same author,
+    /// message and time, then pushes. Run it again after each merge, or on a
+    /// schedule; a run with nothing new changes nothing.
+    ///
+    /// The first run takes the git repository as a URL or a path and
+    /// remembers it. The git branch must be empty or one this command wrote:
+    /// it only moves the branch forward, and stops if the branch holds
+    /// commits that didn't come from Oak.
+    ///
+    /// What has been sent is recorded in the git repository under
+    /// refs/oak/bridge, so any full clone can carry on from the last run. A
+    /// clone that can't read every folder sends only the folders it can read.
+    Push {
+        /// The git repository to mirror to: a URL or a path. Needed on the
+        /// first run only. Without one, the mirror is kept in .oak/bridge/git.
+        git: Option<String>,
+
+        /// Oak branch to mirror (default: main).
+        #[arg(short, long)]
+        branch: Option<String>,
+
+        /// Git branch to write (default: main).
+        #[arg(long = "git-branch", value_name = "NAME")]
+        git_branch: Option<String>,
+
+        /// Mirror what this clone already has, without asking the server
+        /// for main's latest commits first.
+        #[arg(long)]
+        no_fetch: bool,
+
+        /// Emit one JSON receipt on stdout; progress goes to stderr.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Show the linked git repository and how far it has been sent
+    ///
+    /// Reads local state only: the link, the last Oak commit sent and its git
+    /// commit, and how many commits are waiting.
+    Status {
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]

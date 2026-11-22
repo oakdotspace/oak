@@ -186,7 +186,7 @@ pub fn export(
 }
 
 /// Refuse a branch name git can't hold, before anything is written.
-fn check_git_branch_name(name: &str) -> Result<()> {
+pub(crate) fn check_git_branch_name(name: &str) -> Result<()> {
     let ok = Command::new("git")
         .args(["check-ref-format", "--branch", name])
         .stdout(Stdio::null())
@@ -203,13 +203,13 @@ fn check_git_branch_name(name: &str) -> Result<()> {
     }
 }
 
-fn git_spawn_error(e: std::io::Error) -> OakError {
+pub(crate) fn git_spawn_error(e: std::io::Error) -> OakError {
     OakError::Git(format!(
         "failed to run git (is git installed and on PATH?): {e}"
     ))
 }
 
-fn run_git(cmd: &mut Command, what: &str) -> Result<()> {
+pub(crate) fn run_git(cmd: &mut Command, what: &str) -> Result<()> {
     let out = cmd.output().map_err(git_spawn_error)?;
     if out.status.success() {
         Ok(())
@@ -335,7 +335,7 @@ fn collect_history(repo: &SqliteRepository, head: &Hash) -> Result<History> {
     })
 }
 
-type FileMap = HashMap<String, (Hash, FileMode)>;
+pub(crate) type FileMap = HashMap<String, (Hash, FileMode)>;
 
 /// Write `history` to `git fast-import` in `dest` as `refs/heads/<branch>`.
 fn stream_to_fast_import(
@@ -402,8 +402,7 @@ fn write_stream(
             .progress_chars("━╸─"),
     );
 
-    let mut next_mark: u64 = 1;
-    let mut blob_marks: HashMap<Hash, u64> = HashMap::new();
+    let mut marks = FastImportMarks::default();
     let mut commit_marks: HashMap<Hash, u64> = HashMap::new();
     let mut files: HashMap<Hash, Arc<FileMap>> = HashMap::new();
     let empty: Arc<FileMap> = Arc::new(HashMap::new());
@@ -416,88 +415,27 @@ fn write_stream(
             ))
         })?;
         reject_git_internal_paths(&manifest)?;
-        let current: FileMap = manifest
-            .entries
-            .iter()
-            .map(|e| (e.path.clone(), (e.blob_hash.clone(), e.mode)))
-            .collect();
+        let current = file_map(&manifest);
 
         let parents = history.parents(commit, &kept);
         let base = match parents.first() {
             Some(first) => files.get(*first).cloned().unwrap_or_else(|| empty.clone()),
             None => empty.clone(),
         };
-
-        // Blobs this commit adds or changes, written before the commit that
-        // names them.
-        let mut changed: Vec<&String> = current
+        let git_parents: Vec<GitParent> = parents
             .iter()
-            .filter(|(path, entry)| base.get(*path) != Some(entry))
-            .map(|(path, _)| path)
+            .map(|p| GitParent::Mark(commit_marks[*p]))
             .collect();
-        changed.sort();
-        for path in &changed {
-            let (hash, _) = &current[*path];
-            if blob_marks.contains_key(hash) {
-                continue;
-            }
-            let blob = repo.get_blob(hash)?.ok_or_else(|| {
-                OakError::BlobNotFound(format!(
-                    "the content of '{path}' (commit {}) isn't stored locally, so it can't be exported. Widen a sparse checkout with `oak sparse add`, or export from a full clone.",
-                    commit.hash.short()
-                ))
-            })?;
-            writeln!(w, "blob\nmark :{next_mark}\ndata {}", blob.content.len())?;
-            w.write_all(&blob.content)?;
-            w.write_all(b"\n")?;
-            blob_marks.insert(hash.clone(), next_mark);
-            next_mark += 1;
-        }
-
-        // A commit with no exported parent starts from nothing: `reset`
-        // clears the ref, or fast-import would parent it on the ref's tip.
-        if parents.is_empty() {
-            writeln!(w, "reset {refname}")?;
-        }
-        let mark = next_mark;
-        next_mark += 1;
-        let (name, email) = parse_author(&commit.author);
-        let when = format!("{} +0000", commit.timestamp.timestamp());
-        let mut message = commit
-            .message
-            .clone()
-            .filter(|m| !m.trim().is_empty())
-            .unwrap_or_else(|| format!("oak: {}", commit.hash.short()));
-        if !message.ends_with('\n') {
-            message.push('\n');
-        }
-        writeln!(w, "commit {refname}\nmark :{mark}")?;
-        writeln!(w, "author {name} <{email}> {when}")?;
-        writeln!(w, "committer {name} <{email}> {when}")?;
-        writeln!(w, "data {}", message.len())?;
-        w.write_all(message.as_bytes())?;
-        if let Some(first) = parents.first() {
-            writeln!(w, "from :{}", commit_marks[*first])?;
-        }
-        if let Some(merge) = parents.get(1) {
-            writeln!(w, "merge :{}", commit_marks[*merge])?;
-        }
-        let mut removed: Vec<&String> = base.keys().filter(|p| !current.contains_key(*p)).collect();
-        removed.sort();
-        for path in removed {
-            writeln!(w, "D {}", quote_path(path))?;
-        }
-        for path in &changed {
-            let (hash, mode) = &current[*path];
-            writeln!(
-                w,
-                "M {} :{} {}",
-                git_mode(*mode),
-                blob_marks[hash],
-                quote_path(path)
-            )?;
-        }
-        writeln!(w)?;
+        let mark = write_commit(
+            repo,
+            &mut w,
+            &mut marks,
+            &refname,
+            commit,
+            &git_parents,
+            &base,
+            &current,
+        )?;
 
         commit_marks.insert(commit.hash.clone(), mark);
         if let Some(first) = parents.first() {
@@ -517,6 +455,138 @@ fn write_stream(
     w.flush()?;
     pb.finish_and_clear();
     Ok(())
+}
+
+/// A commit's files by path.
+pub(crate) fn file_map(manifest: &oak_core::Manifest) -> FileMap {
+    manifest
+        .entries
+        .iter()
+        .map(|e| (e.path.clone(), (e.blob_hash.clone(), e.mode)))
+        .collect()
+}
+
+/// A parent as a fast-import stream names it: a commit written earlier in
+/// the same stream, or one the git repository already holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GitParent {
+    Mark(u64),
+    Oid(String),
+}
+
+impl std::fmt::Display for GitParent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GitParent::Mark(mark) => write!(f, ":{mark}"),
+            GitParent::Oid(oid) => f.write_str(oid),
+        }
+    }
+}
+
+/// The marks handed out so far in one fast-import stream.
+pub(crate) struct FastImportMarks {
+    next: u64,
+    blobs: HashMap<Hash, u64>,
+}
+
+impl Default for FastImportMarks {
+    fn default() -> Self {
+        FastImportMarks {
+            next: 1,
+            blobs: HashMap::new(),
+        }
+    }
+}
+
+/// Write one commit to a fast-import stream: the blobs it adds or changes
+/// against `base` (its first parent's files), then the commit on `refname`
+/// with `parents`, as deletions and modifications of `base`. Returns the
+/// commit's mark.
+///
+/// `oak export` and `oak bridge` both write commits through here, so the same
+/// Oak commit on the same git parents is the same git commit in both.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_commit(
+    repo: &SqliteRepository,
+    w: &mut impl Write,
+    marks: &mut FastImportMarks,
+    refname: &str,
+    commit: &Commit,
+    parents: &[GitParent],
+    base: &FileMap,
+    current: &FileMap,
+) -> Result<u64> {
+    // Blobs this commit adds or changes, written before the commit that
+    // names them.
+    let mut changed: Vec<&String> = current
+        .iter()
+        .filter(|(path, entry)| base.get(*path) != Some(entry))
+        .map(|(path, _)| path)
+        .collect();
+    changed.sort();
+    for path in &changed {
+        let (hash, _) = &current[*path];
+        if marks.blobs.contains_key(hash) {
+            continue;
+        }
+        let blob = repo.get_blob(hash)?.ok_or_else(|| {
+            OakError::BlobNotFound(format!(
+                "the content of '{path}' (commit {}) isn't stored locally, so it can't be exported. Widen a sparse checkout with `oak sparse add`, or export from a full clone.",
+                commit.hash.short()
+            ))
+        })?;
+        writeln!(w, "blob\nmark :{}\ndata {}", marks.next, blob.content.len())?;
+        w.write_all(&blob.content)?;
+        w.write_all(b"\n")?;
+        marks.blobs.insert(hash.clone(), marks.next);
+        marks.next += 1;
+    }
+
+    // A commit with no exported parent starts from nothing: `reset`
+    // clears the ref, or fast-import would parent it on the ref's tip.
+    if parents.is_empty() {
+        writeln!(w, "reset {refname}")?;
+    }
+    let mark = marks.next;
+    marks.next += 1;
+    let (name, email) = parse_author(&commit.author);
+    let when = format!("{} +0000", commit.timestamp.timestamp());
+    let mut message = commit
+        .message
+        .clone()
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| format!("oak: {}", commit.hash.short()));
+    if !message.ends_with('\n') {
+        message.push('\n');
+    }
+    writeln!(w, "commit {refname}\nmark :{mark}")?;
+    writeln!(w, "author {name} <{email}> {when}")?;
+    writeln!(w, "committer {name} <{email}> {when}")?;
+    writeln!(w, "data {}", message.len())?;
+    w.write_all(message.as_bytes())?;
+    if let Some(first) = parents.first() {
+        writeln!(w, "from {first}")?;
+    }
+    if let Some(merge) = parents.get(1) {
+        writeln!(w, "merge {merge}")?;
+    }
+    let mut removed: Vec<&String> = base.keys().filter(|p| !current.contains_key(*p)).collect();
+    removed.sort();
+    for path in removed {
+        writeln!(w, "D {}", quote_path(path))?;
+    }
+    for path in &changed {
+        let (hash, mode) = &current[*path];
+        writeln!(
+            w,
+            "M {} :{} {}",
+            git_mode(*mode),
+            marks.blobs[hash],
+            quote_path(path)
+        )?;
+    }
+    writeln!(w)?;
+    Ok(mark)
 }
 
 fn git_mode(mode: FileMode) -> &'static str {
@@ -547,7 +617,7 @@ fn quote_path(path: &str) -> String {
     }
 }
 
-fn reject_git_internal_paths(manifest: &oak_core::Manifest) -> Result<()> {
+pub(crate) fn reject_git_internal_paths(manifest: &oak_core::Manifest) -> Result<()> {
     if let Some(entry) = manifest
         .entries
         .iter()

@@ -747,3 +747,386 @@ fn export_force_overwrites_the_branch_in_an_existing_repository() {
         "theirs\n"
     );
 }
+
+// ---- `oak bridge`: a git repository that follows an Oak branch ----
+
+/// An empty bare git repository to mirror to.
+fn bare_remote(sb: &Sandbox, name: &str) -> PathBuf {
+    let dir = sb.path(name);
+    fs::create_dir_all(&dir).unwrap();
+    sb.git(&dir, &["init", "-q", "--bare", "."]);
+    dir
+}
+
+fn current_branch(sb: &Sandbox, dir: &Path) -> String {
+    sb.oak_json(dir, &["status", "--json"])["branch"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn remote_log(sb: &Sandbox, remote: &Path) -> Vec<String> {
+    sb.git(remote, &["log", "--format=%H", "--topo-order", "main"])
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+/// A local Oak repository with two commits, and the name of its branch.
+fn oak_repo_with_two_commits(sb: &Sandbox) -> (PathBuf, String) {
+    let dir = sb.path("repo");
+    fs::create_dir_all(&dir).unwrap();
+    sb.oak_json(&dir, &["init", "--json"]);
+    write(&dir, "a.txt", "one\n");
+    write(&dir, "dir/b.txt", "b\n");
+    sb.oak_ok(&dir, &["commit"]);
+    fs::remove_file(dir.join("dir/b.txt")).unwrap();
+    write(&dir, "c.txt", "c\n");
+    sb.oak_ok(&dir, &["commit"]);
+    let branch = current_branch(sb, &dir);
+    (dir, branch)
+}
+
+/// The bridge writes the commits `oak export` writes, sends only what is new
+/// on later runs, and never rewrites what it sent.
+#[test]
+fn bridge_push_mirrors_incrementally_with_the_ids_export_gives() {
+    let sb = Sandbox::new();
+    let (dir, branch) = oak_repo_with_two_commits(&sb);
+    let remote = bare_remote(&sb, "remote.git");
+    let url = remote.to_str().unwrap();
+
+    let first = sb.oak_json(
+        &dir,
+        &["bridge", "push", url, "--branch", &branch, "--json"],
+    );
+    assert_eq!(first["kind"], "bridge_push");
+    assert_eq!(first["commits_written"], 2);
+    assert_eq!(first["commits_mapped"], 2);
+    assert_eq!(first["up_to_date"], false);
+    assert_eq!(first["pushed"], true);
+
+    let exported = sb.path("exported");
+    sb.oak_ok(
+        &dir,
+        &["export", exported.to_str().unwrap(), "--git-branch", "main"],
+    );
+    assert_eq!(remote_log(&sb, &remote), git_log(&sb, &exported));
+    assert_eq!(first["git_head"], remote_log(&sb, &remote)[0].as_str());
+
+    // Nothing new: nothing changes. The link is remembered.
+    let again = sb.oak_json(&dir, &["bridge", "push", "--json"]);
+    assert_eq!(again["up_to_date"], true);
+    assert_eq!(again["commits_written"], 0);
+    assert_eq!(again["git_head"], first["git_head"]);
+
+    // One more Oak commit is one more git commit on top of the same two.
+    let before = remote_log(&sb, &remote);
+    write(&dir, "a.txt", "two\n");
+    sb.oak_ok(&dir, &["commit"]);
+    let third = sb.oak_json(&dir, &["bridge", "push", "--json"]);
+    assert_eq!(third["commits_written"], 1);
+    assert_eq!(third["commits_mapped"], 3);
+    let after = remote_log(&sb, &remote);
+    assert_eq!(after.len(), 3);
+    assert_eq!(after[1..], before[..]);
+
+    // Still what a fresh export of the whole branch gives.
+    let exported_again = sb.path("exported-again");
+    sb.oak_ok(
+        &dir,
+        &[
+            "export",
+            exported_again.to_str().unwrap(),
+            "--git-branch",
+            "main",
+        ],
+    );
+    assert_eq!(after, git_log(&sb, &exported_again));
+    assert_eq!(
+        sb.git(&remote, &["show", "main:a.txt"]),
+        "two",
+        "the file content crossed"
+    );
+
+    let status = sb.oak_json(&dir, &["bridge", "status", "--json"]);
+    assert_eq!(status["linked"], true);
+    assert_eq!(status["commits_pending"], 0);
+    assert_eq!(status["commits_mapped"], 3);
+    assert_eq!(status["mirrored_git_head"], third["git_head"]);
+}
+
+/// The state travels in the git repository: with the local cache gone, the
+/// next run reads it back from the remote and sends only the new commit.
+#[test]
+fn bridge_push_resumes_from_the_state_in_the_git_repository() {
+    let sb = Sandbox::new();
+    let (dir, branch) = oak_repo_with_two_commits(&sb);
+    let remote = bare_remote(&sb, "remote.git");
+    let url = remote.to_str().unwrap();
+    sb.oak_json(
+        &dir,
+        &["bridge", "push", url, "--branch", &branch, "--json"],
+    );
+    let before = remote_log(&sb, &remote);
+
+    fs::remove_dir_all(dir.join(".oak/bridge")).unwrap();
+    write(&dir, "d.txt", "d\n");
+    sb.oak_ok(&dir, &["commit"]);
+    let receipt = sb.oak_json(
+        &dir,
+        &["bridge", "push", url, "--branch", &branch, "--json"],
+    );
+    assert_eq!(receipt["commits_written"], 1);
+    assert_eq!(receipt["commits_mapped"], 3);
+    let after = remote_log(&sb, &remote);
+    assert_eq!(after[1..], before[..]);
+
+    // The cursor in the git repository names the pair.
+    let cursor: Value =
+        serde_json::from_str(&sb.git(&remote, &["show", "refs/oak/bridge:cursor.json"])).unwrap();
+    assert_eq!(cursor["git_head"], after[0].as_str());
+    assert_eq!(cursor["oak_head"], receipt["oak_head"]);
+    assert_eq!(cursor["commits"], 3);
+}
+
+/// If the state ref is lost while the branch is kept (a run that stopped
+/// between the two), the next run writes the same commits again, finds them
+/// already there, and rebuilds the state.
+#[test]
+fn bridge_push_rebuilds_lost_state_without_rewriting_the_branch() {
+    let sb = Sandbox::new();
+    let (dir, branch) = oak_repo_with_two_commits(&sb);
+    let remote = bare_remote(&sb, "remote.git");
+    let url = remote.to_str().unwrap();
+    sb.oak_json(
+        &dir,
+        &["bridge", "push", url, "--branch", &branch, "--json"],
+    );
+    let before = remote_log(&sb, &remote);
+
+    sb.git(&remote, &["update-ref", "-d", "refs/oak/bridge"]);
+    fs::remove_dir_all(dir.join(".oak/bridge")).unwrap();
+    let receipt = sb.oak_json(
+        &dir,
+        &["bridge", "push", url, "--branch", &branch, "--json"],
+    );
+    assert_eq!(receipt["commits_mapped"], 2);
+    assert_eq!(remote_log(&sb, &remote), before);
+    assert_eq!(
+        sb.git(&remote, &["rev-parse", "refs/oak/bridge^{commit}"])
+            .len(),
+        40
+    );
+}
+
+/// A commit on the git branch that didn't come from Oak stops the bridge,
+/// and the git repository is left as it was.
+#[test]
+fn bridge_push_stops_when_the_git_branch_has_other_commits() {
+    let sb = Sandbox::new();
+    let (dir, branch) = oak_repo_with_two_commits(&sb);
+    let remote = bare_remote(&sb, "remote.git");
+    let url = remote.to_str().unwrap();
+    sb.oak_json(
+        &dir,
+        &["bridge", "push", url, "--branch", &branch, "--json"],
+    );
+
+    // Someone pushes to the git branch directly.
+    let other = sb.path("other");
+    sb.git(
+        sb.temp.path(),
+        &["clone", "-q", url, other.to_str().unwrap()],
+    );
+    write(&other, "stray.txt", "stray\n");
+    sb.git(&other, &["add", "."]);
+    sb.git(&other, &["commit", "-q", "-m", "a commit made in git"]);
+    sb.git(&other, &["push", "-q", "origin", "HEAD:main"]);
+    let stray = remote_log(&sb, &remote);
+
+    // With nothing new in Oak, and with something new: stopped both times.
+    for round in 0..2 {
+        if round == 1 {
+            write(&dir, "e.txt", "e\n");
+            sb.oak_ok(&dir, &["commit"]);
+        }
+        let out = sb.oak(&dir, &["bridge", "push"]);
+        assert!(!out.status.success(), "round {round}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("only moves the git branch forward"),
+            "round {round}: {stderr}"
+        );
+        assert_eq!(remote_log(&sb, &remote), stray, "round {round}");
+    }
+}
+
+/// A git branch with a history of its own is not overwritten.
+#[test]
+fn bridge_push_refuses_a_git_branch_it_did_not_write() {
+    let sb = Sandbox::new();
+    let (dir, branch) = oak_repo_with_two_commits(&sb);
+    let source = sb.path("source");
+    fs::create_dir_all(&source).unwrap();
+    sb.git(&source, &["init", "-q", "."]);
+    write(&source, "theirs.txt", "theirs\n");
+    sb.git(&source, &["add", "."]);
+    sb.git(&source, &["commit", "-q", "-m", "their history"]);
+    let theirs = git_log(&sb, &source);
+
+    let out = sb.oak(
+        &dir,
+        &[
+            "bridge",
+            "push",
+            source.join(".git").to_str().unwrap(),
+            "--branch",
+            &branch,
+        ],
+    );
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("didn't come from this Oak branch"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(git_log(&sb, &source), theirs);
+}
+
+/// A history that came from git, merge included, goes back out through the
+/// bridge as the same git commits.
+#[cfg(unix)]
+#[test]
+fn bridge_push_of_an_imported_history_reproduces_its_git_commits() {
+    let sb = Sandbox::new();
+    let source = sb.path("source");
+    rich_git_repo(&sb, &source);
+    let original = git_log(&sb, &source);
+    let work = sb.path("work");
+    sb.git(
+        sb.temp.path(),
+        &[
+            "clone",
+            "-q",
+            source.to_str().unwrap(),
+            work.to_str().unwrap(),
+        ],
+    );
+    sb.oak_json(&work, &["init", "--import-git", "--json"]);
+    let branch = current_branch(&sb, &work);
+
+    let remote = bare_remote(&sb, "remote.git");
+    let receipt = sb.oak_json(
+        &work,
+        &[
+            "bridge",
+            "push",
+            remote.to_str().unwrap(),
+            "--branch",
+            &branch,
+            "--json",
+        ],
+    );
+    assert_eq!(receipt["commits_written"], original.len());
+    assert_eq!(remote_log(&sb, &remote), original, "same commits, same ids");
+}
+
+/// An Oak commit that changes no file gets no git commit of its own.
+#[test]
+fn bridge_push_writes_no_git_commit_for_an_unchanged_tree() {
+    let sb = Sandbox::new();
+    let source = sb.path("source");
+    fs::create_dir_all(&source).unwrap();
+    sb.git(&source, &["init", "-q", "."]);
+    write(&source, "a.txt", "a\n");
+    sb.git(&source, &["add", "."]);
+    sb.git(&source, &["commit", "-q", "-m", "one"]);
+    sb.git_at(
+        &source,
+        1_700_000_100,
+        &["commit", "-q", "--allow-empty", "-m", "nothing changed"],
+    );
+    write(&source, "b.txt", "b\n");
+    sb.git(&source, &["add", "."]);
+    sb.git_at(&source, 1_700_000_200, &["commit", "-q", "-m", "three"]);
+    sb.oak_json(&source, &["init", "--import-git", "--json"]);
+    let branch = current_branch(&sb, &source);
+
+    let remote = bare_remote(&sb, "remote.git");
+    let receipt = sb.oak_json(
+        &source,
+        &[
+            "bridge",
+            "push",
+            remote.to_str().unwrap(),
+            "--branch",
+            &branch,
+            "--json",
+        ],
+    );
+    assert_eq!(receipt["commits_written"], 2);
+    assert_eq!(receipt["commits_unchanged"], 1);
+    assert_eq!(receipt["commits_mapped"], 3);
+    let subjects = sb.git(&remote, &["log", "--format=%s", "main"]);
+    assert_eq!(subjects.lines().collect::<Vec<_>>(), ["three", "one"]);
+}
+
+/// Without a git repository to send to, the mirror is kept in the checkout.
+#[test]
+fn bridge_push_without_a_remote_keeps_the_mirror_locally() {
+    let sb = Sandbox::new();
+    let (dir, branch) = oak_repo_with_two_commits(&sb);
+    let receipt = sb.oak_json(&dir, &["bridge", "push", "--branch", &branch, "--json"]);
+    assert_eq!(receipt["pushed"], false);
+    assert_eq!(receipt["commits_written"], 2);
+    let cache = PathBuf::from(receipt["cache"].as_str().unwrap());
+    assert_eq!(remote_log(&sb, &cache).len(), 2);
+
+    let status = sb.oak_json(&dir, &["bridge", "status", "--json"]);
+    assert_eq!(status["linked"], true);
+    assert_eq!(status["git"], Value::Null);
+}
+
+/// Against a remote that allows it, the cache is fetched without file
+/// contents, and appending a commit and pushing still work.
+#[test]
+fn bridge_push_works_from_a_cache_without_file_contents() {
+    let sb = Sandbox::new();
+    let (dir, branch) = oak_repo_with_two_commits(&sb);
+    let remote = bare_remote(&sb, "remote.git");
+    sb.git(&remote, &["config", "uploadpack.allowFilter", "true"]);
+    let url = format!("file://{}", remote.to_str().unwrap());
+    sb.oak_json(
+        &dir,
+        &["bridge", "push", &url, "--branch", &branch, "--json"],
+    );
+    let before = remote_log(&sb, &remote);
+
+    fs::remove_dir_all(dir.join(".oak/bridge")).unwrap();
+    write(&dir, "a.txt", "changed\n");
+    sb.oak_ok(&dir, &["commit"]);
+    let receipt = sb.oak_json(
+        &dir,
+        &["bridge", "push", &url, "--branch", &branch, "--json"],
+    );
+    assert_eq!(receipt["commits_written"], 1);
+    let after = remote_log(&sb, &remote);
+    assert_eq!(after[1..], before[..]);
+    assert_eq!(sb.git(&remote, &["show", "main:a.txt"]), "changed");
+
+    // The cache really has no copy of the old content of a.txt.
+    let cache = PathBuf::from(receipt["cache"].as_str().unwrap());
+    let old_blob = sb.git(&remote, &["rev-parse", "main~1:a.txt"]);
+    let has_old = Command::new("git")
+        .arg("-C")
+        .arg(&cache)
+        .args(["cat-file", "-e", &old_blob])
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("HOME", sb.home())
+        .output()
+        .unwrap()
+        .status
+        .success();
+    assert!(!has_old, "the cache fetched file contents it didn't need");
+}

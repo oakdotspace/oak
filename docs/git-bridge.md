@@ -1,0 +1,134 @@
+# The git bridge
+
+The bridge lets a git repository and an Oak repository hold the same history,
+so a team can use Oak while the tools they already have keep reading git. It
+is being built in phases. This page says what exists, how it works, and what
+comes next.
+
+## What exists: a one-way mirror
+
+`oak bridge push` appends the commits of an Oak branch (`main` by default) to
+a branch of a git repository and pushes it.
+
+```bash
+oak clone ORG/REPO            # a full clone, not --shallow
+cd REPO
+oak bridge push git@example.com:team/repo.git
+oak bridge push               # later runs: only what is new
+oak bridge status
+```
+
+- One git commit per Oak commit, with the same author, message and time.
+  On `main` that is one git commit per merged branch, with the branch's
+  description as its message.
+- The first run needs the git repository (a URL or a path) and remembers it
+  in `.oak/bridge/link.json`. The git branch must be empty, or one the bridge
+  wrote.
+- A run with nothing new changes nothing, so it can run after every merge or
+  on a schedule.
+- It needs a full clone, because the first run reads every commit's files.
+
+### How it works
+
+- **One conversion.** The bridge writes commits through the same function
+  `oak export` uses (`export::write_commit`). The same Oak commit on the same
+  git parent is the same git commit whoever runs the bridge, and a mirror has
+  exactly the commit ids `oak export --branch main` gives. Tests hold it to
+  that.
+- **Changes, not trees.** A new commit is written to `git fast-import` as its
+  parent's git commit plus the files that changed. The bridge never needs the
+  git id of a file it didn't change, so there is no map of files or trees
+  anywhere.
+- **A cache, not a second store.** A bare git repository is kept in
+  `.oak/bridge/git`. With a remote it is fetched without file contents where
+  the remote allows that. It can be deleted at any time; the next run fetches
+  what it needs.
+- **State travels with the mirror.** The git repository holds a ref of its
+  own, `refs/oak/bridge`, with two things: `cursor.json` (the last Oak commit
+  mirrored and its git commit) and `map/`, the git-to-Oak commit map as fixed
+  width records (git id, then Oak hash) in files of 16,384 commits. Only the
+  last file changes on a sync. The ref is one parentless commit, replaced on
+  each push, so it doesn't grow a history. Forges list branches and tags, so
+  the ref stays out of the way.
+- **Forward only.** The bridge never rewrites the git branch. It stops, and
+  changes nothing, when the git branch holds commits that didn't come from
+  Oak, or when the Oak branch's history no longer contains the last commit
+  that was mirrored.
+- **A stopped run repairs itself.** If a run stops after writing the branch
+  and before writing the state, the next run writes the same commits again,
+  finds them already there, and records them.
+- **A check on every run.** After writing, the bridge compares the files of
+  the Oak head with the files of its git commit (paths and modes) and refuses
+  to push if they differ.
+
+### Path rules
+
+The bridge mirrors what the clone it runs in holds. A clone made by an
+account that can't read some folders is a view: it holds commits over trees
+with those folders left out, and that is all the bridge can write to git. So
+the account the bridge runs as decides what the git repository contains, and
+no separate rule needs to be kept in step.
+
+Two things follow:
+
+- A commit that only touched folders the clone can't read has the same files
+  as its parent. The bridge writes no git commit for it and maps it to its
+  parent's, so the git history doesn't show that anything happened.
+  (`commits_unchanged` in the receipt.)
+- If a path rule changes what the account may read, the clone's history is a
+  different view, and the bridge stops with "the history no longer contains
+  the last commit that was mirrored". Git can't take back what it was given,
+  so what happens next is a person's decision: start a new mirror, or stop.
+
+### Measured
+
+On oak/oak's `main` (779 commits, 2026-11-22), from a fresh full clone on an
+M-series Mac: first run 10.5 s, a run with nothing new under a second, and the
+head commit id equal to `oak export --branch main`. The cache was 101 MB.
+
+### Limits
+
+- One Oak branch to one git branch. Other branches aren't mirrored yet.
+- A file larger than the git host allows fails the push, with git's message.
+- The commit map is read into memory on each run (52 bytes a commit on disk).
+  That is fine into the low millions of commits and wants an index beyond.
+- Nothing runs it for you yet: it is a command, to put in a scheduled job.
+
+## What comes next
+
+The aim is a two-way bridge with a forge such as GitHub, so that adopting Oak
+is a trial and not a migration. The design rests on three rules.
+
+1. **Every ref has one leader.** During a trial the git side leads `main`:
+   `oak merge` on a linked branch merges its pull request on the forge, and
+   Oak's `main` follows. Later the team switches so Oak leads, and can then
+   detach. Because only one side writes `main` first, `main` can't diverge.
+2. **Main maps commit for commit; branches map tip to tip.** A linked branch
+   is synced as "the files at its head", one commit per sync on the following
+   side. Rebases and force pushes in git, and Oak's message-less checkpoints,
+   never have to line up.
+3. **The bridge reads one view,** as above.
+
+Phases:
+
+1. Done: shared conversion, the one-way mirror.
+2. Two-way with a forge while git leads `main`. Needs a narrow server rule
+   that lets a link's account append to `main` (today only a new repository's
+   first import may), git-to-Oak conversion one commit at a time (the import
+   code already does this in windows), branch and pull request sync, a forge
+   app for credentials and webhooks, and a hosted runner.
+3. Oak leads `main`, and detach.
+4. By demand: other forges, large files through LFS pointers, keeping raw git
+   commit headers so `oak export` reproduces every original git id after a
+   detach, and serving git from Oak with stock `git upload-pack` over the
+   bridge's cache.
+
+Known gaps to close before phase 2:
+
+- A test, against the server, that links a repository with a hidden folder
+  and asserts that no object in the git repository holds a hidden name or
+  hidden content. The unit of behaviour it depends on (no git commit for an
+  unchanged tree) is tested in `cli/tests/it/git_interop.rs`.
+- Linking an existing git repository that was imported with `oak import`:
+  the import's kept commit map is the starting state, and needs converting
+  into `refs/oak/bridge`.
