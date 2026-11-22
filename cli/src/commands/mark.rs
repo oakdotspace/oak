@@ -110,11 +110,9 @@ pub struct MoveWire {
     pub mover: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub note: String,
-    #[serde(default)]
-    pub authorization_id: String,
     pub created_at: String,
-    /// The mark's log at the move (`reports` from older servers).
-    #[serde(default, alias = "reports", skip_serializing_if = "Vec::is_empty")]
+    /// The mark's log at the move.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub logs: Vec<Value>,
 }
 
@@ -795,7 +793,7 @@ pub fn follow_env(
 /// The environment for a change event: `OAK_COMMIT` (main's head),
 /// `OAK_EVENT=change`, `OAK_INPUTS`, `OAK_MARK_PATHS` (one per line),
 /// `OAK_MARK`, `OAK_LINE`, `OAK_REPO`, `OAK_REMOTE` and `OAK_REPO_ID` when
-/// the server sent it. No move, so no grant.
+/// the server sent it. No move, so no `OAK_MOVE_ID`.
 pub fn change_env(
     target: &RepoTarget,
     wire: &FollowWire,
@@ -1238,7 +1236,7 @@ async fn run_in_dir(
 
 /// A change under the mark's paths: check main's head out and run the
 /// check. When it passes, move the mark there; with `--run`, that move is
-/// then deployed like any other (with its grant), and a failed deploy rolls
+/// then deployed like any other, and a failed deploy rolls
 /// the mark back. When the check fails, report it and leave the mark where
 /// it was. Either way the change is done: the next one is compared with this
 /// commit.
@@ -1386,7 +1384,7 @@ async fn handle_change(
 }
 
 /// Deploy move `id`, which this follower just made after a passing check:
-/// ask the server for it (that's where its grant comes from) and run it as
+/// ask the server for it (with its environment) and run it as
 /// a move. When someone moved the mark again meanwhile, the newer move is
 /// what the next request brings, so this one is left alone.
 async fn deploy_own_move(
@@ -1424,8 +1422,8 @@ async fn deploy_own_move(
     }
 }
 
-/// A move: check its commit out and run the deploy (`--run`) with the move's
-/// grant, reporting "deploying", then "live" or "failed". `own` is a move
+/// A move: check its commit out and run the deploy (`--run`), logging
+/// "deploying", then "live" or "failed". `own` is a move
 /// this follower made after a passing check; when its deploy fails the mark
 /// goes back to where it was (see [`undo_own_move`]).
 async fn handle_move(
@@ -1962,7 +1960,7 @@ mod tests {
             "mark": "server-prod",
             "move": {"id": 7, "mark": "server-prod", "kind": "forward", "to": "c".repeat(64),
                      "mover": "bot", "created_at": "2026-11-16T00:00:00Z"},
-            "env": {"OAK_CI_RUN_ID": "7", "OAK_GRANT": "Zw==", "OAK_REPO_ID": "42",
+            "env": {"OAK_SOMETHING_NEW": "7", "OAK_REPO_ID": "42",
                     "LD_PRELOAD": "/evil.so", "PATH": "/evil"},
             "line": "main",
         }))
@@ -1974,9 +1972,8 @@ mod tests {
         assert_eq!(env["OAK_REPO"], "acme/demo");
         assert_eq!(env["OAK_LINE"], "main");
         assert_eq!(env["OAK_REPO_ID"], "42");
-        // What an older server still sends is left out.
-        assert!(!env.contains_key("OAK_GRANT"));
-        assert!(!env.contains_key("OAK_CI_RUN_ID"));
+        // Names `oak` doesn't know are left out.
+        assert!(!env.contains_key("OAK_SOMETHING_NEW"));
         assert!(!env.contains_key("LD_PRELOAD"));
         assert!(!env.contains_key("PATH"));
     }

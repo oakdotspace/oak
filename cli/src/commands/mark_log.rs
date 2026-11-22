@@ -38,13 +38,6 @@ fn short(hash: &str) -> &str {
     &hash[..hash.len().min(12)]
 }
 
-// Logs are written through the commit's address, with the mark as `name`:
-// every server that has marks takes them there, so a follower keeps working
-// against an older server.
-fn write_url(target: &RepoTarget, commit: &str) -> String {
-    target.url(&format!("commits/{}/reports", urlencoding::encode(commit)))
-}
-
 fn mark_url(target: &RepoTarget, mark: &str) -> String {
     target.url(&format!("marks/{}", urlencoding::encode(mark)))
 }
@@ -74,7 +67,7 @@ pub async fn post_log_with_timeout(
     args: &LogArgs,
     timeout: Duration,
 ) -> Result<Value> {
-    let mut body = json!({ "name": args.mark, "body": args.body });
+    let mut body = json!({ "commit": args.commit, "body": args.body });
     if let Some(u) = &args.url {
         body["url"] = json!(u);
     }
@@ -89,7 +82,7 @@ pub async fn post_log_with_timeout(
         target
             .request(
                 reqwest::Method::POST,
-                write_url(target, &args.commit),
+                format!("{}/logs", mark_url(target, &args.mark)),
                 timeout,
             )
             .json(&body),
