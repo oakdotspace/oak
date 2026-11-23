@@ -883,10 +883,11 @@ pub(crate) fn branch_worktree_source(
             "branch '{branch}' has no parent branch to diff against; --branch shows a feature branch's changes since it forked"
         )));
     };
-    let (fork, base_manifest, caveats) =
-        super::review::branch_fork_base_snapshot(repo, &branch, &parent)?;
-    let (changes, worktree_blobs) =
-        super::commit::compute_worktree_changes_vs_manifest(repo, work_tree, &base_manifest)?;
+    let (fork, base_root, caveats) = super::review::branch_fork_base_root(repo, &branch, &parent)?;
+    let (base_manifest, (changes, worktree_blobs)) =
+        super::commit::compute_worktree_changes_vs_base(repo, work_tree, || {
+            super::review::fork_base_manifest(repo, fork.as_ref(), &base_root)
+        })?;
     Ok(BranchWorktreeSource {
         changes,
         base_manifest,

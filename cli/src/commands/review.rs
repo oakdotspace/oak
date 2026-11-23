@@ -3611,32 +3611,29 @@ fn count_remote_branch_commits(
     Ok(count)
 }
 
-/// The manifest a branch's whole contribution should be diffed against: the
-/// fork point between `branch` and `against` (the same base `oak branch diff
-/// --diff-mode contribution` uses), so the diff shows what the branch changed
-/// without picking up unrelated movement on `against`. An empty base is valid
-/// only for complete local history against unborn main; unavailable forks error.
-/// Exact fork-point identity plus its manifest. Status JSON and diff use this to
-/// label committed branch changes with the same base as contribution diff,
-/// rather than inventing a second fork-point algorithm.
-pub(crate) fn branch_fork_base_snapshot(
+/// The manifest of what [`branch_fork_base_root`] found.
+pub(crate) fn fork_base_manifest(
     repo: &dyn Repository,
-    branch: &str,
-    against: &str,
-) -> Result<(Option<Hash>, Manifest, Vec<String>)> {
-    let (fork, root, caveats) = branch_fork_base_root(repo, branch, against)?;
-    let manifest = match fork {
+    fork: Option<&Hash>,
+    root: &Hash,
+) -> Result<Manifest> {
+    match fork {
         Some(_) => repo
-            .get_manifest(&root)?
-            .ok_or_else(|| OakError::ManifestNotFound(root.to_string()))?,
-        None => Manifest::empty(),
-    };
-    Ok((fork, manifest, caveats))
+            .get_manifest(root)?
+            .ok_or_else(|| OakError::ManifestNotFound(root.to_string())),
+        None => Ok(Manifest::empty()),
+    }
 }
 
-/// [`branch_fork_base_snapshot`] without loading the manifest: the fork
-/// point's root tree hash (the empty tree for an empty fork), for callers
-/// that diff trees directly.
+/// The snapshot a branch's whole contribution should be diffed against: the
+/// fork point between `branch` and `against` (the same base `oak branch diff
+/// --diff-mode contribution` uses), so the diff shows what the branch changed
+/// without picking up unrelated movement on `against`. Its exact identity and
+/// its root tree hash (the empty tree for an empty fork). An empty base is
+/// valid only for complete local history against unborn main; unavailable
+/// forks error. Status JSON and diff use this to label committed branch
+/// changes with the same base as contribution diff, rather than inventing a
+/// second fork-point algorithm.
 pub(crate) fn branch_fork_base_root(
     repo: &dyn Repository,
     branch: &str,

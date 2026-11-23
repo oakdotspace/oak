@@ -398,6 +398,182 @@ fn read_tree_entries(conn: &Connection, hash: &Hash) -> Result<Tree> {
     })
 }
 
+/// The tree in a `trees.content` row, checked against its hash.
+fn decode_tree_row(hash: &Hash, content: &[u8]) -> Result<Tree> {
+    let raw = zstd_decompress_tree(content)?;
+    let actual = hash_bytes(&raw);
+    if &actual != hash {
+        return Err(OakError::InvalidHash(format!(
+            "tree {} does not match stored content hash {}",
+            hash, actual
+        )));
+    }
+    Tree::from_canonical_bytes(hash.clone(), &raw)
+}
+
+/// One directory of a flatten: its files, and where its subdirectories'
+/// files go among them.
+enum FlatItem {
+    File(ManifestEntry),
+    /// Until the directory is read, its path and tree; then its number.
+    Unread(String, Hash),
+    Directory(usize),
+}
+
+fn flat_items(prefix: &str, tree: Tree) -> Vec<FlatItem> {
+    tree.entries
+        .into_iter()
+        .map(|entry| {
+            let path = crate::tree::child_path(prefix, &entry.name);
+            match entry.kind {
+                TreeEntryKind::Blob => FlatItem::File(ManifestEntry {
+                    path,
+                    blob_hash: entry.hash,
+                    mode: entry.mode,
+                }),
+                TreeEntryKind::Tree => FlatItem::Unread(path, entry.hash),
+            }
+        })
+        .collect()
+}
+
+/// [`crate::flatten_tree`] over stored trees, and how many it read. Reading
+/// rows needs the connection; decoding and checking them, which is most of the
+/// work, doesn't, and goes to other threads once there is enough of it.
+fn flatten_stored_tree(conn: &Connection, root: &Hash) -> Result<(Vec<ManifestEntry>, u64)> {
+    use std::sync::mpsc;
+
+    /// A directory's number, path, tree and row.
+    type Job = (usize, String, Hash, Vec<u8>);
+    type Decoded = (usize, Result<Vec<FlatItem>>);
+    /// Directories decoded before starting threads.
+    const INLINE: usize = 48;
+    const THREADS: usize = 4;
+
+    let mut stmt = conn
+        .prepare_cached("SELECT content FROM trees WHERE hash = ?1")
+        .map_err(|e| OakError::Database(e.to_string()))?;
+    let mut read_row = |hash: &Hash| -> Result<Option<Vec<u8>>> {
+        stmt.query_row(params![hash.as_str()], |r| r.get::<_, Option<Vec<u8>>>(0))
+            .optional()
+            .map_err(|e| OakError::Database(e.to_string()))?
+            .ok_or_else(|| OakError::ManifestNotFound(hash.to_string()))
+    };
+
+    let mut directories: Vec<Vec<FlatItem>> = vec![Vec::new()];
+    let mut unread = vec![(0usize, String::new(), root.clone())];
+    let mut reads = 0u64;
+
+    std::thread::scope(|scope| -> Result<()> {
+        // Number and queue the subdirectories of a decoded directory.
+        let place = |number: usize,
+                     mut items: Vec<FlatItem>,
+                     directories: &mut Vec<Vec<FlatItem>>,
+                     unread: &mut Vec<(usize, String, Hash)>| {
+            for item in &mut items {
+                if let FlatItem::Unread(path, hash) = item {
+                    // The empty tree needs no row.
+                    if *hash != Tree::empty_hash() {
+                        let path = std::mem::take(path);
+                        unread.push((directories.len(), path, hash.clone()));
+                    }
+                    *item = FlatItem::Directory(directories.len());
+                    directories.push(Vec::new());
+                }
+            }
+            directories[number] = items;
+        };
+
+        let (decoded_tx, decoded_rx) = mpsc::channel::<Decoded>();
+        let mut workers: Vec<mpsc::Sender<Job>> = Vec::new();
+        let mut waiting = 0usize;
+        loop {
+            while let Some((number, prefix, hash)) = unread.pop() {
+                reads += 1;
+                let Some(content) = read_row(&hash)? else {
+                    let tree = read_tree_entries(conn, &hash)?;
+                    let items = flat_items(&prefix, tree);
+                    place(number, items, &mut directories, &mut unread);
+                    continue;
+                };
+                if reads as usize <= INLINE {
+                    let items = flat_items(&prefix, decode_tree_row(&hash, &content)?);
+                    place(number, items, &mut directories, &mut unread);
+                    continue;
+                }
+                if workers.is_empty() {
+                    for _ in 0..THREADS {
+                        let (jobs_tx, jobs_rx) = mpsc::channel::<Job>();
+                        let decoded = decoded_tx.clone();
+                        scope.spawn(move || {
+                            for (number, prefix, hash, content) in jobs_rx {
+                                let items = decode_tree_row(&hash, &content)
+                                    .map(|tree| flat_items(&prefix, tree));
+                                if decoded.send((number, items)).is_err() {
+                                    return;
+                                }
+                            }
+                        });
+                        workers.push(jobs_tx);
+                    }
+                }
+                let worker = &workers[reads as usize % workers.len()];
+                if worker.send((number, prefix, hash, content)).is_err() {
+                    return Err(OakError::Database("a tree decoder stopped".to_string()));
+                }
+                waiting += 1;
+                while let Ok((number, items)) = decoded_rx.try_recv() {
+                    waiting -= 1;
+                    place(number, items?, &mut directories, &mut unread);
+                }
+            }
+            if waiting == 0 {
+                return Ok(());
+            }
+            let (number, items) = decoded_rx
+                .recv()
+                .map_err(|_| OakError::Database("the tree decoders stopped".to_string()))?;
+            waiting -= 1;
+            place(number, items?, &mut directories, &mut unread);
+        }
+    })?;
+
+    fn collect(number: usize, directories: &mut [Vec<FlatItem>], out: &mut Vec<ManifestEntry>) {
+        for item in std::mem::take(&mut directories[number]) {
+            match item {
+                FlatItem::File(entry) => out.push(entry),
+                FlatItem::Directory(number) => collect(number, directories, out),
+                FlatItem::Unread(..) => {}
+            }
+        }
+    }
+    let mut entries = Vec::with_capacity(directories.iter().map(Vec::len).sum());
+    collect(0, &mut directories, &mut entries);
+    Ok((entries, reads))
+}
+
+fn read_stat_cache(conn: &Connection) -> Result<Vec<(String, StatCacheEntry)>> {
+    let mut stmt = conn
+        .prepare("SELECT path, mtime_ns, ctime_ns, size, blob_hash FROM stat_cache")
+        .map_err(|e| OakError::Database(e.to_string()))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                StatCacheEntry {
+                    mtime_ns: row.get(1)?,
+                    ctime_ns: row.get(2)?,
+                    size: row.get(3)?,
+                    blob_hash: Hash(row.get::<_, String>(4)?),
+                },
+            ))
+        })
+        .map_err(|e| OakError::Database(e.to_string()))?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(|e| OakError::Database(e.to_string()))?;
+    Ok(rows)
+}
+
 fn table_exists(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
@@ -2570,11 +2746,15 @@ impl Repository for SqliteRepository {
 
     fn walk_tree(&self, root: &Hash) -> Result<Vec<ManifestEntry>> {
         self.tree_flattens.fetch_add(1, Ordering::Relaxed);
-        let mut fetch = |h: &Hash| -> Result<Tree> {
-            self.get_tree(h)?
-                .ok_or_else(|| OakError::ManifestNotFound(h.to_string()))
-        };
-        crate::flatten_tree(root, &mut fetch)
+        if root == &Tree::empty_hash() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock().unwrap();
+        Self::with_read_txn(&conn, |conn| {
+            let (entries, reads) = flatten_stored_tree(conn, root)?;
+            self.tree_reads.fetch_add(reads, Ordering::Relaxed);
+            Ok(entries)
+        })
     }
 
     fn get_tree(&self, hash: &Hash) -> Result<Option<Tree>> {
@@ -2596,17 +2776,7 @@ impl Repository for SqliteRepository {
 
         match row {
             None => Ok(None), // no such tree
-            Some(Some(content)) => {
-                let raw = zstd_decompress_tree(&content)?;
-                let actual = hash_bytes(&raw);
-                if &actual != hash {
-                    return Err(OakError::InvalidHash(format!(
-                        "tree {} does not match stored content hash {}",
-                        hash, actual
-                    )));
-                }
-                Ok(Some(Tree::from_canonical_bytes(hash.clone(), &raw)?))
-            }
+            Some(Some(content)) => Ok(Some(decode_tree_row(hash, &content)?)),
             Some(None) => Ok(Some(read_tree_entries(&conn, hash)?)), // legacy fallback
         }
     }
@@ -3365,29 +3535,31 @@ impl Repository for SqliteRepository {
     // --- Working-tree stat cache ---
 
     fn load_stat_cache(&self) -> Result<HashMap<String, StatCacheEntry>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn
-            .prepare("SELECT path, mtime_ns, ctime_ns, size, blob_hash FROM stat_cache")
-            .map_err(|e| OakError::Database(e.to_string()))?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    StatCacheEntry {
-                        mtime_ns: row.get(1)?,
-                        ctime_ns: row.get(2)?,
-                        size: row.get(3)?,
-                        blob_hash: Hash(row.get::<_, String>(4)?),
-                    },
-                ))
-            })
-            .map_err(|e| OakError::Database(e.to_string()))?;
-        let mut map = HashMap::new();
-        for row in rows {
-            let (path, entry) = row.map_err(|e| OakError::Database(e.to_string()))?;
-            map.insert(path, entry);
+        Ok(self.stat_cache_rows()?.into_iter().collect())
+    }
+
+    fn stat_cache_rows(&self) -> Result<Vec<(String, StatCacheEntry)>> {
+        // On a connection of its own where it can be, so that loading a large
+        // cache doesn't hold up (or wait for) other reads of this repository.
+        // Inside a transaction only this connection sees its changes.
+        let own = {
+            let conn = self.conn.lock().unwrap();
+            conn.is_autocommit()
+                .then(|| conn.path().filter(|path| !path.is_empty()))
+                .flatten()
+                .map(PathBuf::from)
         }
-        Ok(map)
+        .and_then(|path| {
+            let conn =
+                Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .ok()?;
+            conn.busy_timeout(std::time::Duration::from_secs(5)).ok()?;
+            Some(conn)
+        });
+        match own.and_then(|conn| read_stat_cache(&conn).ok()) {
+            Some(rows) => Ok(rows),
+            None => read_stat_cache(&self.conn.lock().unwrap()),
+        }
     }
 
     fn update_stat_cache(
@@ -3706,6 +3878,100 @@ mod tests {
 
         assert_eq!(retrieved.hash, blob.hash);
         assert_eq!(retrieved.content, blob.content);
+    }
+
+    /// Enough directories that rows are decoded on other threads, in shapes
+    /// the order could go wrong in: files between directories, one subtree in
+    /// two places, deep chains.
+    #[test]
+    fn walk_tree_matches_a_plain_flatten_and_reports_bad_rows() {
+        let repo = SqliteRepository::in_memory().unwrap();
+        let mut entries = Vec::new();
+        let mut add = |path: String, content: String| {
+            entries.push(ManifestEntry {
+                path,
+                blob_hash: Blob::from_str(&content).hash,
+                mode: FileMode::Regular,
+            });
+        };
+        for i in 0..40 {
+            for j in 0..5 {
+                add(format!("d{i}/s{j}/file"), format!("{i}-{j}"));
+                add(format!("d{i}/s{j}.txt"), format!("{i}.{j}"));
+                add(format!("d{i}/same/x/y{j}"), format!("same {j}"));
+            }
+            add(format!("d{i}-after"), format!("after {i}"));
+            let deep = vec![format!("n{i}"); 1 + i % 12].join("/");
+            add(format!("deep/{deep}/leaf"), format!("leaf {i}"));
+        }
+        let root = repo.put_tree(entries).unwrap();
+
+        let mut reads = 0;
+        let expected = crate::flatten_tree(&root, &mut |hash| {
+            reads += 1;
+            Ok(repo.get_tree(hash)?.unwrap())
+        })
+        .unwrap();
+        let before = repo.tree_read_count();
+        let walked = repo.walk_tree(&root).unwrap();
+        assert_eq!(repo.tree_read_count() - before, reads);
+        let key = |e: &ManifestEntry| (e.path.clone(), e.blob_hash.clone(), e.mode);
+        assert_eq!(
+            walked.iter().map(key).collect::<Vec<_>>(),
+            expected.iter().map(key).collect::<Vec<_>>()
+        );
+
+        let leaf = repo
+            .resolve_path_in_tree(&root, "d39/s4")
+            .unwrap()
+            .unwrap()
+            .hash;
+        let set = |sql: &str| {
+            let conn = repo.conn.lock().unwrap();
+            assert_eq!(conn.execute(sql, params![leaf.as_str()]).unwrap(), 1);
+        };
+        set("UPDATE trees SET content = (SELECT content FROM trees WHERE hash <> ?1) WHERE hash = ?1");
+        assert!(matches!(
+            repo.walk_tree(&root),
+            Err(OakError::InvalidHash(_))
+        ));
+        set("DELETE FROM trees WHERE hash = ?1");
+        assert!(matches!(
+            repo.walk_tree(&root),
+            Err(OakError::ManifestNotFound(hash)) if hash == leaf.as_str()
+        ));
+        // The failed walks leave no transaction open.
+        repo.put_tree(Vec::new()).unwrap();
+        assert!(repo.conn.lock().unwrap().is_autocommit());
+    }
+
+    /// The cache is read on another connection, except inside a transaction,
+    /// whose changes only this one sees.
+    #[test]
+    fn stat_cache_rows_see_this_connections_changes() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        let entry = StatCacheEntry {
+            mtime_ns: 1,
+            ctime_ns: 2,
+            size: 3,
+            blob_hash: Blob::from_str("x").hash,
+        };
+        repo.update_stat_cache(&[("a".to_string(), entry.clone())], &[])
+            .unwrap();
+        assert_eq!(
+            repo.stat_cache_rows().unwrap(),
+            [("a".to_string(), entry.clone())]
+        );
+        repo.write_txn_begin().unwrap();
+        repo.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM stat_cache", [])
+            .unwrap();
+        assert_eq!(repo.stat_cache_rows().unwrap(), []);
+        repo.write_txn_rollback();
+        assert_eq!(repo.load_stat_cache().unwrap()["a"], entry);
     }
 
     #[test]

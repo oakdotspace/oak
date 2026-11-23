@@ -330,6 +330,12 @@ pub trait Repository: Send + Sync {
         Ok(HashMap::new())
     }
 
+    /// [`Self::load_stat_cache`] without the map: every row once, in no
+    /// particular order.
+    fn stat_cache_rows(&self) -> Result<Vec<(String, StatCacheEntry)>> {
+        Ok(self.load_stat_cache()?.into_iter().collect())
+    }
+
     /// Apply a batch of stat-cache changes: upsert `upserts` (path + entry) and
     /// delete the paths in `removed`. Implementations should run this as one
     /// transaction. An empty batch must be a no-op so an unchanged `oak status`
