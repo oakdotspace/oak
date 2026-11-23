@@ -67,7 +67,9 @@ fn write_then_rename(tmp_path: &Path, path: &Path, contents: &[u8], perm: u32) -
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(perm))?;
+            if file.metadata()?.permissions().mode() & 0o7777 != perm {
+                file.set_permissions(fs::Permissions::from_mode(perm))?;
+            }
         }
         #[cfg(not(unix))]
         let _ = perm;

@@ -4,6 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
+use rayon::prelude::*;
+
 use oak_core::{Branch, FileMode, Hash, Manifest, MetadataKey, OakError, Repository, Result};
 use serde::{Deserialize, Serialize};
 
@@ -151,6 +153,47 @@ fn sync_inode(file: &fs::File) -> Result<()> {
     Ok(())
 }
 
+/// Sync the regular file at `path`, or name the directory there for the
+/// caller to sync. Like [`state`], never through a symlink above it.
+fn sync_settled(root: &Path, path: &str) -> Result<Option<std::path::PathBuf>> {
+    if path != ".oak" && path != ".oak/workflows" {
+        oak_core::validate_worktree_path(path)?;
+    }
+    let parent = Path::new(path).parent().unwrap_or(Path::new(""));
+    if !crate::materialize::real_directory_chain(root, parent)? {
+        return Ok(None);
+    }
+    let full = root.join(path);
+    let md = match fs::symlink_metadata(&full) {
+        Ok(md) => md,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if md.is_dir() {
+        return Ok(Some(full));
+    }
+    if md.file_type().is_symlink() {
+        return Ok(None);
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    if md.is_file() {
+        let file = options.open(&full)?;
+        if file.metadata()?.is_file() {
+            sync_inode(&file)?;
+            return Ok(None);
+        }
+    }
+    Err(OakError::DirtyWorkingTree(format!(
+        "'{path}' changed while finishing the switch"
+    )))
+}
+
 impl Journal {
     pub(super) fn begin(
         ctx: &crate::resolve::RepoContext,
@@ -277,39 +320,24 @@ impl Journal {
     ) -> Result<()> {
         // The intent cannot be retired durably before its filesystem writes.
         // Sync files and every affected directory before committing references.
-        let mut directories = BTreeSet::new();
+        // One sync per file is mostly waiting, and the files don't depend on
+        // each other, so they overlap.
+        let mut directories: BTreeSet<std::path::PathBuf> = self
+            .paths
+            .par_iter()
+            .map(|path| sync_settled(&ctx.work_tree, &path.path))
+            .filter_map(Result::transpose)
+            .collect::<Result<_>>()?;
         directories.insert(ctx.work_tree.clone());
-        for path in &self.paths {
-            let full = ctx.work_tree.join(&path.path);
-            match state(&ctx.work_tree, &path.path, repo, false)? {
-                State::File {
-                    mode: FileMode::Symlink,
-                    ..
-                }
-                | State::Missing => {}
-                State::Directory => {
-                    directories.insert(full.clone());
-                }
-                State::File { .. } => {
-                    let mut options = fs::OpenOptions::new();
-                    options.read(true);
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::OpenOptionsExt;
-                        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-                    }
-                    sync_inode(&options.open(&full)?)?;
-                }
-            }
-            if let Some(parent) = Path::new(&path.path)
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-            {
-                if state(&ctx.work_tree, &parent.to_string_lossy(), repo, false)?
-                    == State::Directory
-                {
-                    directories.insert(ctx.work_tree.join(parent));
-                }
+        let parents: BTreeSet<&Path> = self
+            .paths
+            .iter()
+            .filter_map(|path| Path::new(&path.path).parent())
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .collect();
+        for parent in parents {
+            if state(&ctx.work_tree, &parent.to_string_lossy(), repo, false)? == State::Directory {
+                directories.insert(ctx.work_tree.join(parent));
             }
         }
         #[cfg(unix)]

@@ -143,7 +143,6 @@ pub(crate) fn apply_manifest_unrecorded(
     opts: ApplyOpts<'_>,
 ) -> Result<ApplyReport> {
     let crash = crate::worktree_update::CrashPoint::from_env();
-    let mut written = 0usize;
     // Files are written here, inside `.oak/`, and renamed into place, so a
     // process killed mid-file leaves no temp file in the working tree.
     let staging = crate::worktree_update::Staging::for_update(lock);
@@ -207,7 +206,6 @@ pub(crate) fn apply_manifest_unrecorded(
     // branch in the working dir, so a row left over from another branch's
     // version of a path would otherwise be trusted on the next scan and
     // silently record a foreign blob. Symlinks are never cached.
-    let mut cache_upserts = Vec::new();
     // Restricted markers mean "never written under this hash"; every hash this
     // pass writes (or finds already on disk) is cleared below, so a later
     // missing file reads as an ordinary deletion again.
@@ -217,7 +215,13 @@ pub(crate) fn apply_manifest_unrecorded(
     // dropped path can be another spelling of. An entry outside the cone or
     // filter, or withheld, is not on disk as this tree's file; on a folding
     // filesystem its path may still resolve to a dropped in-cone entry.
-    let mut materialized: HashSet<&str> = HashSet::new();
+    let mut sink = Sink {
+        materialized: HashSet::new(),
+        cache_upserts: Vec::new(),
+        written: 0,
+        crash: &crash,
+    };
+    let mut batch = WriteBatch::default();
     for entry in &target.entries {
         if !matches(&entry.path) {
             continue;
@@ -258,49 +262,29 @@ pub(crate) fn apply_manifest_unrecorded(
         if restricted.contains(entry.blob_hash.as_str()) {
             materialized_restricted.push(entry.blob_hash.as_str());
         }
-        // Check every ancestor before even reading for preservation. Opening
-        // only the final component with O_NOFOLLOW still follows a stale
-        // symlink above it and can mistake external bytes for this tree's file.
-        // Missing/withheld entries have already skipped this work above.
-        create_parent_dirs(root, &entry.path)?;
-        materialized.insert(entry.path.as_str());
-        if let Some(md) = matching_regular_file(&file_path, entry.mode, &blob.content) {
-            // Cache the metadata that was checked with these bytes, not a new
-            // path stat that might already describe an external writer's edit.
-            let (size, mtime_ns, ctime_ns) = crate::commands::commit::file_stat_for_cache(&md);
-            if let Some(mtime_ns) = mtime_ns {
-                cache_upserts.push((
-                    entry.path.clone(),
-                    oak_core::StatCacheEntry {
-                        size,
-                        mtime_ns,
-                        ctime_ns,
-                        blob_hash: entry.blob_hash.clone(),
-                    },
-                ));
-            }
-            continue;
+        // A path that this filesystem could take for another one (by case or
+        // by Unicode form), a symlink, and a run under a crash test go through
+        // alone, in manifest order, with everything before them on disk.
+        let alone =
+            !batch.tells_apart(&entry.path) || entry.mode == FileMode::Symlink || crash.set();
+        if alone {
+            batch.flush(root, &staging, &replaceable_paths, &mut sink)?;
+            batch.forget_dirs();
         }
-        materialize_path_for_apply(
-            root,
-            &staging,
-            &file_path,
-            entry.mode,
-            &blob.content,
-            &replaceable_paths,
-        )?;
-        written += 1;
-        crash.wrote(written);
-        if entry.mode != FileMode::Symlink {
-            if let Some(u) = crate::commands::commit::stat_cache_upsert(
-                &entry.path,
-                &file_path,
-                &entry.blob_hash,
-            ) {
-                cache_upserts.push(u);
-            }
+        batch.push(root, entry, file_path, blob)?;
+        if alone || batch.full() {
+            batch.flush(root, &staging, &replaceable_paths, &mut sink)?;
+        }
+        if alone {
+            batch.forget_dirs();
         }
     }
+    batch.flush(root, &staging, &replaceable_paths, &mut sink)?;
+    let Sink {
+        materialized,
+        mut cache_upserts,
+        ..
+    } = sink;
 
     crate::commands::restricted::clear_restricted_blobs(repo, materialized_restricted)?;
 
@@ -384,6 +368,194 @@ pub(crate) fn apply_manifest_unrecorded(
 
     crash.reached("materialize:after");
     Ok(report)
+}
+
+/// What writing a tree's files adds up to; see [`WriteBatch`].
+struct Sink<'a> {
+    materialized: HashSet<&'a str>,
+    cache_upserts: Vec<(String, oak_core::StatCacheEntry)>,
+    written: usize,
+    crash: &'a crate::worktree_update::CrashPoint,
+}
+
+/// How one file of a batch ended up on disk.
+enum Written {
+    /// It already held these bytes; the metadata they were checked with.
+    Kept(fs::Metadata),
+    /// Written now; its stat-cache row, read right after the write so an
+    /// edit made since isn't taken for these bytes.
+    Wrote(Option<(String, oak_core::StatCacheEntry)>),
+    /// Something only the single-threaded path may replace is in the way.
+    Blocked,
+}
+
+/// Files gathered to be written at once. Creating, filling and renaming a
+/// small file is almost all system time, so a checkout of many files is
+/// bound by one thread's file system calls unless they overlap.
+///
+/// Within a batch no two paths can name the same file or directory on any
+/// file system, and the directories above every file already exist, so the
+/// order the files land in can't be observed.
+#[derive(Default)]
+struct WriteBatch<'a> {
+    files: Vec<(&'a ManifestEntry, std::path::PathBuf, oak_core::Blob)>,
+    bytes: usize,
+    /// Directories this run has made, or found to be real directories.
+    dirs: HashSet<&'a str>,
+    /// Every path and ancestor seen, case-folded, with its spelling and
+    /// whether that told it apart from the ones before it.
+    spellings: std::collections::HashMap<String, (&'a str, bool)>,
+}
+
+impl<'a> WriteBatch<'a> {
+    const MAX_FILES: usize = 512;
+    const MAX_BYTES: usize = 32 * 1024 * 1024;
+    /// Fewer files than this are written on this thread.
+    const MIN_PARALLEL: usize = 8;
+
+    /// Whether `path` and its ancestors can't be another spelling of any
+    /// path this manifest named before.
+    fn tells_apart(&mut self, path: &'a str) -> bool {
+        // Unicode folding and normalization differ between file systems.
+        if !path.is_ascii() {
+            return false;
+        }
+        let mut apart = true;
+        let mut added: Vec<&'a str> = Vec::new();
+        let mut rest = Some(path);
+        while let Some(prefix) = rest {
+            match self.spellings.get(&prefix.to_ascii_lowercase()) {
+                Some((spelling, spelled_apart)) => {
+                    // The ancestors of one spelled the same were checked when
+                    // it was added.
+                    apart &= *spelling == prefix && *spelled_apart;
+                    if *spelling == prefix {
+                        break;
+                    }
+                }
+                None => added.push(prefix),
+            }
+            rest = prefix.rfind('/').map(|slash| &prefix[..slash]);
+        }
+        for prefix in added {
+            self.spellings
+                .insert(prefix.to_ascii_lowercase(), (prefix, apart));
+        }
+        apart
+    }
+
+    fn push(
+        &mut self,
+        root: &Path,
+        entry: &'a ManifestEntry,
+        file_path: std::path::PathBuf,
+        blob: oak_core::Blob,
+    ) -> Result<()> {
+        // Check every ancestor before even reading for preservation. Opening
+        // only the final component with O_NOFOLLOW still follows a stale
+        // symlink above it and can mistake external bytes for this tree's file.
+        // Missing/withheld entries never get here.
+        let parent = entry
+            .path
+            .rfind('/')
+            .map_or("", |slash| &entry.path[..slash]);
+        if !self.dirs.contains(parent) {
+            create_parent_dirs(root, &entry.path)?;
+            self.dirs.insert(parent);
+        }
+        self.bytes += blob.content.len();
+        self.files.push((entry, file_path, blob));
+        Ok(())
+    }
+
+    fn full(&self) -> bool {
+        self.files.len() >= Self::MAX_FILES || self.bytes >= Self::MAX_BYTES
+    }
+
+    /// Look at every directory again: something written since may have
+    /// replaced one.
+    fn forget_dirs(&mut self) {
+        self.dirs.clear();
+    }
+
+    fn flush(
+        &mut self,
+        root: &Path,
+        staging: &crate::worktree_update::Staging,
+        replaceable_paths: &ReplaceablePaths<'_>,
+        sink: &mut Sink<'a>,
+    ) -> Result<()> {
+        use rayon::prelude::*;
+
+        let files = std::mem::take(&mut self.files);
+        self.bytes = 0;
+        let cache_row = |entry: &ManifestEntry, path: &Path| {
+            (entry.mode != FileMode::Symlink)
+                .then(|| {
+                    crate::commands::commit::stat_cache_upsert(&entry.path, path, &entry.blob_hash)
+                })
+                .flatten()
+        };
+        let write =
+            |(entry, path, blob): &(&'a ManifestEntry, std::path::PathBuf, oak_core::Blob)| {
+                if let Some(md) = matching_regular_file(path, entry.mode, &blob.content) {
+                    return Ok(Written::Kept(md));
+                }
+                if fs::symlink_metadata(path).is_ok_and(|md| md.is_dir()) {
+                    return Ok(Written::Blocked);
+                }
+                materialize_path_inner(path, entry.mode, &blob.content, None, Some(staging))?;
+                Ok(Written::Wrote(cache_row(entry, path)))
+            };
+        let outcomes: Vec<Result<Written>> = if files.len() < Self::MIN_PARALLEL {
+            files.iter().map(write).collect()
+        } else {
+            files.par_iter().map(write).collect()
+        };
+        for ((entry, path, blob), outcome) in files.iter().zip(outcomes) {
+            let row = match outcome? {
+                Written::Kept(md) => {
+                    // Cache the metadata that was checked with these bytes, not a
+                    // new path stat that might already describe an external
+                    // writer's edit.
+                    let (size, mtime_ns, ctime_ns) =
+                        crate::commands::commit::file_stat_for_cache(&md);
+                    mtime_ns.map(|mtime_ns| {
+                        (
+                            entry.path.clone(),
+                            oak_core::StatCacheEntry {
+                                size,
+                                mtime_ns,
+                                ctime_ns,
+                                blob_hash: entry.blob_hash.clone(),
+                            },
+                        )
+                    })
+                }
+                Written::Wrote(row) => {
+                    sink.written += 1;
+                    sink.crash.wrote(sink.written);
+                    row
+                }
+                Written::Blocked => {
+                    materialize_path_for_apply(
+                        root,
+                        staging,
+                        path,
+                        entry.mode,
+                        &blob.content,
+                        replaceable_paths,
+                    )?;
+                    sink.written += 1;
+                    sink.crash.wrote(sink.written);
+                    cache_row(entry, path)
+                }
+            };
+            sink.materialized.insert(entry.path.as_str());
+            sink.cache_upserts.extend(row);
+        }
+        Ok(())
+    }
 }
 
 /// Fail with `IncompleteBlobData` unless every entry of `target` that
@@ -2303,6 +2475,90 @@ mod tests {
         ]);
         apply_manifest(&lock, temp.path(), &repo, &old, ApplyOpts::default()).unwrap();
         (temp, repo, lock, old, target)
+    }
+
+    #[test]
+    fn write_batches_tell_apart_only_paths_no_file_system_confuses() {
+        let mut batch = super::WriteBatch::default();
+        for path in ["a/b/c", "a/b/d", "a/e", "f"] {
+            assert!(batch.tells_apart(path), "{path}");
+        }
+        // Another spelling of a file, and of an ancestor (also below a
+        // directory already seen under that spelling).
+        for path in ["A/e", "a/B/x/y", "a/B/x/z", "F", "caf\u{e9}"] {
+            assert!(!batch.tells_apart(path), "{path}");
+        }
+        assert!(batch.tells_apart("g/h"));
+    }
+
+    /// Enough files for several batches: every kind lands with its own bytes
+    /// and mode, a second apply writes nothing, and one over a directory of
+    /// untracked work refuses.
+    #[cfg(unix)]
+    #[test]
+    fn a_tree_of_many_files_is_written_exactly() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("work");
+        fs::create_dir(&root).unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        let lock = WorkdirLock::acquire(temp.path()).unwrap();
+        let mut entries: Vec<ManifestEntry> = (0..1500)
+            .map(|i| ManifestEntry {
+                path: format!("d{}/s{}/f{i}", i % 7, i % 31),
+                blob_hash: repo.put_blob(format!("file {i}\n").into_bytes()).unwrap(),
+                mode: if i % 10 == 0 {
+                    FileMode::Executable
+                } else {
+                    FileMode::Regular
+                },
+            })
+            .collect();
+        for (path, content, mode) in [
+            ("d0/link", "s1/f7", FileMode::Symlink),
+            ("d1/caf\u{e9}", "accent\n", FileMode::Regular),
+        ] {
+            entries.push(ManifestEntry {
+                path: path.into(),
+                blob_hash: repo.put_blob(content.as_bytes().to_vec()).unwrap(),
+                mode,
+            });
+        }
+        let manifest = Manifest::new(entries);
+        apply_manifest(&lock, &root, &repo, &manifest, ApplyOpts::default()).unwrap();
+        let mut inodes = Vec::new();
+        for entry in &manifest.entries {
+            let path = root.join(&entry.path);
+            let md = fs::symlink_metadata(&path).unwrap();
+            let want = repo.get_blob(&entry.blob_hash).unwrap().unwrap().content;
+            match entry.mode {
+                FileMode::Symlink => assert_eq!(
+                    fs::read_link(&path).unwrap().as_os_str().as_encoded_bytes(),
+                    want
+                ),
+                mode => {
+                    let bits = if mode == FileMode::Executable {
+                        0o755
+                    } else {
+                        0o644
+                    };
+                    assert_eq!(md.permissions().mode() & 0o7777, bits, "{}", entry.path);
+                    assert_eq!(fs::read(&path).unwrap(), want, "{}", entry.path);
+                    inodes.push((path, md.ino()));
+                }
+            }
+        }
+        apply_manifest(&lock, &root, &repo, &manifest, ApplyOpts::default()).unwrap();
+        for (path, inode) in &inodes {
+            assert_eq!(fs::metadata(path).unwrap().ino(), *inode, "rewritten");
+        }
+        let (path, _) = &inodes[700];
+        fs::remove_file(path).unwrap();
+        fs::create_dir(path).unwrap();
+        fs::write(path.join("mine"), "untracked").unwrap();
+        assert!(apply_manifest(&lock, &root, &repo, &manifest, ApplyOpts::default()).is_err());
+        assert_eq!(fs::read(path.join("mine")).unwrap(), b"untracked");
     }
 
     /// A case-only rename leaves the target's files on disk under the

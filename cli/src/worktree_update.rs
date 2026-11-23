@@ -714,7 +714,7 @@ pub(crate) struct Staging {
     dir: Option<PathBuf>,
     /// The state directory and id of the record covering these writes.
     record: Option<(PathBuf, String)>,
-    marked: std::cell::Cell<bool>,
+    marked: std::sync::Mutex<bool>,
 }
 
 impl Staging {
@@ -732,7 +732,7 @@ impl Staging {
         Self {
             dir,
             record,
-            marked: std::cell::Cell::new(false),
+            marked: std::sync::Mutex::new(false),
         }
     }
 
@@ -748,9 +748,14 @@ impl Staging {
         let Some((oak_dir, id)) = &self.record else {
             return crate::atomic_file::temp_sibling(path);
         };
-        if !self.marked.replace(true) {
+        // Files are written from several threads; the mark is recorded
+        // before the first sibling temp exists.
+        let mut marked = self.marked.lock().expect("staging mark poisoned");
+        if !*marked {
             mark_sibling_temps(oak_dir)?;
+            *marked = true;
         }
+        drop(marked);
         Ok(path.with_file_name(format!(
             "{}{}",
             sibling_prefix(id),
@@ -1647,6 +1652,11 @@ impl CrashPoint {
         {
             Self(None)
         }
+    }
+
+    /// Whether a test asked to be killed somewhere.
+    pub(crate) fn set(&self) -> bool {
+        self.0.is_some()
     }
 
     pub(crate) fn reached(&self, point: &str) {
