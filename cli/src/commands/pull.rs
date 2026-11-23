@@ -96,6 +96,10 @@ pub(crate) const SMALL_CHUNK_THRESHOLD: u64 = 256 * 1024;
 /// moves to the paid tier (1000-subrequest budget).
 pub(crate) const BATCH_DOWNLOAD_SIZE: usize = 40;
 
+/// Batches of small chunks in flight at once (or fewer, when
+/// `OAK_DOWNLOAD_CONCURRENCY` is lower).
+const MAX_CONCURRENT_BATCHES: usize = 24;
+
 /// A decoded chunk batch: `(hash, bytes)` pairs.
 pub(crate) type ChunkBatch = Vec<(String, Vec<u8>)>;
 
@@ -785,7 +789,10 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
         // sets, separate semaphores), and running them as sequential phases
         // added the whole batch phase — connection setup to the CDN host
         // included — onto the tail of the slowest per-chunk GET.
-        let mut batch_set: JoinSet<Result<ChunkBatch>> = JoinSet::new();
+        // Each batch keeps its permit until it is stored, so when the local
+        // store is the slower side, no more than that many wait in memory.
+        let mut batch_set: JoinSet<Result<(ChunkBatch, tokio::sync::OwnedSemaphorePermit)>> =
+            JoinSet::new();
         if let Some(batch_url) = batch_url {
             if !batch_hashes.is_empty() {
                 output::vlog(&format!(
@@ -793,9 +800,9 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
                     batch_hashes.len(),
                     BATCH_DOWNLOAD_SIZE
                 ));
-                // A few concurrent bulk requests; each already carries up to
-                // BATCH_DOWNLOAD_SIZE chunks, so modest fan-out saturates.
-                let batch_sem = Arc::new(Semaphore::new(concurrency.min(8)));
+                // Small files make a batch of a few hundred KB, so a handful at
+                // once leaves most of the link idle between round trips.
+                let batch_sem = Arc::new(Semaphore::new(concurrency.min(MAX_CONCURRENT_BATCHES)));
                 let batch_urls = Arc::new(batch_urls);
                 for group in batch_hashes.chunks(BATCH_DOWNLOAD_SIZE) {
                     let group: Vec<String> = group.to_vec();
@@ -806,7 +813,7 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
                     let sizes = all_missing_sizes.clone();
                     let urls = batch_urls.clone();
                     batch_set.spawn(async move {
-                        let _permit = sem
+                        let permit = sem
                             .acquire_owned()
                             .await
                             .map_err(|e| OakError::Http(e.to_string()))?;
@@ -915,7 +922,7 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
                                 }
                             }
                         }
-                        Ok(decoded)
+                        Ok((decoded, permit))
                     });
                 }
             }
@@ -948,7 +955,7 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
         };
         let drain_batches = async {
             while let Some(res) = batch_set.join_next().await {
-                let decoded =
+                let (decoded, _permit) =
                     res.map_err(|e| OakError::Http(format!("Batch task panicked: {e}")))??;
                 for (hash, data) in decoded {
                     store_chunk_flushing(Hash(hash), data)?;
