@@ -23,6 +23,19 @@ oak log -S parse_header        # commits that add or remove the literal string (
 oak log -G 'fn parse_\w+'      # commits with an added/removed line matching a regex (like git log -G)
 ```
 
+### Who wrote a line
+
+```bash
+oak blame src/parser/mod.rs            # commit, author and date of every line
+oak blame src/parser/mod.rs -L 40,60   # only lines 40 to 60
+oak blame src/parser/mod.rs --rev 1a2b3c4d
+oak blame src/parser/mod.rs --json     # machine-readable
+```
+
+Lines you haven't committed are marked `Not committed`. A line that reached `main` through a merge belongs to that squash commit; a line of your own branch belongs to your checkpoint. Renamed files are followed back through their old names.
+
+Blame uses the history you have. In a shallow clone, lines from before its oldest commit are marked `^` and carry that commit; a clone without `--shallow` has the rest.
+
 ### Read a remote branch's history without fetching it
 
 ```bash

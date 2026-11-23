@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use oak_core::{OakError, Result};
+use oak_core::{Hash, OakError, Repository, Result};
 
 use crate::commands::commit::resolve_effective_head;
 use crate::output;
@@ -22,14 +22,16 @@ pub fn run(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn current_head(path: &Path) -> Result<oak_core::Hash> {
+fn current_head(path: &Path) -> Result<Hash> {
     let ctx = crate::resolve::resolve(path)?;
     let repo = ctx.open()?;
+    head(repo.as_ref())?.ok_or(OakError::NoCommits)
+}
 
-    let head = match repo.get_current_branch_name().ok().flatten() {
-        Some(name) => resolve_effective_head(repo.as_ref(), &name)?,
-        None => repo.get_head()?,
-    };
-
-    head.ok_or(OakError::NoCommits)
+/// The HEAD commit, attached or detached.
+pub(crate) fn head(repo: &dyn Repository) -> Result<Option<Hash>> {
+    match repo.get_current_branch_name().ok().flatten() {
+        Some(name) => resolve_effective_head(repo, &name),
+        None => repo.get_head(),
+    }
 }

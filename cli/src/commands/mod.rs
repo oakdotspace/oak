@@ -395,6 +395,7 @@ mod tests {
 
 pub mod access;
 pub mod auth_status;
+pub mod blame;
 pub mod blob_fetch;
 pub mod branch;
 pub mod branch_close;

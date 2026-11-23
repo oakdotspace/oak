@@ -1504,6 +1504,21 @@ fn main() {
             }
         }
 
+        Commands::Blame(BlameArgs {
+            path,
+            rev,
+            lines,
+            json,
+        }) => commands::blame::run(
+            &cwd,
+            &commands::blame::Request {
+                path: &path,
+                rev: rev.as_deref(),
+                lines,
+                json,
+            },
+        ),
+
         Commands::Push {
             remote,
             force,
@@ -3550,6 +3565,7 @@ fn help_groups() -> Vec<HelpGroup> {
             CYAN,
             vec![
                 ("log", "Show commit history"),
+                ("blame", "Show which commit each line comes from"),
                 ("hash", "Print the current HEAD commit hash"),
                 ("agent state", "The repo's state and next actions, as JSON"),
                 (

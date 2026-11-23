@@ -8,7 +8,7 @@ First compiled from `oak <command> --help` at v0.101 and updated incrementally s
 - [Working tree](#working-tree): status, diff, commit, restore, reset, conflict, change capture/export
 - [Branches & tasks](#branches--tasks): branch, start, switch, desc, finish, close, split
 - [Review & merge](#review--merge): merge (approvals: [Groups](#approvals))
-- [History & inspection](#history--inspection): log, hash, agent state, doctor file/tree/refs
+- [History & inspection](#history--inspection): log, blame, hash, agent state, doctor file/tree/refs
 - [Sparse checkouts](#sparse-checkouts): sparse, restricted content
 - [Sync with the server](#sync-with-the-server): push, pull, fetch
 - [Account & repos](#account--repos): login/logout/whoami, auth status, repo list, repo visibility
@@ -462,6 +462,19 @@ the server before or after the merge. See
   defaults to 20, max 200). `--branch NAME` walks another branch (default
   `main`); `--from FULL_HASH` continues from a commit (the page's
   `recommended_next_commands`). Output is JSON; no paths, `-v`, `--oneline`, `-S`/`-G`
+
+### oak blame FILE
+- The commit, author and date of each line. Default: the working tree's
+  version, uncommitted lines marked (`commit: null`); `--rev HASH` (or unique
+  prefix, or branch) for a commit's
+- `-L START,END` (`START,+COUNT`; either end may be left out, 1-based)
+- `--json` — `kind: blame`; `hunks[]` (`start_line`, `line_count`, `commit`,
+  `boundary`, `source_path`, `source_line`, `lines`) over `commits[]`. At most
+  2000 lines or 512 KiB; `truncated` with the next `-L` command in
+  `recommended_next_commands`
+- Squash merges keep their lines, renames are followed. Local only, never
+  fetches: `boundary` (`^` in text; `history_incomplete`) means that commit or
+  an older one not stored here (shallow clone). Binary and missing files exit 2
 
 ### oak hash
 Print the current HEAD commit hash.

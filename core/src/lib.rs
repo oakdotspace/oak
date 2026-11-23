@@ -27,6 +27,8 @@ pub mod view;
 
 // Client-side local repository, gated behind the default `local-repo` feature.
 #[cfg(feature = "local-repo")]
+pub mod blame;
+#[cfg(feature = "local-repo")]
 pub mod sqlite;
 #[cfg(feature = "local-repo")]
 pub mod traits;

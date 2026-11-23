@@ -406,6 +406,16 @@ pub(super) enum Commands {
     // Args in their own struct, like `Diff` (debug stack frame).
     Log(LogArgs),
 
+    /// Show which commit each line of a file comes from
+    ///
+    /// Shows the working tree's version, with lines that are not committed
+    /// marked as such, or a commit's with --rev. Lines that arrived through a
+    /// merged branch belong to its squash merge. Renames are followed. Nothing
+    /// is fetched: in a shallow clone, a ^ marks lines from that commit or an
+    /// older one that isn't stored here.
+    // Args in their own struct, like `Diff` (debug stack frame).
+    Blame(BlameArgs),
+
     /// Push commits to remote server
     Push {
         /// Server URL. If omitted, OAK_REMOTE overrides the stored remote for this invocation.
@@ -2476,6 +2486,27 @@ pub(super) struct LogArgs {
     /// the listed branch head (continuation from next_command)
     #[arg(long, requires = "remote")]
     pub(super) from: Option<String>,
+}
+
+#[derive(clap::Args)]
+pub(super) struct BlameArgs {
+    /// The file to annotate
+    #[arg(value_name = "FILE")]
+    pub(super) path: String,
+
+    /// Annotate the file as of this commit (hash or unique prefix) or branch
+    #[arg(long, value_name = "HASH")]
+    pub(super) rev: Option<String>,
+
+    /// Only these lines, counting from 1: START,END or START,+COUNT. Either
+    /// end may be left out
+    #[arg(short = 'L', long = "lines", value_name = "START,END")]
+    pub(super) lines: Option<oak_cli::commands::blame::LineRange>,
+
+    /// Emit machine-readable JSON: at most 2000 lines, with the command for
+    /// the rest in recommended_next_commands
+    #[arg(long)]
+    pub(super) json: bool,
 }
 
 #[derive(clap::Args)]

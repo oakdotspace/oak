@@ -1653,7 +1653,7 @@ fn old_bytes_for(
     }
 }
 
-fn read_blob_bytes(repo: &dyn Repository, hash: &Hash) -> Result<Vec<u8>> {
+pub(crate) fn read_blob_bytes(repo: &dyn Repository, hash: &Hash) -> Result<Vec<u8>> {
     // The canonical empty blob needs no stored payload; missing nonempty
     // objects, however, are unavailable content, never an empty diff side.
     if hash == &oak_core::hash_bytes(&[]) {

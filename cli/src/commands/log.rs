@@ -393,8 +393,7 @@ fn walk_history_from_branch_filtered(
     walk_ancestry_filtered(repo, head, cap, keep)
 }
 
-/// The closed branch a repo move keeps the moved repo's rewritten history on.
-const IMPORTED_HISTORY_PREFIX: &str = "imported-history-";
+use oak_core::blame::IMPORTED_HISTORY_PREFIX;
 
 /// A merge that moved a repo into a directory: its history continues through
 /// the merge parent, so it reads as that directory's own log. An ordinary squash

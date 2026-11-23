@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use crate::blame::PathRecord;
 use crate::{
     Blob, Branch, BranchStatus, ChunkInfo, Commit, FileChange, Hash, Manifest, ManifestEntry,
     MetadataKey, Result, Tree, TreeEntry,
@@ -116,6 +117,15 @@ pub trait Repository: Send + Sync {
             backend: "default",
             op: "get_tree",
         })
+    }
+
+    /// The entry called `name` in one tree. The outer `None` means the tree
+    /// itself is not stored. Meant for read-only history walks: unlike
+    /// [`Repository::get_tree`], it need not check the tree against its hash.
+    fn get_tree_entry(&self, tree: &Hash, name: &str) -> Result<Option<Option<TreeEntry>>> {
+        Ok(self
+            .get_tree(tree)?
+            .map(|tree| tree.entries.into_iter().find(|entry| entry.name == name)))
     }
 
     fn has_tree(&self, hash: &Hash) -> Result<bool> {
@@ -255,6 +265,38 @@ pub trait Repository: Send + Sync {
     // Commit operations
     fn store_commit(&self, commit: &Commit) -> Result<()>;
     fn get_commit(&self, hash: &Hash) -> Result<Option<Commit>>;
+    /// [`Repository::get_commit`] without the file changes: `files` is empty.
+    fn get_commit_header(&self, hash: &Hash) -> Result<Option<Commit>> {
+        Ok(self.get_commit(hash)?.map(|mut commit| {
+            commit.files = Vec::new();
+            commit
+        }))
+    }
+    /// What `commit`'s recorded file changes say about `path`, reading at most
+    /// `limit` of them.
+    fn get_path_record(&self, commit: &Hash, path: &str, limit: usize) -> Result<PathRecord> {
+        let files = self
+            .get_commit(commit)?
+            .map(|commit| commit.files)
+            .unwrap_or_default();
+        Ok(PathRecord::find(
+            files
+                .into_iter()
+                .map(|file| (file.path, file.change_type, file.old_path)),
+            path,
+            limit,
+        ))
+    }
+    /// Up to `limit` stored commits whose hash starts with `prefix`.
+    fn commits_with_prefix(&self, prefix: &str, limit: usize) -> Result<Vec<Hash>> {
+        Ok(self
+            .get_all_commits()?
+            .into_iter()
+            .map(|commit| commit.hash)
+            .filter(|hash| hash.as_str().starts_with(prefix))
+            .take(limit)
+            .collect())
+    }
     fn has_commit(&self, hash: &Hash) -> Result<bool>;
     fn get_commits_for_branch(&self, branch_name: &str) -> Result<Vec<Commit>>;
     fn get_commits_since(&self, branch_name: &str, since: Option<&Hash>) -> Result<Vec<Commit>>;

@@ -120,6 +120,7 @@ commit around it. Details:
 | `git diff` | `oak diff --print` |
 | `git diff main...HEAD` | `oak diff --branch` |
 | `git log -S term` | `oak log -S term` |
+| `git blame` | `oak blame FILE [-L 10,20] --json` |
 | `git push` | `oak push` (first push of a new repo: `oak push --repo ORG/REPO`) |
 | `git pull` / `git fetch` | `oak pull` / `oak fetch` (main only) |
 | merge a PR | `oak merge` (squash, server-side) |

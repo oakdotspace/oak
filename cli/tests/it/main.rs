@@ -14,6 +14,7 @@
 mod access_remote;
 mod agent_json;
 mod approve;
+mod blame;
 mod blob_fetch;
 mod branch_assessment_robustness;
 mod case_renames;

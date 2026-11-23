@@ -1142,7 +1142,7 @@ pub fn resolve_commit_ref(repo: &dyn Repository, reference: &str) -> Result<Hash
 
     // Full hash: try directly.
     if let Ok(h) = Hash::from_hex(reference) {
-        if repo.get_commit(&h)?.is_some() {
+        if repo.has_commit(&h)? {
             return Ok(h);
         }
         return Err(OakError::CommitNotFound(reference.to_string()));
@@ -1158,12 +1158,7 @@ pub fn resolve_commit_ref(repo: &dyn Repository, reference: &str) -> Result<Hash
         return Err(OakError::InvalidHash(reference.to_string()));
     }
 
-    let mut matches: Vec<Hash> = repo
-        .get_all_commits()?
-        .into_iter()
-        .map(|c| c.hash)
-        .filter(|h| h.as_str().starts_with(reference))
-        .collect();
+    let mut matches = repo.commits_with_prefix(&reference.to_ascii_lowercase(), 1000)?;
 
     match matches.len() {
         0 => Err(OakError::CommitNotFound(reference.to_string())),

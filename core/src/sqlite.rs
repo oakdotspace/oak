@@ -272,6 +272,36 @@ fn zstd_decompress(data: &[u8]) -> Result<Vec<u8>> {
 /// context and output buffer per thread. Tree frames don't record their
 /// decoded size, so the buffer grows on demand; rows past `MAX_REUSED` (or
 /// corrupt ones) go through the streaming decoder, which reports the error.
+/// The line for `name` in a tree's canonical listing, whose lines are
+/// `kind\tname\thash\tmode`. They are sorted by name, so bisect; a listing in
+/// another order is read through.
+fn find_tree_line<'a>(listing: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
+    fn name_of(line: &[u8]) -> &[u8] {
+        line.split(|b| *b == b'\t').nth(1).unwrap_or_default()
+    }
+    let (mut low, mut high) = (0, listing.len());
+    while low < high {
+        let middle = low + (high - low) / 2;
+        let start = listing[low..middle]
+            .iter()
+            .rposition(|b| *b == b'\n')
+            .map_or(low, |at| low + at + 1);
+        let end = listing[middle..high]
+            .iter()
+            .position(|b| *b == b'\n')
+            .map_or(high, |at| middle + at);
+        let line = &listing[start..end];
+        match name_of(line).cmp(name) {
+            std::cmp::Ordering::Equal => return Some(line),
+            std::cmp::Ordering::Less => low = end + 1,
+            std::cmp::Ordering::Greater => high = start.saturating_sub(1).max(low),
+        }
+    }
+    listing
+        .split(|b| *b == b'\n')
+        .find(|line| name_of(line) == name)
+}
+
 fn zstd_decompress_tree(data: &[u8]) -> Result<Vec<u8>> {
     use std::cell::RefCell;
     const INITIAL: usize = 64 * 1024;
@@ -1191,9 +1221,25 @@ impl SqliteRepository {
     /// SQLite locking remains enabled (WAL coordination sidecars may be used).
     /// Mutating Repository methods fail on this connection.
     pub fn open_read_only(db_path: &Path) -> Result<Self> {
+        Self::open_read_only_with(db_path, "")
+    }
+
+    /// [`SqliteRepository::open_read_only`] for commands that walk history:
+    /// thousands of small lookups, for which the file is mapped and more of
+    /// it kept in memory.
+    pub fn open_history(db_path: &Path) -> Result<Self> {
+        Self::open_read_only_with(
+            db_path,
+            "PRAGMA mmap_size = 1073741824; PRAGMA cache_size = -32768;",
+        )
+    }
+
+    fn open_read_only_with(db_path: &Path, pragmas: &str) -> Result<Self> {
         let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|e| OakError::Database(e.to_string()))?;
         conn.busy_timeout(std::time::Duration::from_millis(100))
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        conn.execute_batch(pragmas)
             .map_err(|e| OakError::Database(e.to_string()))?;
         conn.execute_batch("BEGIN DEFERRED")
             .map_err(|e| OakError::Database(e.to_string()))?;
@@ -2781,6 +2827,41 @@ impl Repository for SqliteRepository {
         }
     }
 
+    /// Reads one line of the stored listing instead of building the tree. The
+    /// listing is not hashed again: a history walk makes thousands of these.
+    fn get_tree_entry(&self, tree: &Hash, name: &str) -> Result<Option<Option<TreeEntry>>> {
+        if tree == &Tree::empty_hash() {
+            return Ok(Some(None));
+        }
+        let content: Option<Option<Vec<u8>>> = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn
+                .prepare_cached("SELECT content FROM trees WHERE hash = ?1")
+                .map_err(|e| OakError::Database(e.to_string()))?;
+            stmt.query_row(params![tree.as_str()], |row| row.get(0))
+                .optional()
+                .map_err(|e| OakError::Database(e.to_string()))?
+        };
+        let content = match content {
+            None => return Ok(None),
+            // Legacy row storage.
+            Some(None) => {
+                return Ok(self
+                    .get_tree(tree)?
+                    .map(|tree| tree.entries.into_iter().find(|entry| entry.name == name)))
+            }
+            Some(Some(content)) => content,
+        };
+        self.tree_reads.fetch_add(1, Ordering::Relaxed);
+        let raw = zstd_decompress_tree(&content)?;
+        let line = find_tree_line(&raw, name.as_bytes());
+        let Some(line) = line else {
+            return Ok(Some(None));
+        };
+        let found = Tree::from_canonical_bytes(tree.clone(), line)?;
+        Ok(Some(found.entries.into_iter().next()))
+    }
+
     fn has_tree(&self, hash: &Hash) -> Result<bool> {
         if hash == &Tree::empty_hash() {
             return Ok(true);
@@ -3351,6 +3432,89 @@ impl Repository for SqliteRepository {
             timestamp,
             files,
         }))
+    }
+
+    fn get_commit_header(&self, hash: &Hash) -> Result<Option<Commit>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT branch_name, parent_hash, merge_parent_hash, manifest_hash, author, \
+                 message, timestamp FROM commits WHERE hash = ?1",
+            )
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        let row = stmt
+            .query_row(params![hash.as_str()], |row| {
+                Ok((
+                    Commit {
+                        hash: hash.clone(),
+                        branch_name: row.get(0)?,
+                        parent_hash: row.get::<_, Option<String>>(1)?.map(Hash),
+                        merge_parent_hash: row.get::<_, Option<String>>(2)?.map(Hash),
+                        manifest_hash: Hash(row.get(3)?),
+                        author: row.get(4)?,
+                        message: row.get(5)?,
+                        timestamp: chrono::DateTime::UNIX_EPOCH,
+                        files: Vec::new(),
+                    },
+                    row.get::<_, String>(6)?,
+                ))
+            })
+            .optional()
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        let Some((mut commit, timestamp)) = row else {
+            return Ok(None);
+        };
+        commit.timestamp = chrono::DateTime::parse_from_rfc3339(&timestamp)
+            .map_err(|e| OakError::Database(e.to_string()))?
+            .with_timezone(&chrono::Utc);
+        Ok(Some(commit))
+    }
+
+    fn get_path_record(
+        &self,
+        commit: &Hash,
+        path: &str,
+        limit: usize,
+    ) -> Result<crate::blame::PathRecord> {
+        let conn = self.conn.lock().unwrap();
+        let mut failed = None;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT path, change_type, old_path FROM commit_files WHERE commit_hash = ?1",
+            )
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![commit.as_str()], |row| {
+                let change_type = match row.get_ref(1)?.as_str()? {
+                    "added" => ChangeType::Added,
+                    "deleted" => ChangeType::Deleted,
+                    "renamed" => ChangeType::Renamed,
+                    _ => ChangeType::Modified,
+                };
+                Ok((row.get(0)?, change_type, row.get(2)?))
+            })
+            .map_err(|e| OakError::Database(e.to_string()))?
+            .map_while(|row| row.map_err(|e| failed = Some(e)).ok());
+        let record = crate::blame::PathRecord::find(rows, path, limit);
+        match failed {
+            Some(e) => Err(OakError::Database(e.to_string())),
+            None => Ok(record),
+        }
+    }
+
+    fn commits_with_prefix(&self, prefix: &str, limit: usize) -> Result<Vec<Hash>> {
+        let conn = self.conn.lock().unwrap();
+        // 'g' sorts after every hex digit, so the range is the prefix.
+        let mut stmt = conn
+            .prepare_cached("SELECT hash FROM commits WHERE hash >= ?1 AND hash < ?2 LIMIT ?3")
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        let hashes = stmt
+            .query_map(params![prefix, format!("{prefix}g"), limit as i64], |row| {
+                row.get(0).map(Hash)
+            })
+            .and_then(|rows| rows.collect())
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        Ok(hashes)
     }
 
     fn repair_commit_fields(&self, verified: &Commit) -> Result<bool> {

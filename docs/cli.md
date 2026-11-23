@@ -383,6 +383,14 @@ oak log --remote --json [--branch NAME] [--from HASH] [-n N]
 
 Show history, full-screen on a terminal. `-S` finds commits that add or remove a string, `-G` commits with a changed line matching a regex. `--remote` reads a branch's history from the server without fetching it.
 
+### oak blame
+
+```text
+oak blame FILE [--rev HASH] [-L START,END] [--json]
+```
+
+Show the commit, author and date each line of a file comes from. Without `--rev` (a commit hash, unique prefix or branch) the lines are the working tree's, and ones you haven't committed say so. `-L` (`--lines`) limits it to some lines: `10,20`, `10,+5`, `10` (to the end) or `,20`. Renames are followed. Reads local history only; see [history](history.md#who-wrote-a-line).
+
 ### oak hash
 
 ```text
