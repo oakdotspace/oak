@@ -166,7 +166,7 @@ pub fn default_scratch_dir(remote: &str, repo: &str) -> Result<PathBuf> {
 
 /// Where a finished import keeps its commit map: beside the scratch
 /// directory, which is removed.
-fn commit_map_path(scratch: &Path) -> PathBuf {
+pub(crate) fn commit_map_path(scratch: &Path) -> PathBuf {
     let name = scratch
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())

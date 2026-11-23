@@ -151,6 +151,15 @@ oak bridge pull repo.git --repo ORG/REPO
   refused as before, and `oak bridge push` sends `main` out. Because push
   takes up the history Oak was imported from, it can write to the same git
   repository the import came from.
+- **`oak merge` while git leads** is a request. The merge endpoint records
+  it (the branch and the head asked for) and answers with a typed 409,
+  `merge_requested_in_git`, which the CLI reports as "merge requested" and
+  exit 0. `oak bridge branches` reads the pending requests, squash-merges
+  each branch's pull request on GitHub at the git commit that head was sent
+  as, and writes back what happened. Git's checks and branch rules decide;
+  a refusal is stored with GitHub's reason and shown on the next request.
+  A request for a head the branch has moved past is answered as failed, so
+  nothing is merged that wasn't asked for.
 - **Switching leader** is a person's call, to be made when both sides are at
   the same commit. The server doesn't check that yet.
 
@@ -227,6 +236,39 @@ Tried against a GitHub repository on 2026-11-22: an imported repository was
 taken up, the state ref was accepted under `refs/oak/bridge`, and an Oak
 branch arrived as a pull request with its one changed file.
 
+## What exists: hosted links
+
+Everything above is commands someone has to run. A link can instead be
+marked hosted (`oak bridge lead ... --hosted on`), and the server then runs
+them itself.
+
+- **The server runs the CLI.** For each hosted link, when a run is due, the
+  server starts `oak bridge push`, `oak bridge pull` (when git leads) and
+  `oak bridge branches` as child processes in a working folder of the
+  link's own. There is one implementation of the bridge, and the server adds
+  only "when" and "where".
+- **It acts as a person.** A run uses a session made for it, for the owner or
+  admin who turned hosting on, and deletes it afterwards. What the bridge may
+  do is what that person may do, and the audit log names them.
+- **A run is due** when one was asked for (a GitHub webhook, a merge
+  requested in Oak, hosting being turned on) or the last one is older than
+  an interval. Runs go one at a time.
+- **The webhook is only a nudge.** `POST /api/github/webhook` checks GitHub's
+  signature and, if the delivery names a repository a hosted link points at,
+  asks for a run. What the run does comes from reading git and GitHub.
+- **A child process gets an environment built from nothing**: a path, a home
+  folder inside the link's folder, the session, and the GitHub App's id and
+  key path. Nothing else of the server's is passed on.
+- **State.** The link's row records when the last run was, whether it
+  worked, and each step's receipt or error. The working folder is a cache.
+
+Two pieces of the CLI exist for this. `oak bridge pull --git URL` keeps its
+own mirror (clone, then fetch), and `--map-from CHECKOUT` rebuilds the pull's
+commit map from the pairs `oak bridge push` keeps in the git repository, so a
+machine that didn't do the import can carry it on. And `oak bridge push` no
+longer fails when the git branch is only ahead of Oak: it records the pairing
+and reports `git_ahead`.
+
 ## What comes next
 
 The aim is a two-way bridge with a forge such as GitHub, so that adopting Oak
@@ -249,11 +291,11 @@ Phases:
 2. Two-way with a forge while git leads `main`. Done: Oak branches as git
    branches and pull requests, GitHub App sign-in, commits made on a pull
    request's git branch coming back into the Oak branch (`main` merged in
-   git included), and pull requests opened in git becoming Oak branches.
-   Still to build: pull requests from forks, `oak merge`
-   merging the pull request, webhooks so a run starts on a push instead of a
-   schedule, a service account as the bridge's identity in place of an
-   owner's credential, and a hosted runner.
+   git included), pull requests opened in git becoming Oak branches, and
+   `oak merge` merging the pull request. Still to build: pull requests from
+   forks, a service account as the bridge's identity in place of an
+   owner's session, a page in repo Settings for the link, and running more
+   than one link at a time.
 3. Oak leads `main`, and detach.
 4. By demand: other forges, large files through LFS pointers, keeping raw git
    commit headers so `oak export` reproduces every original git id after a

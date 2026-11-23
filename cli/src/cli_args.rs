@@ -1474,6 +1474,17 @@ pub(super) enum BridgeCommands {
         #[arg(long, value_name = "DIR")]
         scratch: Option<PathBuf>,
 
+        /// The git repository's URL. With it, PATH is kept as a mirror of
+        /// that repository: cloned if it isn't there, fetched if it is.
+        #[arg(long, value_name = "GIT_URL")]
+        git: Option<String>,
+
+        /// A checkout `oak bridge push` has run in. When this machine has
+        /// no commit map for the repository yet, the map is taken from that
+        /// checkout's bridge state.
+        #[arg(long = "map-from", value_name = "CHECKOUT")]
+        map_from: Option<PathBuf>,
+
         /// Emit one JSON receipt on stdout; progress goes to stderr.
         #[arg(long)]
         json: bool,
@@ -1506,6 +1517,11 @@ pub(super) enum BridgeCommands {
         /// The git branch that goes with main (default: main).
         #[arg(long = "git-branch", value_name = "NAME")]
         git_branch: Option<String>,
+
+        /// on: the server keeps the two sides in step itself, acting as
+        /// you, so nobody has to run `oak bridge`. off: stop that.
+        #[arg(long, value_name = "on|off", value_parser = ["on", "off"])]
+        hosted: Option<String>,
 
         /// Remote server URL (overrides OAK_REMOTE).
         #[arg(

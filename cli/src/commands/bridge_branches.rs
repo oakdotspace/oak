@@ -38,6 +38,7 @@ pub struct BranchOutcome {
     pub name: String,
     /// `written`, `brought_in` (git's commits went into the Oak branch),
     /// `created_in_oak` (a pull request opened in git got an Oak branch),
+    /// `merged_in_git` (a merge asked for in Oak merged the pull request),
     /// `unchanged`, `skipped`, `closed_in_oak` or `closed_in_git`.
     pub action: &'static str,
     /// Why, for `skipped` and the two closes.
@@ -185,6 +186,39 @@ impl GitHub {
             }
             _ => Err(Self::refusal("open a pull request", status, &response)),
         }
+    }
+
+    /// Squash-merge a pull request at `sha`. `Ok(Err(why))` is GitHub
+    /// declining (not mergeable, a required check, a rule).
+    async fn merge(
+        &self,
+        number: u64,
+        sha: &str,
+        title: Option<&str>,
+        body: Option<&str>,
+    ) -> Result<std::result::Result<String, String>> {
+        let mut request = json!({ "merge_method": "squash", "sha": sha });
+        if let Some(title) = title {
+            request["commit_title"] = json!(format!("{title} (#{number})"));
+        }
+        if let Some(body) = body {
+            request["commit_message"] = json!(body);
+        }
+        let (status, response) = self
+            .send(
+                self.request(reqwest::Method::PUT, &format!("/pulls/{number}/merge"))
+                    .json(&request),
+            )
+            .await?;
+        if status == 200 && response["merged"].as_bool() == Some(true) {
+            return Ok(Ok(response["sha"].as_str().unwrap_or_default().to_string()));
+        }
+        Ok(Err(format!(
+            "{status} {}",
+            response["message"]
+                .as_str()
+                .unwrap_or("no reason was given")
+        )))
     }
 
     async fn update(&self, number: u64, patch: Value) -> Result<()> {
@@ -628,6 +662,77 @@ async fn bring_in(incoming: Incoming<'_>) -> Result<std::result::Result<BroughtI
         oak_head: new_head.to_string(),
         same_files: oak_head == state.oak_head,
     }))
+}
+
+/// A merge asked for on the server while git leads `main`.
+struct MergeRequest {
+    id: i64,
+    branch: String,
+    head: String,
+}
+
+/// The merges waiting for the bridge. None when the server has no such
+/// list (an older server, or a caller who isn't an owner or admin): then
+/// there is nothing for this run to carry out.
+async fn pending_merge_requests(remote: &super::branch::RemoteIdentity) -> Vec<MergeRequest> {
+    let url = format!(
+        "{}/api/{}/{}/git-link/merge-requests",
+        remote.remote_url, remote.owner, remote.repo_name
+    );
+    let mut request = crate::http::api_client().get(&url);
+    if let Some(token) = remote.token.as_deref() {
+        request = request.header("authorization", format!("Bearer {token}"));
+    }
+    let Ok(response) = request.send().await else {
+        return Vec::new();
+    };
+    if !response.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(body) = response.json::<Value>().await else {
+        return Vec::new();
+    };
+    body["merge_requests"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .filter_map(|r| {
+                    Some(MergeRequest {
+                        id: r["id"].as_i64()?,
+                        branch: r["branch"].as_str()?.to_string(),
+                        head: r["head"].as_str()?.to_string(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Tell the server what became of a merge request.
+async fn answer_merge_request(
+    remote: &super::branch::RemoteIdentity,
+    id: i64,
+    merged: bool,
+    detail: &str,
+) -> Result<()> {
+    let url = format!(
+        "{}/api/{}/{}/git-link/merge-requests/{id}",
+        remote.remote_url, remote.owner, remote.repo_name
+    );
+    let mut request = crate::http::api_client()
+        .post(&url)
+        .json(&json!({ "merged": merged, "detail": detail }));
+    if let Some(token) = remote.token.as_deref() {
+        request = request.header("authorization", format!("Bearer {token}"));
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|e| OakError::Http(e.to_string()))?;
+    if !response.status().is_success() {
+        return Err(crate::http::server_error(response).await);
+    }
+    Ok(())
 }
 
 /// A pull request that was opened in git, to make an Oak branch for.
@@ -1285,6 +1390,76 @@ pub async fn sync(
         if changed {
             write_state(&cache, &state, &cursor)?;
             push_refs(&cache, &[])?;
+        }
+    }
+
+    // 6. Merges asked for in Oak while git leads main: merge each branch's
+    //    pull request, and tell the server what git said.
+    if let (Some(github), true) = (&github, pushed) {
+        for request in pending_merge_requests(&remote).await {
+            let st = state.branches.get(&request.branch).cloned();
+            let row = |action: &'static str, reason: Option<String>| {
+                let mut row = outcome(&request.branch, action, reason, st.as_ref());
+                if let Some(number) = st.as_ref().and_then(|s| s.pull_request) {
+                    row.pull_request_url =
+                        Some(format!("https://github.com/{}/pull/{number}", github.repo));
+                }
+                row
+            };
+            let Some(branch) = open.iter().find(|b| b.name == request.branch) else {
+                answer_merge_request(&remote, request.id, false, "the branch is no longer open")
+                    .await?;
+                continue;
+            };
+            // Not on GitHub as a pull request yet (it was skipped above):
+            // the request waits for a later run.
+            let Some((st_now, number)) = st
+                .as_ref()
+                .and_then(|s| s.pull_request.map(|number| (s, number)))
+            else {
+                continue;
+            };
+            if branch.head.as_deref() != Some(request.head.as_str())
+                || st_now.oak_head != request.head
+            {
+                let why = "the branch changed after the merge was asked for; ask again";
+                answer_merge_request(&remote, request.id, false, why).await?;
+                outcomes.retain(|o| o.name != request.branch);
+                outcomes.push(row("skipped", Some(format!("not merged: {why}"))));
+                continue;
+            }
+            let (title, body) = match &st_now.git_branch {
+                // The pull request's own title and body.
+                Some(_) => (None, None),
+                None => {
+                    let description = branch.description.as_deref().unwrap_or_default().trim();
+                    let (first, rest) = description.split_once('\n').unwrap_or((description, ""));
+                    let title = if first.trim().is_empty() {
+                        request.branch.clone()
+                    } else {
+                        first.trim().to_string()
+                    };
+                    (Some(title), Some(rest.trim().to_string()))
+                }
+            };
+            match github
+                .merge(number, &st_now.git_tip, title.as_deref(), body.as_deref())
+                .await?
+            {
+                Ok(sha) => {
+                    answer_merge_request(&remote, request.id, true, &sha).await?;
+                    outcomes.retain(|o| o.name != request.branch);
+                    outcomes.push(row("merged_in_git", None));
+                }
+                Err(why) => {
+                    answer_merge_request(&remote, request.id, false, &why).await?;
+                    outcomes.retain(|o| o.name != request.branch);
+                    outcomes.push(row(
+                        "skipped",
+                        Some(format!("GitHub didn't merge its pull request: {why}")),
+                    ));
+                }
+            }
         }
     }
 

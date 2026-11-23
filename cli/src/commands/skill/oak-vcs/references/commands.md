@@ -1086,7 +1086,8 @@ moves the git branch forward. A git branch holding the history the Oak repo
 was imported from is taken up as it is (`commits_adopted`) and Oak's newer
 commits go on top. If the branch holds other commits that didn't come
 from Oak, or Oak's history no longer contains the last mirrored commit, it
-stops with exit 1 and changes nothing. A commit that changes no file this
+stops with exit 1 and changes nothing. If the git branch is only ahead of Oak
+(`git_ahead: true`), nothing is written and the run succeeds. A commit that changes no file this
 clone holds gets no git commit (`commits_unchanged`). Receipt
 `kind: bridge_push`: `oak_head`, `git_head`, `commits_written`,
 `commits_mapped`, `pushed`.
@@ -1107,26 +1108,37 @@ branch") is merged into the Oak branch too. A pull request opened in git
 gets an Oak branch of the same name (`created_in_oak`), which then syncs with
 that git branch. A branch is skipped, with the reason, when both sides
 changed the same file or the git branch was rewritten; `--prefer-oak BRANCH`
-then puts Oak's files on top of git's commits. Receipt
+then puts Oak's files on top of git's commits. While git leads main, a merge
+asked for with `oak merge` is carried out here: the branch's pull request is
+squash-merged on GitHub at the commit that was asked for (`merged_in_git`),
+or GitHub's refusal is reported back. Receipt
 `kind: bridge_branches`: `branches[]` with `action` (`written`, `brought_in`,
-`created_in_oak`, `unchanged`, `skipped`, `closed_in_oak`, `closed_in_git`), `reason`, `git_branch`, `pull_request`, `pull_request_url`.
+`created_in_oak`, `merged_in_git`, `unchanged`, `skipped`, `closed_in_oak`, `closed_in_git`), `reason`, `git_branch`, `pull_request`, `pull_request_url`.
 
-### oak bridge lead [git|oak|off] --repo ORG/REPO [--git GIT_URL] [--git-branch NAME] [--json]
+### oak bridge lead [git|oak|off] --repo ORG/REPO [--git GIT_URL] [--git-branch NAME] [--hosted on|off] [--json]
 Show (no value) or set which side leads `main` for a repo linked to a git
 repository. `git`: main follows the git branch; `oak bridge pull` brings its
 commits in and merges, uploads and reverts on the server are refused (409),
-so the two can't diverge. `oak`: main is made in Oak and `oak bridge push`
+so the two can't diverge; `oak merge` records the merge instead (exit 0,
+`merged: false, merge_requested: true`) and the next `oak bridge branches`
+merges the branch's pull request in git. `oak`: main is made in Oak and `oak bridge push`
 sends it out. `off` removes the link. Setting takes an org owner or admin;
-`--git` is needed the first time. Receipt `kind: bridge_lead`: `linked`,
-`leader`, `git_url`, `git_branch`.
+`--git` is needed the first time. `--hosted on` has the server run the bridge
+itself (as you) on servers set up for it, so nobody has to run
+`oak bridge push|pull|branches`; the receipt then shows `last_run_at`,
+`last_run_ok` and `last_run_detail`. Receipt `kind: bridge_lead`: `linked`,
+`leader`, `git_url`, `git_branch`, `hosted`.
 
-### oak bridge pull PATH --repo ORG/REPO [-r REMOTE] [--scratch DIR] [--json]
+### oak bridge pull PATH --repo ORG/REPO [-r REMOTE] [--scratch DIR] [--git GIT_URL] [--map-from CHECKOUT] [--json]
 For a repo imported with `oak import` whose main follows git
 (`oak bridge lead git`): publish the commits the git repository at PATH has
 gained since the last run onto main, one Oak commit per git commit, as the
 import did. `git fetch` first; it reads PATH's HEAD. It starts from the commit
 map the import (or the last run) kept, so run it where the import ran or pass
-that `--scratch`. Needs an org owner or admin's credential. A run with nothing
+that `--scratch`. `--git GIT_URL` keeps PATH as a mirror of that repository
+(cloned or fetched for you); `--map-from CHECKOUT` takes the commit map from a
+checkout `oak bridge push` ran in when this machine has none. Needs an org
+owner or admin's credential. A run with nothing
 new publishes nothing. Receipt `kind: bridge_pull` with import's fields
 (`published_commit_count`, `total_commit_count`, `head`).
 

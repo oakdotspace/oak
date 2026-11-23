@@ -920,8 +920,9 @@ fn bridge_push_rebuilds_lost_state_without_rewriting_the_branch() {
     );
 }
 
-/// A commit on the git branch that didn't come from Oak stops the bridge,
-/// and the git repository is left as it was.
+/// A commit on the git branch that didn't come from Oak is never written
+/// over: alone it means git is ahead, and with new Oak commits beside it the
+/// bridge stops.
 #[test]
 fn bridge_push_stops_when_the_git_branch_has_other_commits() {
     let sb = Sandbox::new();
@@ -945,21 +946,25 @@ fn bridge_push_stops_when_the_git_branch_has_other_commits() {
     sb.git(&other, &["push", "-q", "origin", "HEAD:main"]);
     let stray = remote_log(&sb, &remote);
 
-    // With nothing new in Oak, and with something new: stopped both times.
-    for round in 0..2 {
-        if round == 1 {
-            write(&dir, "e.txt", "e\n");
-            sb.oak_ok(&dir, &["commit"]);
-        }
-        let out = sb.oak(&dir, &["bridge", "push"]);
-        assert!(!out.status.success(), "round {round}");
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            stderr.contains("only moves the git branch forward"),
-            "round {round}: {stderr}"
-        );
-        assert_eq!(remote_log(&sb, &remote), stray, "round {round}");
-    }
+    // With nothing new in Oak, git is simply ahead: nothing is written, and
+    // the receipt says so.
+    let ahead = sb.oak_json(&dir, &["bridge", "push", "--json"]);
+    assert_eq!(ahead["git_ahead"], true, "{ahead}");
+    assert_eq!(ahead["commits_written"], 0, "{ahead}");
+    assert_eq!(remote_log(&sb, &remote), stray);
+
+    // With something new in Oak as well, the two have gone separate ways,
+    // and the bridge stops without touching the git branch.
+    write(&dir, "e.txt", "e\n");
+    sb.oak_ok(&dir, &["commit"]);
+    let out = sb.oak(&dir, &["bridge", "push"]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("only moves the git branch forward"),
+        "{stderr}"
+    );
+    assert_eq!(remote_log(&sb, &remote), stray);
 }
 
 /// A git branch with a history of its own is not overwritten.
@@ -1269,11 +1274,10 @@ fn bridge_push_takes_up_a_git_history_with_oak_commits_already_on_top() {
 }
 
 /// When git has moved on since the import, there is nothing for Oak to send
-/// and nothing is written: the message says git is ahead and how its commits
-/// come in.
+/// and nothing is written to the branch: the receipt says git is ahead.
 #[cfg(unix)]
 #[test]
-fn bridge_push_stops_when_git_is_ahead_of_what_oak_imported() {
+fn bridge_push_writes_nothing_when_git_is_ahead_of_what_oak_imported() {
     let sb = Sandbox::new();
     let source = sb.path("source");
     rich_git_repo(&sb, &source);
@@ -1300,7 +1304,7 @@ fn bridge_push_stops_when_git_is_ahead_of_what_oak_imported() {
     );
     let theirs = git_log(&sb, &source);
 
-    let out = sb.oak(
+    let receipt = sb.oak_json(
         &work,
         &[
             "bridge",
@@ -1308,14 +1312,15 @@ fn bridge_push_stops_when_git_is_ahead_of_what_oak_imported() {
             source.join(".git").to_str().unwrap(),
             "--branch",
             &branch,
+            "--json",
         ],
     );
-    assert!(!out.status.success());
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("has commits Oak's")
-            && String::from_utf8_lossy(&out.stderr).contains("oak bridge pull"),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_eq!(receipt["git_ahead"], true, "{receipt}");
+    assert_eq!(receipt["up_to_date"], false, "{receipt}");
+    assert_eq!(receipt["commits_written"], 0, "{receipt}");
     assert_eq!(git_log(&sb, &source), theirs);
+    // The pairing up to Oak's head was recorded all the same.
+    let cursor: Value =
+        serde_json::from_str(&sb.git(&source, &["show", "refs/oak/bridge:cursor.json"])).unwrap();
+    assert_eq!(cursor["git_head"], theirs[1].as_str());
 }

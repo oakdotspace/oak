@@ -2415,6 +2415,12 @@ fn main() {
                         short(&outcome.git_head)
                     ));
                 }
+                if outcome.git_ahead {
+                    output::item(&format!(
+                        "Git branch '{}' has commits '{}' doesn't have yet; nothing was written to it. If git leads main, `oak bridge pull` brings them in",
+                        outcome.git_branch, outcome.oak_branch
+                    ));
+                }
                 if outcome.commits_adopted > 0 {
                     output::item(&format!(
                         "{} git commit(s) were already there and match the history Oak imported; they were left as they are",
@@ -2474,6 +2480,10 @@ fn main() {
                             "{} is on git branch {}{pull_request}{reason}",
                             branch.name, branch.git_branch
                         )),
+                        "merged_in_git" => output::success(&format!(
+                            "Merged the pull request for {}{pull_request}",
+                            branch.name
+                        )),
                         "created_in_oak" => output::success(&format!(
                             "Made Oak branch {} for the pull request from git branch {}{pull_request}",
                             branch.name, branch.git_branch
@@ -2505,21 +2515,36 @@ fn main() {
                 repo,
                 remote,
                 scratch,
+                git,
+                map_from,
                 json,
             } => (|| {
                 if json {
                     output::route_narration_to_stderr();
                 }
                 let remote = remote_arg_or_env_or_default(remote.as_deref())?;
+                let git_path = if path.is_absolute() {
+                    path
+                } else {
+                    cwd.join(path)
+                };
+                let scratch = match scratch {
+                    Some(dir) => dir,
+                    None => {
+                        commands::import::default_scratch_dir(remote.trim_end_matches('/'), &repo)?
+                    }
+                };
+                rt.block_on(commands::bridge::prepare_pull(
+                    &git_path,
+                    git.as_deref(),
+                    map_from.as_deref(),
+                    &scratch,
+                ))?;
                 let options = commands::import::ImportOptions {
-                    git_path: if path.is_absolute() {
-                        path
-                    } else {
-                        cwd.join(path)
-                    },
+                    git_path,
                     repo,
                     remote,
-                    scratch,
+                    scratch: Some(scratch),
                     window_commits: commands::import::DEFAULT_WINDOW_COMMITS,
                     window_bytes: commands::import::DEFAULT_WINDOW_BYTES,
                     window_trees: commands::import::DEFAULT_WINDOW_TREES,
@@ -2553,6 +2578,7 @@ fn main() {
                 repo,
                 git,
                 git_branch,
+                hosted,
                 remote,
                 json,
             } => (|| {
@@ -2563,6 +2589,7 @@ fn main() {
                     leader.as_deref(),
                     git.as_deref(),
                     git_branch.as_deref(),
+                    hosted.as_deref().map(|value| value == "on"),
                 ))?;
                 if json {
                     return print_receipt("bridge_lead", outcome);
@@ -2575,6 +2602,17 @@ fn main() {
                         "{repo}'s main leads: merge here, and `oak bridge push` sends main to the git repository"
                     )),
                     _ => output::success(&format!("{repo} has no git link")),
+                }
+                if outcome["hosted"].as_bool() == Some(true) {
+                    let last = match (
+                        outcome["last_run_at"].as_str(),
+                        outcome["last_run_ok"].as_bool(),
+                    ) {
+                        (Some(at), Some(true)) => format!("last run {at}"),
+                        (Some(at), _) => format!("last run {at} failed"),
+                        _ => "no run yet".to_string(),
+                    };
+                    output::item(&format!("The server keeps the two in step ({last})"));
                 }
                 if let Some(git) = outcome["git_url"].as_str() {
                     output::item(&format!(

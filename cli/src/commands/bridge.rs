@@ -135,7 +135,10 @@ pub struct PushOutcome {
     /// Git commits that were already there and were paired with the Oak
     /// commits imported from them, on the first run against such a branch.
     pub commits_adopted: u64,
-    /// Whether this run found nothing new to write.
+    /// The git branch has commits Oak's branch doesn't have yet. Nothing was
+    /// written to it; `oak bridge pull` brings them in when git leads.
+    pub git_ahead: bool,
+    /// Whether the two branches are at the same commit with nothing to do.
     pub up_to_date: bool,
     /// The git remote, when there is one.
     pub git: Option<String>,
@@ -156,6 +159,7 @@ impl PushOutcome {
             "commits_unchanged": self.commits_unchanged,
             "commits_mapped": self.commits_mapped,
             "commits_adopted": self.commits_adopted,
+            "git_ahead": self.git_ahead,
             "up_to_date": self.up_to_date,
             "git": self.git,
             "pushed": self.pushed,
@@ -1099,6 +1103,13 @@ fn adopt_git_history(
     git_tip: &str,
     state: &mut State,
 ) -> Result<Option<usize>> {
+    // Oak's head is already paired and git has only moved on from there:
+    // git is ahead, and there is nothing new to pair.
+    if let Some(mapped) = state.git_of.get(head) {
+        if cache.is_ancestor(mapped, git_tip)? {
+            return Ok(Some(0));
+        }
+    }
     let known = state.cursor.as_ref().map(|c| c.git_head.clone());
     let history = read_git_history(cache, git_tip, known.as_deref())?;
     let Some(tip_facts) = history.get(git_tip) else {
@@ -1329,17 +1340,13 @@ pub fn push(cwd: &Path, options: &PushOptions) -> Result<PushOutcome> {
         })?;
     // The git branch must now be exactly the head's commit. If it is ahead,
     // someone else's commits are on it.
+    // Ahead only by commits Oak doesn't have yet is no fault: git leads, or
+    // someone merged there. Nothing is written to the branch; the pairing
+    // made so far is still recorded.
+    let mut git_ahead = false;
     match cache.resolve(&branch_ref)? {
         Some(tip) if tip == git_head => {}
-        Some(tip) if cache.is_ancestor(&git_head, &tip)? => {
-            return Err(OakError::Git(format!(
-                "the git branch '{}' has commits Oak's '{}' doesn't have yet (git is at {}, Oak's head is {} there). If git leads main, bring them in with `oak bridge pull`; nothing was changed",
-                link.git_branch,
-                link.oak_branch,
-                short(&tip),
-                short(&git_head)
-            )));
-        }
+        Some(tip) if cache.is_ancestor(&git_head, &tip)? => git_ahead = true,
         Some(tip) => {
             return Err(diverged(format!(
                 "the git branch '{}' is at {}, which isn't the commit of the Oak head ({})",
@@ -1380,19 +1387,13 @@ pub fn push(cwd: &Path, options: &PushOptions) -> Result<PushOutcome> {
         // `--no-thin`: a thin pack is built against objects the remote has,
         // and in a cache without file contents git would fetch those just to
         // use them as delta bases.
+        let mut args = vec!["push", "--quiet", "--atomic", "--no-thin", REMOTE_NAME];
+        if !git_ahead {
+            args.push(&branch_spec);
+        }
+        args.push(&state_spec);
         cache
-            .run(
-                "push",
-                &[
-                    "push",
-                    "--quiet",
-                    "--atomic",
-                    "--no-thin",
-                    REMOTE_NAME,
-                    &branch_spec,
-                    &state_spec,
-                ],
-            )
+            .run("push", &args)
             .map_err(|e| match e {
                 OakError::Git(message)
                     if message.contains("non-fast-forward") || message.contains("fetch first") =>
@@ -1416,7 +1417,8 @@ pub fn push(cwd: &Path, options: &PushOptions) -> Result<PushOutcome> {
         commits_unchanged,
         commits_mapped: cursor.commits,
         commits_adopted: adopted,
-        up_to_date,
+        git_ahead,
+        up_to_date: up_to_date && !git_ahead,
         git: link.git,
         pushed,
         cache: cache.dir,
@@ -1475,6 +1477,7 @@ pub async fn lead(
     leader: Option<&str>,
     git: Option<&str>,
     git_branch: Option<&str>,
+    hosted: Option<bool>,
 ) -> Result<serde_json::Value> {
     let (owner, name) = super::parse_owner_repo(repo).map_err(|err| {
         OakError::InvalidArgument(format!(
@@ -1506,9 +1509,21 @@ pub async fn lead(
     };
 
     let current = read(send(with_auth(client.get(&url))).await?).await?;
-    let Some(leader) = leader else {
-        return Ok(current);
+    // Hosting can be changed on its own, keeping the leader.
+    let leader = match (leader, hosted) {
+        (Some(leader), _) => leader.to_string(),
+        (None, None) => return Ok(current),
+        (None, Some(_)) => current["leader"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| {
+                OakError::InvalidArgument(
+                    "this repository has no git link yet; say which side leads: `oak bridge lead git|oak --git <GIT_URL>`"
+                        .to_string(),
+                )
+            })?,
     };
+    let leader = leader.as_str();
     if leader == "off" {
         return read(send(with_auth(client.delete(&url))).await?).await;
     }
@@ -1526,11 +1541,14 @@ pub async fn lead(
         .map(str::to_string)
         .or_else(|| current["git_branch"].as_str().map(str::to_string))
         .unwrap_or_else(|| "main".to_string());
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "git_url": git_url,
         "git_branch": git_branch,
         "leader": leader,
     });
+    if let Some(hosted) = hosted {
+        body["hosted"] = serde_json::json!(hosted);
+    }
     read(send(with_auth(client.put(&url)).json(&body)).await?).await
 }
 
@@ -1584,6 +1602,13 @@ pub(crate) fn github_api() -> String {
 /// of its private key) installed on the repository. An app's token lasts an
 /// hour and is never stored.
 pub async fn github_token_for(cwd: &Path, options: &PushOptions) -> Result<Option<String>> {
+    let ctx = crate::resolve::resolve(cwd)?;
+    let link = resolve_link(&ctx.oak_dir, options)?;
+    github_token_for_url(link.git.as_deref()).await
+}
+
+/// [`github_token_for`], for a git URL.
+pub async fn github_token_for_url(git_url: Option<&str>) -> Result<Option<String>> {
     if let Some(token) = github_env_token() {
         return Ok(Some(token));
     }
@@ -1605,9 +1630,7 @@ pub async fn github_token_for(cwd: &Path, options: &PushOptions) -> Result<Optio
             ))
         }
     };
-    let ctx = crate::resolve::resolve(cwd)?;
-    let link = resolve_link(&ctx.oak_dir, options)?;
-    let Some(repo) = link.git.as_deref().and_then(github_repo) else {
+    let Some(repo) = git_url.and_then(github_repo) else {
         return Ok(None);
     };
     let pem = fs::read_to_string(&key_path).map_err(|e| {
@@ -1871,6 +1894,89 @@ pub(crate) fn write_one_commit(
             (m.trim_start_matches(':').parse::<u64>().ok()? == mark).then(|| oid.to_string())
         })
         .ok_or_else(|| OakError::Git("`git fast-import` didn't report the commit".to_string()))
+}
+
+/// Get a git repository ready for `oak bridge pull`.
+///
+/// With `git_url`, the mirror at `path` is made if it isn't there and
+/// fetched if it is, signed in to GitHub the way the rest of the bridge is.
+///
+/// With `map_from` (a checkout `oak bridge push` has run in) and no commit
+/// map of its own yet, the run's map is written from that checkout's bridge
+/// state. That is what lets a run start on a machine that didn't do the
+/// import: the pairs are the same ones, kept in the git repository.
+pub async fn prepare_pull(
+    path: &Path,
+    git_url: Option<&str>,
+    map_from: Option<&Path>,
+    scratch: &Path,
+) -> Result<()> {
+    if let Some(url) = git_url {
+        let token = github_token_for_url(Some(url)).await?;
+        let env = github_git_env(url, token.as_deref());
+        let run = |args: &[&str], cwd: Option<&Path>| -> Result<()> {
+            let mut cmd = Command::new("git");
+            if let Some(cwd) = cwd {
+                cmd.arg("-C").arg(cwd);
+            }
+            let out = cmd
+                .args(args)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+                .stdin(Stdio::null())
+                .output()
+                .map_err(git_spawn_error)?;
+            if out.status.success() {
+                Ok(())
+            } else {
+                Err(OakError::Git(format!(
+                    "`git {}` failed: {}",
+                    args.first().copied().unwrap_or_default(),
+                    String::from_utf8_lossy(&out.stderr).trim()
+                )))
+            }
+        };
+        if path.join("HEAD").exists() || path.join(".git").exists() {
+            run(&["remote", "set-url", "origin", url], Some(path))?;
+            run(&["fetch", "--quiet", "--prune", "origin"], Some(path))?;
+        } else {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let dest = path.to_string_lossy();
+            run(&["clone", "--quiet", "--mirror", url, dest.as_ref()], None)?;
+        }
+    }
+
+    if let Some(checkout) = map_from {
+        let kept = super::import::commit_map_path(scratch);
+        if !kept.exists() && !scratch.join("import.json").exists() {
+            let ctx = crate::resolve::resolve(checkout)?;
+            let cache_dir = bridge_dir(&ctx.oak_dir).join("git");
+            if cache_dir.join("HEAD").exists() {
+                let cache = GitCache {
+                    dir: cache_dir,
+                    env: Vec::new(),
+                };
+                let state = read_state(&cache)?;
+                let record = state.oid_bytes + OAK_HASH_BYTES;
+                let mut lines = String::with_capacity(state.records.len() * 2 + 64);
+                for chunk in state.records.chunks_exact(record) {
+                    lines.push_str(&hex(&chunk[..state.oid_bytes]));
+                    lines.push(' ');
+                    lines.push_str(&hex(&chunk[state.oid_bytes..]));
+                    lines.push('\n');
+                }
+                if !lines.is_empty() {
+                    if let Some(parent) = kept.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    crate::atomic_file::write_atomic(&kept, lines.as_bytes())?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

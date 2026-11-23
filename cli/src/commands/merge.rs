@@ -2566,6 +2566,37 @@ pub(crate) async fn merge_to_main_with_reply(
     if status == reqwest::StatusCode::CONFLICT {
         let body = reply.body.unwrap_or_default();
         let body = String::from_utf8_lossy(&body);
+        // Git leads this repository's main: the server recorded the merge
+        // for the bridge, which merges the branch's pull request in git.
+        // Only the typed code is read, never the server's text.
+        let requested_in_git = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("code")
+                    .and_then(|c| c.as_str().map(str::to_string))
+            })
+            .as_deref()
+            == Some("merge_requested_in_git");
+        if requested_in_git {
+            let wait = format!("oak branch wait {branch_name} --json");
+            if json {
+                return output::print_json(&serde_json::json!({
+                    "schema_version": 1,
+                    "kind": "merge",
+                    "branch": branch_name,
+                    "merged": false,
+                    "merge_requested": true,
+                    "lands_through": "git",
+                    "recommended_next_commands": [wait],
+                }));
+            }
+            output::success(&format!(
+                "Merge requested for '{branch_name}'. This repository's main follows a git repository, so the branch lands when its pull request is merged there; git's own checks and rules apply"
+            ));
+            output::item(&format!("To wait for it: {wait}"));
+            return Ok(());
+        }
         if let Some(refused) = super::approve::merge_refusal(branch_name, body.as_bytes()) {
             return Err(refused);
         }
