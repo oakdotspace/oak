@@ -11,10 +11,11 @@
 //! checkout of the same repository has checked out, and what `list`,
 //! `remove` and `prune` read.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use oak_core::{MetadataKey, OakError, Repository, Result};
+use oak_core::{MetadataKey, OakError, Repository, Result, StatCacheEntry};
 use serde::{Deserialize, Serialize};
 
 use crate::output;
@@ -52,7 +53,7 @@ struct Entry {
     home: Option<PathBuf>,
 }
 
-struct RegistryLock {
+pub(crate) struct RegistryLock {
     _file: fs::File,
 }
 
@@ -60,7 +61,7 @@ fn registry_path() -> Option<PathBuf> {
     crate::config_dir::path(REGISTRY_FILE)
 }
 
-fn lock_registry() -> Result<RegistryLock> {
+pub(crate) fn lock_registry() -> Result<RegistryLock> {
     let dir = crate::config_dir::dir()
         .ok_or_else(|| OakError::Io(std::io::Error::other("no config directory")))?;
     crate::config_dir::ensure_dir(&dir)?;
@@ -245,9 +246,80 @@ pub(crate) struct Prepared {
     /// What to delete if the checkout is abandoned: the folder, or only its
     /// `.oak` when the folder was there (empty) already.
     cleanup: Option<PathBuf>,
+    source_oak: PathBuf,
+    /// The source's stat cache when its database was copied: which of its
+    /// files match which blobs.
+    source_rows: HashMap<String, StatCacheEntry>,
+    /// Files were cloned in from the source (perhaps only some of them).
+    seeded: bool,
 }
 
 impl Prepared {
+    /// Write the new checkout's files with `switch`: `oak switch -c` or `oak
+    /// switch`, given the checkout and how to treat its working tree.
+    ///
+    /// Where the file system clones files, the checkout is first filled from
+    /// the source's unchanged files (see [`crate::worktree_seed`]) and
+    /// `switch` writes only what differs from that. If any of it fails, the
+    /// checkout is emptied and `switch` writes everything.
+    pub(crate) async fn check_out<T: Send + 'static>(
+        mut self,
+        switch: impl Fn(&Path, WorktreePolicy) -> Result<T> + Send + 'static,
+    ) -> Result<(Self, T)> {
+        // `oak switch -c` runs its own runtime for the main refresh, so it
+        // must run off this one's worker threads.
+        tokio::task::spawn_blocking(move || {
+            match self.seed() {
+                Ok(true) => match switch(&self.root, WorktreePolicy::HoldsHead) {
+                    Ok(done) => return Ok((self, done)),
+                    Err(error) => tracing::debug!("seeded worktree: {error}"),
+                },
+                Ok(false) => {}
+                Err(error) => tracing::debug!("couldn't seed the worktree: {error}"),
+            }
+            if self.seeded {
+                self.start_over()?;
+            }
+            let done = switch(&self.root, WorktreePolicy::Discard)?;
+            Ok((self, done))
+        })
+        .await
+        .map_err(|e| OakError::Io(std::io::Error::other(e)))?
+    }
+
+    fn seed(&mut self) -> Result<bool> {
+        if self.copy != "reflink" {
+            return Ok(false);
+        }
+        self.seeded = true;
+        let ctx = crate::resolve::resolve(&self.root)?;
+        let repo = ctx.open()?;
+        let rows = std::mem::take(&mut self.source_rows);
+        crate::worktree_seed::seed(&self.source, &self.root, repo.as_ref(), &rows)
+    }
+
+    /// Empty the checkout and copy the source's database again.
+    fn start_over(&mut self) -> Result<()> {
+        self.remove_files();
+        let oak_dir = self.root.join(".oak");
+        fs::create_dir_all(&oak_dir)?;
+        self.copy = copy_database(&self.source_oak, &oak_dir)?;
+        clear_checkout_state(&oak_dir)?;
+        copy_hooks(&self.source_oak, &oak_dir)
+    }
+
+    /// Delete everything in the folder, which held nothing before.
+    fn remove_files(&mut self) {
+        self.seeded = false;
+        for entry in fs::read_dir(&self.root).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let _ = match entry.file_type() {
+                Ok(kind) if kind.is_dir() => fs::remove_dir_all(path),
+                _ => fs::remove_file(path),
+            };
+        }
+    }
+
     pub(crate) fn keep(mut self) -> Result<PathBuf> {
         register(&self.source, &self.root, &self.identity)?;
         self.cleanup = None;
@@ -258,6 +330,9 @@ impl Prepared {
 impl Drop for Prepared {
     fn drop(&mut self) {
         if let Some(path) = self.cleanup.take() {
+            if self.seeded {
+                self.remove_files();
+            }
             let _ = fs::remove_dir_all(path);
         }
     }
@@ -317,6 +392,7 @@ pub(crate) fn default_dir(source_root: &Path, branch: &str) -> PathBuf {
 
 /// Copy the source's database into a new checkout at `dir`.
 pub(crate) fn prepare(ctx: &RepoContext, cwd: &Path, dir: &Path) -> Result<Prepared> {
+    crate::removed_worktrees::sweep_in_background();
     let target = target_dir(cwd, dir, &ctx.work_tree)?;
     let identity = {
         let repo = ctx.open()?;
@@ -334,9 +410,12 @@ pub(crate) fn prepare(ctx: &RepoContext, cwd: &Path, dir: &Path) -> Result<Prepa
         } else {
             target.join(".oak")
         }),
+        source_oak: ctx.oak_dir.clone(),
+        source_rows: HashMap::new(),
+        seeded: false,
     };
     prepared.copy = copy_database(&ctx.oak_dir, &target.join(".oak"))?;
-    clear_checkout_state(&target.join(".oak"))?;
+    prepared.source_rows = clear_checkout_state(&target.join(".oak"))?;
     copy_hooks(&ctx.oak_dir, &target.join(".oak"))?;
     Ok(prepared)
 }
@@ -414,13 +493,15 @@ fn reflink(_from: &Path, _to: &Path) -> bool {
 }
 
 /// Forget what the copy knew about the source's files: the stat cache says
-/// which files on disk match which blobs, and none of them are here.
-fn clear_checkout_state(target_oak: &Path) -> Result<()> {
+/// which files on disk match which blobs, and none of them are here. Returns
+/// what it knew.
+fn clear_checkout_state(target_oak: &Path) -> Result<HashMap<String, StatCacheEntry>> {
+    let rows = oak_core::SqliteRepository::open(&target_oak.join("oak.db"))?.load_stat_cache()?;
     let conn = rusqlite::Connection::open(target_oak.join("oak.db"))
         .map_err(|e| OakError::Database(e.to_string()))?;
     conn.execute("DELETE FROM stat_cache", [])
         .map_err(|e| OakError::Database(e.to_string()))?;
-    Ok(())
+    Ok(rows)
 }
 
 fn copy_hooks(source_oak: &Path, target_oak: &Path) -> Result<()> {
@@ -676,21 +757,18 @@ pub async fn add(
     drop(repo);
 
     let prepared = prepare(&ctx, cwd, dir)?;
-    let root = prepared.root.clone();
-    let base = {
-        let (root, name) = (root.clone(), name.clone());
-        tokio::task::spawn_blocking(move || -> Result<Option<BranchBase>> {
-            if existing {
-                super::switch::run_with_policy(&root, Some(&name), false, WorktreePolicy::Discard)?;
-                Ok(None)
-            } else {
-                Ok(Some(
-                    super::switch::create(&root, &name, WorktreePolicy::Discard)?.base,
-                ))
-            }
-        })
-        .await
-        .map_err(|e| OakError::Io(std::io::Error::other(e)))??
+    let (prepared, base) = {
+        let name = name.clone();
+        prepared
+            .check_out(move |root, policy| -> Result<Option<BranchBase>> {
+                if existing {
+                    super::switch::run_with_policy(root, Some(&name), false, policy)?;
+                    Ok(None)
+                } else {
+                    Ok(Some(super::switch::create(root, &name, policy)?.base))
+                }
+            })
+            .await?
     };
     let copy = prepared.copy;
     let source = prepared.source.clone();
@@ -768,6 +846,7 @@ struct CheckoutJson {
 
 /// `oak worktree list`.
 pub fn list(cwd: &Path, json: bool) -> Result<()> {
+    crate::removed_worktrees::sweep_in_background();
     let ctx = crate::resolve::resolve(cwd)?;
     let repo = ctx.open()?;
     let here = canonical(&ctx.work_tree);
@@ -888,20 +967,33 @@ pub async fn remove(cwd: &Path, dir: &Path, force: bool, json: bool) -> Result<(
     Ok(())
 }
 
-/// Delete the registered worktree at `target` (canonical) and forget it.
+/// Delete the registered worktree at `target` (canonical) and forget it. The
+/// folder is gone when this returns; its contents are deleted in the
+/// background.
 /// Without `force`, refuses when work would be lost.
 async fn delete_worktree(target: &Path, force: bool) -> Result<()> {
     if target.join(".oak").is_dir() {
         if !force {
             check_nothing_to_lose(target).await?;
         }
-        let _lock = WorkdirLock::acquire(&target.join(".oak"))?;
+        let lock = WorkdirLock::acquire(&target.join(".oak"))?;
+        let registry = lock_registry()?;
+        if crate::removed_worktrees::set_aside(target).is_some() {
+            forget(&registry, target)?;
+            drop((lock, registry));
+            crate::removed_worktrees::sweep_or_spawn();
+            return Ok(());
+        }
+        drop(registry);
         fs::remove_dir_all(target)?;
     }
-    let lock = lock_registry()?;
+    forget(&lock_registry()?, target)
+}
+
+fn forget(lock: &RegistryLock, target: &Path) -> Result<()> {
     let mut registry = load_registry();
     registry.checkouts.retain(|entry| entry.path != target);
-    save_registry(&lock, &registry)
+    save_registry(lock, &registry)
 }
 
 /// What `oak finish` did with the worktree it ran in.
@@ -1016,8 +1108,15 @@ async fn check_nothing_to_lose(root: &Path) -> Result<()> {
     }
 }
 
-/// `oak worktree prune`: forget checkouts whose folder is gone.
+/// `oak worktree prune`: forget checkouts whose folder is gone, and finish
+/// deleting removed worktrees.
 pub fn prune(json: bool) -> Result<()> {
+    for left in crate::removed_worktrees::sweep() {
+        output::warning(&format!(
+            "couldn't delete {}, left over from a removed worktree",
+            left.display()
+        ));
+    }
     let lock = lock_registry()?;
     let mut registry = load_registry();
     let (gone, kept): (Vec<Entry>, Vec<Entry>) = registry

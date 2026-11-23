@@ -1639,7 +1639,8 @@ fn remove_temp_files(oak_dir: &Path, root: &Path, journal: &Journal) -> usize {
 /// no such code. Points: `materialize:before` (record written, no file
 /// touched), `materialize:<n>` (after the n-th file write),
 /// `materialize:after` (every file written, refs not yet published),
-/// `write:staged` (a file's bytes written, not yet renamed into place).
+/// `write:staged` (a file's bytes written, not yet renamed into place),
+/// `seed:cloned` (a new worktree's files cloned, the rest not yet written).
 pub(crate) struct CrashPoint(Option<String>);
 
 impl CrashPoint {
@@ -2425,6 +2426,8 @@ mod tests {
             ("commands/pull.rs", "write_unwritten_files(", 2, "newly granted files, only where nothing is on disk"),
             // A tree that is new or not a checkout of this repository.
             ("commands/git_clone.rs", "update_working_dir(", 1, "fresh clone"),
+            ("worktree_seed.rs", "worktree_update::begin(", 1, "a new worktree, empty until now, filled with the snapshot its refs name"),
+            ("worktree_seed.rs", "apply_manifest(", 1, "a new worktree: the files that could not be cloned from the source"),
             ("commands/root.rs", "materialize_path(", 1, "oak root pull: the separate personal-root timeline under me/ (not journaled; F4 owns it)"),
             ("commands/repo.rs", "materialize_path(", 1, "oak repo move: writes into the destination repository's import directory"),
         ];

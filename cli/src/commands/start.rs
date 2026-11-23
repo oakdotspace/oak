@@ -217,15 +217,11 @@ pub async fn run(
     let path: &Path = &worktree_root;
     let ctx = crate::resolve::resolve(&worktree_root)?;
 
-    // `oak switch -c` runs its own runtime for the main refresh, so it must
-    // run off this one's worker threads.
-    let created = {
-        let (path, branch) = (path.to_path_buf(), branch.clone());
-        tokio::task::spawn_blocking(move || {
-            super::switch::create(&path, &branch, super::switch::WorktreePolicy::Discard)
-        })
-        .await
-        .map_err(|e| OakError::Io(std::io::Error::other(e)))??
+    let (prepared, created) = {
+        let branch = branch.clone();
+        prepared
+            .check_out(move |root, policy| super::switch::create(root, &branch, policy))
+            .await?
     };
     let main_observation = created.base.main();
     // Failing to verify main is reported even when main turned out not to

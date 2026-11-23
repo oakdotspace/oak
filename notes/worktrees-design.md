@@ -52,9 +52,12 @@ per-checkout state (current branch, head, stat cache). `add`:
    copy. The receipt says which (`"copy": "reflink" | "full"`).
 2. Clears the copy's stat cache, so nothing about the source's files is
    trusted in the new folder.
-3. Runs the ordinary branch creation (`oak switch -c NAME --clean`) inside
-   DIR, which checks main against the server, fetches it if it moved, and
-   writes the files.
+3. Fills DIR with the snapshot the source has checked out, cloning the
+   source's unchanged files (next section).
+4. Runs the ordinary branch creation (`oak switch -c NAME`) inside DIR, which
+   checks main against the server, fetches it if it moved, and writes the
+   files that differ from that snapshot. When step 3 could not be done, this
+   writes every file (`--clean`).
 
 Hooks in `.oak/hooks` are copied too. Locks, conflict state, publication
 receipts and the update journal are not: they describe the source's working
@@ -64,6 +67,35 @@ After that the worktree is an ordinary, independent checkout. Every command
 works in it, `oak finish` included, and deleting the source does not affect
 it. The cost of independence is that objects fetched in one checkout are not
 visible in another; each fetches what it needs.
+
+## Cloning the source's files
+
+Writing every file of a large repository takes seconds, and the source
+checkout nearly always has them on disk already. Where the file system clones
+files (APFS `clonefile`; `FICLONE` on btrfs and XFS), a new worktree takes
+them from there. The rules, in `cli/src/worktree_seed.rs`:
+
+- A file is cloned only when the source's HEAD tracks it, the stat cache says
+  its content is HEAD's blob, and its size, mtime and ctime still match: the
+  test `oak status` trusts. Its permissions must be exactly 0644 or 0755, with
+  one hard link, and on macOS no file flags or extended attributes.
+- Anything HEAD does not track is never copied, ignored or not. Modified files
+  are written from the database with HEAD's content.
+- A folder that holds nothing else is cloned in one call (macOS only). Any
+  other is created and filled child by child.
+- After the clone, the copy must have the recorded size and mtime and the
+  source must still match its row, ctime included. A path that appeared in a
+  folder between the walk and its clone is deleted from the copy. What fails
+  is deleted and written from the database instead.
+- The new stat-cache rows carry the copies' own ctimes, so the first
+  `oak status` re-reads nothing.
+
+Cloned files keep the source's modification times, so build tools judge them
+as they would in the source.
+
+`.oak/WORKTREE_UPDATE` covers the copy: in a worktree killed part-way, every
+command that would record its files refuses. Any error empties the folder and
+makes the worktree the old way.
 
 ## Build caches
 
@@ -136,7 +168,13 @@ The registry is what makes these work:
   (including when the server cannot be asked); `--force` skips both checks.
   It only removes checkouts `add` made, never the source, and never the
   checkout you are standing in.
-- **prune** drops entries whose folder no longer exists.
+  The folder is renamed to a hidden `.oak-removed-<id>` beside it and deleted
+  by a detached process, so the command returns at once (`oak finish` too). A
+  record under `~/.config/oak/removed-worktrees/` written before the rename
+  lets a later `oak start` or `oak worktree` command finish a deletion that
+  was killed. Only a folder with the recorded name and inode is deleted.
+- **prune** drops entries whose folder no longer exists, and finishes
+  deleting removed worktrees.
 
 ## Not in scope
 

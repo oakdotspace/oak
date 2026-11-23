@@ -564,6 +564,10 @@ fn read_desc_input(
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    // Internal: the background half of removing a worktree.
+    if oak_cli::removed_worktrees::sweep_requested(&args) {
+        return;
+    }
     // Bare `oak`, `oak --help`/`-h`, and `oak help` all show the curated
     // overview below; `oak help <command>` falls through to clap's
     // per-command help.

@@ -430,6 +430,8 @@ pub(crate) const TEST_ONLY: &[&str] = &[
     // Debug builds only: forces the sibling-temp fallback of a working-tree
     // write (`worktree_update::Staging`).
     "OAK_TEST_NO_STAGING",
+    // As if the file system could not clone files (debug builds only).
+    "OAK_TEST_NO_FILE_CLONES",
     // Stops `oak import` after N published windows, as an interruption
     // would, for the resume tests.
     "OAK_TEST_IMPORT_STOP_AFTER_WINDOWS",

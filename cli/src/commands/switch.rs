@@ -19,6 +19,9 @@ use crate::workdir_lock::WorkdirLock;
 pub enum WorktreePolicy {
     Carry,
     Discard,
+    /// The caller made the working tree itself, in a new checkout, and it
+    /// holds exactly HEAD's snapshot: there is no work to carry or discard.
+    HoldsHead,
 }
 
 impl WorktreePolicy {
@@ -76,7 +79,9 @@ pub fn run_with_policy(
     let holds = if policy == WorktreePolicy::Discard {
         WorktreeHolds::Unknown
     } else {
-        if !worktree_is_clean_without_storing_blobs(repo.as_ref(), root)? {
+        if policy != WorktreePolicy::HoldsHead
+            && !worktree_is_clean_without_storing_blobs(repo.as_ref(), root)?
+        {
             return Err(OakError::UncommittedChanges);
         }
         WorktreeHolds::after_clean_guard(repo.as_ref())?
@@ -600,7 +605,7 @@ fn create_from_main_inner(
         // clean — against the HEAD it was checked out from. A HEAD snapshot
         // that is itself incomplete locally can't prove the tree clean, so
         // it refuses the same way (fail closed), never with a storage error.
-        if !discard
+        if policy == WorktreePolicy::Carry
             && plan.rewrites_whole_tree()
             && (repo.get_head()? != head_before_refresh
                 || !match worktree_is_clean_without_storing_blobs(repo.as_ref(), &root) {
