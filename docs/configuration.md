@@ -68,7 +68,6 @@ If `XDG_CONFIG_HOME` is set to an absolute path, Oak uses `$XDG_CONFIG_HOME/oak`
 | `OAK_DOWNLOAD_CONCURRENCY` | Parallel downloads during clone and pull (default 32). |
 | `OAK_PROBE_TIMEOUT_SECS` | Timeout in seconds for read-only server probes, 1–300 (default 20; 5 for the `main` head check in `oak start`, `oak switch -c` and `oak merge --dry-run`). |
 | `OAK_ALLOW_PARTIAL_CLONE` | Recovery only: skip files the server can't send instead of failing. |
-| `OAK_IMPORT_NO_PACKS` | `1` makes `oak import` send old file versions one by one instead of asking the server to pack them. |
 | `OAK_IMPORT_SERIAL_UPLOAD` | `1` makes `oak import` send each batch only after the previous one published (for measuring). |
 | `OAK_TRUSTED_REMOTES` | Comma-separated extra servers a moved remote may be updated to automatically (for tests). |
 | `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY` | Standard proxy settings (lowercase forms too). |

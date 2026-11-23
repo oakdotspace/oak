@@ -178,13 +178,6 @@ pub(crate) const REGISTRY: &[EnvVar] = &[
     },
     EnvVar {
         read_by: "oak",
-        name: "OAK_IMPORT_NO_PACKS",
-        category: "network",
-        policy: ValuePolicy::Shown,
-        description: "1 makes `oak import` send history-only file versions one by one instead of asking the server to pack them.",
-    },
-    EnvVar {
-        read_by: "oak",
         name: "OAK_DOWNLOAD_CONCURRENCY",
         category: "network",
         policy: ValuePolicy::Shown,

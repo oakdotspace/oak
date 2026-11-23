@@ -583,6 +583,7 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
             batch_url: None,
             restricted: Vec::new(),
             pack_ranges: Vec::new(),
+            pack_batch_url: None,
         };
         for page in all_missing_hashes.chunks(10_000) {
             let dl_request = with_auth(

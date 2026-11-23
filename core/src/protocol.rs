@@ -827,6 +827,12 @@ pub struct ChunkDownloadResponse {
     /// `chunks`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pack_ranges: Vec<PackRange>,
+    /// Where several `pack_ranges` URLs can be fetched with one request: POST
+    /// `{"urls": [...]}` (at most 64 URLs and 8 MiB), answered as each
+    /// range's place in the list, its length (both u32 BE) and its bytes.
+    /// Ranges that couldn't be read are left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pack_batch_url: Option<String>,
 }
 
 // ---------------------------------------------------------------------------

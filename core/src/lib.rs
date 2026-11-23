@@ -12,6 +12,7 @@ pub mod merge;
 /// CLI client and the hosted server). Not gated behind
 /// `local-repo` — server-side consumers need it with `default-features = false`.
 pub mod protocol;
+pub mod push_body;
 #[cfg(feature = "ssh-signature")]
 pub mod release_signature;
 /// Sparse-checkout cone matching (Perforce-style partial clones). Pure path

@@ -72,6 +72,8 @@ use oak_core::protocol::{
 #[derive(Deserialize)]
 struct RepoResponse {
     head: Option<String>,
+    #[serde(default)]
+    push_body: Option<String>,
 }
 
 /// Subset of the per-branch GET response we need to compute `remote_head`
@@ -215,16 +217,10 @@ fn admit_local_blob_descriptor(
             }));
         }
     }
+    // A small blob is read and hashed once, when it is loaded to be sent.
     if transfer::is_content_defined(size) {
         // Stream and hash; a large blob is never held whole.
         verify_local_blob_stream(repo, expected_hash, size)?;
-    } else {
-        let blob = repo.get_blob(expected_hash)?.ok_or_else(|| {
-            OakError::InvalidArgument(format!(
-                "push admission phase rejected local blob {expected_hash}: metadata exists but bytes are missing; no remote state was mutated"
-            ))
-        })?;
-        admit_local_blob(&blob, expected_hash)?;
     }
     Ok(Some(PlannedBlob {
         hash: expected_hash.clone(),
@@ -249,44 +245,59 @@ pub(super) fn admit_commit_file_changes(
             commit.hash
         ))
     };
-    let parent = match &commit.parent_hash {
-        Some(parent_hash) => {
-            let parent_commit = repo.get_commit(parent_hash)?.ok_or_else(|| {
-                fail(format!(
-                    "cannot validate old-side references because parent {parent_hash} is not materialized locally"
-                ))
-            })?;
-            repo.get_manifest(&parent_commit.manifest_hash)
-                .map_err(|error| {
-                    OakError::InvalidArgument(format!(
-                        "push admission phase rejected local tree {}: {error}; no remote state was mutated",
-                        parent_commit.manifest_hash
-                    ))
-                })?
+    let parent_root = match &commit.parent_hash {
+        Some(parent_hash) => Some(
+            repo.get_commit(parent_hash)?
                 .ok_or_else(|| {
                     fail(format!(
-                        "parent manifest {} is not materialized locally",
-                        parent_commit.manifest_hash
+                        "cannot validate old-side references because parent {parent_hash} is not materialized locally"
                     ))
                 })?
-        }
-        None => oak_core::Manifest::empty(),
+                .manifest_hash,
+        ),
+        None => None,
     };
-    let current = repo
-        .get_manifest(&commit.manifest_hash)
-        .map_err(|error| {
-            OakError::InvalidArgument(format!(
-                "push admission phase rejected local tree {}: {error}; no remote state was mutated",
-                commit.manifest_hash
-            ))
-        })?
-        .ok_or_else(|| {
-            fail(format!(
-                "current manifest {} is not materialized locally",
-                commit.manifest_hash
-            ))
-        })?;
-    oak_core::validate_manifest_transition(&parent, &current, &commit.files).map_err(fail)
+    // Only what differs between the two trees can be claimed, so only the
+    // directories on the way to it are read.
+    let mut missing: Option<Hash> = None;
+    let mut unreadable: Option<(Hash, String)> = None;
+    let mut fetch = |hash: &Hash| -> Result<oak_core::Tree> {
+        match repo.get_tree(hash) {
+            Ok(Some(tree)) => Ok(tree),
+            Ok(None) => {
+                missing.get_or_insert_with(|| hash.clone());
+                Err(OakError::ManifestNotFound(hash.to_string()))
+            }
+            Err(error) => {
+                unreadable.get_or_insert_with(|| (hash.clone(), error.to_string()));
+                Err(error)
+            }
+        }
+    };
+    let sides = oak_core::diff_tree_entries(
+        parent_root.as_ref(),
+        Some(&commit.manifest_hash),
+        &mut fetch,
+    );
+    if let Some((hash, error)) = unreadable {
+        return Err(OakError::InvalidArgument(format!(
+            "push admission phase rejected local tree {hash}: {error}; no remote state was mutated"
+        )));
+    }
+    if let Some(hash) = missing {
+        let which = if parent_root.as_ref() == Some(&hash) {
+            "parent manifest"
+        } else {
+            "current manifest"
+        };
+        return Err(fail(format!("{which} {hash} is not materialized locally")));
+    }
+    let (old, new) = sides?;
+    let side = |entries| oak_core::Manifest {
+        hash: oak_core::Tree::empty_hash(),
+        entries,
+    };
+    oak_core::validate_manifest_transition(&side(old), &side(new), &commit.files).map_err(fail)
 }
 
 fn plan_outgoing_commits(
@@ -568,6 +579,7 @@ async fn fetch_push_boundaries(
             .json()
             .await
             .map_err(|e| OakError::Http(e.to_string()))?;
+        crate::http::note_push_body(remote, endpoint_path, repo_info.push_body.as_deref());
         repo_info.head.map(Hash)
     } else if resp.status().as_u16() == 404 {
         repo_needs_creation = true;
@@ -739,12 +751,15 @@ struct PushOperationTotals {
     chunk_refs: usize,
     blobs: usize,
     declared_blob_bytes: u64,
+    /// The server reads framed bodies.
+    framed: bool,
 }
 
 fn push_operation_totals(
     commits: &[&oak_core::Commit],
     objects: &PlannedObjects,
     branches: &[BranchData],
+    framed: bool,
 ) -> PushOperationTotals {
     let commit_metadata = commits.iter().fold(0usize, |total, commit| {
         total.saturating_add(oak_core::protocol::staged_commit_metadata_bytes(
@@ -778,6 +793,7 @@ fn push_operation_totals(
             .blobs
             .iter()
             .fold(0u64, |total, blob| total.saturating_add(blob.size)),
+        framed,
     }
 }
 
@@ -871,9 +887,26 @@ fn validate_push_operation_caps(totals: PushOperationTotals) -> Result<()> {
     Ok(())
 }
 
+/// The files one publication request carries: more when it carries them as
+/// bytes, as long as they are small.
+fn publication_max_blobs(framed: bool, declared_blob_bytes: u64) -> usize {
+    if framed && declared_blob_bytes <= FRAMED_PUBLICATION_BYTES {
+        FRAMED_BATCH_BLOBS
+    } else {
+        oak_core::protocol::MAPPING_PROOF_MAX_BLOBS
+    }
+}
+
+/// Files, and their content, in one framed request that only carries files.
+const FRAMED_BATCH_BLOBS: usize = 4096;
+const FRAMED_BATCH_BYTES: u64 = 16 * 1024 * 1024;
+/// New content a framed publication carries itself. More goes ahead of it,
+/// several requests at a time.
+const FRAMED_PUBLICATION_BYTES: u64 = 24 * 1024 * 1024;
+
 fn staged_protocol_required(totals: PushOperationTotals) -> bool {
     totals.commits > oak_core::protocol::STAGED_ENVELOPE_MAX_COMMITS
-        || totals.blobs > oak_core::protocol::MAPPING_PROOF_MAX_BLOBS
+        || totals.blobs > publication_max_blobs(totals.framed, totals.declared_blob_bytes)
         || totals.chunk_refs > oak_core::protocol::MAPPING_PROOF_PAGE_CHUNK_REFS
         || totals.declared_blob_bytes > STAGED_CLIENT_BLOB_BATCH_BYTES
 }
@@ -911,8 +944,11 @@ struct NegotiatedServerPushCapability {
     content_receipt_enforcement_required: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct FirstPublicationState {
+#[derive(Clone, Copy)]
+struct FirstPublicationState<'a> {
+    /// The commit whose files come first in what is uploaded
+    /// ([`order_for_packs`]).
+    pack_order: Option<(&'a SqliteRepository, &'a oak_core::Commit)>,
     repo_needs_creation: bool,
     phase_one_ordinary_allowed: bool,
     /// Why this operation may never be a blob preload followed by one
@@ -1021,10 +1057,19 @@ async fn select_push_transport_for_plan(
     api_key: Option<&str>,
     totals: PushOperationTotals,
     objects: &PlannedObjects,
-    first_publication: FirstPublicationState,
+    first_publication: FirstPublicationState<'_>,
 ) -> Result<PushTransportDecision> {
     if !staged_protocol_required(totals) {
         return Ok(PushTransportDecision::ordinary(totals));
+    }
+    let mut totals = totals;
+    if first_publication.repo_needs_creation && !totals.framed {
+        // A repo that isn't there yet said nothing about itself.
+        server_push_capability(client, remote, api_key).await?;
+        totals.framed = crate::http::push_body_is_framed(remote, endpoint_path);
+        if !staged_protocol_required(totals) {
+            return Ok(PushTransportDecision::ordinary(totals));
+        }
     }
     let missing = if first_publication.repo_needs_creation {
         objects.blobs.iter().map(|blob| blob.hash.clone()).collect()
@@ -1071,7 +1116,7 @@ async fn select_push_transport_for_missing(
     totals: PushOperationTotals,
     objects: &PlannedObjects,
     missing: &std::collections::HashSet<Hash>,
-    first_publication: FirstPublicationState,
+    first_publication: FirstPublicationState<'_>,
 ) -> Result<PushTransportDecision> {
     let totals = totals_for_remote_missing_blobs(totals, objects, missing);
     // A preload sends blobs to a repository that already exists; creating
@@ -1095,13 +1140,16 @@ async fn select_push_transport_for_missing(
         })
         .map(str::to_string);
     if transport == PushTransport::OrdinaryBlobPreload {
-        let blobs: Vec<PlannedBlob> = objects
+        let mut blobs: Vec<PlannedBlob> = objects
             .blobs
             .iter()
             .filter(|blob| missing.contains(&blob.hash))
             .cloned()
             .collect();
-        match split_ordinary_preload_batches(blobs) {
+        if let Some((repo, tip)) = first_publication.pack_order.filter(|_| totals.framed) {
+            order_for_packs(repo, tip, &mut blobs)?;
+        }
+        match split_ordinary_preload_batches(blobs, totals.framed) {
             Ok(batches) => preload_batches = batches,
             Err(reason) => {
                 transport = PushTransport::StagedRequiredUnavailable;
@@ -1118,16 +1166,44 @@ async fn select_push_transport_for_missing(
     })
 }
 
+/// Put a push's files in the order their packs should have: the tip's files
+/// by path, so a folder is one range of a pack, and then the files only its
+/// history names, which a reader of the tip then never has to skip.
+fn order_for_packs(
+    repo: &SqliteRepository,
+    tip: &oak_core::Commit,
+    blobs: &mut [PlannedBlob],
+) -> Result<()> {
+    let Some(manifest) = repo.get_manifest(&tip.manifest_hash)? else {
+        return Ok(());
+    };
+    let mut places = std::collections::HashMap::with_capacity(manifest.entries.len());
+    for (place, entry) in manifest.entries.iter().enumerate() {
+        places.entry(&entry.blob_hash).or_insert(place);
+    }
+    blobs.sort_by_key(|blob| places.get(&blob.hash).copied().unwrap_or(usize::MAX));
+    Ok(())
+}
+
 /// Split remote-missing blobs into headless preload requests that each stay
 /// inside the ordinary publication envelope: at most 128 blobs, 64 MiB of
-/// declared content and 10,000 chunk references. A single blob larger than
+/// declared content and 10,000 chunk references. A `framed` request takes
+/// more, smaller files (4,096, 16 MiB), which the server keeps as one pack. A single blob larger than
 /// 64 MiB travels alone; its bytes go through the chunk endpoints and the
 /// request carries only its chunk references, exactly as an ordinary push of
 /// one large file does.
 fn split_ordinary_preload_batches(
     blobs: Vec<PlannedBlob>,
+    framed: bool,
 ) -> std::result::Result<Vec<Vec<PlannedBlob>>, String> {
-    let max_blobs = oak_core::protocol::MAPPING_PROOF_MAX_BLOBS;
+    let (max_blobs, max_bytes) = if framed {
+        (FRAMED_BATCH_BLOBS, FRAMED_BATCH_BYTES)
+    } else {
+        (
+            oak_core::protocol::MAPPING_PROOF_MAX_BLOBS,
+            STAGED_CLIENT_BLOB_BATCH_BYTES,
+        )
+    };
     let max_chunk_refs = oak_core::protocol::MAPPING_PROOF_PAGE_CHUNK_REFS;
     let mut batches = Vec::new();
     let mut current: Vec<PlannedBlob> = Vec::new();
@@ -1142,7 +1218,7 @@ fn split_ordinary_preload_batches(
         }
         if !current.is_empty()
             && (current.len() == max_blobs
-                || current_bytes.saturating_add(blob.size) > STAGED_CLIENT_BLOB_BATCH_BYTES
+                || current_bytes.saturating_add(blob.size) > max_bytes
                 || current_chunk_refs.saturating_add(blob.chunk_refs) > max_chunk_refs)
         {
             batches.push(std::mem::take(&mut current));
@@ -1170,12 +1246,9 @@ fn ordinary_envelope_excess(totals: PushOperationTotals) -> Vec<String> {
             oak_core::protocol::STAGED_ENVELOPE_MAX_COMMITS
         ));
     }
-    if totals.blobs > oak_core::protocol::MAPPING_PROOF_MAX_BLOBS {
-        excess.push(format!(
-            "{} new blobs > {}",
-            totals.blobs,
-            oak_core::protocol::MAPPING_PROOF_MAX_BLOBS
-        ));
+    let max_blobs = publication_max_blobs(totals.framed, totals.declared_blob_bytes);
+    if totals.blobs > max_blobs {
+        excess.push(format!("{} new blobs > {max_blobs}", totals.blobs));
     }
     if totals.declared_blob_bytes > STAGED_CLIENT_BLOB_BATCH_BYTES {
         excess.push(format!(
@@ -1557,16 +1630,24 @@ fn is_deferred(blob: &BlobData) -> bool {
 ///   the request unless the inline total would approach the request-body
 ///   envelope, in which case that same single chunk goes through the chunk
 ///   endpoints instead.
-fn map_outgoing_blobs(blobs: &mut [BlobData], sources: &mut Vec<PreparedChunk>) -> Result<()> {
-    // Vec<u8> serializes as a JSON number array, so 15 MiB raw is already
-    // close to the hosted request-body envelope.
-    const MAX_INLINE_BYTES: u64 = 15 * 1024 * 1024;
+fn map_outgoing_blobs(
+    blobs: &mut [BlobData],
+    sources: &mut Vec<PreparedChunk>,
+    framed: bool,
+) -> Result<()> {
+    // In JSON a Vec<u8> is a number array, so 15 MiB raw is already close to
+    // the hosted request-body envelope. A framed body carries the bytes.
+    let max_inline_bytes: u64 = if framed {
+        FRAMED_PUBLICATION_BYTES
+    } else {
+        15 * 1024 * 1024
+    };
     let total_inline: u64 = blobs
         .iter()
         .filter(|blob| !transfer::is_content_defined(blob.size))
         .map(|blob| blob.content.len() as u64)
         .sum();
-    let spill_small_blobs = total_inline > MAX_INLINE_BYTES;
+    let spill_small_blobs = total_inline > max_inline_bytes;
     for blob in blobs {
         if !blob.chunks.is_empty() {
             continue;
@@ -1646,7 +1727,7 @@ fn preflight_staged_blob_batches(
     let batches = split_staged_blob_batches(blobs)?;
     for batch in &batches {
         let mut objects = materialize_planned_blob_batch(repo, batch.clone())?;
-        map_outgoing_blobs(&mut objects.blobs, &mut objects.chunks)?;
+        map_outgoing_blobs(&mut objects.blobs, &mut objects.chunks, false)?;
         prepare_staged_mapping_proofs(repo, &mut objects.blobs)?;
     }
     Ok(batches)
@@ -1908,6 +1989,7 @@ async fn publish_phase_one_ordinary_bootstrap(
     force: bool,
     api_key: Option<&str>,
     expected_head: Option<Hash>,
+    repo_needs_creation: bool,
     commits: Vec<oak_core::Commit>,
     objects: PlannedObjects,
     progress: Option<&indicatif::ProgressBar>,
@@ -1940,40 +2022,57 @@ async fn publish_phase_one_ordinary_bootstrap(
     // Reuse the staged client's bounded materializers, but deliberately send
     // ordinary wire requests. Each preload has no commits and therefore no
     // candidate head; only the final complete commit envelope is visible.
-    let mut blob_batches = preflight_staged_blob_batches(repo, blobs)?.into_iter();
-    // The first request creates the repository if need be, and settles that
-    // the server takes these requests from this caller. The rest depend on
-    // neither it nor each other.
-    if let Some(batch) = blob_batches.next() {
-        let objects = materialize_planned_blob_batch(repo, batch)?;
-        Box::pin(push_async_with_endpoint(
-            repo,
-            work_tree,
-            remote,
-            endpoint_path,
-            Some(branch_name),
-            force,
-            api_key,
-            Some(PreplannedBatch {
-                expected_head: None,
-                commits: Vec::new(),
-                objects: Some(objects),
-                transfer: transfer.clone(),
-            }),
-            None,
-            false,
-        ))
-        .await?;
+    let framed = crate::http::push_body_is_framed(remote, endpoint_path);
+    let mut rest: Vec<PlannedBlob>;
+    if framed {
+        // Creating the repository is the only thing the requests below wait
+        // for, so every file goes up side by side.
+        if repo_needs_creation {
+            let client = crate::http::api_client();
+            create_remote_repo(&client, remote, endpoint_path, api_key).await?;
+        }
+        rest = blobs;
+        if let Some(tip) = commits.last() {
+            order_for_packs(repo, tip, &mut rest)?;
+        }
+    } else {
+        let mut blob_batches = preflight_staged_blob_batches(repo, blobs)?.into_iter();
+        // The first request creates the repository if need be, and settles that
+        // the server takes these requests from this caller. The rest depend on
+        // neither it nor each other.
+        if let Some(batch) = blob_batches.next() {
+            let objects = materialize_planned_blob_batch(repo, batch)?;
+            Box::pin(push_async_with_endpoint(
+                repo,
+                work_tree,
+                remote,
+                endpoint_path,
+                Some(branch_name),
+                force,
+                api_key,
+                Some(PreplannedBatch {
+                    expected_head: None,
+                    commits: Vec::new(),
+                    objects: Some(objects),
+                    transfer: transfer.clone(),
+                }),
+                None,
+                false,
+            ))
+            .await?;
+        }
+        rest = blob_batches.flatten().collect();
     }
-    let mut rest: Vec<PlannedBlob> = blob_batches.flatten().collect();
     if !rest.is_empty() {
         let client = crate::http::api_client();
         // An earlier attempt may have stored some of them.
-        let missing =
-            remote_missing_staged_blobs(&client, remote, endpoint_path, api_key, &rest, false)
-                .await?;
-        rest.retain(|blob| missing.contains(&blob.hash));
-        let batches = split_ordinary_preload_batches(rest).map_err(|reason| {
+        if !(framed && repo_needs_creation) {
+            let missing =
+                remote_missing_staged_blobs(&client, remote, endpoint_path, api_key, &rest, false)
+                    .await?;
+            rest.retain(|blob| missing.contains(&blob.hash));
+        }
+        let batches = split_ordinary_preload_batches(rest, framed).map_err(|reason| {
             OakError::InvalidArgument(format!("this push can't upload its files: {reason}"))
         })?;
         preload_blobs_headless(
@@ -1991,7 +2090,13 @@ async fn publish_phase_one_ordinary_bootstrap(
         .await?;
     }
     let mut pending_trees = std::collections::VecDeque::from(tree_hashes);
+    let mut last_trees = Vec::new();
     while let Some(objects) = materialize_next_staged_tree_batch(repo, &mut pending_trees)? {
+        if framed && pending_trees.is_empty() {
+            // The last of them fit the request that publishes the commits.
+            last_trees = objects.trees;
+            break;
+        }
         Box::pin(push_async_with_endpoint(
             repo,
             work_tree,
@@ -2024,7 +2129,7 @@ async fn publish_phase_one_ordinary_bootstrap(
             expected_head: None,
             commits,
             objects: Some(PreplannedObjects {
-                trees: Vec::new(),
+                trees: last_trees,
                 blobs: Vec::new(),
                 chunks: Vec::new(),
             }),
@@ -2226,7 +2331,8 @@ pub(crate) async fn upload_import_blobs(
         // final tree, and anything large) as objects of their own.
         let (packed, loose) = split_history_only(planned, history_only);
         if !loose.is_empty() {
-            let batches = split_ordinary_preload_batches(loose).map_err(|reason| {
+            let framed = crate::http::push_body_is_framed(remote, endpoint_path);
+            let batches = split_ordinary_preload_batches(loose, framed).map_err(|reason| {
                 OakError::InvalidArgument(format!("import window can't upload its blobs: {reason}"))
             })?;
             preload_blobs_headless(
@@ -2283,7 +2389,7 @@ fn split_history_only(
     planned: Vec<PlannedBlob>,
     history_only: &[(String, Hash)],
 ) -> (Vec<PlannedBlob>, Vec<PlannedBlob>) {
-    if history_only.is_empty() || std::env::var("OAK_IMPORT_NO_PACKS").is_ok_and(|v| v == "1") {
+    if history_only.is_empty() {
         return (Vec::new(), planned);
     }
     let mut paths: std::collections::HashMap<&Hash, &str> = std::collections::HashMap::new();
@@ -2417,6 +2523,8 @@ fn preload_refused(detail: String) -> OakError {
 /// each blob under one per-organization lock, which bounds what more
 /// requests can gain; `OAK_PRELOAD_CONCURRENCY` overrides for measurement.
 const PRELOAD_CONCURRENCY: usize = 3;
+/// Framed ones are cheap for the server to read and write one object each.
+const FRAMED_PRELOAD_CONCURRENCY: usize = 8;
 
 fn preload_concurrency() -> usize {
     std::env::var("OAK_PRELOAD_CONCURRENCY")
@@ -2456,7 +2564,12 @@ async fn preload_blobs_headless(
 
     let total_requests = batches.len();
     let total_blobs: usize = batches.iter().map(Vec::len).sum();
-    let concurrency = preload_concurrency();
+    let framed = crate::http::push_body_is_framed(remote, endpoint_path);
+    let concurrency = preload_concurrency().max(if framed {
+        FRAMED_PRELOAD_CONCURRENCY
+    } else {
+        1
+    });
     push_info(&format!(
         "Preloading {total_blobs} new blob(s) in {total_requests} request(s) before publication..."
     ));
@@ -2474,6 +2587,7 @@ async fn preload_blobs_headless(
         repo_head: std::sync::Mutex::new(repo_head),
         total_requests,
         pack_blobs,
+        framed,
         transfer,
     };
     // The first request runs alone as the admission probe (below), so send
@@ -2582,6 +2696,7 @@ struct PreloadRequestContext<'a> {
     /// (an import's history-only files). A server that doesn't know the
     /// field stores them as objects of their own.
     pack_blobs: bool,
+    framed: bool,
     transfer: &'a Arc<TransferSession>,
 }
 
@@ -2591,6 +2706,73 @@ struct PackedPushRequest<'a> {
     #[serde(flatten)]
     request: &'a PushRequest,
     pack_blobs: bool,
+}
+
+const JSON_CONTENT_TYPE: &str = "application/json";
+
+/// A push as it goes on the wire.
+struct WireBody {
+    bytes: Vec<u8>,
+    content_type: &'static str,
+}
+
+/// Encode `request`: framed, with its inline files' bytes after the JSON, when
+/// the server reads that and there are files to carry; JSON otherwise. The
+/// request is left as it was. `pack` sets `pack_blobs` in the JSON form; the
+/// server packs the files of a framed one anyway.
+fn push_wire_body(request: &mut PushRequest, pack: Option<bool>, framed: bool) -> Result<WireBody> {
+    use rayon::prelude::*;
+
+    let inline: Vec<usize> = request
+        .blobs
+        .iter()
+        .enumerate()
+        .filter(|(_, blob)| !blob.content.is_empty())
+        .map(|(index, _)| index)
+        .collect();
+    let stored: Vec<(usize, Vec<u8>)> = if framed {
+        inline
+            .par_iter()
+            .map(|&index| (index, oak_core::chunk_encode(&request.blobs[index].content)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let fits = stored.len() <= oak_core::push_body::MAX_FILES
+        && stored.iter().map(|(_, bytes)| bytes.len()).sum::<usize>()
+            <= oak_core::push_body::MAX_STORED_BYTES
+        && inline
+            .iter()
+            .map(|&index| request.blobs[index].content.len())
+            .sum::<usize>()
+            <= oak_core::push_body::MAX_CONTENT_BYTES;
+    if !stored.is_empty() && fits {
+        let contents: Vec<(usize, Vec<u8>)> = stored
+            .iter()
+            .map(|(index, _)| (*index, std::mem::take(&mut request.blobs[*index].content)))
+            .collect();
+        let bytes = oak_core::push_body::encode(request, &stored);
+        for (index, content) in contents {
+            request.blobs[index].content = content;
+        }
+        return Ok(WireBody {
+            bytes: bytes?,
+            content_type: oak_core::push_body::CONTENT_TYPE,
+        });
+    }
+    let bytes = if pack == Some(true) {
+        serde_json::to_vec(&PackedPushRequest {
+            request,
+            pack_blobs: true,
+        })
+    } else {
+        serde_json::to_vec(request)
+    }
+    .map_err(|e| OakError::InvalidArgument(format!("could not encode the push: {e}")))?;
+    Ok(WireBody {
+        bytes,
+        content_type: JSON_CONTENT_TYPE,
+    })
 }
 
 /// One headless preload request: upload the batch's chunks through the one
@@ -2612,6 +2794,7 @@ async fn preload_one_batch(
         repo_head,
         total_requests,
         pack_blobs,
+        framed,
         transfer,
     } = context;
     let batch_blobs = batch.len();
@@ -2619,7 +2802,7 @@ async fn preload_one_batch(
         .iter()
         .fold(0u64, |total, blob| total.saturating_add(blob.size));
     let mut objects = materialize_planned_blob_batch(repo, batch)?;
-    map_outgoing_blobs(&mut objects.blobs, &mut objects.chunks)?;
+    map_outgoing_blobs(&mut objects.blobs, &mut objects.chunks, *framed)?;
     let uploader = ChunkUploader {
         remote,
         endpoint_path,
@@ -2654,20 +2837,18 @@ async fn preload_one_batch(
             blobs,
             trees: Vec::new(),
         };
-        let encoded = if *pack_blobs {
-            serde_json::to_vec(&PackedPushRequest {
-                request: &request,
-                pack_blobs: true,
-            })
-        } else {
-            serde_json::to_vec(&request)
-        };
-        let body = encoded.map_err(|_| {
+        let mut request = request;
+        let WireBody {
+            bytes: body,
+            content_type,
+        } = push_wire_body(&mut request, Some(*pack_blobs), *framed).map_err(|_| {
             OakError::InvalidArgument("could not encode the blob preload request".to_string())
         })?;
         blobs = request.blobs;
         let json_bytes = body.len();
-        let compressed = crate::http::compress_push_body(remote, &body);
+        let compressed = (content_type == JSON_CONTENT_TYPE)
+            .then(|| crate::http::compress_push_body(remote, &body))
+            .flatten();
         let (body, encoding) = match compressed {
             Some(compressed) => (compressed, Some("zstd")),
             None => (body, None),
@@ -2681,7 +2862,7 @@ async fn preload_one_batch(
         let mut builder = client
             .post(request_path)
             .header("x-oak-user", super::commit::get_author())
-            .header(reqwest::header::CONTENT_TYPE, "application/json");
+            .header(reqwest::header::CONTENT_TYPE, content_type);
         if let Some(encoding) = encoding {
             builder = builder.header(reqwest::header::CONTENT_ENCODING, encoding);
         }
@@ -3033,6 +3214,9 @@ pub(crate) async fn create_remote_repo(
     if !response.status().is_success() {
         return Err(crate::http::server_error(response).await);
     }
+    if let Ok(created) = response.json::<RepoResponse>().await {
+        crate::http::note_push_body(remote, endpoint_path, created.push_body.as_deref());
+    }
     Ok(true)
 }
 
@@ -3100,6 +3284,9 @@ async fn server_push_capability(
     // object-only ordinary pushes (which cannot move a head) and one bounded
     // ordinary publication, unlike an unknown legacy server whose semantics
     // cannot be assumed safely.
+    if let Some(push_body) = capability["push_body"].as_str() {
+        crate::http::note_push_body(remote, "", Some(push_body));
+    }
     let phase_one_ordinary = capability["push_protocol"] == "legacy"
         && capability["staged_capabilities_ready"] == false
         && capability["staged_session_protocol"] == "opaque_v1"
@@ -3977,7 +4164,12 @@ pub(crate) async fn plan_json_for_repo(
         let branch_row = repo
             .get_branch(&branch)?
             .ok_or_else(|| OakError::BranchNotFound(branch.clone()))?;
-        let totals = push_operation_totals(&refs, &objects, &[branch_to_push_data(&branch_row)]);
+        let totals = push_operation_totals(
+            &refs,
+            &objects,
+            &[branch_to_push_data(&branch_row)],
+            crate::http::push_body_is_framed(remote_url, &endpoint_path),
+        );
         let selected = if staged_protocol_required(totals) {
             select_push_transport_for_missing(
                 &client,
@@ -3987,6 +4179,7 @@ pub(crate) async fn plan_json_for_repo(
                 &objects,
                 missing,
                 FirstPublicationState {
+                    pack_order: None,
                     repo_needs_creation: observed.repo_needs_creation,
                     phase_one_ordinary_allowed: no_server_heads
                         && outgoing_operation_is_self_contained(&commits),
@@ -4902,9 +5095,11 @@ async fn push_async_with_endpoint_outcome(
                             &main_refs,
                             &objects,
                             &[branch_to_push_data(&main_branch)],
+                            crate::http::push_body_is_framed(remote, endpoint_path),
                         ),
                         &objects,
                         FirstPublicationState {
+                            pack_order: None,
                             repo_needs_creation,
                             phase_one_ordinary_allowed: phase_one_bootstrap,
                             // `main` is bootstrapped only into a repository
@@ -4931,6 +5126,7 @@ async fn push_async_with_endpoint_outcome(
                             force,
                             api_key,
                             expected_head,
+                            repo_needs_creation,
                             main_commits,
                             objects,
                             Some(&pb),
@@ -5129,7 +5325,12 @@ async fn push_async_with_endpoint_outcome(
             let branch = repo
                 .get_branch(name)?
                 .ok_or_else(|| OakError::BranchNotFound(name.to_string()))?;
-            let totals = push_operation_totals(&refs, &objects, &[branch_to_push_data(&branch)]);
+            let totals = push_operation_totals(
+                &refs,
+                &objects,
+                &[branch_to_push_data(&branch)],
+                crate::http::push_body_is_framed(remote, endpoint_path),
+            );
             let phase_one_bootstrap = repo_head.is_none()
                 && remote_head.is_none()
                 && outgoing_operation_is_self_contained(&commits);
@@ -5141,6 +5342,7 @@ async fn push_async_with_endpoint_outcome(
                 totals,
                 &objects,
                 FirstPublicationState {
+                    pack_order: commits.last().map(|tip| (repo, tip)),
                     repo_needs_creation,
                     phase_one_ordinary_allowed: phase_one_bootstrap,
                     blob_preload_excluded: None,
@@ -5182,6 +5384,7 @@ async fn push_async_with_endpoint_outcome(
                     force,
                     api_key,
                     remote_head.clone(),
+                    repo_needs_creation,
                     commits,
                     objects,
                     None,
@@ -5480,26 +5683,37 @@ async fn push_async_with_endpoint_outcome(
     // oak.space) costs more than just sending the bytes. Chunked (large)
     // blobs always go through the check — their chunk pipeline depends on
     // the server knowing what's missing.
-    const BLOB_CHECK_MIN_BYTES: u64 = 64 * 1024;
+    // A framed body carries a file's bytes compressed, so more of them cost
+    // less than the question.
+    let framed = crate::http::push_body_is_framed(remote, endpoint_path);
+    let blob_check_min_bytes: u64 = if framed { 4 * 1024 * 1024 } else { 64 * 1024 };
     let inline_payload: u64 = blobs.iter().map(|b| b.content.len() as u64).sum();
     let skip_blob_check = !blob_preload_performed
         && !blobs.is_empty()
         // The envelope counts remote-missing blobs; never widen the request
         // past it by resending blobs the server already holds.
-        && blobs.len() <= oak_core::protocol::MAPPING_PROOF_MAX_BLOBS
+        && blobs.len() <= publication_max_blobs(framed, inline_payload)
         && all_chunk_data.is_empty()
         // A content-defined blob always goes through the check: its chunk
         // pipeline is only worth starting for what the server lacks.
         && !blobs.iter().any(is_deferred)
-        && inline_payload < BLOB_CHECK_MIN_BYTES;
+        && inline_payload < blob_check_min_bytes;
     if skip_blob_check {
         output::vlog(&format!(
-            "push: skipping blobs/check ({} blob(s), {inline_payload} inline bytes < {BLOB_CHECK_MIN_BYTES})",
+            "push: skipping blobs/check ({} blob(s), {inline_payload} inline bytes < {blob_check_min_bytes})",
             blobs.len()
         ));
     }
     let mut blob_presence_confirmed = false;
-    if !(blobs.is_empty() || skip_blob_check) {
+    if blob_preload_performed && framed {
+        // The presence check before the preload named what the server lacked,
+        // and it has acknowledged every one of those since.
+        let empty_hash = oak_core::Blob::empty_hash();
+        blobs.retain(|blob| blob.hash == empty_hash.as_str());
+        blob_presence_confirmed = true;
+    }
+    // A repository this push just created holds nothing to leave out.
+    if !(blobs.is_empty() || skip_blob_check || blob_presence_confirmed || created_repo) {
         let blob_hashes: Vec<String> = blobs.iter().map(|b| b.hash.clone()).collect();
         let t_check = std::time::Instant::now();
         let mut missing = std::collections::HashSet::new();
@@ -5590,7 +5804,7 @@ async fn push_async_with_endpoint_outcome(
             .fold(0u64, |total, blob| total.saturating_add(blob.size));
         if !blobs.is_empty()
             && (!blob_presence_confirmed
-                || blobs.len() > oak_core::protocol::MAPPING_PROOF_MAX_BLOBS
+                || blobs.len() > publication_max_blobs(framed, remaining_bytes)
                 || remaining_bytes > STAGED_CLIENT_BLOB_BATCH_BYTES)
         {
             return Err(OakError::Server(format!(
@@ -5600,7 +5814,7 @@ async fn push_async_with_endpoint_outcome(
         }
     }
 
-    map_outgoing_blobs(&mut blobs, &mut all_chunk_data)?;
+    map_outgoing_blobs(&mut blobs, &mut all_chunk_data, framed)?;
 
     let inline_blob_count = blobs.iter().filter(|b| !b.content.is_empty()).count() as u64;
     let total_inline_bytes: u64 = blobs.iter().map(|b| b.content.len() as u64).sum();
@@ -5682,13 +5896,21 @@ async fn push_async_with_endpoint_outcome(
             blobs,
             trees,
         };
-        let body = serde_json::to_vec(&ordinary_request).map_err(|_| {
+        let mut ordinary_request = ordinary_request;
+        let WireBody {
+            bytes: mut body,
+            content_type,
+        } = push_wire_body(
+            &mut ordinary_request,
+            None,
+            crate::http::push_body_is_framed(remote, endpoint_path),
+        )
+        .map_err(|_| {
             OakError::InvalidArgument(
                 "could not encode ordinary publication request; no remote state was mutated"
                     .to_string(),
             )
         })?;
-        let mut body = body;
         let mut request_paths = request_paths.into_iter().peekable();
         loop {
             let Some(request_path) = request_paths.next() else {
@@ -5702,7 +5924,7 @@ async fn push_async_with_endpoint_outcome(
                 client
                     .post(&request_path)
                     .header("x-oak-user", super::commit::get_author())
-                    .header(reqwest::header::CONTENT_TYPE, "application/json"),
+                    .header(reqwest::header::CONTENT_TYPE, content_type),
                 api_key,
             );
             publication_attempt = prepare_publication_attempt(
@@ -5728,7 +5950,10 @@ async fn push_async_with_endpoint_outcome(
             // The attempt journal above recorded the JSON itself; only the
             // wire form is compressed, and only for a server that has
             // already read a compressed push body in this process.
-            let sent = match crate::http::compress_publication_body(remote, &sent) {
+            let compressed = (content_type == JSON_CONTENT_TYPE)
+                .then(|| crate::http::compress_publication_body(remote, &sent))
+                .flatten();
+            let sent = match compressed {
                 Some(compressed) => {
                     output::vlog(&format!(
                         "push: publication body {} bytes zstd from {}",
@@ -6882,37 +7107,42 @@ mod tests {
             batches.iter().map(Vec::len).collect()
         };
         let small: Vec<_> = (0..1000).map(|index| planned_blob(index, 50, 0)).collect();
-        let batches = super::split_ordinary_preload_batches(small).unwrap();
+        let batches = super::split_ordinary_preload_batches(small, false).unwrap();
         assert_eq!(sizes(&batches), [128, 128, 128, 128, 128, 128, 128, 104]);
 
         // 60 MiB + 60 MiB + 60 MiB: never two in one 64 MiB request.
         let sixty = 60 * 1024 * 1024;
         let batches = super::split_ordinary_preload_batches(
             (0..3).map(|index| planned_blob(index, sixty, 12)).collect(),
+            false,
         )
         .unwrap();
         assert_eq!(sizes(&batches), [1, 1, 1]);
 
         // One blob above 64 MiB travels alone; its neighbours do not join it.
-        let batches = super::split_ordinary_preload_batches(vec![
-            planned_blob(0, 10, 0),
-            planned_blob(1, 200 * 1024 * 1024, 40),
-            planned_blob(2, 10, 0),
-        ])
+        let batches = super::split_ordinary_preload_batches(
+            vec![
+                planned_blob(0, 10, 0),
+                planned_blob(1, 200 * 1024 * 1024, 40),
+                planned_blob(2, 10, 0),
+            ],
+            false,
+        )
         .unwrap();
         assert_eq!(sizes(&batches), [1, 1, 1]);
         assert_eq!(batches[1][0].size, 200 * 1024 * 1024);
 
         // Chunk references are bounded per request, and one blob that alone
         // exceeds a request's chunk-reference page is not preloadable.
-        let batches = super::split_ordinary_preload_batches(vec![
-            planned_blob(0, 1, 6_000),
-            planned_blob(1, 1, 6_000),
-        ])
+        let batches = super::split_ordinary_preload_batches(
+            vec![planned_blob(0, 1, 6_000), planned_blob(1, 1, 6_000)],
+            false,
+        )
         .unwrap();
         assert_eq!(sizes(&batches), [1, 1]);
         let refusal =
-            super::split_ordinary_preload_batches(vec![planned_blob(0, 1, 10_001)]).unwrap_err();
+            super::split_ordinary_preload_batches(vec![planned_blob(0, 1, 10_001)], false)
+                .unwrap_err();
         assert!(
             refusal.contains("10001 chunk references > 10000"),
             "{refusal}"
@@ -7391,7 +7621,7 @@ mod tests {
             .unwrap()
             .unwrap()];
         let mut ordinary_sources = Vec::new();
-        map_outgoing_blobs(&mut ordinary, &mut ordinary_sources).unwrap();
+        map_outgoing_blobs(&mut ordinary, &mut ordinary_sources, false).unwrap();
         assert_eq!(
             deferred_wire_mapping(&ordinary_repo, &ordinary, &ordinary_sources, &hash),
             expected,
@@ -7404,7 +7634,7 @@ mod tests {
         let mut preload =
             materialize_planned_blob_batch(&preload_repo, vec![planned(&hash, large.len())])
                 .unwrap();
-        map_outgoing_blobs(&mut preload.blobs, &mut preload.chunks).unwrap();
+        map_outgoing_blobs(&mut preload.blobs, &mut preload.chunks, false).unwrap();
         assert_eq!(
             deferred_wire_mapping(&preload_repo, &preload.blobs, &preload.chunks, &hash),
             expected,
@@ -7422,7 +7652,7 @@ mod tests {
         assert_eq!(batches.len(), 1);
         let mut bootstrap =
             materialize_planned_blob_batch(&staged_repo, batches[0].clone()).unwrap();
-        map_outgoing_blobs(&mut bootstrap.blobs, &mut bootstrap.chunks).unwrap();
+        map_outgoing_blobs(&mut bootstrap.blobs, &mut bootstrap.chunks, false).unwrap();
         assert_eq!(
             deferred_wire_mapping(&staged_repo, &bootstrap.blobs, &bootstrap.chunks, &hash),
             expected,
@@ -7452,7 +7682,7 @@ mod tests {
             assert!(admit_local_blob_descriptor(&repo, &hash).unwrap().is_some());
             let mut legacy =
                 materialize_planned_blob_batch(&repo, vec![planned(&hash, large.len())]).unwrap();
-            map_outgoing_blobs(&mut legacy.blobs, &mut legacy.chunks).unwrap();
+            map_outgoing_blobs(&mut legacy.blobs, &mut legacy.chunks, false).unwrap();
             assert_eq!(
                 deferred_wire_mapping(&repo, &legacy.blobs, &legacy.chunks, &hash),
                 expected,
@@ -7488,12 +7718,12 @@ mod tests {
             .map(|index| pseudo_random(4 * 1024 * 1024 + index, 77 + index as u32))
             .collect();
         let mut alone = vec![inline(&small[0])];
-        map_outgoing_blobs(&mut alone, &mut Vec::new()).unwrap();
+        map_outgoing_blobs(&mut alone, &mut Vec::new(), false).unwrap();
         assert!(alone[0].chunks.is_empty());
         assert_eq!(alone[0].content, small[0]);
         let mut together: Vec<BlobData> = small.iter().map(|content| inline(content)).collect();
         let mut sources = Vec::new();
-        map_outgoing_blobs(&mut together, &mut sources).unwrap();
+        map_outgoing_blobs(&mut together, &mut sources, false).unwrap();
         for (blob, content) in together.iter().zip(&small) {
             assert!(blob.content.is_empty());
             assert_eq!(wire_mapping(blob), one_mapping(content));
@@ -7540,7 +7770,7 @@ mod tests {
         assert_eq!(plan.blobs.len(), 1);
         let mut materialized = materialize_planned_blob_batch(&repo, plan.blobs).unwrap();
         assert!(materialized.blobs[0].content.is_empty());
-        map_outgoing_blobs(&mut materialized.blobs, &mut materialized.chunks).unwrap();
+        map_outgoing_blobs(&mut materialized.blobs, &mut materialized.chunks, false).unwrap();
         // The whole batch retains one descriptor for the 12 MiB blob: no
         // bytes, no per-chunk entries.
         assert!(matches!(
@@ -7598,7 +7828,7 @@ mod tests {
         let mut objects =
             materialize_planned_blob_batch(&repo, vec![planned(&blob_hash, content.len())])
                 .unwrap();
-        map_outgoing_blobs(&mut objects.blobs, &mut objects.chunks).unwrap();
+        map_outgoing_blobs(&mut objects.blobs, &mut objects.chunks, false).unwrap();
 
         // Below the large-file threshold the one mapping is the blob itself:
         // inline here, with nothing to prove and nothing written locally.

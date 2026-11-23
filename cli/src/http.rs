@@ -1305,6 +1305,33 @@ pub(crate) fn is_json_body_refusal(body: &str) -> bool {
         || body.contains("Failed to deserialize the JSON body")
 }
 
+/// Repos (`{remote}/{owner}/{name}`) whose server said it reads framed push
+/// bodies ([`oak_core::push_body`]).
+static FRAMED_PUSH_REPOS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Remember what a repo's info said about push bodies.
+pub(crate) fn note_push_body(remote: &str, endpoint_path: &str, push_body: Option<&str>) {
+    let key = format!("{remote}/{endpoint_path}");
+    let mut repos = FRAMED_PUSH_REPOS.lock().expect("framed push set poisoned");
+    if push_body == Some(oak_core::push_body::PROTOCOL) {
+        repos.insert(key);
+        // Every such server reads a compressed JSON body too, which is what a
+        // push without files of its own still is.
+        confirm_push_body_compression(remote);
+    } else {
+        repos.remove(&key);
+    }
+}
+
+/// Whether this repo's server reads framed push bodies.
+pub(crate) fn push_body_is_framed(remote: &str, endpoint_path: &str) -> bool {
+    let repos = FRAMED_PUSH_REPOS.lock().expect("framed push set poisoned");
+    // What the server said about this repo, or (for one that isn't there
+    // yet) about itself.
+    repos.contains(&format!("{remote}/{endpoint_path}")) || repos.contains(&format!("{remote}/"))
+}
+
 #[cfg(test)]
 mod push_body_compression_tests {
     use super::*;
