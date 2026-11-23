@@ -11,7 +11,7 @@ Oak runs none of your code. The checks and deploys run on your machines, and the
 - A mark's owner group moves it forward (agents on the group count). A mark with no owner group can be moved by anyone who can write the repository. An API key needs the `write` scope, or the `release` scope, to move one. A key with only `read` and `release` moves marks and writes nothing else, which suits the machine that follows one.
 - Whoever may move a mark forward may also pause and resume it (see Pausing).
 - Moving a mark back is a rollback. That takes an organization owner or admin, or the owner group too when the mark was created with `--allow-group-rollback`.
-- Owners and admins create, change and delete marks, in the repository's **Settings → Marks** or over the API. A change can name the `expected_policy_version` it was made against, and is refused when the mark changed since.
+- Owners and admins create, change and delete marks, in the repository's **Settings → Marks** or over the API, its description included. A change can name the `expected_policy_version` it was made against, and is refused when the mark changed since.
 
 A thing that needs a person to sign off before it goes out gets an owner group of the people who sign off, and a follower with only `--run`: it deploys what they move the mark to.
 
