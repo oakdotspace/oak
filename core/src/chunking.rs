@@ -30,11 +30,15 @@ pub fn chunk_encode(content: &[u8]) -> Vec<u8> {
 /// the decompressed content; otherwise return `bytes` unchanged. Raw/legacy
 /// bytes pass through, so callers can apply it uniformly.
 ///
-/// Decompression stops past [`MAX_CHUNK_SIZE`] (no chunk is larger), so a
-/// small hostile frame can't expand into gigabytes before the hash check.
+/// Decompression stops past the largest chunk there is, so a small hostile
+/// frame can't expand into gigabytes before the hash check. That is not
+/// [`MAX_CHUNK_SIZE`]: a file below [`crate::LARGE_FILE_THRESHOLD`] is one
+/// chunk whatever its size (see [`blob_chunk_mapping`]).
 #[cfg(feature = "local-repo")]
 pub fn chunk_decode(bytes: Vec<u8>, expected: &Hash) -> Vec<u8> {
-    chunk_decode_limited(bytes, expected, MAX_CHUNK_SIZE)
+    const LARGEST: usize = crate::LARGE_FILE_THRESHOLD as usize;
+    const { assert!(LARGEST >= MAX_CHUNK_SIZE) };
+    chunk_decode_limited(bytes, expected, LARGEST)
 }
 
 /// [`chunk_decode`] for content that may be larger than one chunk (a whole
@@ -432,24 +436,39 @@ mod tests {
 
     #[cfg(feature = "local-repo")]
     #[test]
-    fn chunk_decode_stops_at_the_max_chunk_size() {
+    fn chunk_decode_stops_at_the_largest_chunk() {
         // One byte past the largest chunk: a frame of it is a few hundred
         // bytes, and must not be inflated even though its hash would match.
-        let content = vec![0u8; MAX_CHUNK_SIZE + 1];
+        let largest = crate::LARGE_FILE_THRESHOLD as usize;
+        let content = vec![0u8; largest + 1];
         let hash = hash_bytes(&content);
         let frame = zstd::encode_all(&content[..], 3).unwrap();
         assert!(frame.len() < 4096);
         assert_eq!(chunk_decode(frame.clone(), &hash), frame);
         // A larger explicit limit decodes it.
-        assert_eq!(
-            chunk_decode_limited(frame, &hash, MAX_CHUNK_SIZE + 1),
-            content
-        );
-        // Exactly the max still decodes.
-        let content = vec![0u8; MAX_CHUNK_SIZE];
-        let hash = hash_bytes(&content);
-        let frame = zstd::encode_all(&content[..], 3).unwrap();
-        assert_eq!(chunk_decode(frame, &hash), content);
+        assert_eq!(chunk_decode_limited(frame, &hash, largest + 1), content);
+    }
+
+    /// Whatever one chunk a file maps to, its stored form decodes. A file of
+    /// 4 to 10 MB is one chunk larger than any content-defined one.
+    #[test]
+    fn every_chunk_a_file_maps_to_decodes() {
+        let threshold = crate::LARGE_FILE_THRESHOLD as usize;
+        for len in [
+            MAX_CHUNK_SIZE,
+            MAX_CHUNK_SIZE + 1,
+            threshold - 1,
+            threshold,
+            threshold + 1,
+        ] {
+            let content = vec![b'a'; len];
+            for chunk in blob_chunk_mapping(len as u64, &content[..]) {
+                let (info, data) = chunk.unwrap();
+                let stored = chunk_encode(&data);
+                assert!(stored.len() < data.len());
+                assert_eq!(chunk_decode(stored, &info.hash), data, "{len}");
+            }
+        }
     }
 
     #[cfg(feature = "local-repo")]
