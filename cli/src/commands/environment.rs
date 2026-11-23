@@ -399,66 +399,6 @@ pub(crate) const EXPORTED: &[(&str, &str)] = &[
         "OAK_REPO_ID",
         "Set by `oak mark follow` for its script: the repo's numeric id.",
     ),
-    (
-        "OAK_GRANT",
-        "Set by `oak mark follow` for its script: the move's signed grant (base64).",
-    ),
-    (
-        "OAK_GRANT_SIGNATURE",
-        "Set by `oak mark follow` for its script: the grant's minisign signature (base64).",
-    ),
-    (
-        "OAK_CI_REPO_ID",
-        "Deprecated alias set by `oak mark follow`; use OAK_REPO_ID.",
-    ),
-    (
-        "OAK_CI_COMMIT",
-        "Deprecated alias set by `oak mark follow`; use OAK_COMMIT.",
-    ),
-    (
-        "OAK_CI_BRANCH",
-        "Deprecated alias set by `oak mark follow`; use OAK_LINE.",
-    ),
-    (
-        "OAK_CI_WORKFLOW_PATH",
-        "Deprecated, set by `oak mark follow`: read it from OAK_GRANT instead.",
-    ),
-    (
-        "OAK_CI_WORKFLOW_HASH",
-        "Deprecated, set by `oak mark follow`: read it from OAK_GRANT instead.",
-    ),
-    (
-        "OAK_CI_EVENT",
-        "Deprecated, set by `oak mark follow`: read it from OAK_GRANT instead.",
-    ),
-    (
-        "OAK_CI_RUN_ID",
-        "Deprecated alias set by `oak mark follow`; use OAK_MOVE_ID.",
-    ),
-    (
-        "OAK_CI_AUTHORIZATION_ID",
-        "Deprecated, set by `oak mark follow`: read it from OAK_GRANT instead.",
-    ),
-    (
-        "OAK_CI_ENVIRONMENT_ID",
-        "Deprecated, set by `oak mark follow`: read it from OAK_GRANT instead.",
-    ),
-    (
-        "OAK_CI_ENVIRONMENT_NAME",
-        "Deprecated, set by `oak mark follow`: read it from OAK_GRANT instead.",
-    ),
-    (
-        "OAK_CI_POLICY_VERSION",
-        "Deprecated, set by `oak mark follow`: read it from OAK_GRANT instead.",
-    ),
-    (
-        "OAK_CI_RELEASE_GRANT",
-        "Deprecated alias set by `oak mark follow`; use OAK_GRANT.",
-    ),
-    (
-        "OAK_CI_RELEASE_GRANT_SIGNATURE",
-        "Deprecated alias set by `oak mark follow`; use OAK_GRANT_SIGNATURE.",
-    ),
 ];
 
 /// Read only by Oak's own test suite; never consulted by user commands.

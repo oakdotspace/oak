@@ -4393,33 +4393,6 @@ pub(crate) async fn push_and_merge_async(
     Ok(outcome.merge_reply)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn push_async_suppressing_result(
-    repo: &SqliteRepository,
-    work_tree: &Path,
-    remote: &str,
-    owner: &str,
-    repo_name: &str,
-    branch_name: Option<&str>,
-    force: bool,
-    api_key: Option<&str>,
-) -> Result<()> {
-    let repo_path = format!("{owner}/{repo_name}");
-    push_async_with_endpoint(
-        repo,
-        work_tree,
-        remote,
-        &repo_path,
-        branch_name,
-        force,
-        api_key,
-        None,
-        Some(&repo_path),
-        false,
-    )
-    .await
-}
-
 fn acknowledge_published_description(
     repo: &dyn Repository,
     name: &str,

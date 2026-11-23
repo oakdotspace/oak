@@ -43,10 +43,6 @@ pub const STAGED_MAX_EXPANDED_PATH_BYTES: usize = 64 * 1024 * 1024;
 pub const STAGED_MAX_CHUNK_REFS: usize = 1_000_000;
 pub const STAGED_MAX_BLOBS: usize = 50_000;
 pub const STAGED_MAX_DECLARED_BLOB_BYTES: u64 = 25 * 1024 * 1024 * 1024;
-/// Additive bounded-window admission; old staged-v1 keeps its original totals.
-pub const STAGED_WINDOW_BUDGET_PROTOCOL: &str = "window_v1";
-pub const STAGED_WINDOW_MAX_RESOLVED_MANIFEST_ENTRIES: usize = 16_000_000;
-pub const STAGED_WINDOW_MAX_BLOBS: usize = 250_000;
 pub const STAGED_ABORT_PROTOCOL: &str = "v1";
 pub const KNOWN_LOSS_PROTOCOL: &str = "report_v1";
 /// `retention_protocol=expired_v1`: the client accepts `missing_content`
@@ -64,12 +60,9 @@ pub const ORDINARY_BOOTSTRAP_PROTOCOL: &str = "headless_preload_v1";
 pub const MAPPING_PROOF_MAX_BLOBS: usize = 128;
 pub const MAPPING_PROOF_MAX_SET_CHUNK_REFS: usize = 131_072;
 pub const MAPPING_PROOF_MAX_BLOB_CHUNK_REFS: usize = 131_072;
-pub const MAPPING_PROOF_MAX_SET_BYTES: u64 = 25 * 1024 * 1024 * 1024;
 pub const MAPPING_PROOF_MAX_BLOB_BYTES: u64 = 25 * 1024 * 1024 * 1024;
 pub const MAPPING_PROOF_MAX_CHUNK_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAPPING_PROOF_PAGE_CHUNK_REFS: usize = 10_000;
-pub const MAPPING_PROOF_PAGE_BODY_BYTES: usize = 2 * 1024 * 1024;
-pub const MAPPING_PROOF_GENERATION_CONFLICT: &str = "mapping_generation_conflict";
 
 pub fn staged_branch_metadata_bytes(branch: &BranchPushData) -> usize {
     branch
