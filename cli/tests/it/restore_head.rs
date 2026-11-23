@@ -136,3 +136,90 @@ fn explicit_head_keeps_ignored_tracked_path_diagnostic() {
     assert_eq!(fs::read(root.join("debug.log")).unwrap(), b"tracked log\n");
     assert_eq!(identity(root), before);
 }
+
+/// A tracked symlink is compared as itself, never through what it points at:
+/// one to a directory used to fail the whole command, and one to a file was
+/// always listed as reverted.
+#[cfg(unix)]
+#[test]
+fn tracked_symlinks_are_compared_as_links() {
+    use std::os::unix::fs::symlink;
+
+    for command in ["restore", "reset"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        success(root, &["init"]);
+        fs::create_dir(root.join("dir")).unwrap();
+        fs::write(root.join("dir/file.txt"), b"one\n").unwrap();
+        symlink("dir", root.join("to-dir")).unwrap();
+        symlink("dir/file.txt", root.join("to-file")).unwrap();
+        symlink("nowhere", root.join("broken")).unwrap();
+        symlink("dir", root.join("moved")).unwrap();
+        success(root, &["commit"]);
+
+        fs::write(root.join("dir/file.txt"), b"edited\n").unwrap();
+        fs::remove_file(root.join("moved")).unwrap();
+        symlink("elsewhere", root.join("moved")).unwrap();
+        let out = success(root, &[command, "--force"]);
+        let listed: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|line| line.contains("revert:") || line.contains("restore:"))
+            .map(|line| line.split_whitespace().last().unwrap().to_string())
+            .collect();
+        assert_eq!(listed, ["dir/file.txt", "moved"], "{command}");
+        assert_eq!(fs::read(root.join("dir/file.txt")).unwrap(), b"one\n");
+        assert_eq!(fs::read_link(root.join("moved")).unwrap(), Path::new("dir"));
+        assert_eq!(
+            fs::read_link(root.join("to-dir")).unwrap(),
+            Path::new("dir")
+        );
+    }
+}
+
+/// Only what differs is rewritten: content, mode and missing files come back,
+/// and an edit that kept its size and modification time is still seen.
+#[cfg(unix)]
+#[test]
+fn restore_rewrites_exactly_the_files_that_differ() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    success(root, &["init"]);
+    for name in ["same", "edited", "forged", "mode", "missing"] {
+        fs::write(root.join(name), format!("{name} body\n")).unwrap();
+    }
+    success(root, &["commit"]);
+    let inode = fs::metadata(root.join("same")).unwrap().ino();
+
+    fs::write(root.join("edited"), b"longer than before\n").unwrap();
+    let modified = fs::metadata(root.join("forged"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    fs::write(root.join("forged"), b"FORGED body\n").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(root.join("forged"))
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    fs::set_permissions(root.join("mode"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::remove_file(root.join("missing")).unwrap();
+
+    success(root, &["restore", "--force"]);
+    for name in ["same", "edited", "forged", "mode", "missing"] {
+        assert_eq!(
+            fs::read_to_string(root.join(name)).unwrap(),
+            format!("{name} body\n")
+        );
+    }
+    let mode = fs::metadata(root.join("mode"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o644);
+    assert_eq!(fs::metadata(root.join("same")).unwrap().ino(), inode);
+    let out = success(root, &["restore", "--force"]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("nothing to restore"));
+}

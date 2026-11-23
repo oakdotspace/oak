@@ -84,6 +84,7 @@ pub fn run_reporting(
     let mut withheld_skipped: Vec<String> = Vec::new();
 
     // Check for modified/deleted tracked files
+    let mut to_check: Vec<&oak_core::ManifestEntry> = Vec::new();
     for entry in &manifest.entries {
         if !in_scope(&entry.path) {
             continue;
@@ -95,23 +96,12 @@ pub fn run_reporting(
             continue;
         }
 
-        let file_path = root.join(&entry.path);
-
-        if !file_path.exists() {
-            files_to_reset.push(format!("  restore: {}", entry.path));
-        } else {
-            let content = fs::read(&file_path)?;
-            let current_hash = repo.hash_blob_content(&content);
-            // Compare mode too, not just content: a chmod-only change (e.g.
-            // `chmod +x`) leaves the blob hash identical but still differs from
-            // HEAD. `oak status` flags it (Manifest::diff compares mode), so
-            // reset must as well — otherwise the two disagree and reset can't
-            // undo a mode-only change.
-            let mode_changed = crate::file_permissions::current_file_mode(&file_path)
-                .is_some_and(|m| m != entry.mode);
-            if current_hash != entry.blob_hash || mode_changed {
-                files_to_reset.push(format!("  revert:  {}", entry.path));
-            }
+        to_check.push(entry);
+    }
+    let found = super::restore::differences(root, repo.as_ref(), &to_check)?;
+    for (entry, difference) in to_check.iter().zip(found) {
+        if let Some(difference) = difference {
+            files_to_reset.push(difference.line(&entry.path));
         }
     }
 

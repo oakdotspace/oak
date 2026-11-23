@@ -147,6 +147,7 @@ pub fn run_reporting(
     let mut withheld_skipped: Vec<String> = Vec::new();
 
     // Check for modified/deleted tracked files
+    let mut to_check: Vec<&oak_core::ManifestEntry> = Vec::new();
     for entry in &manifest.entries {
         if !in_scope(&entry.path) {
             continue;
@@ -166,22 +167,16 @@ pub fn run_reporting(
             continue;
         }
 
-        let file_path = root.join(&entry.path);
-
-        if !file_path.exists() {
-            files_to_restore.push(format!("  restore: {}", entry.path));
-        } else {
-            let content = fs::read(&file_path)?;
-            let current_hash = repo.hash_blob_content(&content);
-            // Compare mode too, not just content: a chmod-only change leaves
-            // the blob hash identical but still differs from the source. Mirror
-            // `oak status` (Manifest::diff compares mode) so restore can undo a
-            // mode-only change instead of reporting the tree clean.
-            let mode_changed = crate::file_permissions::current_file_mode(&file_path)
-                .is_some_and(|m| m != entry.mode);
-            if current_hash != entry.blob_hash || mode_changed {
-                files_to_restore.push(format!("  revert:  {}", entry.path));
-            }
+        to_check.push(entry);
+    }
+    let mut paths_to_restore: HashSet<&str> = HashSet::new();
+    for (entry, difference) in to_check
+        .iter()
+        .zip(differences(root, repo.as_ref(), &to_check)?)
+    {
+        if let Some(difference) = difference {
+            files_to_restore.push(difference.line(&entry.path));
+            paths_to_restore.insert(&entry.path);
         }
     }
 
@@ -310,6 +305,8 @@ pub fn run_reporting(
         )?;
     }
 
+    let is_planned =
+        |path: &str| paths_to_restore.contains(path) || (in_scope(path) && scope.is_withheld(path));
     // Materialize through the shared materializer: writes every matching
     // entry, deletes untracked files (matching the path filter), prunes
     // empty dirs on a whole-tree restore, refreshes the stat cache. Withheld
@@ -322,7 +319,13 @@ pub fn run_reporting(
             repo.as_ref(),
             &manifest,
             ApplyOpts {
-                filter: if restore_all {
+                filter: if files_to_delete.is_empty() {
+                    // The files found to differ are the whole change.
+                    // Deleting is different: an untracked name can be a
+                    // tracked file under another spelling, which only a pass
+                    // over every file can tell.
+                    Some(&is_planned as &dyn Fn(&str) -> bool)
+                } else if restore_all {
                     None
                 } else {
                     Some(&matches_target as &dyn Fn(&str) -> bool)
@@ -364,6 +367,80 @@ pub fn run_reporting(
         &files_to_restore,
         &files_to_delete,
     ))
+}
+
+/// How a tracked file on disk differs from the version being restored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Difference {
+    Missing,
+    Changed,
+}
+
+impl Difference {
+    /// The line the discard list shows for `path`.
+    pub(super) fn line(self, path: &str) -> String {
+        match self {
+            Self::Missing => format!("  restore: {path}"),
+            Self::Changed => format!("  revert:  {path}"),
+        }
+    }
+}
+
+/// Compare each entry with what is on disk, the way `oak status` does: a file
+/// whose size and times match its stat-cache row is the content recorded
+/// there, and only the others are read. A symlink is compared as itself.
+pub(super) fn differences(
+    root: &Path,
+    repo: &dyn Repository,
+    entries: &[&oak_core::ManifestEntry],
+) -> Result<Vec<Option<Difference>>> {
+    use rayon::prelude::*;
+
+    let cache = repo.load_stat_cache()?;
+    entries
+        .par_iter()
+        .map(|entry| {
+            let path = root.join(&entry.path);
+            let md = match fs::symlink_metadata(&path) {
+                Ok(md) => md,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    return Ok(Some(Difference::Missing));
+                }
+                Err(e) => return Err(e.into()),
+            };
+            // Compare mode too, not just content: a chmod-only change leaves
+            // the blob hash identical but still differs from the source.
+            // Mirror `oak status` (Manifest::diff compares mode) so restore
+            // can undo a mode-only change instead of reporting the tree clean.
+            if md.is_dir()
+                || crate::file_permissions::current_file_mode(&path)
+                    .is_some_and(|mode| mode != entry.mode)
+            {
+                return Ok(Some(Difference::Changed));
+            }
+            let hash = if md.file_type().is_symlink() {
+                repo.hash_blob_content(&super::commit::symlink_target_bytes(&path)?)
+            } else {
+                let (size, mtime_ns, ctime_ns) = super::commit::file_stat_for_cache(&md);
+                match cache.get(&entry.path) {
+                    Some(row)
+                        if mtime_ns == Some(row.mtime_ns)
+                            && ctime_ns == row.ctime_ns
+                            && size == row.size =>
+                    {
+                        row.blob_hash.clone()
+                    }
+                    _ => repo.hash_blob_content(&fs::read(&path)?),
+                }
+            };
+            Ok((hash != entry.blob_hash).then_some(Difference::Changed))
+        })
+        .collect()
 }
 
 /// Bring `hash` and its tree down from the remote when `--source` names a

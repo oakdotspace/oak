@@ -724,13 +724,13 @@ pub(crate) fn capture_path_string(path: &Path) -> Result<String> {
 /// path, matching what git records as a symlink blob (and what
 /// `git_clone::copy_tree_to_oak` imports). Never follows the link.
 #[cfg(unix)]
-fn symlink_target_bytes(path: &std::path::Path) -> Result<Vec<u8>> {
+pub(crate) fn symlink_target_bytes(path: &std::path::Path) -> Result<Vec<u8>> {
     use std::os::unix::ffi::OsStrExt;
     Ok(fs::read_link(path)?.as_os_str().as_bytes().to_vec())
 }
 
 #[cfg(not(unix))]
-fn symlink_target_bytes(path: &std::path::Path) -> Result<Vec<u8>> {
+pub(crate) fn symlink_target_bytes(path: &std::path::Path) -> Result<Vec<u8>> {
     Ok(fs::read_link(path)?
         .to_string_lossy()
         .into_owned()
