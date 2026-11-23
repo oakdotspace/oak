@@ -63,11 +63,10 @@ impl WorkdirLock {
                 .open(&lock_path)
             {
                 Ok(mut file) => {
+                    // Not synced: the owner's pid means nothing after a
+                    // power loss, and a lock file that survives one with or
+                    // without it is reaped (see `stale_lock_snapshot`).
                     if let Err(e) = write!(file, "{pid}") {
-                        let _ = fs::remove_file(&lock_path);
-                        return Err(OakError::Io(e));
-                    }
-                    if let Err(e) = file.sync_all() {
                         let _ = fs::remove_file(&lock_path);
                         return Err(OakError::Io(e));
                     }

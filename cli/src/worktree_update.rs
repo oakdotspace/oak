@@ -28,6 +28,8 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use rayon::prelude::*;
+
 use oak_core::{FileMode, Hash, Manifest, ManifestEntry, OakError, Repository, Result};
 use serde::{Deserialize, Serialize};
 
@@ -438,6 +440,27 @@ pub(crate) fn classify(repo: &dyn Repository, root: &Path, plan: &Plan<'_>) -> R
             .is_some_and(|ignore| ignore.is_ignored(Path::new(path), false)))
     };
     let dropped_paths: HashSet<&str> = plan.dropped.iter().map(|e| e.path.as_str()).collect();
+    // What is on disk is read, not assumed: one hash per file the update is
+    // about to overwrite (which it reads again anyway to skip files already
+    // right). (Read directly: a path both snapshots track is spelled the same
+    // in both, so no listing is needed.) The files don't depend on each
+    // other, so they are read together.
+    let on_disk: HashMap<&str, (Hash, FileMode)> = plan
+        .target
+        .entries
+        .par_iter()
+        .filter(|entry| {
+            !plan.replaced_is_disk
+                && replaced.contains_key(entry.path.as_str())
+                && in_cone(&entry.path)
+        })
+        .filter_map(|entry| {
+            let full = root.join(&entry.path);
+            let mode = entry_mode(&fs::symlink_metadata(&full).ok()?)?;
+            let hash = repo.hash_blob_content(&read_entry(&full, mode).ok()?);
+            Some((entry.path.as_str(), (hash, mode)))
+        })
+        .collect();
     for entry in plan.target.entries.iter().filter(|e| in_cone(&e.path)) {
         let after = Side::File {
             hash: entry.blob_hash.clone(),
@@ -472,34 +495,24 @@ pub(crate) fn classify(repo: &dyn Repository, root: &Path, plan: &Plan<'_>) -> R
             }
             Ok(md) => match (old, committed) {
                 (Some(old), Some(committed)) => {
-                    // What is on disk is read, not assumed: one hash per
-                    // file the update is about to overwrite (which it
-                    // reads again anyway to skip files already right).
-                    // (Read directly: a path both snapshots track is
-                    // spelled the same in both, so no listing is needed.)
-                    let on_disk = (!plan.replaced_is_disk)
-                        .then(|| entry_mode(&md))
-                        .flatten()
-                        .and_then(|mode| {
-                            let bytes = read_entry(&root.join(&entry.path), mode).ok()?;
-                            Some((repo.hash_blob_content(&bytes), mode, bytes))
-                        });
-                    match on_disk {
+                    match on_disk.get(entry.path.as_str()).cloned() {
                         // A whole-tree capture: `replaced` is the disk.
                         None if plan.replaced_is_disk => committed,
-                        Some((hash, mode, _)) if is_entry(&hash, mode, old) => committed,
+                        Some((hash, mode)) if is_entry(&hash, mode, old) => committed,
                         // Already the incoming content: recorded as
                         // unchanged, so nothing is undone there.
-                        Some((hash, mode, _)) if is_entry(&hash, mode, entry) => {
+                        Some((hash, mode)) if is_entry(&hash, mode, entry) => {
                             Side::File { hash, mode }
                         }
                         // An uncommitted edit.
-                        Some((hash, mode, bytes)) => {
+                        Some(_) => {
                             overlap = Some(OverlapKind::Modified);
                             if capture {
                                 // Stored, so a rollback puts back the edit
                                 // and not the committed file.
-                                repo.put_blob(bytes)?;
+                                let mode = entry_mode(&md).unwrap_or(entry.mode);
+                                let hash =
+                                    repo.put_blob(read_entry(&root.join(&entry.path), mode)?)?;
                                 Side::File { hash, mode }
                             } else {
                                 committed

@@ -275,9 +275,10 @@ pub(crate) fn ensure_manifest_blobs_available(
         repo.get_metadata(MetadataKey::SparsePaths)?.as_deref(),
     );
     let mut missing = Vec::new();
-    for entry in &manifest.entries {
-        if cone.as_ref().is_some_and(|cone| !cone.covers(&entry.path))
-            || repo.has_blob(&entry.blob_hash)?
+    let hashes: Vec<&Hash> = manifest.entries.iter().map(|e| &e.blob_hash).collect();
+    for (entry, stored) in manifest.entries.iter().zip(repo.has_blobs(&hashes)?) {
+        if stored
+            || cone.as_ref().is_some_and(|cone| !cone.covers(&entry.path))
             || restricted.contains(entry.blob_hash.as_str())
             || known_lost.contains(entry.blob_hash.as_str())
         {
@@ -635,12 +636,7 @@ fn create_from_main_inner(
     if let Some(journal) = journal {
         journal.finish(&ctx, repo.as_ref())?;
     } else {
-        repo.store_branch(&branch)?;
-        if let Some(ref head) = seed_head {
-            repo.set_branch_head(&branch_name, head)?;
-            repo.set_head(head)?;
-        }
-        repo.set_current_branch(&branch_name)?;
+        repo.move_checkout(Some(&branch), &branch_name, seed_head.as_ref())?;
     }
 
     if std::io::stdout().is_terminal() {

@@ -6,7 +6,9 @@ use std::path::Path;
 
 use rayon::prelude::*;
 
-use oak_core::{Branch, FileMode, Hash, Manifest, MetadataKey, OakError, Repository, Result};
+use oak_core::{
+    BlobSource, Branch, FileMode, Hash, Manifest, MetadataKey, OakError, Repository, Result,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::materialize::{apply_manifest, ApplyOpts, DeleteScope};
@@ -61,6 +63,52 @@ pub(crate) fn ensure_no_pending(oak_dir: &Path) -> Result<()> {
 }
 
 fn state(root: &Path, path: &str, repo: &dyn Repository, store: bool) -> Result<State> {
+    let (state, bytes) = observe(root, path, repo)?;
+    if store {
+        if let Some(bytes) = bytes {
+            repo.put_blob(bytes)?;
+        }
+    }
+    Ok(state)
+}
+
+/// [`state`] with storing, for many paths. The files don't depend on each
+/// other, so they are read and hashed together, and the content the store
+/// lacks (an uncommitted edit, usually nothing) goes in with one transaction.
+fn stored_states(
+    root: &Path,
+    paths: &[(String, State)],
+    repo: &dyn Repository,
+) -> Result<Vec<State>> {
+    // Bounds how many files' content is held at once.
+    const BATCH: usize = 64;
+    let mut states = Vec::with_capacity(paths.len());
+    for batch in paths.chunks(BATCH) {
+        let observed = batch
+            .par_iter()
+            .map(|(path, _)| {
+                let (state, bytes) = observe(root, path, repo)?;
+                let missing = match (&state, bytes) {
+                    (State::File { hash, .. }, Some(bytes)) if !repo.has_blob(hash)? => Some(bytes),
+                    _ => None,
+                };
+                Ok((state, missing))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut missing = Vec::new();
+        for (state, bytes) in observed {
+            states.push(state);
+            missing.extend(bytes.map(BlobSource::from_content));
+        }
+        if !missing.is_empty() {
+            repo.put_blob_sources(missing)?;
+        }
+    }
+    Ok(states)
+}
+
+/// What is at `path`, with a file's (or symlink's) content.
+fn observe(root: &Path, path: &str, repo: &dyn Repository) -> Result<(State, Option<Vec<u8>>)> {
     // These internal directories can be ancestors of tracked attribute files
     // (and of `.oak/workflows/` files older commits hold). They are observed
     // only; never materialized as entries.
@@ -75,19 +123,21 @@ fn state(root: &Path, path: &str, repo: &dyn Repository, store: bool) -> Result<
         parent.push(component);
         match fs::symlink_metadata(&parent) {
             Ok(md) if md.is_dir() => {}
-            Ok(_) => return Ok(State::Missing),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(State::Missing),
+            Ok(_) => return Ok((State::Missing, None)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((State::Missing, None))
+            }
             Err(e) => return Err(e.into()),
         }
     }
     let full = root.join(path);
     let md = match fs::symlink_metadata(&full) {
         Ok(md) => md,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(State::Missing),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((State::Missing, None)),
         Err(e) => return Err(e.into()),
     };
     if md.is_dir() {
-        return Ok(State::Directory);
+        return Ok((State::Directory, None));
     }
     let (bytes, mode) = if md.file_type().is_symlink() {
         let target = fs::read_link(&full)?;
@@ -129,12 +179,8 @@ fn state(root: &Path, path: &str, repo: &dyn Repository, store: bool) -> Result<
             "cannot journal special file '{path}'"
         )));
     };
-    let hash = if store {
-        repo.put_blob(bytes)?
-    } else {
-        repo.hash_blob_content(&bytes)
-    };
-    Ok(State::File { hash, mode })
+    let hash = repo.hash_blob_content(&bytes);
+    Ok((State::File { hash, mode }, Some(bytes)))
 }
 
 // Flush inode data without issuing a whole-device cache flush per path on
@@ -247,8 +293,10 @@ impl Journal {
         for entry in &dropped.entries {
             after.insert(entry.path.clone(), State::Missing);
         }
-        for entry in &target.entries {
-            let expected = if repo.has_blob(&entry.blob_hash)? {
+        let hashes: Vec<&Hash> = target.entries.iter().map(|e| &e.blob_hash).collect();
+        let stored = repo.has_blobs(&hashes)?;
+        for (entry, stored) in target.entries.iter().zip(stored) {
+            let expected = if stored {
                 State::File {
                     hash: entry.blob_hash.clone(),
                     mode: if cfg!(unix) {
@@ -284,16 +332,17 @@ impl Journal {
                 parent = p.parent();
             }
         }
+        let after: Vec<(String, State)> = after.into_iter().collect();
+        let before = stored_states(&ctx.work_tree, &after, repo)?;
         let paths = after
             .into_iter()
-            .map(|(path, after)| {
-                Ok(PathState {
-                    before: state(&ctx.work_tree, &path, repo, true)?,
-                    path,
-                    after,
-                })
+            .zip(before)
+            .map(|((path, after), before)| PathState {
+                path,
+                before,
+                after,
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect();
         let journal = Self {
             version: 1,
             source_branch: repo.get_current_branch_name()?,
@@ -306,7 +355,9 @@ impl Journal {
             paths,
             sparse_paths,
         };
-        crate::atomic_file::write_atomic_private(
+        // The journal has to reach the disk before the files it covers do;
+        // nothing needs it on disk by any particular time.
+        crate::atomic_file::write_atomic_private_ordered(
             &ctx.oak_dir.join(FILE),
             serde_json::to_vec(&journal)?,
         )?;
@@ -341,25 +392,26 @@ impl Journal {
             }
         }
         #[cfg(unix)]
-        for directory in directories {
-            if fs::symlink_metadata(&directory).is_ok_and(|md| md.is_dir()) {
+        directories.par_iter().try_for_each(|directory| {
+            if fs::symlink_metadata(directory).is_ok_and(|md| md.is_dir()) {
                 sync_inode(&fs::File::open(directory)?)?;
             }
-        }
-        fs::File::open(ctx.oak_dir.join(FILE))?.sync_all()?;
-        if let Some(branch) = &self.create_branch {
-            repo.store_branch(branch)?;
-            if let Some(head) = &self.target_head {
-                repo.set_branch_head(&branch.name, head)?;
-            }
-        }
-        if let Some(head) = &self.target_head {
-            repo.set_head(head)?;
-        }
-        repo.set_current_branch(&self.target_name)?;
+            Ok::<_, OakError>(())
+        })?;
+        // Files, then references, then the end of the journal: each has to
+        // reach the disk before the next does. When they get there is up to
+        // the drive, as for any other commit to the database; a journal that
+        // outlives a power loss is replayed onto the same references.
+        let journal = fs::File::open(ctx.oak_dir.join(FILE))?;
+        crate::atomic_file::sync_ordered(&journal)?;
+        repo.move_checkout(
+            self.create_branch.as_ref(),
+            &self.target_name,
+            self.target_head.as_ref(),
+        )?;
+        crate::atomic_file::sync_ordered(&journal)?;
+        drop(journal);
         fs::remove_file(ctx.oak_dir.join(FILE))?;
-        #[cfg(unix)]
-        fs::File::open(&ctx.oak_dir)?.sync_all()?;
         Ok(())
     }
 
@@ -517,6 +569,54 @@ mod tests {
         .unwrap();
         // Crash after the first file replacement, before cache/ref writes.
         fs::write(dir.join("a"), "target").unwrap();
+    }
+
+    /// Recording many paths at once says the same as recording them one by
+    /// one, and everything recorded can be put back from the store.
+    #[test]
+    fn recorded_states_match_single_paths_and_their_content_is_stored() {
+        let (dir, _, _) = fixture();
+        let root = dir.path();
+        let ctx = crate::resolve::resolve(root).unwrap();
+        let repo = ctx.open().unwrap();
+        let mut paths = vec![
+            ("a".to_string(), State::Missing),
+            ("absent/file".to_string(), State::Missing),
+            ("dir".to_string(), State::Missing),
+            // Not a directory, so nothing is read through it.
+            ("a/below".to_string(), State::Missing),
+        ];
+        fs::create_dir(root.join("dir")).unwrap();
+        for i in 0..200 {
+            let path = format!("dir/f{i}");
+            fs::write(root.join(&path), format!("uncommitted {}", i / 2)).unwrap();
+            paths.push((path, State::Missing));
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("a", root.join("dir/link")).unwrap();
+            paths.push(("dir/link".to_string(), State::Missing));
+            paths.push(("dir/link/below".to_string(), State::Missing));
+        }
+
+        let states = stored_states(root, &paths, repo.as_ref()).unwrap();
+
+        assert_eq!(states.len(), paths.len());
+        assert_eq!(states[1], State::Missing);
+        assert_eq!(states[2], State::Directory);
+        assert_eq!(states[3], State::Missing);
+        for ((path, _), recorded) in paths.iter().zip(&states) {
+            if let State::File { hash, .. } = recorded {
+                assert!(repo.has_blob(hash).unwrap(), "{path}");
+            }
+            let single = state(root, path, repo.as_ref(), true).unwrap();
+            assert_eq!(*recorded, single, "{path}");
+        }
+        let State::File { hash, .. } = &states[4] else {
+            panic!("{:?}", states[4]);
+        };
+        let blob = repo.get_blob(hash).unwrap().unwrap();
+        assert_eq!(blob.content, b"uncommitted 0");
     }
 
     #[test]

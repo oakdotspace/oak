@@ -146,7 +146,41 @@ fn write_atomic_private_noclobber_with_sync<T>(
     Ok(value)
 }
 
+/// [`write_atomic_private`] for a record that must be on disk before the
+/// writes that follow it, but not by any particular time: the old or the new
+/// file survives a power loss, and never without it any later write.
+pub(crate) fn write_atomic_private_ordered(path: &Path, contents: impl AsRef<[u8]>) -> Result<()> {
+    write_atomic_synced(path, contents, true, sync_ordered)
+}
+
+/// Sync `file` so that it reaches the disk before anything written later.
+///
+/// macOS separates that from making it durable now: `sync_all` there is
+/// `F_FULLFSYNC`, which waits for the drive to empty its cache, while
+/// `F_BARRIERFSYNC` only keeps the drive from reordering across this point.
+/// Elsewhere (and where the filesystem has no barrier) this is `sync_all`.
+pub(crate) fn sync_ordered(file: &File) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: a valid descriptor and a command without an argument.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_BARRIERFSYNC) } != -1 {
+            return Ok(());
+        }
+    }
+    file.sync_all()
+}
+
 fn write_atomic_impl(path: &Path, contents: impl AsRef<[u8]>, private: bool) -> Result<()> {
+    write_atomic_synced(path, contents, private, File::sync_all)
+}
+
+fn write_atomic_synced(
+    path: &Path,
+    contents: impl AsRef<[u8]>,
+    private: bool,
+    sync: fn(&File) -> io::Result<()>,
+) -> Result<()> {
     let parent = path.parent().ok_or_else(|| {
         OakError::Io(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -160,10 +194,11 @@ fn write_atomic_impl(path: &Path, contents: impl AsRef<[u8]>, private: bool) -> 
     let write_result = (|| -> Result<()> {
         let mut file = create_temp_file(&tmp_path, private)?;
         file.write_all(contents.as_ref())?;
-        file.sync_all()?;
+        sync(&file)?;
         drop(file);
         fs::rename(&tmp_path, path)?;
-        sync_parent_dir(parent)?;
+        #[cfg(unix)]
+        sync(&File::open(parent)?)?;
         Ok(())
     })();
 
@@ -213,6 +248,21 @@ fn sync_parent_dir(_parent: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn ordered_writes_replace_the_file_privately() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("record");
+        write_atomic_private_ordered(&path, "one").unwrap();
+        write_atomic_private_ordered(&path, "two").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"two");
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
     #[cfg(unix)]
     #[test]

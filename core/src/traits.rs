@@ -551,6 +551,27 @@ pub trait Repository: Send + Sync {
         self.set_metadata(MetadataKey::Head, hash.as_str())
     }
 
+    /// Make `branch` (empty for a detached HEAD) the checked-out branch at
+    /// `head`, storing it as `create` first when it is new. Backends that can
+    /// should make this one transaction.
+    fn move_checkout(
+        &self,
+        create: Option<&Branch>,
+        branch: &str,
+        head: Option<&Hash>,
+    ) -> Result<()> {
+        if let Some(create) = create {
+            self.store_branch(create)?;
+            if let Some(head) = head {
+                self.set_branch_head(&create.name, head)?;
+            }
+        }
+        if let Some(head) = head {
+            self.set_head(head)?;
+        }
+        self.set_current_branch(branch)
+    }
+
     // Remote operations
     fn get_remote_url(&self) -> Result<Option<String>> {
         self.get_metadata(MetadataKey::RemoteUrl)

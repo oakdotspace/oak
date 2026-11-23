@@ -637,6 +637,50 @@ fn flatten_stored_tree(conn: &Connection, root: &Hash) -> Result<(Vec<ManifestEn
     Ok((entries, reads))
 }
 
+/// Apply a batch of stat-cache changes in one transaction.
+fn write_stat_cache(
+    conn: &mut Connection,
+    upserts: &[(String, StatCacheEntry)],
+    removed: &[String],
+) -> Result<()> {
+    let tx = conn
+        .transaction()
+        .map_err(|e| OakError::Database(e.to_string()))?;
+    {
+        let mut upsert = tx
+            .prepare(
+                "INSERT INTO stat_cache (path, mtime_ns, ctime_ns, size, blob_hash) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(path) DO UPDATE SET
+                     mtime_ns = excluded.mtime_ns,
+                     ctime_ns = excluded.ctime_ns,
+                     size = excluded.size,
+                     blob_hash = excluded.blob_hash",
+            )
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        for (path, entry) in upserts {
+            upsert
+                .execute(params![
+                    path,
+                    entry.mtime_ns,
+                    entry.ctime_ns,
+                    entry.size,
+                    entry.blob_hash.as_str()
+                ])
+                .map_err(|e| OakError::Database(e.to_string()))?;
+        }
+        let mut delete = tx
+            .prepare("DELETE FROM stat_cache WHERE path = ?1")
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        for path in removed {
+            delete
+                .execute(params![path])
+                .map_err(|e| OakError::Database(e.to_string()))?;
+        }
+    }
+    tx.commit().map_err(|e| OakError::Database(e.to_string()))?;
+    Ok(())
+}
+
 fn read_stat_cache(conn: &Connection) -> Result<Vec<(String, StatCacheEntry)>> {
     let mut stmt = conn
         .prepare("SELECT path, mtime_ns, ctime_ns, size, blob_hash FROM stat_cache")
@@ -3322,6 +3366,32 @@ impl Repository for SqliteRepository {
         Ok(())
     }
 
+    fn move_checkout(
+        &self,
+        create: Option<&Branch>,
+        branch: &str,
+        head: Option<&Hash>,
+    ) -> Result<()> {
+        self.write_txn_begin()?;
+        let moved = (|| {
+            if let Some(create) = create {
+                self.store_branch(create)?;
+                if let Some(head) = head {
+                    self.set_branch_head(&create.name, head)?;
+                }
+            }
+            if let Some(head) = head {
+                self.set_head(head)?;
+            }
+            self.set_current_branch(branch)?;
+            self.write_txn_commit()
+        })();
+        if moved.is_err() {
+            self.write_txn_rollback();
+        }
+        moved
+    }
+
     fn reconcile_remote_merge_branch_state(
         &self,
         closed_branch: &str,
@@ -3805,42 +3875,20 @@ impl Repository for SqliteRepository {
             return Ok(());
         }
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn
-            .transaction()
-            .map_err(|e| OakError::Database(e.to_string()))?;
-        {
-            let mut upsert = tx
-                .prepare(
-                    "INSERT INTO stat_cache (path, mtime_ns, ctime_ns, size, blob_hash) VALUES (?1, ?2, ?3, ?4, ?5)
-                     ON CONFLICT(path) DO UPDATE SET
-                         mtime_ns = excluded.mtime_ns,
-                         ctime_ns = excluded.ctime_ns,
-                         size = excluded.size,
-                         blob_hash = excluded.blob_hash",
-                )
+        // Rows a power loss takes back only cost reading those files again,
+        // so this commit doesn't wait for the disk. (It can still not be torn:
+        // in WAL mode `NORMAL` gives up durability, never consistency.)
+        let full = conn.is_autocommit()
+            && conn
+                .query_row("PRAGMA synchronous", [], |row| row.get::<_, i64>(0))
+                .is_ok_and(|level| level == 2)
+            && conn.execute_batch("PRAGMA synchronous=NORMAL").is_ok();
+        let updated = write_stat_cache(&mut conn, upserts, removed);
+        if full {
+            conn.execute_batch("PRAGMA synchronous=FULL")
                 .map_err(|e| OakError::Database(e.to_string()))?;
-            for (path, entry) in upserts {
-                upsert
-                    .execute(params![
-                        path,
-                        entry.mtime_ns,
-                        entry.ctime_ns,
-                        entry.size,
-                        entry.blob_hash.as_str()
-                    ])
-                    .map_err(|e| OakError::Database(e.to_string()))?;
-            }
-            let mut delete = tx
-                .prepare("DELETE FROM stat_cache WHERE path = ?1")
-                .map_err(|e| OakError::Database(e.to_string()))?;
-            for path in removed {
-                delete
-                    .execute(params![path])
-                    .map_err(|e| OakError::Database(e.to_string()))?;
-            }
         }
-        tx.commit().map_err(|e| OakError::Database(e.to_string()))?;
-        Ok(())
+        updated
     }
 
     // --- Chunk operations ---
@@ -4718,6 +4766,75 @@ mod tests {
         assert_eq!(retrieved.hash, manifest.hash);
         assert_eq!(retrieved.entries.len(), 1);
         assert_eq!(retrieved.entries[0].path, "test.txt");
+    }
+
+    #[test]
+    fn move_checkout_moves_everything_or_nothing() {
+        let repo = SqliteRepository::in_memory().unwrap();
+        let commit = Commit::new(
+            "a".to_string(),
+            None,
+            None,
+            hash_bytes(b"root"),
+            "author".to_string(),
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+        repo.store_commit(&commit).unwrap();
+        let branch = Branch::new("b".to_string(), None, Some("main".to_string()));
+
+        repo.move_checkout(Some(&branch), "b", Some(&commit.hash))
+            .unwrap();
+        assert_eq!(
+            repo.get_branch_head("b").unwrap(),
+            Some(commit.hash.clone())
+        );
+        assert_eq!(repo.get_head().unwrap(), Some(commit.hash.clone()));
+        assert_eq!(repo.get_current_branch_name().unwrap(), Some("b".into()));
+
+        // A head whose commit isn't stored violates the branch head's key.
+        let other = Branch::new("c".to_string(), None, Some("main".to_string()));
+        let absent = hash_bytes(b"absent");
+        assert!(repo
+            .move_checkout(Some(&other), "c", Some(&absent))
+            .is_err());
+        assert!(repo.get_branch("c").unwrap().is_none());
+        assert_eq!(repo.get_head().unwrap(), Some(commit.hash.clone()));
+        assert_eq!(repo.get_current_branch_name().unwrap(), Some("b".into()));
+
+        repo.move_checkout(None, "", None).unwrap();
+        assert_eq!(repo.get_current_branch_name().unwrap(), None);
+        assert_eq!(repo.get_head().unwrap(), Some(commit.hash));
+    }
+
+    #[test]
+    fn stat_cache_updates_leave_the_connection_fully_durable() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        let synchronous = || -> i64 {
+            let conn = repo.conn.lock().unwrap();
+            conn.query_row("PRAGMA synchronous", [], |row| row.get(0))
+                .unwrap()
+        };
+        let entry = StatCacheEntry {
+            mtime_ns: 1,
+            ctime_ns: 2,
+            size: 3,
+            blob_hash: hash_bytes(b"x"),
+        };
+        assert_eq!(synchronous(), 2);
+        repo.update_stat_cache(&[("a".into(), entry.clone())], &["b".into()])
+            .unwrap();
+        assert_eq!(synchronous(), 2);
+        // A bulk transaction's own setting stays its own.
+        repo.bulk_begin().unwrap();
+        repo.update_stat_cache(&[("b".into(), entry.clone())], &[])
+            .unwrap_or_default();
+        assert_eq!(synchronous(), 1);
+        repo.bulk_commit().unwrap();
+        assert_eq!(synchronous(), 2);
+        assert_eq!(repo.load_stat_cache().unwrap()["a"], entry);
     }
 
     #[test]
