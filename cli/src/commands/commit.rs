@@ -994,17 +994,22 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
 
     let ignore = IgnorePatterns::new(&work_tree)?;
 
-    // Scan working directory
-    let entries = scan_working_dir(&work_tree, &work_tree, repo.as_ref(), &ignore)?;
-    output::vlog(&format!(
-        "commit: scanned working dir ({} entries)",
-        entries.len()
-    ));
-
     // Get branch head as parent hash. If this branch has no commits yet,
     // inherit the parent branch's head so the first commit diffs against it
     // and is recorded as its child.
     let parent_hash = resolve_effective_head(repo.as_ref(), &branch_name)?;
+
+    // The scan of the working directory and the parent's manifest (below)
+    // don't depend on each other, so they overlap, as in `oak status`.
+    let (entries, old_manifest) = rayon::join(
+        || scan_working_dir(&work_tree, &work_tree, repo.as_ref(), &ignore),
+        || manifest_for_head_or_empty(repo.as_ref(), parent_hash.as_ref(), &branch_name),
+    );
+    let mut entries = entries?;
+    output::vlog(&format!(
+        "commit: scanned working dir ({} entries)",
+        entries.len()
+    ));
 
     // Whether this is the first commit reachable from the current branch.
     // Plain commits stay local even in this case; the flag only feeds verbose
@@ -1027,12 +1032,15 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
     // Get old manifest for comparison. A sparse working tree deliberately has
     // no bytes outside its cone, but the full manifest identity is retained so
     // the commit can carry those entries forward unchanged.
-    let old_manifest =
-        manifest_for_head_or_empty(repo.as_ref(), parent_hash.as_ref(), &branch_name)?;
+    let old_manifest = old_manifest?;
 
-    let new_manifest = Manifest::new(entries);
-    let comparison_old = manifest_in_cone(&old_manifest, cone.as_ref());
-    let comparison_new = manifest_in_cone(&new_manifest, cone.as_ref());
+    // Only its entries are read: what the commit stores is built below, so
+    // its tree isn't hashed here as well.
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    let new_manifest = Manifest {
+        hash: oak_core::Tree::empty_hash(),
+        entries,
+    };
     if let Some(c) = &cone {
         warn_ignored_outside_cone(&changes_outside_cone(
             repo.as_ref(),
@@ -1045,11 +1053,17 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
     // Compute file changes. The manifest-level diff catches exact-hash
     // renames (pure moves with no edit); content-similarity promotes any
     // rename-with-edit pairs in the same pass.
-    let mut changes = comparison_old.diff_with_content_renames(
-        &comparison_new,
-        |h| Ok(repo.get_blob(h)?.map(|b| b.content)),
-        &RenameConfig::default(),
-    )?;
+    let load = |h: &Hash| Ok(repo.get_blob(h)?.map(|b| b.content));
+    let mut changes = match cone.as_ref() {
+        None => {
+            old_manifest.diff_with_content_renames(&new_manifest, load, &RenameConfig::default())?
+        }
+        Some(cone) => manifest_in_cone(&old_manifest, Some(cone)).diff_with_content_renames(
+            &manifest_in_cone(&new_manifest, Some(cone)),
+            load,
+            &RenameConfig::default(),
+        )?,
+    };
     output::vlog(&format!(
         "commit: diffed manifest ({} changes)",
         changes.len()
@@ -1221,17 +1235,21 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
     // preserves them.
     // A sparse checkout's HEAD holds only its in-cone entries, so its commit
     // edits HEAD's tree: only the directories on the way to a change are
-    // read and rebuilt, and everything else keeps its hash.
-    let sparse_root = match &cone {
-        Some(_) => Some(edit_head_tree(
+    // read and rebuilt, and everything else keeps its hash. A small change to
+    // a full checkout goes the same way: it comes to the same root without
+    // hashing every directory again.
+    let small = !old_manifest.entries.is_empty()
+        && changes.len().saturating_mul(4) < old_manifest.entries.len();
+    let edited_root = match cone.is_some() || small {
+        true => Some(edit_head_tree(
             repo.as_ref(),
             &old_manifest,
             &new_manifest,
             &changes,
         )?),
-        None => None,
+        false => None,
     };
-    let entries = if sparse_root.is_some() {
+    let entries = if edited_root.is_some() {
         Vec::new()
     } else if unselected == 0 {
         new_manifest.entries.clone()
@@ -1252,7 +1270,7 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
         })
         .collect();
 
-    let commit_hash = match sparse_root {
+    let commit_hash = match edited_root {
         Some(built) => repo.put_tree_commit_and_advance_refs(
             branch_name.clone(),
             parent_hash.clone(),
@@ -2825,6 +2843,60 @@ fn manifest_in_cone(manifest: &Manifest, cone: Option<&oak_core::SparseCone>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A commit of a few changes rebuilds only the folders they are in, and
+    /// comes to the very tree that building the whole snapshot would.
+    #[test]
+    fn a_small_commit_has_the_tree_of_its_whole_snapshot() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        crate::commands::init::run(root, false).unwrap();
+        let write = |path: &str, content: &str| {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        };
+        for i in 0..300 {
+            write(
+                &format!("d{}/s{}/f{i}", i % 9, i % 4),
+                &format!("file {i}\n"),
+            );
+        }
+        let commit = || {
+            run(root).unwrap();
+            let repo = oak_core::SqliteRepository::open(&root.join(".oak/oak.db")).unwrap();
+            let head = repo.get_head().unwrap().unwrap();
+            let tree = repo.get_commit(&head).unwrap().unwrap().manifest_hash;
+            let ignore = IgnorePatterns::new(root).unwrap();
+            let files = scan_working_dir_no_cache(root, root, &repo, &ignore).unwrap();
+            assert_eq!(tree, Manifest::new(files).hash);
+            // Every directory of it is stored.
+            assert!(repo.get_manifest(&tree).unwrap().is_some());
+        };
+        commit();
+        write("d1/s1/f1", "edited\n");
+        write("new/deep/er/file", "new\n");
+        commit();
+        // Moved, and edited while moved.
+        fs::rename(root.join("d2/s2/f2"), root.join("moved")).unwrap();
+        write("moved-edit", "file 38\nand more\n");
+        fs::remove_file(root.join("d2/s2/f38")).unwrap();
+        commit();
+        // A file becomes a directory, a directory a file, and one empties.
+        fs::remove_file(root.join("moved")).unwrap();
+        write("moved/inside", "dir now\n");
+        fs::remove_dir_all(root.join("new")).unwrap();
+        write("new", "file now\n");
+        fs::remove_dir_all(root.join("d8/s0")).unwrap();
+        commit();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(root.join("new"), fs::Permissions::from_mode(0o755)).unwrap();
+            std::os::unix::fs::symlink("d1", root.join("link")).unwrap();
+            commit();
+        }
+    }
 
     #[test]
     fn kept_spelling_hint_lists_every_mv_quoted_and_bounded() {
