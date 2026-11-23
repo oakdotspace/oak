@@ -1,5 +1,7 @@
 pub mod change_set;
 pub mod chunking;
+#[cfg(feature = "ssh-signature")]
+pub mod commit_signature;
 pub mod diff;
 pub mod error;
 pub mod hash;
@@ -10,12 +12,14 @@ pub mod merge;
 /// CLI client and the hosted server). Not gated behind
 /// `local-repo` — server-side consumers need it with `default-features = false`.
 pub mod protocol;
-#[cfg(feature = "release-signature")]
+#[cfg(feature = "ssh-signature")]
 pub mod release_signature;
 /// Sparse-checkout cone matching (Perforce-style partial clones). Pure path
 /// logic with no I/O, so it is available to both the CLI client and any
 /// server-side consumer without the `local-repo` feature.
 pub mod sparse;
+#[cfg(feature = "ssh-signature")]
+pub mod ssh_signature;
 pub mod tree;
 /// Views: pruned, hash-verifiable slices of a repository (partial clones,
 /// restricted readers). Pure tree logic, no I/O.

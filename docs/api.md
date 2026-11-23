@@ -31,6 +31,9 @@ Some errors add a machine-readable `code` and `retryable: true`.
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/whoami` | The user (or organization agent) behind the token. |
+| `GET` `POST` | `/signing-keys` | List or add your [signing keys](signing.md) (`title`, `public_key`). Needs a login session. |
+| `DELETE` | `/signing-keys/{id}` | Remove a signing key. |
+| `GET` | `/{owner}/{repo}/commits/{hash}/signature` | What the server made of a commit's signature, and the text it covers. |
 | `GET` | `/version` | Server version. |
 | `GET` | `/api-keys` | Your personal API keys (prefixes only). |
 | `POST` | `/api-keys` | Create a key: `{"name", "scope": "full"\|"read", "repo"?: "owner/name", "expires_in"?, "org"?, "groups"?}` (see [API keys](api-keys.md)). Returns the full key **once**. |

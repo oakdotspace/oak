@@ -161,6 +161,7 @@ Small receipts (`schema_version`, `kind`, the operation's own result,
 | `oak restore [PATHS] --force --json` | `restore` | same as `reset` |
 | `oak split --plan FILE --json` | `split` | `branch`, `dry_run`, `written`, `branches` (`name`, `head`) |
 | `oak whoami --json` | `whoami` | `remote`, `username` |
+| `oak key use PATH --json` | `signing_key` | `key`, `fingerprint` |
 | `oak sparse set\|add\|remove\|disable --json` | `sparse` | `sparse`, `paths` (the stored scope, as `oak sparse list --json`) |
 
 `oak status --reconcile --json` reconciles, then prints the ordinary status

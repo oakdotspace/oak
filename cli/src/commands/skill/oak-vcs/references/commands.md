@@ -651,6 +651,13 @@ Refresh local `main` only; never touches the working tree or merges.
 
 ## Account & repos
 
+### oak key add / list / remove / use
+SSH keys that sign commits. `oak key use PATH` makes every push sign its
+commits with `ssh-keygen` (`--off` stops; `OAK_SIGNING_KEY=off` for one
+command); `oak key add PATH` registers the public key so they show Verified.
+A push refused with "only takes signed commits" needs both. A security key
+asks the person for a touch per commit, so expect the push to wait.
+
 ### oak login / logout / whoami [-r URL]
 Authenticate against an Oak server; `whoami` prints the logged-in username
 (`--json`: `remote`, `username`).

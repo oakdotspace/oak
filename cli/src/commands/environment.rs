@@ -66,6 +66,13 @@ pub(crate) const REGISTRY: &[EnvVar] = &[
     },
     EnvVar {
         read_by: "oak",
+        name: "OAK_SIGNING_KEY",
+        category: "identity",
+        policy: ValuePolicy::Shown,
+        description: "Path of the SSH key that signs pushed commits, overriding `oak key use`; `off` signs nothing.",
+    },
+    EnvVar {
+        read_by: "oak",
         name: "OAK_EMAIL",
         category: "identity",
         policy: ValuePolicy::Shown,

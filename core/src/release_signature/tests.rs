@@ -1,5 +1,9 @@
 use super::*;
+use crate::ssh_signature::{
+    put_string, ARMOR_BEGIN, ARMOR_END, MAGIC, SK_USER_PRESENT, SK_USER_VERIFIED,
+};
 use ed25519_dalek::{Signer as _, SigningKey};
+use sha2::Sha512;
 
 const MANIFEST: &str = "oak-release v0.0.1\n\
 commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\
@@ -264,11 +268,12 @@ fn release_signers_are_well_formed_security_keys() {
     // A primary and a backup: with fewer, one lost key ends upgrades.
     let blobs: std::collections::HashSet<_> = RELEASE_SIGNERS
         .iter()
-        .map(|line| parse_public_key_line(line).unwrap().1)
+        .map(|line| SshPublicKey::parse(line).unwrap().blob().to_vec())
         .collect();
     assert!(blobs.len() >= 2, "{RELEASE_SIGNERS:?}");
     for line in RELEASE_SIGNERS {
-        let (key_type, _, comment) = parse_public_key_line(line).unwrap();
+        let key = SshPublicKey::parse(line).unwrap();
+        let (key_type, comment) = (key.key_type(), key.comment());
         assert_eq!(key_type, KEY_SK_ED25519, "{line}");
         assert!(!comment.is_empty(), "{line}");
     }

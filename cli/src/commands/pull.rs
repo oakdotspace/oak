@@ -4033,6 +4033,7 @@ mod pull_ingest_publish_tests {
                         .map(|mode| oak_core::protocol::file_mode_to_wire(mode).to_string()),
                 })
                 .collect(),
+            signature: None,
         }
     }
 

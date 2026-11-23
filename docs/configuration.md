@@ -19,6 +19,7 @@ The files Oak reads in a repository and in your home directory, and every enviro
 |---|---|
 | `~/.local/bin/oak` | The CLI, where the installer puts it. |
 | `~/.config/oak/credentials` | Saved logins, one per server (from `oak login`). |
+| `~/.config/oak/signing.json` | The key `oak key use` picked to sign commits. |
 | `~/.config/oak/version_check` | When the CLI last checked for an update. |
 | `~/.config/oak/feedback.json` | The contact email `oak feedback` remembers. |
 | `~/.claude/skills/oak-vcs/` | The agent skill, from `oak skill install --global`. |
@@ -43,6 +44,7 @@ If `XDG_CONFIG_HOME` is set to an absolute path, Oak uses `$XDG_CONFIG_HOME/oak`
 | Variable | Effect |
 |---|---|
 | `OAK_AUTHOR` | Author name on commits, and the prefix of generated branch names. Defaults to your login, then `USER` / `USERNAME`. |
+| `OAK_SIGNING_KEY` | Path of the SSH key that [signs the commits you push](signing.md), overriding `oak key use`. `off` signs nothing. |
 | `OAK_EMAIL` | Contact email for `oak feedback`. |
 
 ### Git bridge

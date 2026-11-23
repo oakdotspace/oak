@@ -79,6 +79,18 @@ oak auth status [--json] [-r URL]
 
 Show which credential the CLI would use (`OAK_API_KEY`, the checkout's key, or your login) and who the server says it belongs to. Never prints the secret.
 
+### oak key
+
+```text
+oak key add PATH [--title NAME] [-r URL] [--json]
+oak key list [-r URL] [--json]
+oak key remove ID [-r URL] [--json]
+oak key use PATH [--json]
+oak key use --off
+```
+
+Manage the SSH keys that [sign your commits](signing.md). `add` registers a public key with your account (give it the `.pub` file, or the private key beside one), `list` shows the registered keys and which key this machine signs with, and `remove` takes one off. `use` picks the local key `oak push` signs with; `--off` stops signing.
+
 ### oak repo list
 
 ```text

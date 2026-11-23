@@ -1123,6 +1123,17 @@ pub(super) enum Commands {
         json: bool,
     },
 
+    /// Manage the SSH keys that sign your commits
+    ///
+    /// Once `oak key use` has picked a key, `oak push` signs the commits it
+    /// sends with `ssh-keygen`, so key files, ssh-agent and security keys all
+    /// work. Register the key with `oak key add` and the server marks those
+    /// commits Verified.
+    Key {
+        #[command(subcommand)]
+        action: KeyCommands,
+    },
+
     /// List repositories on an Oak server (read-only)
     Repo {
         #[command(subcommand)]
@@ -3502,6 +3513,74 @@ pub(super) enum SparseCommands {
     /// untracked files sit anywhere in the working tree.
     Disable {
         /// Emit the resulting checkout scope as JSON (progress on stderr).
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub(super) enum KeyCommands {
+    /// Register an SSH public key with your account
+    Add {
+        /// The key: its `.pub` file, or the private key beside one.
+        path: PathBuf,
+        /// A name for it (defaults to the key's comment).
+        #[arg(long, value_name = "NAME")]
+        title: Option<String>,
+        /// Server URL
+        #[arg(
+            long = "server",
+            short_alias = 'r',
+            alias = "remote",
+            value_name = "URL"
+        )]
+        remote: Option<String>,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List your registered keys
+    List {
+        /// Server URL
+        #[arg(
+            long = "server",
+            short_alias = 'r',
+            alias = "remote",
+            value_name = "URL"
+        )]
+        remote: Option<String>,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a registered key
+    ///
+    /// Commits it signed before keep their Verified mark; commits pushed
+    /// after aren't verified by it. A removed key can't be added again.
+    Remove {
+        /// The key's id, from `oak key list`.
+        id: i32,
+        /// Server URL
+        #[arg(
+            long = "server",
+            short_alias = 'r',
+            alias = "remote",
+            value_name = "URL"
+        )]
+        remote: Option<String>,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Pick the key that signs the commits you push
+    Use {
+        /// The private key, or a `.pub` file whose private key is in ssh-agent.
+        #[arg(required_unless_present = "off")]
+        path: Option<PathBuf>,
+        /// Stop signing.
+        #[arg(long, conflicts_with = "path")]
+        off: bool,
+        /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
     },

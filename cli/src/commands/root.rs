@@ -1429,7 +1429,7 @@ async fn push(cwd: &Path, loc: Located, json_out: bool) -> Result<i32> {
         None,
         Vec::new(),
     )?;
-    let commit_data = CommitData {
+    let mut commit_data = vec![CommitData {
         hash: commit.hash.to_string(),
         branch_name: commit.branch_name.clone(),
         parent_hash: commit.parent_hash.as_ref().map(|h| h.to_string()),
@@ -1439,10 +1439,12 @@ async fn push(cwd: &Path, loc: Located, json_out: bool) -> Result<i32> {
         message: None,
         timestamp: commit.timestamp.to_rfc3339(),
         files: Vec::new(),
-    };
+        signature: None,
+    }];
+    super::signing::sign_outgoing(std::slice::from_ref(&commit), &mut commit_data)?;
     let body = json!({
         "expected_head": old_head,
-        "commits": [commit_data],
+        "commits": commit_data,
         "trees": send_trees,
         "blobs": blobs,
     });
