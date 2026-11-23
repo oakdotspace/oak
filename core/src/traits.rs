@@ -66,6 +66,12 @@ impl BlobSource {
 
 /// Trait defining the storage interface for Oak repositories
 pub trait Repository: Send + Sync {
+    /// The local SQLite store, when this is one: some transfers write
+    /// through its transactions.
+    fn as_sqlite(&self) -> Option<&crate::SqliteRepository> {
+        None
+    }
+
     // Blob operations
     fn store_blob(&self, blob: &Blob) -> Result<()>;
     /// The hash this backend would assign `content` via [`Self::put_blob`],

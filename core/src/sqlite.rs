@@ -2291,6 +2291,10 @@ impl ByteBudget {
 }
 
 impl Repository for SqliteRepository {
+    fn as_sqlite(&self) -> Option<&SqliteRepository> {
+        Some(self)
+    }
+
     fn store_blob(&self, blob: &Blob) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         let (stored, codec) = encode_blob(&blob.content)?;

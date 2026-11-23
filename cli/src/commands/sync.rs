@@ -1292,9 +1292,11 @@ async fn remote_head_contains_tip(
             return Ok(false);
         }
         fetched += 1;
-        let meta = fetch_commit_metadata(&client, remote, owner, repo_name, &hash, api_key, true)
-            .await
-            .unwrap_or_default();
+        let meta = fetch_commit_metadata(
+            &client, remote, owner, repo_name, &hash, api_key, true, None,
+        )
+        .await
+        .unwrap_or_default();
         let (Some(manifest_hash), Some(files), Some(author), Some(timestamp), Some(branch)) = (
             meta.manifest_hash,
             meta.files,
@@ -1642,6 +1644,7 @@ pub(crate) async fn fetch_parent_with_bounds(
                 &head_hash,
                 api_key.as_deref(),
                 true,
+                None,
             )
             .await
             // Best effort: the local edges below still seed the repair.
@@ -1674,76 +1677,104 @@ pub(crate) async fn fetch_parent_with_bounds(
     //    which lets us reconstruct the manifest with file modes intact and —
     //    critically for Invariant 1 — store it under the server's manifest
     //    hash verbatim instead of a locally recomputed one.
-    let meta = fetch_commit_metadata(
-        &client,
-        &remote,
-        &owner,
-        &repo_name,
-        &head_hash,
-        api_key.as_deref(),
-        false,
-    )
-    .await?;
+    //    The directories of the last head verified hydrated are local, so
+    //    only the ones that differ are asked for: a small change to a large
+    //    repository is a small answer.
+    let base = hydrated_base(repo)?.filter(|(commit, _)| *commit != head_hash);
+    let fetch_meta = |base: Option<Hash>| {
+        let (client, remote) = (&client, &remote);
+        let (owner, repo_name, head_hash) = (&owner, &repo_name, &head_hash);
+        let api_key = api_key.as_deref();
+        async move {
+            fetch_commit_metadata(
+                client,
+                remote,
+                owner,
+                repo_name,
+                head_hash,
+                api_key,
+                false,
+                base.as_ref(),
+            )
+            .await
+        }
+    };
+    let mut meta = fetch_meta(base.as_ref().map(|(commit, _)| commit.clone())).await?;
 
     // 3. Check the server shipped the head's canonical tree objects. Older
     //    servers that omit `/commits/info` trees cannot provide enough data
     //    to preserve file modes or the server's manifest hash, so fail
     //    instead of publishing a guessed local main.
-    let head_manifest_hash = match meta.manifest_hash.clone() {
-        Some(root) if trees_complete(&root, &meta.trees) => root,
-        _ => {
-            return Err(OakError::Server(
-                "remote commit metadata did not include canonical tree objects; update the server before syncing this parent branch".to_string(),
-            ));
-        }
-    };
-    // The files whose blobs must be local: those that changed since the last
-    // head verified hydrated (its other blobs are local, and blobs are never
-    // deleted), or every file when there is none.
-    let entries = match changed_since_hydrated_head(repo, &head_manifest_hash, &meta.trees)? {
-        Some(changed) => changed,
-        None => entries_from_trees(&head_manifest_hash, &meta.trees)
-            .expect("trees_complete checked every tree is present"),
+    //
+    //    The files whose blobs must be local: those that changed since the
+    //    last head verified hydrated (its other blobs are local, and blobs are
+    //    never deleted), or every file when there is none.
+    let base_root = base.as_ref().map(|(_, root)| root);
+    let mut snapshot = head_snapshot(repo, &meta, base_root)?;
+    if snapshot.is_none() && base_root.is_some() {
+        // What was left out could not be read here after all.
+        meta = fetch_meta(None).await?;
+        snapshot = head_snapshot(repo, &meta, None)?;
+    }
+    let Some((head_manifest_hash, entries)) = snapshot else {
+        return Err(OakError::Server(
+            "remote commit metadata did not include canonical tree objects; update the server before syncing this parent branch".to_string(),
+        ));
     };
 
-    // 4. Fetch any blob we don't already have.
-    let mut fetched = 0usize;
+    // 4. Fetch any blob we don't already have, and the commits below the head
+    //    (6b), which wait on nothing the blobs do.
+    let mut wanted: Vec<&ManifestEntry> = Vec::new();
+    let mut unique = std::collections::HashSet::new();
     for entry in &entries {
-        if !repo.has_blob(&entry.blob_hash)? {
-            let raw_url = format!(
-                "{remote}/api/{owner}/{repo_name}/raw/{head_str}/{}",
-                entry.path
-            );
-            let resp = with_auth(client.get(&raw_url), api_key.as_deref())
-                .send()
-                .await
-                .map_err(|e| OakError::Http(e.to_string()))?;
-            if !resp.status().is_success() {
-                // Same rationale as the info GET above: `server_error` (not
-                // `error_for_status`) so a moved host is reported as such.
-                return Err(crate::http::server_error(resp).await);
-            }
-            let bytes = resp
-                .bytes()
-                .await
-                .map_err(|e| OakError::Http(e.to_string()))?;
-            let blob = Blob::new(bytes.to_vec());
-            // Sanity check: the hash we computed locally has to match the
-            // hash the server told us about. Mismatch implies content
-            // corruption in flight or a server bug — bail rather than
-            // silently storing garbage under the wrong key.
-            if blob.hash != entry.blob_hash {
-                return Err(OakError::Server(format!(
-                    "Blob hash mismatch for {}: server said {}, local computed {}",
-                    entry.path, entry.blob_hash, blob.hash
-                )));
-            }
-            repo.store_blob(&blob)?;
-            fetched += 1;
+        if unique.insert(&entry.blob_hash)
+            && !repo.has_blob(&entry.blob_hash)?
+            && !oak_core::ensure_empty_blob(repo, &entry.blob_hash)?
+        {
+            wanted.push(entry);
         }
     }
-    if fetched > 0 {
-        output::info(&format!("  downloaded {fetched} new file(s)"));
+    let ancestors = backfill_parent_ancestor_chain(
+        repo,
+        &client,
+        &remote,
+        &owner,
+        &repo_name,
+        vec![meta.parent_hash.clone(), meta.merge_parent_hash.clone()],
+        api_key.as_deref(),
+    );
+    let batched = repo
+        .as_sqlite()
+        .filter(|_| wanted.len() > RAW_FETCH_MAX_FILES);
+    let report = if let Some(repo) = batched {
+        let hashes: Vec<Hash> = wanted.iter().map(|entry| entry.blob_hash.clone()).collect();
+        for page in hashes.chunks(BATCH_FETCH_PAGE_FILES) {
+            super::blob_fetch::ensure_blobs_local(
+                repo,
+                &remote,
+                &owner,
+                &repo_name,
+                api_key.as_deref(),
+                page,
+            )
+            .await?;
+        }
+        ancestors.await?
+    } else {
+        let files = fetch_raw_files(
+            &client,
+            format!("{remote}/api/{owner}/{repo_name}/raw/{head_str}"),
+            &wanted,
+            api_key.as_deref(),
+        );
+        let (files, report) = tokio::join!(files, ancestors);
+        for blob in files? {
+            repo.store_blob(&blob)?;
+        }
+        report?
+    };
+    if !wanted.is_empty() {
+        output::info(&format!("  downloaded {} new file(s)", wanted.len()));
     }
 
     // 5. Store the server's own tree objects so `get_manifest(head_manifest_hash)`
@@ -1757,7 +1788,6 @@ pub(crate) async fn fetch_parent_with_bounds(
     //    Storing a row under the server's hash with placeholder metadata breaks
     //    the content-addressed invariant and corrupts later ancestry walks.
     let head_parent = meta.parent_hash.clone();
-    let head_merge_parent = meta.merge_parent_hash.clone();
     let files = if let Some(files) = meta.files {
         files
     } else {
@@ -1797,20 +1827,10 @@ pub(crate) async fn fetch_parent_with_bounds(
     })?;
     store_verified_commit(repo, &commit)?;
 
-    // 6b. Backfill the parent commit chain. This runs for every caller,
+    // 6b. The parent commit chain, backfilled above. That runs for every caller,
     //     `HeadOnly` included: the head moved, and the local `main` ref is
     //     shared by every local branch whose fork point lies below the new
     //     segment (squash-merge parents included).
-    let report = backfill_parent_ancestor_chain(
-        repo,
-        &client,
-        &remote,
-        &owner,
-        &repo_name,
-        vec![head_parent, head_merge_parent],
-        api_key.as_deref(),
-    )
-    .await?;
     report_parent_backfill(parent_name, &report);
 
     // 6c. Reconcile swap (Invariant 1): a local synthetic `main` commit
@@ -1827,6 +1847,60 @@ pub(crate) async fn fetch_parent_with_bounds(
     record_hydrated_head(repo, &head_hash);
 
     Ok(Some(head_hash))
+}
+
+/// Up to this many files come one request each, all at once: one wait on the
+/// server, against the three it takes to ask where a batch's content is and
+/// fetch it. More than this are fetched as a batch, so that a large change
+/// upstream costs its size and not its number of files.
+const RAW_FETCH_MAX_FILES: usize = 16;
+
+/// Files per batch, so an interrupted fetch keeps the ones before.
+const BATCH_FETCH_PAGE_FILES: usize = 4096;
+
+/// The files of `entries`, read from a commit's raw endpoint and checked
+/// against the hashes the server named.
+async fn fetch_raw_files(
+    client: &reqwest::Client,
+    raw_url: String,
+    entries: &[&ManifestEntry],
+    api_key: Option<&str>,
+) -> Result<Vec<Blob>> {
+    use futures_util::stream::{StreamExt, TryStreamExt};
+
+    futures_util::stream::iter(entries.iter().map(|entry| {
+        let request = with_auth(client.get(format!("{raw_url}/{}", entry.path)), api_key);
+        async move {
+            let resp = request
+                .send()
+                .await
+                .map_err(|e| OakError::Http(e.to_string()))?;
+            if !resp.status().is_success() {
+                // Same rationale as the info GET above: `server_error` (not
+                // `error_for_status`) so a moved host is reported as such.
+                return Err(crate::http::server_error(resp).await);
+            }
+            let bytes = resp
+                .bytes()
+                .await
+                .map_err(|e| OakError::Http(e.to_string()))?;
+            let blob = Blob::new(bytes.to_vec());
+            // Sanity check: the hash we computed locally has to match the
+            // hash the server told us about. Mismatch implies content
+            // corruption in flight or a server bug — bail rather than
+            // silently storing garbage under the wrong key.
+            if blob.hash != entry.blob_hash {
+                return Err(OakError::Server(format!(
+                    "Blob hash mismatch for {}: server said {}, local computed {}",
+                    entry.path, entry.blob_hash, blob.hash
+                )));
+            }
+            Ok(blob)
+        }
+    }))
+    .buffer_unordered(RAW_FETCH_MAX_FILES)
+    .try_collect()
+    .await
 }
 
 /// Backfill missing ancestor rows for a server-only parent branch.
@@ -2175,8 +2249,87 @@ fn changed_since_hydrated_head(
     )
 }
 
-/// Whether `trees` holds the tree `root` and every tree beneath it.
-fn trees_complete(root: &Hash, trees: &[oak_core::Tree]) -> bool {
+/// The last head whose snapshot was verified hydrated, and its root tree.
+fn hydrated_base(repo: &dyn Repository) -> Result<Option<(Hash, Hash)>> {
+    let Some(hydrated) = repo.get_metadata(MetadataKey::MainHydratedHead)? else {
+        return Ok(None);
+    };
+    Ok(repo
+        .get_commit(&Hash(hydrated))?
+        .map(|commit| (commit.hash, commit.manifest_hash)))
+}
+
+/// The root of the fetched head and the files of it to look for, or `None`
+/// when its directories don't all come from the answer or from the local
+/// tree `base`.
+fn head_snapshot(
+    repo: &dyn Repository,
+    meta: &RemoteCommitMeta,
+    base: Option<&Hash>,
+) -> Result<Option<(Hash, Vec<ManifestEntry>)>> {
+    let Some(root) = meta.manifest_hash.clone() else {
+        return Ok(None);
+    };
+    let held = match base {
+        Some(base) => same_directories(repo, &root, base, &meta.trees)?,
+        None => Default::default(),
+    };
+    if !trees_complete(&root, &meta.trees, &held) {
+        return Ok(None);
+    }
+    let entries = match changed_since_hydrated_head(repo, &root, &meta.trees)? {
+        Some(changed) => Some(changed),
+        None => entries_from_trees(&root, &meta.trees),
+    };
+    Ok(entries.map(|entries| (root, entries)))
+}
+
+/// The directories of the tree `root` (in `trees`) that are the same, at the
+/// same path, in the local tree `base`. Reads only the ones that differ.
+fn same_directories(
+    repo: &dyn Repository,
+    root: &Hash,
+    base: &Hash,
+    trees: &[oak_core::Tree],
+) -> Result<std::collections::HashSet<Hash>> {
+    let by_hash: std::collections::HashMap<&Hash, &oak_core::Tree> =
+        trees.iter().map(|t| (&t.hash, t)).collect();
+    let mut same = std::collections::HashSet::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut pairs = vec![(root.clone(), base.clone())];
+    while let Some((new, old)) = pairs.pop() {
+        if new == old {
+            same.insert(new);
+            continue;
+        }
+        if !seen.insert((new.clone(), old.clone())) {
+            continue;
+        }
+        let (Some(new), Some(old)) = (by_hash.get(&new), repo.get_tree(&old)?) else {
+            continue;
+        };
+        for entry in &new.entries {
+            if entry.kind != oak_core::TreeEntryKind::Tree {
+                continue;
+            }
+            if let Some(old) = old
+                .get(&entry.name)
+                .filter(|old| old.kind == oak_core::TreeEntryKind::Tree)
+            {
+                pairs.push((entry.hash.clone(), old.hash.clone()));
+            }
+        }
+    }
+    Ok(same)
+}
+
+/// Whether `trees` holds the tree `root` and every tree beneath it, other
+/// than the ones `held` elsewhere.
+fn trees_complete(
+    root: &Hash,
+    trees: &[oak_core::Tree],
+    held: &std::collections::HashSet<Hash>,
+) -> bool {
     if *root == oak_core::Tree::empty_hash() {
         return true;
     }
@@ -2185,7 +2338,7 @@ fn trees_complete(root: &Hash, trees: &[oak_core::Tree]) -> bool {
     let mut seen = std::collections::HashSet::new();
     let mut stack = vec![root];
     while let Some(hash) = stack.pop() {
-        if !seen.insert(hash) {
+        if !seen.insert(hash) || held.contains(hash) {
             continue;
         }
         let Some(tree) = by_hash.get(hash) else {
@@ -2417,6 +2570,11 @@ struct CommitInfoReq<'a> {
     /// false so the request body is byte-identical to earlier clients.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     metadata_only: bool,
+    /// A commit whose whole tree is local: the server may leave out the
+    /// directories that are the same in it. Older servers ignore this and
+    /// send every directory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -2495,7 +2653,7 @@ pub(crate) async fn fetch_verified_commit(
     hash: &Hash,
     api_key: Option<&str>,
 ) -> Option<Commit> {
-    let meta = fetch_commit_metadata(client, remote, owner, repo_name, hash, api_key, true)
+    let meta = fetch_commit_metadata(client, remote, owner, repo_name, hash, api_key, true, None)
         .await
         .ok()?;
     let verified = Commit::rehydrate_verified(
@@ -2548,11 +2706,13 @@ async fn fetch_commit_metadata(
     head: &Hash,
     api_key: Option<&str>,
     metadata_only: bool,
+    base: Option<&Hash>,
 ) -> Result<RemoteCommitMeta> {
     let url = format!("{remote}/api/{owner}/{repo_name}/commits/info");
     let body = CommitInfoReq {
         hashes: vec![head.0.as_str()],
         metadata_only,
+        base: base.map(Hash::as_str),
     };
     // A transport failure or a non-success status is an HTTP failure, not
     // "the server shipped a commit without trees": callers must be able to
@@ -2735,8 +2895,16 @@ mod canonical_main_tests {
         entries[5] = entry("d1/f1.txt", "changed");
         entries.push(entry("d4/new.txt", "new"));
         let built = oak_core::build_tree(&entries).unwrap();
-        assert!(trees_complete(&built.root_hash, &built.trees));
-        assert!(!trees_complete(&built.root_hash, &built.trees[1..]));
+        assert!(trees_complete(
+            &built.root_hash,
+            &built.trees,
+            &Default::default()
+        ));
+        assert!(!trees_complete(
+            &built.root_hash,
+            &built.trees[1..],
+            &Default::default()
+        ));
 
         assert!(
             changed_since_hydrated_head(&repo, &built.root_hash, &built.trees)
@@ -3736,6 +3904,181 @@ mod canonical_main_tests {
             metadata_requests,
             "a fully repaired cached graph must need no additional commit metadata request"
         );
+    }
+
+    /// A change to a few files is one request per file; a change to many is
+    /// a batch, whatever its number of files.
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetching_main_asks_for_many_changed_files_in_one_batch() {
+        for (files, raw, batches) in [
+            (RAW_FETCH_MAX_FILES, RAW_FETCH_MAX_FILES, 0),
+            (RAW_FETCH_MAX_FILES + 1, 0, 1),
+            (500, 0, 1),
+        ] {
+            let temp = TempDir::new().unwrap();
+            let server = MockServer::start().await;
+            let repo = open_linked_repo(&temp, &server.uri());
+            // The server's copy of the snapshot: its blobs aren't local.
+            let upstream = SqliteRepository::open(&temp.path().join("upstream.db")).unwrap();
+            let contents: Vec<Vec<u8>> =
+                (0..files).map(|i| format!("{i}\n").into_bytes()).collect();
+            let manifest = Manifest::new(
+                contents
+                    .iter()
+                    .enumerate()
+                    .map(|(i, content)| ManifestEntry {
+                        path: format!("f{i}.txt"),
+                        blob_hash: upstream.put_blob(content.clone()).unwrap(),
+                        mode: FileMode::Regular,
+                    })
+                    .collect(),
+            );
+            let root = upstream.put_manifest(manifest.entries.clone()).unwrap();
+            let trees = vec![serde_json::to_value(oak_core::protocol::tree_to_wire(
+                &upstream.get_tree(&root).unwrap().unwrap(),
+            ))
+            .unwrap()];
+            let head = main_commit_with_manifest(root.clone(), None, "new main");
+            mount_main_head_with_commits(&server, &head, vec![&head], trees).await;
+            for (i, content) in contents.iter().enumerate() {
+                Mock::given(method("GET"))
+                    .and(urlpath(format!("/api/oak/oak/raw/{}/f{i}.txt", head.hash)))
+                    .respond_with(ResponseTemplate::new(200).set_body_bytes(content.clone()))
+                    .mount(&server)
+                    .await;
+            }
+            let blobs: Vec<serde_json::Value> = contents
+                .iter()
+                .map(|content| {
+                    serde_json::json!({
+                        "hash": oak_core::hash_bytes(content).to_string(),
+                        "content": content,
+                        "size": content.len(),
+                        "chunks": [],
+                    })
+                })
+                .collect();
+            Mock::given(method("POST"))
+                .and(urlpath("/api/oak/oak/blobs/info"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({"blobs": blobs})),
+                )
+                .mount(&server)
+                .await;
+
+            let fetched = fetch_parent_from_server(&repo, "main", AncestryNeed::Complete)
+                .await
+                .unwrap();
+
+            assert_eq!(fetched, Some(head.hash.clone()));
+            for content in &contents {
+                assert!(repo.has_blob(&oak_core::hash_bytes(content)).unwrap());
+            }
+            let requests = server.received_requests().await.unwrap();
+            let count = |part: &str| {
+                requests
+                    .iter()
+                    .filter(|request| request.url.path().contains(part))
+                    .count()
+            };
+            assert_eq!((count("/raw/"), count("/blobs/info")), (raw, batches));
+        }
+    }
+
+    /// Fetching main names the last head verified local, and takes an answer
+    /// that leaves out what is the same in it. An answer that leaves out
+    /// anything else is asked for again, whole.
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetching_main_takes_only_the_directories_that_changed() {
+        for leaves_out_too_much in [false, true] {
+            let temp = TempDir::new().unwrap();
+            let server = MockServer::start().await;
+            let repo = open_linked_repo(&temp, &server.uri());
+            let entries = |changed: &[u8]| -> Vec<ManifestEntry> {
+                (0..40)
+                    .map(|i| ManifestEntry {
+                        path: format!("d{}/s{}/f{i}", i % 5, i % 2),
+                        blob_hash: repo
+                            .put_blob(if i == 7 { changed.to_vec() } else { vec![i] })
+                            .unwrap(),
+                        mode: FileMode::Regular,
+                    })
+                    .collect()
+            };
+            let old_root = repo.put_manifest(entries(b"old")).unwrap();
+            let old = main_commit_with_manifest(old_root, None, "old main");
+            repo.store_commit(&old).unwrap();
+            repo.store_branch(&oak_core::Branch::new("main".into(), None, None))
+                .unwrap();
+            repo.set_branch_head("main", &old.hash).unwrap();
+            assert!(parent_snapshot_is_hydrated(&repo, &old.hash).unwrap());
+
+            let upstream = SqliteRepository::open(&temp.path().join("upstream.db")).unwrap();
+            let root = upstream.put_manifest(entries(b"new")).unwrap();
+            let head = main_commit_with_manifest(root.clone(), Some(old.hash.clone()), "new main");
+            let all = oak_core::build_tree(&entries(b"new")).unwrap().trees;
+            let changed: Vec<_> = all
+                .iter()
+                .filter(|tree| repo.get_tree(&tree.hash).unwrap().is_none())
+                .cloned()
+                .collect();
+            assert_eq!(changed.len(), 3, "the root, d2 and d2/s1");
+            let wire = |trees: &[oak_core::Tree]| -> Vec<serde_json::Value> {
+                trees
+                    .iter()
+                    .map(|tree| {
+                        serde_json::to_value(oak_core::protocol::tree_to_wire(tree)).unwrap()
+                    })
+                    .collect()
+            };
+            let partial = if leaves_out_too_much {
+                let without: Vec<_> = changed.iter().filter(|t| t.hash == root).cloned().collect();
+                wire(&without)
+            } else {
+                wire(&changed)
+            };
+            let whole = wire(&all);
+            Mock::given(method("GET"))
+                .and(urlpath("/api/oak/oak"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"head": head.hash.to_string()})),
+                )
+                .mount(&server)
+                .await;
+            let (info, base) = (commit_info_json(&head), old.hash.to_string());
+            Mock::given(method("POST"))
+                .and(urlpath("/api/oak/oak/commits/info"))
+                .respond_with(move |request: &wiremock::Request| {
+                    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                    let trees = if body["base"] == base.as_str() {
+                        &partial
+                    } else {
+                        &whole
+                    };
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "commits": [info.clone()], "trees": trees
+                    }))
+                })
+                .mount(&server)
+                .await;
+
+            let fetched = fetch_parent_from_server(&repo, "main", AncestryNeed::Complete)
+                .await
+                .unwrap();
+
+            assert_eq!(fetched, Some(head.hash.clone()));
+            let manifest = repo.get_manifest(&root).unwrap().unwrap();
+            assert_eq!(manifest.entries.len(), 40);
+            let infos = server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|request| request.url.path().ends_with("/commits/info"))
+                .count();
+            assert_eq!(infos, if leaves_out_too_much { 2 } else { 1 });
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
