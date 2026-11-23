@@ -102,6 +102,16 @@ commits).
   default. `--limit N` changes how many, `--after CURSOR` continues from the
   `next_cursor` in the JSON, and `--all` reads every page as before.
 
+## Signed releases
+
+- A release now has a signed manifest: its version, the commit it was built
+  from and the SHA-256 of each binary. The signature is an OpenSSH signature
+  made with a hardware security key. `oak upgrade` from this version on
+  installs a release only when one of the keys built into the CLI signed its
+  manifest and the binary matches it.
+- Binaries are still minisigned, for the installers and for upgrading from
+  older versions.
+
 ## Changed and removed
 
 - `oak report` and `oak mark report` are removed; both point at `oak mark log`.

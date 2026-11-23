@@ -27,7 +27,10 @@ pub const RELEASE_NAMESPACE: &str = "oak-cli-release";
 /// lines. Each is an `sk-ssh-ed25519@openssh.com` key on one of the release
 /// security keys (a primary and a backup). To rotate: ship a release signed
 /// by a key in this list whose binary lists the new key.
-pub const RELEASE_SIGNERS: &[&str] = &[];
+pub const RELEASE_SIGNERS: &[&str] = &[
+    "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAILMLrjh4V2ubnJTTmbTQx6smi36iU53yNQlkkyGswaDJAAAAD3NzaDpvYWstcmVsZWFzZQ== oak-release-primary",
+    "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIHbPHgtz3SJ+WM4xBGTGFmpOK9nO7iC+Qij1Tml1XhZ8AAAAD3NzaDpvYWstcmVsZWFzZQ== oak-release-backup",
+];
 
 const MAGIC: &[u8] = b"SSHSIG";
 const ARMOR_BEGIN: &str = "-----BEGIN SSH SIGNATURE-----";

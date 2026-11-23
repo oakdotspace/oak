@@ -261,6 +261,12 @@ fn verify_manifest_checks_the_version() {
 
 #[test]
 fn release_signers_are_well_formed_security_keys() {
+    // A primary and a backup: with fewer, one lost key ends upgrades.
+    let blobs: std::collections::HashSet<_> = RELEASE_SIGNERS
+        .iter()
+        .map(|line| parse_public_key_line(line).unwrap().1)
+        .collect();
+    assert!(blobs.len() >= 2, "{RELEASE_SIGNERS:?}");
     for line in RELEASE_SIGNERS {
         let (key_type, _, comment) = parse_public_key_line(line).unwrap();
         assert_eq!(key_type, KEY_SK_ED25519, "{line}");
