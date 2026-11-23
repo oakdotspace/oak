@@ -68,6 +68,10 @@ branch and validation result.
 - The `--json` contract (append-only schemas, one error document, exit codes)
   is in the skill's `references/json-and-automation.md`. Debug builds check
   that every recommended command parses, so the test suites catch bad advice.
+- The docs are `docs/`, one Markdown page per file, served at
+  https://oak.space/oak/oak/docs and printed by `oak docs PAGE`. A command
+  or flag change updates `docs/cli.md` too. Pages link each other with
+  relative links (`marks.md`). Release and design notes are in `notes/`.
 - Build with `cargo build -p oakvcs-cli`; the package is `oakvcs-cli`, not
   `oak-cli`. `cargo xtask ci` runs the checks (fmt, clippy, nextest).
   Repo tasks live in `cli/xtask`; there is no Makefile at the root.

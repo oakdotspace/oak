@@ -14,7 +14,7 @@ Released source: oak/oak main after the version bump. The previous release,
 ## Git bridge
 
 `oak bridge` connects an Oak repository to a git repository. The design, and
-what is still to come, is in `docs/git-bridge.md`.
+what is still to come, is in `notes/git-bridge.md`.
 
 - `oak bridge push [GIT_URL]` appends the commits of an Oak branch (main by
   default) to a branch of a git repository, one git commit per Oak commit with

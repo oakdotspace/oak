@@ -214,7 +214,7 @@ fn removed_command_message(args: &[String]) -> Option<String> {
     let command = words.next()?.as_str();
     let message = match command {
         "ci" | "workflow" => format!(
-            "`oak {command}` was removed with Oak CI. Marks replaced it: see `oak mark --help` and https://oak.space/docs/marks"
+            "`oak {command}` was removed with Oak CI. Marks replaced it: see `oak mark --help` and https://oak.space/oak/oak/docs/marks"
         ),
         "checkout" => {
             "`oak checkout` was removed. Use `oak switch --detach <commit>`".to_string()
@@ -2165,6 +2165,23 @@ fn main() {
             }
         })(),
 
+        Commands::Docs {
+            page,
+            search,
+            repo,
+            remote,
+            json,
+        } => (|| {
+            let target = commands::access::RepoTarget::resolve(
+                &cwd,
+                Some(repo.as_deref().unwrap_or(commands::docs::OAK_DOCS_REPO)),
+                remote.as_deref(),
+            )?;
+            match page {
+                Some(page) => rt.block_on(commands::docs::page(target, &page, json)),
+                None => rt.block_on(commands::docs::index(target, search.as_deref(), json)),
+            }
+        })(),
         Commands::Retention {
             action,
             repo,
@@ -3399,7 +3416,7 @@ fn print_help() {
     }
     help_line("");
     help_line(&format!(
-        "{WHITE}{BOLD}Docs{RESET}        {GREEN}{UNDERLINE}https://oak.space/docs{RESET}"
+        "{WHITE}{BOLD}Docs{RESET}        {GREEN}{UNDERLINE}https://oak.space/oak/oak/docs{RESET}"
     ));
     help_line(&format!(
         "{WHITE}{BOLD}Discord{RESET}     {GREEN}{UNDERLINE}https://oak.space/discord{RESET}"
@@ -3468,6 +3485,7 @@ fn help_groups() -> Vec<HelpGroup> {
                 ),
                 ("merge", "Squash-merge a branch into main on the server"),
                 ("close", "Close a branch without merging"),
+                ("worktree", "Make and manage parallel checkouts"),
                 (
                     "split",
                     "Split a branch's commits into independent branches",
@@ -3554,6 +3572,8 @@ fn help_groups() -> Vec<HelpGroup> {
                     "Publish a git history to a new repo on the server",
                 ),
                 ("export", "Export history into a git repository"),
+                ("bridge", "Keep a git repository in step with this one"),
+                ("docs", "Read Oak's docs, or a repository's"),
                 ("environment", "List the environment variables Oak reads"),
                 ("skill", "Install the agent skill that teaches agents Oak"),
                 ("feedback", "Send feedback to the Oak team"),

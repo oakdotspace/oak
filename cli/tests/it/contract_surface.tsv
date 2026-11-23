@@ -32,6 +32,7 @@ conflict status	json
 conflict take	json	
 desc	json	
 diff	json	
+docs	json	
 doctor	json	
 doctor blob	json	
 doctor compact	exempt	manual storage maintenance with human progress output

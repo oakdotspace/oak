@@ -4,7 +4,7 @@
 //! have. Its `.oak/oak.db` is a copy of the source's, reflinked where the
 //! file system can (APFS, btrfs, XFS), so making one is instant and costs
 //! almost no disk. The ordinary branch creation then runs inside it. See
-//! `docs/worktrees-design.md`.
+//! `notes/worktrees-design.md`.
 //!
 //! Checkouts are recorded in `~/.config/oak/worktrees.json`. That registry
 //! is what lets `add --branch` and `oak switch` refuse a branch another

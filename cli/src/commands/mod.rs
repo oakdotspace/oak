@@ -409,6 +409,7 @@ pub mod completions;
 pub mod conflict;
 pub mod credentials;
 pub mod diff;
+pub mod docs;
 pub mod environment;
 pub mod export;
 pub mod feedback;

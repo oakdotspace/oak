@@ -1,0 +1,94 @@
+# Branches and descriptions
+
+In Oak the branch is the unit of work, not the commit. A branch is one task, often one agent session, and it ends by being squash-merged onto `main` or closed.
+
+## How branches work
+
+- **`main` exists only on the server.** There's no local `main`, and the server refuses pushes to it. It changes only when a branch is [merged](merging.md).
+- **Every other branch starts from `main`.** No branch is built on another open branch. `oak pull` keeps a branch current by merging `main` in. To break a large branch into pieces that land separately, use `oak split`.
+- **You always have a branch.** `oak init` and `oak clone` make one named `<you>-<6 hex characters>`, such as `zdgeier-3f2a8b`, so two clones never collide on push. The name comes from your login, or `OAK_AUTHOR`, `USER` or `USERNAME`.
+- **Branches are cheap.** Make one per task with `oak start`.
+
+## Start a task
+
+```bash
+oak start "Fix the login redirect"                     # branch named fix-the-login-redirect
+oak start "Fix the login redirect" --name login-fix    # choose the name
+```
+
+`oak start` makes a worktree beside the current checkout, creates a branch there from the latest `main` named after the summary (with `-2`, `-3` if that's taken), sets the summary as its description, and pushes it. The current checkout is left as it is. `--dir` chooses where the worktree goes, and `--no-push` skips the push. Build caches (`target/`, `node_modules/`) are copied into the worktree where the file system can do it without using more space; `--no-build-cache` skips that. `oak finish` in the worktree publishes the branch and removes the worktree. See [agents](agents.md) for working on several tasks at once.
+
+## Create and switch
+
+```bash
+oak switch -c                       # new branch off the latest main, generated name
+oak switch -c fix-login-redirect    # …with a name
+oak switch -c --clean               # …and drop uncommitted changes instead of carrying them over
+oak switch fix-login-redirect       # switch to an existing branch (fetched from the server if needed)
+oak switch                          # pick from a list
+oak switch -d 3f9fab02              # detach HEAD at a commit (full hash or unique prefix)
+```
+
+Uncommitted edits come with you when you create a branch, as with `git checkout -b`; `--clean` starts fresh instead. `oak switch main` is an error.
+
+## Descriptions
+
+Commits carry no message. The branch description says what the branch does, and it becomes the message of the squash commit on `main`.
+
+```bash
+oak desc "Retry flaky uploads with jittered backoff"
+oak desc --file description.md          # from a file
+git log -1 --format=%B | oak desc --file -   # …or from stdin
+oak desc --append "Also fixes #212."    # add a paragraph to the existing description
+```
+
+`oak desc` saves locally and, once the branch is pushed, updates the server too; otherwise the next `oak push` carries it. You can change it until the branch merges.
+
+Write it for someone reading `main`'s history later: what changed and why. A first line that works as a title, then a blank line and detail. A branch merged without a description gets its name as the message.
+
+`--append` refuses when your copy of the description is behind the server's, and says how to refresh, so several agents can add notes to one branch without losing each other's.
+
+## List and inspect
+
+```bash
+oak branch                      # local branches
+oak branch --show-current       # just the current branch's name
+oak branch list --remote        # open branches on the server, as JSON (1,000 at a time)
+oak branch list --remote --all  # every open branch, however many pages
+oak branch list --remote --status all
+oak branch show fix-login-redirect --remote
+oak status --json               # repo, branch, parent, remote, and linked-repo details
+```
+
+Each takes `--json`. To compare or review branches without switching to them, see [reviewing](reviewing.md).
+
+## Close and reopen
+
+```bash
+oak close                                   # close the current branch
+oak close old-experiment --remote --json    # close a pushed branch without switching to it
+oak close old-experiment --reason "superseded by fix-login-redirect"
+```
+
+To close several pushed branches only if they haven't moved since you looked, pin each to its head: `oak close --remote --json A@FULL_HEAD B@FULL_HEAD --reason superseded`. The pin is checked before the close, not by the server's close itself, so a push in between isn't prevented; the CLI checks again afterward and reports `closed_after_head_moved` if the head moved.
+
+Merging closes a branch. Closing keeps everything, and a closed branch can be reopened from its page on oak.space or through the [API](api.md).
+
+## Reshape a branch with oak split
+
+`oak split` is like `git rebase -i`. It opens a list of the branch's commits where you can reorder them, drop some, or send groups of them to new branches of their own, for when one branch did two unrelated things.
+
+```bash
+oak split                         # interactive, on the current branch
+oak split --from big-branch       # on another branch
+oak split --plan plan.txt         # apply a plan non-interactively (or --plan - for stdin)
+oak split --dry-run               # print the resulting structure without writing
+```
+
+`oak histedit` is an alias.
+
+## Branch names
+
+Names can't contain whitespace, control characters, `/` or `\`, and `main` is reserved.
+
+`oak branch rename` is turned off for now (the server answers 503). To rename, start a new branch with the old one's work and close the old one.

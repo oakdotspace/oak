@@ -48,8 +48,9 @@ oak merge                     # squash-merge it onto main
 in one step. To teach your agent how Oak differs from git, run
 `oak skill install`.
 
-Full docs are at [oak.space/docs](https://oak.space/docs), and every command
-has `oak <command> --help`.
+The docs are in [`docs/`](docs/), served at
+[oak.space/oak/oak/docs](https://oak.space/oak/oak/docs) and readable with
+`oak docs`. Every command has `oak <command> --help`.
 
 ## Philosophy
 
@@ -89,7 +90,7 @@ There are no extra steps between done and merged.
 
 **No CI system.** Agents test their work locally and merge when it passes.
 That cuts the time and cost of every merge. When you want a shared record of
-what has passed, [marks](https://oak.space/docs/marks) are named pointers on
+what has passed, [marks](docs/marks.md) are named pointers on
 `main` that people and bots move forward.
 
 **Monorepos are first-class.** Coordinating changes across groups and
@@ -120,7 +121,8 @@ These are goals, not where Oak is today.
 |---|---|
 | [`cli/`](cli/) | The `oak` command-line client, published as [`oakvcs-cli`](https://crates.io/crates/oakvcs-cli) |
 | [`core/`](core/) | The VCS library the CLI builds on, published as [`oakvcs-core`](https://crates.io/crates/oakvcs-core) |
-| [`docs/`](docs/) | Release notes (`release-X.Y.Z.md`) and design notes |
+| [`docs/`](docs/) | The docs, one page per file |
+| [`notes/`](notes/) | Release notes (`release-X.Y.Z.md`) and design notes |
 
 Build from source with Cargo:
 

@@ -187,5 +187,5 @@ data loss).
   conflicts, aborting and continuing, discarding work, `oak split`, export to
   git.
 
-`oak <command> --help` covers anything else. Docs: https://oak.space/docs
-(all pages in one file: https://oak.space/docs/llms-full.txt).
+`oak <command> --help` covers anything else. Docs: `oak docs` lists the pages
+and `oak docs PAGE` prints one (also at https://oak.space/oak/oak/docs).

@@ -672,6 +672,38 @@ pub(super) enum Commands {
         json: bool,
     },
 
+    /// Read a repository's docs
+    ///
+    /// With no PAGE, list the pages: each name and its first sentence. A
+    /// page is a Markdown or text file in the repository's docs folder, named
+    /// by its path there without the extension (`oak docs merging`). Without
+    /// --repo this reads Oak's own docs (oak/oak).
+    Docs {
+        /// The page to print, such as `merging` or `cli`.
+        page: Option<String>,
+
+        /// List the pages that contain every one of these words.
+        #[arg(long, short = 's', value_name = "WORDS", conflicts_with = "page")]
+        search: Option<String>,
+
+        /// The repository as OWNER/NAME (default: oak/oak).
+        #[arg(long, value_name = "OWNER/NAME")]
+        repo: Option<String>,
+
+        /// Server URL.
+        #[arg(
+            long = "server",
+            short_alias = 'r',
+            alias = "remote",
+            value_name = "URL"
+        )]
+        remote: Option<String>,
+
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Keep only the newest versions of files in a directory
     ///
     /// Older versions keep their commits and history, but the server stops
