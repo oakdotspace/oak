@@ -1465,3 +1465,42 @@ async fn head_moving_during_concurrent_preload_is_followed() {
     result.unwrap();
     assert_published_once(&state, branch, &seed, 1);
 }
+
+/// The first push of a repository sends its files the same way: one request
+/// to create the repository and be admitted, then the rest side by side, then
+/// the one publication. 50,000 new files in all was the most it would take;
+/// only the size of one request is bounded now.
+#[tokio::test(flavor = "current_thread")]
+async fn first_push_of_a_repository_fans_its_files_out() {
+    let temp = TempDir::new().unwrap();
+    let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+    let branch = "feature-first-push";
+    let files: Vec<(String, Vec<u8>)> = (0..1000)
+        .map(|i| {
+            (
+                format!("d{}/f{i}.txt", i % 9),
+                format!("{i}\n").into_bytes(),
+            )
+        })
+        .collect();
+    let (_base, tip) = seed_commit_with_files(&repo, branch, files);
+    let (server, state) = hosted(headless_capabilities(), None).await;
+    state.lock().unwrap().push_delay_ms = 200;
+
+    push(&repo, temp.path(), &server, branch).await.unwrap();
+
+    let hosted = state.lock().unwrap();
+    // The first request, with the branch, is not among the arrivals: it has
+    // been answered before any of these is sent.
+    let (_, max) = preload_overlap(&hosted.preload_arrivals, Duration::from_millis(200));
+    assert_eq!(hosted.preload_arrivals.len(), 7);
+    assert!((2..=3).contains(&max), "max in flight {max}");
+    let sent: usize = hosted.pushes.iter().map(|push| push.blobs).sum();
+    assert_eq!(sent, 1000, "every file once");
+    assert!(hosted.pushes.iter().all(|push| push.blobs <= 128));
+    assert_eq!(hosted.head_moves, 1);
+    assert_eq!(
+        hosted.branch_heads.get(branch).map(String::as_str),
+        Some(tip.as_str())
+    );
+}

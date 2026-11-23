@@ -706,10 +706,8 @@ struct PlannedObjects {
     tree_hashes: Vec<Hash>,
     blobs: Vec<PlannedBlob>,
     missing_blobs: std::collections::HashSet<Hash>,
-    manifest_entries: std::collections::HashMap<Hash, usize>,
     direct_tree_entries: usize,
     tree_metadata_bytes: usize,
-    expanded_path_bytes: usize,
     /// Planned blobs the server provably holds (see [`ServerKnownObjects`]);
     /// transport selection need not ask the server about them.
     server_has_blobs: std::collections::HashSet<Hash>,
@@ -736,10 +734,8 @@ struct PushOperationTotals {
     commits: usize,
     trees: usize,
     direct_tree_entries: usize,
-    resolved_manifest_entries: usize,
     file_changes: usize,
     canonical_metadata_bytes: usize,
-    expanded_path_bytes: usize,
     chunk_refs: usize,
     blobs: usize,
     declared_blob_bytes: u64,
@@ -758,16 +754,10 @@ fn push_operation_totals(
     let blob_metadata = objects.blobs.iter().fold(0usize, |total, blob| {
         total.saturating_add(blob_metadata_bytes(blob))
     });
-    let distinct_roots: std::collections::HashSet<&Hash> =
-        commits.iter().map(|commit| &commit.manifest_hash).collect();
-    let resolved_manifest_entries = distinct_roots.iter().fold(0usize, |total, root| {
-        total.saturating_add(objects.manifest_entries.get(*root).copied().unwrap_or(0))
-    });
     PushOperationTotals {
         commits: commits.len(),
         trees: objects.tree_hashes.len(),
         direct_tree_entries: objects.direct_tree_entries,
-        resolved_manifest_entries,
         file_changes: commits.iter().fold(0usize, |total, commit| {
             total.saturating_add(commit.files.len())
         }),
@@ -779,7 +769,6 @@ fn push_operation_totals(
             .saturating_add(commit_metadata)
             .saturating_add(objects.tree_metadata_bytes)
             .saturating_add(blob_metadata),
-        expanded_path_bytes: objects.expanded_path_bytes,
         chunk_refs: objects
             .blobs
             .iter()
@@ -827,6 +816,11 @@ fn totals_for_remote_missing_blobs(
     totals
 }
 
+/// What one push may carry in all. New blobs aren't counted: they go up ahead
+/// of the publication in requests of their own, each bounded by
+/// [`split_ordinary_preload_batches`]. Nor are the files every commit's
+/// snapshot resolves to: a commit sends only the trees it changes, so fifty
+/// commits to a large repository cost no more than fifty to a small one.
 fn validate_push_operation_caps(totals: PushOperationTotals) -> Result<()> {
     let checks = [
         (
@@ -845,11 +839,6 @@ fn validate_push_operation_caps(totals: PushOperationTotals) -> Result<()> {
             oak_core::protocol::STAGED_MAX_DIRECT_TREE_ENTRIES,
         ),
         (
-            "resolved manifest entries",
-            totals.resolved_manifest_entries,
-            oak_core::protocol::STAGED_MAX_RESOLVED_MANIFEST_ENTRIES,
-        ),
-        (
             "file changes",
             totals.file_changes,
             oak_core::protocol::STAGED_MAX_FILE_CHANGES,
@@ -860,16 +849,10 @@ fn validate_push_operation_caps(totals: PushOperationTotals) -> Result<()> {
             oak_core::protocol::STAGED_MAX_CANONICAL_METADATA_BYTES,
         ),
         (
-            "expanded path bytes",
-            totals.expanded_path_bytes,
-            oak_core::protocol::STAGED_MAX_EXPANDED_PATH_BYTES,
-        ),
-        (
             "chunk references",
             totals.chunk_refs,
             oak_core::protocol::STAGED_MAX_CHUNK_REFS,
         ),
-        ("blobs", totals.blobs, oak_core::protocol::STAGED_MAX_BLOBS),
     ];
     for (dimension, actual, limit) in checks {
         if actual > limit {
@@ -1957,14 +1940,11 @@ async fn publish_phase_one_ordinary_bootstrap(
     // Reuse the staged client's bounded materializers, but deliberately send
     // ordinary wire requests. Each preload has no commits and therefore no
     // candidate head; only the final complete commit envelope is visible.
-    let blob_batches = preflight_staged_blob_batches(repo, blobs)?;
-    let blob_batch_count = blob_batches.len();
-    for (index, batch) in blob_batches.into_iter().enumerate() {
-        if index > 0 {
-            transfer.report_phase(&format!(
-                "Preloaded {index}/{blob_batch_count} blob batch(es)"
-            ));
-        }
+    let mut blob_batches = preflight_staged_blob_batches(repo, blobs)?.into_iter();
+    // The first request creates the repository if need be, and settles that
+    // the server takes these requests from this caller. The rest depend on
+    // neither it nor each other.
+    if let Some(batch) = blob_batches.next() {
         let objects = materialize_planned_blob_batch(repo, batch)?;
         Box::pin(push_async_with_endpoint(
             repo,
@@ -1983,6 +1963,31 @@ async fn publish_phase_one_ordinary_bootstrap(
             None,
             false,
         ))
+        .await?;
+    }
+    let mut rest: Vec<PlannedBlob> = blob_batches.flatten().collect();
+    if !rest.is_empty() {
+        let client = crate::http::api_client();
+        // An earlier attempt may have stored some of them.
+        let missing =
+            remote_missing_staged_blobs(&client, remote, endpoint_path, api_key, &rest, false)
+                .await?;
+        rest.retain(|blob| missing.contains(&blob.hash));
+        let batches = split_ordinary_preload_batches(rest).map_err(|reason| {
+            OakError::InvalidArgument(format!("this push can't upload its files: {reason}"))
+        })?;
+        preload_blobs_headless(
+            &client,
+            repo,
+            remote,
+            endpoint_path,
+            api_key,
+            None,
+            batches,
+            false,
+            true,
+            transfer,
+        )
         .await?;
     }
     let mut pending_trees = std::collections::VecDeque::from(tree_hashes);
@@ -2233,6 +2238,7 @@ pub(crate) async fn upload_import_blobs(
                 expected_head.clone(),
                 batches,
                 false,
+                false,
                 transfer,
             )
             .await?;
@@ -2247,6 +2253,7 @@ pub(crate) async fn upload_import_blobs(
                 expected_head.clone(),
                 split_pack_batches(packed),
                 true,
+                false,
                 transfer,
             )
             .await?;
@@ -2441,6 +2448,8 @@ async fn preload_blobs_headless(
     repo_head: Option<Hash>,
     batches: Vec<Vec<PlannedBlob>>,
     pack_blobs: bool,
+    // The server has already accepted a request of this kind from this push.
+    admitted: bool,
     transfer: &Arc<TransferSession>,
 ) -> Result<()> {
     use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -2497,7 +2506,7 @@ async fn preload_blobs_headless(
         // conflict is discovered (and retried) by one request, exactly as
         // when the requests were sequential; only once the server has
         // accepted one do the rest fan out.
-        let limit = if finished_requests == 0 {
+        let limit = if finished_requests == 0 && !admitted {
             1
         } else {
             concurrency
@@ -2851,27 +2860,20 @@ fn collect_planned_objects(
     collect_planned_objects_with_known(repo, commits, None)
 }
 
-/// [`collect_planned_objects`], counting every object as before but skipping
-/// the byte-level re-verification of blobs `known` says the server already
-/// holds: they will not be sent, so their local bytes can't affect the push.
+/// [`collect_planned_objects`], leaving out the subtrees `known` says the
+/// server already holds and the byte-level re-verification of its blobs: they
+/// will not be sent, so their local bytes can't affect the push.
 fn collect_planned_objects_with_known(
     repo: &SqliteRepository,
     commits: &[&oak_core::Commit],
     known: Option<&ServerKnownObjects>,
 ) -> Result<PlannedObjects> {
-    // Trees whose closure the server holds: the proven ones, plus every
-    // subtree reached through one of them.
-    let mut known_trees: std::collections::HashSet<Hash> =
-        known.map(|known| known.trees.clone()).unwrap_or_default();
     let mut known_pending: Vec<Hash> = Vec::new();
     let mut tree_state: std::collections::HashMap<Hash, u8> = std::collections::HashMap::new();
     let mut seen_blobs = std::collections::HashSet::new();
     let mut missing_blobs = std::collections::HashSet::new();
     let mut tree_hashes = Vec::new();
     let mut blobs = Vec::new();
-    let mut manifest_entries = std::collections::HashMap::new();
-    let mut validation_entries = std::collections::HashMap::new();
-    validation_entries.insert(oak_core::Tree::empty_hash(), 0usize);
     let mut direct_tree_entries = 0usize;
     let mut tree_metadata_bytes = 0usize;
     for commit in commits {
@@ -2887,7 +2889,6 @@ fn collect_planned_objects_with_known(
         .iter()
         .map(|commit| (commit.manifest_hash.clone(), false))
         .collect();
-    manifest_entries.insert(oak_core::Tree::empty_hash(), 0);
     while let Some((hash, expanded)) = stack.pop() {
         if hash == oak_core::Tree::empty_hash() {
             continue;
@@ -2906,62 +2907,26 @@ fn collect_planned_objects_with_known(
                     "push admission phase lost local tree {hash} during admission; no remote state was mutated"
                 ))
             })?;
-            let mut resolved_entries = 0usize;
-            let mut validation_cost = tree.entries.len();
             for entry in &tree.entries {
-                if entry.kind == oak_core::TreeEntryKind::Tree {
-                    validation_cost = validation_cost
-                        .checked_add(*validation_entries.get(&entry.hash).ok_or_else(|| {
-                            OakError::InvalidArgument(
-                                "child tree validation cost unavailable".into(),
-                            )
-                        })?)
-                        .ok_or_else(|| {
-                            OakError::InvalidArgument("tree validation cost overflow".into())
-                        })?;
+                if entry.kind != oak_core::TreeEntryKind::Blob
+                    || !seen_blobs.insert(entry.hash.clone())
+                {
+                    continue;
                 }
-                match entry.kind {
-                    oak_core::TreeEntryKind::Tree => {
-                        resolved_entries = resolved_entries
-                            .checked_add(*manifest_entries.get(&entry.hash).ok_or_else(|| {
-                                OakError::InvalidArgument(format!(
-                                    "push admission phase rejected tree graph: child {} was not admitted before parent {hash}; no remote state was mutated",
-                                    entry.hash
-                                ))
-                            })?)
-                            .ok_or_else(|| {
-                                OakError::InvalidArgument(
-                                    "push admission phase rejected tree graph: resolved entry count overflow; no remote state was mutated".to_string(),
-                                )
-                            })?;
-                    }
-                    oak_core::TreeEntryKind::Blob => {
-                        resolved_entries = resolved_entries.checked_add(1).ok_or_else(|| {
-                            OakError::InvalidArgument(
-                                "push admission phase rejected tree graph: resolved entry count overflow; no remote state was mutated".to_string(),
-                            )
-                        })?;
-                        if seen_blobs.insert(entry.hash.clone()) {
-                            let server_has = entry.hash != Blob::empty_hash()
-                                && (known_trees.contains(&hash)
-                                    || known.is_some_and(|known| known.has_blob(&entry.hash)));
-                            if server_has {
-                                // Sized in one batch after the walk.
-                                known_pending.push(entry.hash.clone());
-                            } else {
-                                match admit_local_blob_descriptor(repo, &entry.hash)? {
-                                    Some(blob) => blobs.push(blob),
-                                    None => {
-                                        missing_blobs.insert(entry.hash.clone());
-                                    }
-                                }
-                            }
+                let server_has = entry.hash != Blob::empty_hash()
+                    && known.is_some_and(|known| known.has_blob(&entry.hash));
+                if server_has {
+                    // Sized in one batch after the walk.
+                    known_pending.push(entry.hash.clone());
+                } else {
+                    match admit_local_blob_descriptor(repo, &entry.hash)? {
+                        Some(blob) => blobs.push(blob),
+                        None => {
+                            missing_blobs.insert(entry.hash.clone());
                         }
                     }
                 }
             }
-            manifest_entries.insert(hash.clone(), resolved_entries);
-            validation_entries.insert(hash.clone(), validation_cost);
             tree_hashes.push(hash);
             continue;
         }
@@ -2973,6 +2938,12 @@ fn collect_planned_objects_with_known(
             }
             Some(2) => continue,
             _ => {}
+        }
+        // The server holds everything under this one, and none of it is sent:
+        // a small change to a large repository reads only what it changed.
+        if known.is_some_and(|known| known.trees.contains(&hash)) {
+            tree_state.insert(hash, 2);
+            continue;
         }
         let tree = repo
             .get_tree(&hash)
@@ -2997,13 +2968,9 @@ fn collect_planned_objects_with_known(
         tree_metadata_bytes = tree_metadata_bytes
             .saturating_add(oak_core::protocol::staged_tree_metadata_bytes(&wire));
         tree_state.insert(hash.clone(), 1);
-        let tree_known = known_trees.contains(&hash);
         stack.push((hash, true));
         for entry in tree.entries.into_iter().rev() {
             if entry.kind == oak_core::TreeEntryKind::Tree {
-                if tree_known {
-                    known_trees.insert(entry.hash.clone());
-                }
                 stack.push((entry.hash, false));
             }
         }
@@ -3028,61 +2995,14 @@ fn collect_planned_objects_with_known(
             }
         }
     }
-    let manifest_path_bytes =
-        expanded_path_bytes_for_roots(repo, commits.iter().map(|commit| &commit.manifest_hash))?;
-    let expanded_path_bytes = manifest_path_bytes
-        .values()
-        .fold(0usize, |total, bytes| total.saturating_add(*bytes));
     Ok(PlannedObjects {
         tree_hashes,
         blobs,
         missing_blobs,
-        manifest_entries,
         direct_tree_entries,
         tree_metadata_bytes,
-        expanded_path_bytes,
         server_has_blobs,
     })
-}
-
-fn expanded_path_bytes_for_roots<'a>(
-    repo: &SqliteRepository,
-    roots: impl IntoIterator<Item = &'a Hash>,
-) -> Result<std::collections::HashMap<Hash, usize>> {
-    let mut totals = std::collections::HashMap::new();
-    totals.insert(oak_core::Tree::empty_hash(), 0);
-    let mut operation_total = 0usize;
-    let mut seen_roots = std::collections::HashSet::new();
-    for root in roots {
-        if *root == oak_core::Tree::empty_hash() || !seen_roots.insert(root.clone()) {
-            continue;
-        }
-        let mut root_total = 0usize;
-        let mut stack = vec![(root.clone(), 0usize)];
-        while let Some((hash, prefix_bytes)) = stack.pop() {
-            let tree = repo.get_tree(&hash)?.ok_or_else(|| {
-                OakError::InvalidArgument(format!(
-                    "push admission phase cannot size expanded paths because tree {hash} is missing; no remote state was mutated"
-                ))
-            })?;
-            for entry in tree.entries {
-                let path_bytes = prefix_bytes
-                    .saturating_add(usize::from(prefix_bytes != 0))
-                    .saturating_add(entry.name.len());
-                root_total = root_total.saturating_add(path_bytes);
-                operation_total = operation_total.saturating_add(path_bytes);
-                if operation_total > oak_core::protocol::STAGED_MAX_EXPANDED_PATH_BYTES {
-                    totals.insert(root.clone(), root_total);
-                    return Ok(totals);
-                }
-                if entry.kind == oak_core::TreeEntryKind::Tree {
-                    stack.push((entry.hash, path_bytes));
-                }
-            }
-        }
-        totals.insert(root.clone(), root_total);
-    }
-    Ok(totals)
 }
 
 pub(crate) async fn create_remote_repo(
@@ -5245,6 +5165,7 @@ async fn push_async_with_endpoint_outcome(
                     repo_head.clone(),
                     decision.preload_batches,
                     false,
+                    false,
                     &transfer_session,
                 )
                 .await?;
@@ -7073,14 +6994,6 @@ mod tests {
                 },
             ),
             (
-                "resolved manifest entries",
-                PushOperationTotals {
-                    resolved_manifest_entries:
-                        oak_core::protocol::STAGED_MAX_RESOLVED_MANIFEST_ENTRIES + 1,
-                    ..PushOperationTotals::default()
-                },
-            ),
-            (
                 "file changes",
                 PushOperationTotals {
                     file_changes: oak_core::protocol::STAGED_MAX_FILE_CHANGES + 1,
@@ -7096,23 +7009,9 @@ mod tests {
                 },
             ),
             (
-                "expanded path bytes",
-                PushOperationTotals {
-                    expanded_path_bytes: oak_core::protocol::STAGED_MAX_EXPANDED_PATH_BYTES + 1,
-                    ..PushOperationTotals::default()
-                },
-            ),
-            (
                 "chunk references",
                 PushOperationTotals {
                     chunk_refs: oak_core::protocol::STAGED_MAX_CHUNK_REFS + 1,
-                    ..PushOperationTotals::default()
-                },
-            ),
-            (
-                "blobs",
-                PushOperationTotals {
-                    blobs: oak_core::protocol::STAGED_MAX_BLOBS + 1,
                     ..PushOperationTotals::default()
                 },
             ),
@@ -7145,6 +7044,63 @@ mod tests {
         }));
     }
 
+    /// A small push to a large repository plans only what it changes: the
+    /// untouched folders are neither opened nor counted.
+    #[test]
+    fn planning_leaves_out_the_subtrees_the_server_holds() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        let commit = |parent: Option<Hash>, changed: &str| {
+            let manifest = oak_core::Manifest::new(
+                (0..400)
+                    .map(|i| {
+                        let path = format!("d{}/s{}/f{i}", i % 20, i % 4);
+                        let content = if path == changed { "new" } else { "old" };
+                        oak_core::ManifestEntry {
+                            blob_hash: repo
+                                .put_blob(format!("{content} {i}").into_bytes())
+                                .unwrap(),
+                            path,
+                            mode: oak_core::FileMode::Regular,
+                        }
+                    })
+                    .collect(),
+            );
+            repo.store_manifest(&manifest).unwrap();
+            let commit = oak_core::Commit::new(
+                "topic".into(),
+                parent,
+                None,
+                manifest.hash,
+                "test".into(),
+                None,
+                Vec::new(),
+            )
+            .unwrap();
+            repo.store_commit(&commit).unwrap();
+            commit
+        };
+        let base = commit(None, "");
+        let tip = commit(Some(base.hash.clone()), "d3/s3/f3");
+        let known =
+            super::server_known_objects(&repo, [&tip.manifest_hash], &[&base.hash]).unwrap();
+        let planned =
+            super::collect_planned_objects_with_known(&repo, &[&tip], Some(&known)).unwrap();
+        // The root, d3 and d3/s3.
+        assert_eq!(planned.tree_hashes.len(), 3);
+        let unproven: Vec<_> = planned
+            .blobs
+            .iter()
+            .filter(|blob| !planned.server_has_blobs.contains(&blob.hash))
+            .collect();
+        assert_eq!(unproven.len(), 1);
+        assert_eq!(unproven[0].hash, oak_core::hash_bytes(b"new 3"));
+        assert!(planned.missing_blobs.is_empty());
+        // Nothing known: everything is planned.
+        let all = super::collect_planned_objects(&repo, &[&tip]).unwrap();
+        assert_eq!(all.blobs.len(), 400);
+    }
+
     #[test]
     fn staged_blob_plan_splits_before_the_129th_async_proof_header() {
         let blobs = (0..129)
@@ -7166,7 +7122,6 @@ mod tests {
         let legacy_ordinary = PushOperationTotals {
             commits: 1,
             trees: oak_core::protocol::STAGED_MAX_TREE_OBJECTS + 1,
-            resolved_manifest_entries: oak_core::protocol::STAGED_MAX_RESOLVED_MANIFEST_ENTRIES + 1,
             ..PushOperationTotals::default()
         };
         assert!(!select_staged_protocol(legacy_ordinary).unwrap());
