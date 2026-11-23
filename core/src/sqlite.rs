@@ -500,7 +500,25 @@ fn run_migrations(conn: &Connection) -> Result<()> {
     )
     .map_err(|e| OakError::Database(e.to_string()))?;
 
+    // Every open comes through here and nearly always finds nothing to do, so
+    // ask once for all migrations instead of once per migration.
+    let applied: HashSet<String> = {
+        let mut stmt = conn
+            .prepare("SELECT version FROM schema_migrations WHERE succeeded = 1")
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| row.get(0))
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        rows.collect::<rusqlite::Result<_>>()
+            .map_err(|e| OakError::Database(e.to_string()))?
+    };
+
     for m in MIGRATIONS {
+        if applied.contains(m.version) {
+            continue;
+        }
+        // Not applied when the list was read; another process may have run it
+        // since, so look again before running it.
         let already: Option<i64> = conn
             .query_row(
                 "SELECT succeeded FROM schema_migrations WHERE version = ?1",

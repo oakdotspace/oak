@@ -431,12 +431,45 @@ pub struct ActiveView {
 
 static ACTIVE_VIEW: std::sync::RwLock<Option<ActiveView>> = std::sync::RwLock::new(None);
 
+/// Where [`active_view`] still has to look for the checkout's view, set by
+/// [`read_view_on_first_request`].
+static PENDING_VIEW: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+
 /// Select (or clear) the view every later [`api_client`] carries.
 pub fn set_active_view(view: Option<ActiveView>) {
+    *PENDING_VIEW.lock().unwrap_or_else(|p| p.into_inner()) = None;
     *ACTIVE_VIEW.write().unwrap_or_else(|p| p.into_inner()) = view;
 }
 
+/// Like `set_active_view(checkout_view(dir))`, but the checkout is only read
+/// when something asks for the view, i.e. builds an API client. Commands that
+/// stay local never open the database a second time. Only for commands that
+/// leave the checkout where it is: a checkout gone by the first request would
+/// read as one without a view.
+pub fn read_view_on_first_request(dir: &std::path::Path) {
+    set_active_view(None);
+    *PENDING_VIEW.lock().unwrap_or_else(|p| p.into_inner()) = Some(dir.to_path_buf());
+}
+
+/// The view the checkout at or above `dir` holds, if it is a view checkout.
+pub fn checkout_view(dir: &std::path::Path) -> Option<ActiveView> {
+    let ctx = crate::resolve::resolve(dir).ok()?;
+    // Not `ctx.db_path()`: an update in progress (this command's own switch,
+    // say) doesn't change which view the checkout holds.
+    let db = ctx.oak_dir.join("oak.db");
+    let repo = oak_core::SqliteRepository::open_read_only(&db).ok()?;
+    view_of_checkout(&repo)
+}
+
 pub fn active_view() -> Option<ActiveView> {
+    {
+        // Held across the read, so a concurrent request waits for the view
+        // instead of going out without it.
+        let mut pending = PENDING_VIEW.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(dir) = pending.take() {
+            *ACTIVE_VIEW.write().unwrap_or_else(|p| p.into_inner()) = checkout_view(&dir);
+        }
+    }
     ACTIVE_VIEW
         .read()
         .unwrap_or_else(|p| p.into_inner())
@@ -778,6 +811,39 @@ mod view_header_tests {
 #[cfg(test)]
 mod tests {
     use super::{origin_from_location, redact_url_userinfo};
+
+    /// A view checkout's view is read by the first thing that asks for it,
+    /// from anywhere in the checkout, and an explicit choice replaces it.
+    #[test]
+    fn the_checkout_view_is_read_on_first_request() {
+        use oak_core::{MetadataKey, Repository, SqliteRepository};
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let inside = temp.path().join("sub");
+        std::fs::create_dir_all(temp.path().join(".oak")).unwrap();
+        std::fs::create_dir_all(&inside).unwrap();
+        let repo = SqliteRepository::open(&temp.path().join(".oak").join("oak.db")).unwrap();
+        repo.set_metadata(MetadataKey::RepoOwner, "acme").unwrap();
+        repo.set_metadata(MetadataKey::RepoName, "web").unwrap();
+
+        super::read_view_on_first_request(&inside);
+        assert_eq!(super::active_view(), None);
+
+        super::read_view_on_first_request(&inside);
+        repo.set_metadata(MetadataKey::ViewSpec, "spec").unwrap();
+        let view = super::ActiveView {
+            repo: "acme/web".to_string(),
+            spec: "spec".to_string(),
+        };
+        assert_eq!(super::active_view(), Some(view.clone()));
+        // Read once: later changes to the checkout don't reach this command.
+        repo.set_metadata(MetadataKey::ViewSpec, "other").unwrap();
+        assert_eq!(super::active_view(), Some(view));
+
+        super::read_view_on_first_request(&inside);
+        super::set_active_view(None);
+        assert_eq!(super::active_view(), None);
+    }
 
     #[test]
     fn redact_url_userinfo_drops_credentials() {

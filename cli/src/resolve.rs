@@ -54,12 +54,11 @@ pub fn resolve(path: &Path) -> Result<RepoContext> {
     // repo of its own would open (and migrate) the global oak.db as a repo
     // DB and then scan the entire home tree. Skip it — see
     // [`is_global_state_root`] for why `$HOME` alone is not enough.
-    let homes = global_state_homes();
     let mut current: &Path = &start;
     loop {
         let oak_dir = current.join(".oak");
         // A home directory's `.oak/` is skipped and the walk continues.
-        if oak_dir.is_dir() && !homes.iter().any(|home| home == current) {
+        if oak_dir.is_dir() && !is_global_state_home(current) {
             // A `.oak/` holding global-only state is never opened as a repo.
             // Like an incomplete marker, it stops the walk so a command can
             // never silently land in an outer repository.
@@ -276,6 +275,34 @@ fn global_state_homes() -> Vec<PathBuf> {
         }
     }
     homes
+}
+
+/// Whether the canonical directory `dir` is one of [`global_state_homes`].
+///
+/// Nearly every command asks this about its checkout, and on macOS the
+/// account database is another process, so asking it costs several
+/// milliseconds. macOS gives every account home a `Library` directory that
+/// Finder and the system keep in place, so a directory without one is only
+/// compared with `$HOME`. (A `.oak/` left by an older Oak in such a home is
+/// still recognized by its contents; see [`global_state_marker`].)
+fn is_global_state_home(dir: &Path) -> bool {
+    let env_home = dirs::home_dir().and_then(|home| fs::canonicalize(home).ok());
+    if env_home.as_deref() == Some(dir) {
+        return true;
+    }
+    if cfg!(target_os = "macos") && !may_be_macos_account_home(dir) {
+        return false;
+    }
+    global_state_homes().iter().any(|home| home == dir)
+}
+
+/// Whether `dir` has what every macOS account home has. Anything but a clear
+/// "not there" counts as yes.
+fn may_be_macos_account_home(dir: &Path) -> bool {
+    !matches!(
+        fs::symlink_metadata(dir.join("Library")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    )
 }
 
 /// Whether `path` is the real or effective user's home directory from the OS
@@ -524,6 +551,28 @@ mod tests {
                 assert!(global_state_homes().contains(&home));
             }
         }
+    }
+
+    /// The check `resolve` makes agrees with the full list of homes, whether
+    /// or not it asks the account database.
+    #[test]
+    fn account_homes_are_global_state_and_other_directories_are_not() {
+        use super::{global_state_homes, is_global_state_home};
+
+        for home in global_state_homes() {
+            // A service account's home need not look like a user's.
+            if cfg!(target_os = "macos") && !home.starts_with("/Users") {
+                continue;
+            }
+            assert!(is_global_state_home(&home), "{}", home.display());
+        }
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        assert!(!is_global_state_home(&root));
+        // Having a `Library` only means the account database is asked.
+        std::fs::create_dir(root.join("Library")).unwrap();
+        assert!(super::may_be_macos_account_home(&root));
+        assert!(!is_global_state_home(&root));
     }
 
     #[test]

@@ -665,8 +665,11 @@ fn main() {
         }
     };
 
-    // Create a single tokio runtime for all async commands
-    let rt = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
+    // One tokio runtime for all async commands, started (a thread per core)
+    // when the first one needs it.
+    let rt = std::cell::LazyCell::new(|| {
+        tokio::runtime::Runtime::new().expect("Failed to create tokio runtime")
+    });
 
     // `oak upgrade` already does its own version check; skip the daily notice
     // for it to avoid a redundant prompt.
@@ -696,8 +699,23 @@ fn main() {
     // a view checkout must not inherit it.
     let creates_checkout = matches!(cli.command, Commands::Clone(_) | Commands::Init { .. });
     if !creates_checkout {
-        if let Some(view) = checkout_view(&cwd) {
-            oak_cli::http::set_active_view(Some(view));
+        // These normally finish without a request and never remove the
+        // checkout, so they read the view only if they end up sending one.
+        let usually_local = matches!(
+            cli.command,
+            Commands::Status { .. }
+                | Commands::Diff(_)
+                | Commands::Log(_)
+                | Commands::Commit { .. }
+                | Commands::Restore { .. }
+                | Commands::Reset { .. }
+                | Commands::Switch { .. }
+                | Commands::Branch { .. }
+        );
+        if usually_local {
+            oak_cli::http::read_view_on_first_request(&cwd);
+        } else {
+            oak_cli::http::set_active_view(oak_cli::http::checkout_view(&cwd));
         }
     }
 
@@ -3218,18 +3236,6 @@ fn remote_arg_or_env(remote: Option<&str>) -> oak_core::Result<Option<String>> {
         None => None,
     };
     Ok(explicit.or_else(commands::push::env_remote_override))
-}
-
-/// The view the checkout at `cwd` holds, if it is a view checkout. Read-only
-/// and best-effort: anything that isn't a readable checkout has no view.
-fn checkout_view(cwd: &std::path::Path) -> Option<oak_cli::http::ActiveView> {
-    let ctx = oak_cli::resolve::resolve(cwd).ok()?;
-    let db = ctx.db_path().ok()?;
-    if !db.exists() {
-        return None;
-    }
-    let repo = oak_core::SqliteRepository::open_read_only(&db).ok()?;
-    oak_cli::http::view_of_checkout(&repo)
 }
 
 /// `oak ls|cat` only read the remote for now; say so instead of
