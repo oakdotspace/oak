@@ -26,9 +26,12 @@ what is still to come, is in `notes/git-bridge.md`.
 - `oak bridge status` shows the link and how far it has been sent.
 - `oak bridge lead git|oak|off --repo ORG/REPO` records which side makes main.
   While git leads, `oak bridge pull PATH --repo ORG/REPO` brings the commits
-  the git repository has gained onto main, and merges into main on the server
-  are refused with a message that says changes land in git. Setting the link
-  takes an organization owner or admin.
+  the git repository has gained onto main. `oak merge` then asks for the
+  branch's pull request to be merged on GitHub and reports "merge requested";
+  the next `oak bridge branches` merges it, if GitHub's checks and branch rules
+  allow. Setting the link takes an organization owner or admin.
+- `oak bridge lead ... --hosted on` has a server that offers it keep the link
+  in step itself.
 - `oak bridge branches` sends every open Oak branch to the git repository as
   `oak/NAME`. On GitHub each branch gets a pull request titled and described
   from the branch description. Merging or closing on either side ends the
@@ -41,6 +44,9 @@ what is still to come, is in `notes/git-bridge.md`.
   the same file, or the git branch was rewritten, nothing is guessed: the run
   names the files and leaves both alone. `oak bridge branches --prefer-oak
   BRANCH` puts Oak's files on top of the git branch in that case.
+- GitHub's "Update branch" is brought back into the Oak branch, and a pull
+  request opened in git gets an Oak branch of the same name. Forks are
+  skipped.
 
 ## Importing large histories
 
