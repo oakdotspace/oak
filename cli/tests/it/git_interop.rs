@@ -1324,3 +1324,267 @@ fn bridge_push_writes_nothing_when_git_is_ahead_of_what_oak_imported() {
         serde_json::from_str(&sb.git(&source, &["show", "refs/oak/bridge:cursor.json"])).unwrap();
     assert_eq!(cursor["git_head"], theirs[1].as_str());
 }
+
+/// Every file under `dir` (skipping `skip` at the top), as path -> what it
+/// is: bytes and whether it is executable, or a symlink's target.
+#[cfg(unix)]
+fn snapshot_of(dir: &Path, skip: &str) -> std::collections::BTreeMap<String, String> {
+    use std::os::unix::fs::PermissionsExt;
+    fn walk(
+        root: &Path,
+        dir: &Path,
+        skip: &str,
+        out: &mut std::collections::BTreeMap<String, String>,
+    ) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let rel = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            if rel == skip {
+                continue;
+            }
+            let meta = fs::symlink_metadata(&path).unwrap();
+            if meta.file_type().is_symlink() {
+                let target = fs::read_link(&path).unwrap();
+                out.insert(rel, format!("link:{}", target.display()));
+            } else if meta.is_dir() {
+                walk(root, &path, skip, out);
+            } else {
+                let bytes = fs::read(&path).unwrap();
+                let exec = meta.permissions().mode() & 0o111 != 0;
+                out.insert(rel, format!("file:{exec}:{}", blake3_hex(&bytes)));
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    walk(dir, dir, skip, &mut out);
+    out
+}
+
+/// A short fingerprint of some bytes, enough to compare file contents.
+fn blake3_hex(bytes: &[u8]) -> String {
+    // FNV-1a over the bytes and their length: the test needs equality, not
+    // strength, and this keeps it free of extra dependencies.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{hash:016x}:{}", bytes.len())
+}
+
+/// Many commits of many shapes, mirrored a few at a time: adds, edits,
+/// deletes, moves, mode changes, symlinks, a file becoming a folder and
+/// back, binary and empty files, and names with spaces, quotes, dashes and
+/// non-ASCII letters. After every sync the content of every file is checked
+/// against git's, and at the end a checkout of the git repository is the
+/// same, byte for byte, as the Oak working tree, with the commit ids a fresh
+/// export gives.
+#[cfg(unix)]
+#[test]
+fn bridge_push_mirrors_many_shapes_of_commit_exactly() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            self.0 >> 33
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    let names = [
+        "plain.txt",
+        "sp ace.txt",
+        "-dash.txt",
+        "\"quoted\".txt",
+        "ünï/cødé.rs",
+        "日本/ファイル.txt",
+        "deep/er/and/deeper/file.txt",
+        "dot.d/.hidden",
+        "a.b.c/d.e.f",
+        "UPPER/Case.TXT",
+        "semi;colon & amp.txt",
+        "emoji-😀.md",
+    ];
+
+    for seed in [1u64, 7, 42] {
+        let sb = Sandbox::new();
+        let dir = sb.path("repo");
+        fs::create_dir_all(&dir).unwrap();
+        sb.oak_json(&dir, &["init", "--json"]);
+        let branch = sb.oak_json(&dir, &["status", "--json"])["branch"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let remote = bare_remote(&sb, "remote.git");
+        let url = remote.to_str().unwrap().to_string();
+        let mut rng = Rng(seed);
+        let mut linked = false;
+        let mut commits = 0usize;
+
+        for step in 0..36 {
+            // A few changes per commit.
+            for _ in 0..(1 + rng.below(3)) {
+                let name = names[rng.below(names.len())];
+                let path = dir.join(name);
+                let exists = fs::symlink_metadata(&path).is_ok();
+                match rng.below(9) {
+                    // Write or rewrite, sometimes binary, sometimes empty.
+                    0..=2 => {
+                        remove_any(&path);
+                        fs::create_dir_all(path.parent().unwrap()).unwrap();
+                        let content: Vec<u8> = match rng.below(4) {
+                            0 => Vec::new(),
+                            1 => (0..2000).map(|_| (rng.next() & 0xff) as u8).collect(),
+                            2 => format!("line {step}\r\nwith crlf\r\n").into_bytes(),
+                            _ => format!("step {step} seed {seed}\n")
+                                .repeat(1 + rng.below(40))
+                                .into_bytes(),
+                        };
+                        fs::write(&path, content).unwrap();
+                    }
+                    3 if exists => remove_any(&path),
+                    // Move to another name.
+                    4 if exists => {
+                        let to = dir.join(names[rng.below(names.len())]);
+                        if to != path && fs::symlink_metadata(&to).is_err() {
+                            fs::create_dir_all(to.parent().unwrap()).unwrap();
+                            let _ = fs::rename(&path, &to);
+                        }
+                    }
+                    // Flip the executable bit of a regular file.
+                    5 if exists && path.is_file() && !path.is_symlink() => {
+                        let mut perms = fs::metadata(&path).unwrap().permissions();
+                        let exec = perms.mode() & 0o111 != 0;
+                        perms.set_mode(if exec { 0o644 } else { 0o755 });
+                        fs::set_permissions(&path, perms).unwrap();
+                    }
+                    // A symlink, to a file or to nowhere.
+                    6 => {
+                        remove_any(&path);
+                        fs::create_dir_all(path.parent().unwrap()).unwrap();
+                        let target = if rng.below(2) == 0 {
+                            "plain.txt"
+                        } else {
+                            "../no/such"
+                        };
+                        std::os::unix::fs::symlink(target, &path).unwrap();
+                    }
+                    // A file where a folder was, or a folder where a file was.
+                    7 => {
+                        let spot = dir.join("shape");
+                        if spot.is_dir() {
+                            fs::remove_dir_all(&spot).unwrap();
+                            fs::write(&spot, format!("now a file {step}\n")).unwrap();
+                        } else {
+                            remove_any(&spot);
+                            fs::create_dir_all(spot.join("inner")).unwrap();
+                            fs::write(spot.join("inner/leaf.txt"), format!("leaf {step}\n"))
+                                .unwrap();
+                        }
+                    }
+                    _ => {
+                        fs::create_dir_all(path.parent().unwrap()).unwrap();
+                        if !exists {
+                            fs::write(&path, format!("new at {step}\n")).unwrap();
+                        }
+                    }
+                }
+            }
+            // Empty folders left behind aren't files; keep one stable file so
+            // a commit is never rejected for an empty tree.
+            fs::write(dir.join("keep.txt"), "kept\n").unwrap();
+            let committed = sb.oak(&dir, &["commit"]);
+            if committed.status.success() {
+                commits += 1;
+            } else {
+                // Only "nothing changed" is an acceptable reason.
+                let said = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&committed.stdout),
+                    String::from_utf8_lossy(&committed.stderr)
+                )
+                .to_lowercase();
+                assert!(
+                    said.contains("nothing") || said.contains("no changes"),
+                    "seed {seed} step {step}: {said}"
+                );
+                continue;
+            }
+
+            // Sync at uneven intervals, now and then from a fresh cache.
+            if rng.below(3) == 0 || step == 35 {
+                if rng.below(4) == 0 {
+                    let _ = fs::remove_dir_all(dir.join(".oak/bridge"));
+                    linked = false;
+                }
+                let mut args = vec!["bridge", "push"];
+                if !linked {
+                    args.extend_from_slice(&[url.as_str(), "--branch", branch.as_str()]);
+                }
+                args.extend_from_slice(&["--verify", "--json"]);
+                let receipt = sb.oak_json(&dir, &args);
+                linked = true;
+                assert!(
+                    receipt["files_verified"].as_u64().unwrap() >= 1,
+                    "seed {seed} step {step}: {receipt}"
+                );
+            }
+        }
+        assert!(
+            commits >= 20,
+            "seed {seed}: only {commits} commits were made"
+        );
+
+        // The same commits a fresh export writes.
+        let exported = sb.path("exported");
+        sb.oak_ok(
+            &dir,
+            &["export", exported.to_str().unwrap(), "--git-branch", "main"],
+        );
+        assert_eq!(
+            remote_log(&sb, &remote),
+            git_log(&sb, &exported),
+            "seed {seed}"
+        );
+        // And a checkout of the git repository is the Oak working tree.
+        let checkout = sb.path("checkout");
+        sb.git(
+            sb.temp.path(),
+            &[
+                "-c",
+                "core.autocrlf=false",
+                "clone",
+                "-q",
+                "--branch",
+                "main",
+                remote.to_str().unwrap(),
+                checkout.to_str().unwrap(),
+            ],
+        );
+        let oak_side = snapshot_of(&dir, ".oak");
+        let git_side = snapshot_of(&checkout, ".git");
+        assert_eq!(oak_side, git_side, "seed {seed}");
+        assert!(oak_side.len() >= 3, "seed {seed}: {oak_side:?}");
+    }
+}
+
+#[cfg(unix)]
+fn remove_any(path: &Path) {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => fs::remove_dir_all(path).unwrap(),
+        Ok(_) => fs::remove_file(path).unwrap(),
+        Err(_) => {}
+    }
+}

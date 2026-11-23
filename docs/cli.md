@@ -574,7 +574,7 @@ Replay a branch's history into a new Git repo, or write one commit's files. See 
 ### oak bridge
 
 ```text
-oak bridge push [GIT_URL] [-b BRANCH] [--git-branch NAME] [--no-fetch] [--json]
+oak bridge push [GIT_URL] [-b BRANCH] [--git-branch NAME] [--no-fetch] [--verify] [--json]
 oak bridge status [--json]
 oak bridge branches [--prefer-oak BRANCH]... [--no-fetch] [--json]
 oak bridge lead [git|oak|off] --repo ORG/REPO [--git GIT_URL] [--git-branch NAME] [--hosted on|off] [--server URL] [--json]

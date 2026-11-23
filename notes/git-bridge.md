@@ -60,7 +60,10 @@ oak bridge status
   branch, pairs them with the Oak commits they came from, and records them.
 - **A check on every run.** After writing, the bridge compares the files of
   the Oak head with the files of its git commit (paths and modes) and refuses
-  to push if they differ.
+  to push if they differ. `--verify` goes further: it reads every file at the
+  head, computes the id git would give its bytes, and compares that with the
+  id in git's tree. It needs none of git's file contents, so it works in the
+  cache as it is.
 
 ### Taking up an existing git repository
 
@@ -227,6 +230,13 @@ pull request for it.
   but the bridge never retitles the pull request or deletes the branch,
   which are its author's. A pull request based on an older `main` is taken
   only if `main` hasn't since changed the files it changes. Forks are skipped.
+- **A started branch waits.** A branch with no changes against `main` yet
+  isn't sent, so starting one doesn't open an empty pull request.
+- **Lost records.** If the bridge has no record of a git branch `oak/<name>`
+  (its state was lost), it compares the branch's files with the Oak branch's,
+  content included. The same files means the branch is taken up as it is and
+  its pull request found again. Different files means it is left alone, and
+  `--prefer-oak` puts Oak's version on top.
 - **The map follows git.** When git's branch is ahead of the last sync and
   Oak has the same commits (they came in through `oak bridge pull`), the
   bridge pairs them the way it takes up an imported history. When git is
@@ -248,8 +258,15 @@ them itself.
   link's own. There is one implementation of the bridge, and the server adds
   only "when" and "where".
 - **It acts as a person.** A run uses a session made for it, for the owner or
-  admin who turned hosting on, and deletes it afterwards. What the bridge may
+  admin who turned hosting on, which expires on its own shortly after the
+  run's longest possible end and is deleted afterwards. What the bridge may
   do is what that person may do, and the audit log names them.
+- **Only repositories the organization owns on GitHub.** The GitHub App can
+  reach every repository it is installed on, whoever installed it, so the
+  server hosts a link only to `https://github.com/OWNER/NAME` where the
+  server's operator has set up OWNER for that organization, asks GitHub for
+  a token limited to that one repository, and checks again before every
+  run. Changing a hosted link's URL turns hosting off.
 - **A run is due** when one was asked for (a GitHub webhook, a merge
   requested in Oak, hosting being turned on) or the last one is older than
   an interval. Runs go one at a time.
@@ -261,6 +278,12 @@ them itself.
   key path. Nothing else of the server's is passed on.
 - **State.** The link's row records when the last run was, whether it
   worked, and each step's receipt or error. The working folder is a cache.
+- **Not where a path rule hides a folder.** A hosted run acts as an owner or
+  admin, who reads every folder, so it would send a hidden folder to git.
+  Hosting is refused for a repository with a path rule that keeps a folder
+  from some readers, and a link that was hosted before such a rule existed
+  stops running and says why. There, someone runs the bridge themselves as an
+  account that reads only what git should hold.
 
 Two pieces of the CLI exist for this. `oak bridge pull --git URL` keeps its
 own mirror (clone, then fetch), and `--map-from CHECKOUT` rebuilds the pull's
@@ -302,11 +325,15 @@ Phases:
    detach, and serving git from Oak with stock `git upload-pack` over the
    bridge's cache.
 
-Known gaps to close before phase 2:
+How it is tested: end-to-end tests drive the real CLI against a real server
+and real git, with a stand-in for GitHub's pull request API. One of them runs
+the bridge as someone outside the group that owns a folder and then searches
+every object of the git repository, the bridge's own state included, for the
+folder's names, contents, change descriptions and branch names. Another makes
+many commits of many shapes from a seed and ends with a byte-for-byte
+comparison of a git checkout and the Oak working tree.
 
-- A test, against the server, that links a repository with a hidden folder
-  and asserts that no object in the git repository holds a hidden name or
-  hidden content. The unit of behaviour it depends on (no git commit for an
-  unchanged tree) is tested in `cli/tests/it/git_interop.rs`.
+Known gaps:
+
 - Taking up a git repository that has paths Oak can't track, or submodules
   whose folders Oak left out.

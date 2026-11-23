@@ -116,6 +116,9 @@ pub struct PushOptions {
     /// A GitHub token for git over HTTPS and the API, from
     /// [`github_token_for`].
     pub github_token: Option<String>,
+    /// Read every file of the head and check its content against git's
+    /// before anything is pushed.
+    pub verify: bool,
 }
 
 /// What `oak bridge push` did.
@@ -135,6 +138,9 @@ pub struct PushOutcome {
     /// Git commits that were already there and were paired with the Oak
     /// commits imported from them, on the first run against such a branch.
     pub commits_adopted: u64,
+    /// With `--verify`: how many files had their content checked against
+    /// git's.
+    pub files_verified: Option<usize>,
     /// The git branch has commits Oak's branch doesn't have yet. Nothing was
     /// written to it; `oak bridge pull` brings them in when git leads.
     pub git_ahead: bool,
@@ -159,6 +165,7 @@ impl PushOutcome {
             "commits_unchanged": self.commits_unchanged,
             "commits_mapped": self.commits_mapped,
             "commits_adopted": self.commits_adopted,
+            "files_verified": self.files_verified,
             "git_ahead": self.git_ahead,
             "up_to_date": self.up_to_date,
             "git": self.git,
@@ -962,6 +969,74 @@ fn git_mode(mode: FileMode) -> &'static str {
     }
 }
 
+/// Check that every file of the Oak commit has the same content in the git
+/// commit: the git id of each Oak file's bytes must be the id git's tree
+/// names. Reads every file of the Oak commit, so it is asked for
+/// (`--verify`), not done on every run. Needs none of git's file contents,
+/// only its trees.
+pub(crate) fn verify_contents(
+    repo: &SqliteRepository,
+    cache: &GitCache,
+    oak_commit: &Commit,
+    git_commit: &str,
+) -> Result<usize> {
+    let files = load_files(repo, oak_commit)?;
+    let kind = match cache.object_format()?.as_str() {
+        "sha1" => gix::hash::Kind::Sha1,
+        other => {
+            return Err(OakError::Git(format!(
+                "contents can't be verified in a git repository that uses {other} ids"
+            )))
+        }
+    };
+    let listing = cache.run("ls-tree", &["ls-tree", "-r", "-z", git_commit])?;
+    let mut checked = 0usize;
+    for entry in listing.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        let entry = String::from_utf8_lossy(entry);
+        let Some((meta, path)) = entry.split_once('\t') else {
+            continue;
+        };
+        let mut parts = meta.split(' ');
+        let (Some(mode), Some(_), Some(git_id)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        if mode == "160000" {
+            continue;
+        }
+        let Some((hash, _)) = files.get(path) else {
+            return Err(tree_mismatch(
+                oak_commit,
+                git_commit,
+                &format!("'{path}' is in git only"),
+            ));
+        };
+        let blob = repo.get_blob(hash)?.ok_or_else(|| {
+            OakError::BlobNotFound(format!(
+                "the content of '{path}' isn't stored locally, so it can't be verified"
+            ))
+        })?;
+        let oak_id = gix::objs::compute_hash(kind, gix::objs::Kind::Blob, &blob.content)
+            .map_err(|e| OakError::Git(format!("'{path}' couldn't be hashed: {e}")))?
+            .to_string();
+        if oak_id != git_id {
+            return Err(tree_mismatch(
+                oak_commit,
+                git_commit,
+                &format!("'{path}' has different content"),
+            ));
+        }
+        checked += 1;
+    }
+    if checked != files.len() {
+        return Err(tree_mismatch(
+            oak_commit,
+            git_commit,
+            &format!("Oak has {} file(s) and git has {checked}", files.len()),
+        ));
+    }
+    Ok(checked)
+}
+
 /// Check that the git commit and the Oak commit hold the same files: the same
 /// paths with the same modes. Submodule entries in git are left out, since
 /// Oak has none. File contents were written by this run or an earlier one
@@ -1363,6 +1438,11 @@ pub fn push(cwd: &Path, options: &PushOptions) -> Result<PushOutcome> {
         }
     }
     check_trees(&repo, &cache, &head_commit, &git_head)?;
+    let files_verified = if options.verify {
+        Some(verify_contents(&repo, &cache, &head_commit, &git_head)?)
+    } else {
+        None
+    };
 
     let cursor = Cursor {
         version: 1,
@@ -1417,6 +1497,7 @@ pub fn push(cwd: &Path, options: &PushOptions) -> Result<PushOutcome> {
         commits_unchanged,
         commits_mapped: cursor.commits,
         commits_adopted: adopted,
+        files_verified,
         git_ahead,
         up_to_date: up_to_date && !git_ahead,
         git: link.git,
@@ -1671,9 +1752,16 @@ pub async fn github_token_for_url(git_url: Option<&str>) -> Result<Option<String
             body["message"].as_str().unwrap_or("no message")
         )));
     };
-    let (status, body) = call(client.post(format!(
-        "{api}/app/installations/{installation}/access_tokens"
-    )))
+    // Only this repository: an installation can cover many, and a run
+    // should never hold a token for the others.
+    let name = repo.rsplit('/').next().unwrap_or_default();
+    let (status, body) = call(
+        client
+            .post(format!(
+                "{api}/app/installations/{installation}/access_tokens"
+            ))
+            .json(&serde_json::json!({ "repositories": [name] })),
+    )
     .await?;
     match body["token"].as_str() {
         Some(token) if status == 201 => Ok(Some(token.to_string())),
@@ -1809,8 +1897,18 @@ fn github_dot_com_repo(url: &str) -> Option<String> {
     let rest = rest.trim_end_matches('/');
     let rest = rest.strip_suffix(".git").unwrap_or(rest);
     let (owner, name) = rest.split_once('/')?;
-    (!owner.is_empty() && !name.is_empty() && !name.contains('/'))
-        .then(|| format!("{owner}/{name}"))
+    // GitHub's own characters only, so the name can't reshape an API path.
+    let owner_ok = !owner.is_empty()
+        && owner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    let name_ok = !name.is_empty()
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    (owner_ok && name_ok).then(|| format!("{owner}/{name}"))
 }
 
 /// The environment that lets git use a GitHub token for an HTTPS GitHub
@@ -2065,6 +2163,9 @@ mod tests {
             "/srv/git/web.git",
             "https://github.com/acme",
             "https://github.com/acme/web/tree/main",
+            "https://github.com/acme/..",
+            "https://github.com/acme/web%2F..%2F..%2Fother",
+            "https://github.com/acme/web?x",
         ] {
             assert_eq!(github_dot_com_repo(url), None, "{url}");
         }

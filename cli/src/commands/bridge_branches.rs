@@ -434,40 +434,52 @@ fn safe_path(path: &str) -> bool {
 }
 
 /// Write git's version of each changed file into a checkout.
+///
+/// Deletions go first, with the folders they empty, so a folder that became
+/// a file (or a file that became a folder) finds its place free.
 fn apply_changes(
     cache: &super::bridge::GitCache,
     checkout: &Path,
     changes: &[GitChange],
 ) -> Result<()> {
-    for change in changes {
+    for change in changes.iter().filter(|c| c.mode_and_blob.is_none()) {
         let target = checkout.join(&change.path);
-        match &change.mode_and_blob {
-            None => {
-                let _ = std::fs::remove_file(&target);
+        let _ = std::fs::remove_file(&target);
+        let mut parent = target.parent();
+        while let Some(dir) = parent.filter(|dir| *dir != checkout) {
+            // Stops at the first folder that still holds something.
+            if std::fs::remove_dir(dir).is_err() {
+                break;
             }
-            Some((mode, blob)) => {
-                let content = cache.run("cat-file", &["cat-file", "blob", blob])?;
-                if let Some(parent) = target.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                let _ = std::fs::remove_file(&target);
-                if mode == "120000" {
-                    #[cfg(unix)]
-                    std::os::unix::fs::symlink(
-                        String::from_utf8_lossy(&content).into_owned(),
-                        &target,
-                    )?;
-                    #[cfg(not(unix))]
-                    std::fs::write(&target, &content)?;
-                } else {
-                    std::fs::write(&target, &content)?;
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let bits = if mode == "100755" { 0o755 } else { 0o644 };
-                        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(bits))?;
-                    }
-                }
+            parent = dir.parent();
+        }
+    }
+    for change in changes {
+        let Some((mode, blob)) = &change.mode_and_blob else {
+            continue;
+        };
+        let target = checkout.join(&change.path);
+        let content = cache.run("cat-file", &["cat-file", "blob", blob])?;
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        match std::fs::symlink_metadata(&target) {
+            Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&target)?,
+            Ok(_) => std::fs::remove_file(&target)?,
+            Err(_) => {}
+        }
+        if mode == "120000" {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(String::from_utf8_lossy(&content).into_owned(), &target)?;
+            #[cfg(not(unix))]
+            std::fs::write(&target, &content)?;
+        } else {
+            std::fs::write(&target, &content)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let bits = if mode == "100755" { 0o755 } else { 0o644 };
+                std::fs::set_permissions(&target, std::fs::Permissions::from_mode(bits))?;
             }
         }
     }
@@ -1200,18 +1212,44 @@ pub async fn sync(
             }
         }
         match (&previous, &git_tip) {
-            // A git branch of that name the bridge has no record of.
+            // A git branch of that name the bridge has no record of: its
+            // record was lost, or someone else made the branch. If its files
+            // are exactly the Oak branch's, it is taken up as it is.
             (None, Some(tip)) => {
-                outcomes.push(outcome(
-                    name,
-                    "skipped",
-                    Some(format!(
-                        "a git branch {git_branch} already exists ({}) and the bridge didn't write it",
-                        short(tip)
-                    )),
-                    None,
-                ));
-                continue;
+                let prefer = prefer_oak.iter().any(|n| n == name);
+                let same = !prefer
+                    && fetch_branch(cwd, name).await.is_ok()
+                    && match repo.get_commit(&Hash(oak_head.clone()))? {
+                        Some(head_commit) => {
+                            super::bridge::verify_contents(&repo, &cache, &head_commit, tip).is_ok()
+                        }
+                        None => false,
+                    };
+                if same {
+                    let st = BranchState {
+                        oak_head: oak_head.clone(),
+                        git_tip: tip.clone(),
+                        pull_request: None,
+                        description: None,
+                        git_branch: None,
+                    };
+                    outcomes.push(outcome(name, "unchanged", None, Some(&st)));
+                    state.branches.insert(name.to_string(), st);
+                    continue;
+                }
+                if !prefer {
+                    outcomes.push(outcome(
+                        name,
+                        "skipped",
+                        Some(format!(
+                            "a git branch {git_branch} already exists ({}) with different files, and the bridge has no record of writing it. To put Oak's version on top, run `oak bridge branches --prefer-oak {name}`",
+                            short(tip)
+                        )),
+                        None,
+                    ));
+                    continue;
+                }
+                // Told that Oak's version wins: it goes on top below.
             }
             (Some(st), Some(_)) if st.oak_head == oak_head => {
                 let action = if brought_in {
@@ -1267,6 +1305,20 @@ pub async fn sync(
             ));
             continue;
         };
+        // A branch with nothing on it yet (one just started) waits: an empty
+        // git branch would only open an empty pull request.
+        if previous.is_none()
+            && git_tip.is_none()
+            && head_commit.manifest_hash == base_commit.manifest_hash
+        {
+            outcomes.push(outcome(
+                name,
+                "skipped",
+                Some("it has no changes yet".to_string()),
+                None,
+            ));
+            continue;
+        }
         let base_files = load_files(&repo, &base_commit)?;
         let files = match load_files(&repo, &head_commit) {
             Ok(files) => files,

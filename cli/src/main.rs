@@ -2394,6 +2394,7 @@ fn main() {
                 branch,
                 git_branch,
                 no_fetch,
+                verify,
                 json,
             } => (|| {
                 if json {
@@ -2404,6 +2405,7 @@ fn main() {
                     branch,
                     git_branch,
                     github_token: None,
+                    verify,
                 };
                 options.github_token =
                     rt.block_on(commands::bridge::github_token_for(&cwd, &options))?;
@@ -2430,6 +2432,11 @@ fn main() {
                         outcome.commits_written,
                         outcome.git_branch,
                         short(&outcome.git_head)
+                    ));
+                }
+                if let Some(files) = outcome.files_verified {
+                    output::item(&format!(
+                        "Checked the content of {files} file(s) against git: all the same"
                     ));
                 }
                 if outcome.git_ahead {

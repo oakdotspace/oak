@@ -144,6 +144,7 @@ oak bridge status
 | `-b, --branch` | The Oak branch to send (default: `main`). |
 | `--git-branch` | The Git branch to write (default: `main`). |
 | `--no-fetch` | Send what the clone already has, without asking the server for `main`'s latest commits first. |
+| `--verify` | Before pushing, read every file at the head and check that Git holds exactly the same content. Names and file modes are checked on every run without it. |
 | `--json` | One receipt: `oak_head`, `git_head`, `commits_written`, `commits_adopted`, `commits_unchanged`, `pushed`. |
 
 A file larger than the Git host accepts fails the push with the host's message. Tags, submodules and LFS files on the Git side are left alone.
@@ -188,6 +189,7 @@ oak bridge branches
 - `main` merged into the Git branch (GitHub's "Update branch") is merged into the Oak branch as well.
 - A pull request opened in Git gets an Oak branch of the same name, with the pull request's title and body as its description. From then on the two stay in step on the Git branch its author made; the bridge doesn't retitle the pull request or remove that branch. Pull requests from forks aren't brought in.
 - If both sides changed different files, Git's commits come in and Oak's head goes out on top. If they changed the same file, or the Git branch was rewritten, the branch is left alone and the run says why. `oak bridge branches --prefer-oak <name>` then puts Oak's files on top of whatever the Git branch holds, keeping Git's commits as history.
+- A branch with no changes yet waits, so starting a branch doesn't open an empty pull request.
 - Without a token, or with a Git repository that isn't on GitHub, branches are sent and pull requests are left to you.
 
 For a GitHub App instead of a token, set `OAK_GITHUB_APP_ID` to the app's id and `OAK_GITHUB_APP_KEY` to the path of its private key. The app needs read and write access to contents and pull requests on the repository. Oak signs in as the app's installation for the run; the token lasts an hour and isn't stored.
@@ -204,4 +206,8 @@ With `--hosted on`, the server runs the same `oak bridge` commands itself, a few
 - `oak bridge lead --repo acme/web` shows when the last run was and whether it worked. Owners and admins also see what each step did, or the error.
 - `--hosted off` stops it. The link, and everything already in step, stays.
 - If the person who turned hosting on leaves the organization or stops being an admin, runs fail and say so until another owner or admin turns it on again.
+- The server hosts only `https://github.com/OWNER/NAME` repositories, and only for GitHub accounts its operator has set up for your organization. Anything else is refused with `--hosted on`; run the commands yourself for it.
+- Pointing a hosted link at another repository turns hosting off. Turn it on again to confirm.
 - A server that isn't set up to run the bridge refuses `--hosted on`; run the commands yourself there.
+- Hosting is also refused for a repository with a [path rule](path-permissions.md) that keeps a folder from some readers. The server's bridge acts as an owner or admin, who reads every folder, so it would send that folder to Git. Run the bridge yourself there, as an account that reads only what the Git repository should hold.
+

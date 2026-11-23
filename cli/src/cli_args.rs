@@ -1433,6 +1433,12 @@ pub(super) enum BridgeCommands {
         #[arg(long)]
         no_fetch: bool,
 
+        /// Before pushing, read every file at the head and check that git
+        /// holds exactly the same content. Slower on a large repository;
+        /// names and file modes are checked on every run without it.
+        #[arg(long)]
+        verify: bool,
+
         /// Emit one JSON receipt on stdout; progress goes to stderr.
         #[arg(long)]
         json: bool,

@@ -1072,7 +1072,7 @@ merge's later parents are left out (`octopus_only_commit_count`). Large
 uploads are sent zstd-compressed (`OAK_PUSH_COMPRESSION=off` to disable);
 servers that can't read that get them uncompressed.
 
-### oak bridge push [GIT_URL] [-b BRANCH] [--git-branch NAME] [--no-fetch] [--json]
+### oak bridge push [GIT_URL] [-b BRANCH] [--git-branch NAME] [--no-fetch] [--verify] [--json]
 Keep a **git** repository following an Oak branch (`main` by default): append
 every commit the git branch doesn't have yet, one git commit per Oak commit
 with the same author, message and time (the ids `oak export` gives), then
@@ -1087,7 +1087,9 @@ was imported from is taken up as it is (`commits_adopted`) and Oak's newer
 commits go on top. If the branch holds other commits that didn't come
 from Oak, or Oak's history no longer contains the last mirrored commit, it
 stops with exit 1 and changes nothing. If the git branch is only ahead of Oak
-(`git_ahead: true`), nothing is written and the run succeeds. A commit that changes no file this
+(`git_ahead: true`), nothing is written and the run succeeds. Names and file
+modes are compared on every run; `--verify` also reads every file at the head
+and checks its content against git's before pushing (`files_verified`). A commit that changes no file this
 clone holds gets no git commit (`commits_unchanged`). Receipt
 `kind: bridge_push`: `oak_head`, `git_head`, `commits_written`,
 `commits_mapped`, `pushed`.
@@ -1106,7 +1108,9 @@ become one commit on the Oak branch by the last git commit's author
 (`brought_in`), and main merged into the git branch (GitHub's "Update
 branch") is merged into the Oak branch too. A pull request opened in git
 gets an Oak branch of the same name (`created_in_oak`), which then syncs with
-that git branch. A branch is skipped, with the reason, when both sides
+that git branch. A branch with no changes yet waits (no empty pull request). A git branch
+`oak/NAME` the bridge has no record of is taken up when it holds the Oak
+branch's files exactly. A branch is skipped, with the reason, when both sides
 changed the same file or the git branch was rewritten; `--prefer-oak BRANCH`
 then puts Oak's files on top of git's commits. While git leads main, a merge
 asked for with `oak merge` is carried out here: the branch's pull request is
@@ -1124,7 +1128,8 @@ so the two can't diverge; `oak merge` records the merge instead (exit 0,
 merges the branch's pull request in git. `oak`: main is made in Oak and `oak bridge push`
 sends it out. `off` removes the link. Setting takes an org owner or admin;
 `--git` is needed the first time. `--hosted on` has the server run the bridge
-itself (as you) on servers set up for it, so nobody has to run
+itself (as you) on servers set up for it (refused for a repo with a path rule
+that keeps a folder from some readers, since a hosted run reads everything), so nobody has to run
 `oak bridge push|pull|branches`; the receipt then shows `last_run_at`,
 `last_run_ok` and `last_run_detail`. Receipt `kind: bridge_lead`: `linked`,
 `leader`, `git_url`, `git_branch`, `hosted`.
