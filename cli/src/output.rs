@@ -563,6 +563,17 @@ pub fn print_line(msg: &str) {
     emit_line(msg);
 }
 
+/// [`print_line`] for each line of `text` (which ends with a newline), with
+/// one write.
+pub fn print_block(text: &str) {
+    let capturing = CAPTURE_BUFFER.with(|buffer| buffer.borrow().is_some());
+    match text.strip_suffix('\n') {
+        Some(lines) if !capturing => emit_line(lines),
+        // `split_terminator`, not `lines`: keep the `\r` of CRLF content.
+        _ => text.split_terminator('\n').for_each(emit_line),
+    }
+}
+
 /// Print to stdout without a trailing newline and flush — for prompt
 /// fragments (`"… [y/N] "`) and pre-rendered multi-line blobs (shell
 /// completions). Same broken-pipe contract as [`print_line`]: a vanished

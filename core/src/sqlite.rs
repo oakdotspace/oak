@@ -126,6 +126,8 @@ const MIGRATION_0011_SERVE_MAPPING_PROOFS: &str =
 /// SQLite-backed repository for local storage
 pub struct SqliteRepository {
     conn: Mutex<Connection>,
+    /// For reading objects while `conn` is busy on another thread.
+    readers: ReaderPool,
     /// Whole-tree flattens served through this handle
     /// ([`Repository::walk_tree`], and [`Repository::get_manifest`], which
     /// goes through it). Each one reads every directory of a tree, so
@@ -135,6 +137,59 @@ pub struct SqliteRepository {
     /// ([`Repository::get_tree`]) — what any flatten, however it is spelled,
     /// is made of.
     tree_reads: AtomicU64,
+}
+
+/// Spare read-only connections, opened as threads need them. Objects are
+/// content-addressed and immutable, so one found on any connection is the one
+/// asked for; only "not stored" depends on which transaction looks.
+struct ReaderPool {
+    path: Option<PathBuf>,
+    idle: Mutex<Vec<Connection>>,
+    opened: AtomicU64,
+}
+
+impl ReaderPool {
+    /// More would only wait for each other in the page cache.
+    const MAX: u64 = 8;
+
+    /// No spare connections: in-memory and pinned-snapshot repositories.
+    fn none() -> Self {
+        Self {
+            path: None,
+            idle: Mutex::new(Vec::new()),
+            opened: AtomicU64::new(0),
+        }
+    }
+
+    fn of(db_path: &Path) -> Self {
+        Self {
+            path: Some(db_path.to_path_buf()),
+            ..Self::none()
+        }
+    }
+
+    /// What `read` finds on a spare connection. `None` when it finds nothing,
+    /// fails, or no connection is to be had: the caller asks its own.
+    fn find<T>(&self, read: impl Fn(&Connection) -> Result<Option<T>>) -> Option<T> {
+        let path = self.path.as_ref()?;
+        let idle = self.idle.lock().unwrap().pop();
+        let conn = match idle {
+            Some(conn) => conn,
+            None => {
+                if self.opened.fetch_add(1, Ordering::Relaxed) >= Self::MAX {
+                    self.opened.fetch_sub(1, Ordering::Relaxed);
+                    return None;
+                }
+                let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+                let conn = Connection::open_with_flags(path, flags).ok()?;
+                conn.busy_timeout(std::time::Duration::from_secs(5)).ok()?;
+                conn
+            }
+        };
+        let found = read(&conn).ok().flatten();
+        self.idle.lock().unwrap().push(conn);
+        found
+    }
 }
 
 /// One row per migration. Mirrors the structure on the postgres side. New
@@ -1128,6 +1183,18 @@ impl SqliteRepository {
         Ok(value)
     }
 
+    /// Read one immutable object. Threads reading at the same time get
+    /// connections of their own instead of waiting for this one.
+    fn read_object<T>(&self, read: impl Fn(&Connection) -> Result<Option<T>>) -> Result<Option<T>> {
+        if let Ok(conn) = self.conn.try_lock() {
+            return read(&conn);
+        }
+        if let Some(found) = self.readers.find(&read) {
+            return Ok(Some(found));
+        }
+        read(&self.conn.lock().unwrap())
+    }
+
     /// `(size, chunk reference count)` of each stored blob, in order, without
     /// reading blob bytes; `None` for a blob not stored locally. One read
     /// transaction and two cached statements for the whole batch.
@@ -1269,6 +1336,8 @@ impl SqliteRepository {
         }
         Ok(Self {
             conn: Mutex::new(conn),
+            // Every read sees the one pinned snapshot.
+            readers: ReaderPool::none(),
             tree_flattens: AtomicU64::new(0),
             tree_reads: AtomicU64::new(0),
         })
@@ -1290,6 +1359,7 @@ impl SqliteRepository {
 
             Ok(SqliteRepository {
                 conn: Mutex::new(conn),
+                readers: ReaderPool::of(db_path),
                 tree_flattens: AtomicU64::new(0),
                 tree_reads: AtomicU64::new(0),
             })
@@ -1921,6 +1991,7 @@ impl SqliteRepository {
         run_migrations(&conn)?;
         Ok(SqliteRepository {
             conn: Mutex::new(conn),
+            readers: ReaderPool::none(),
             tree_flattens: AtomicU64::new(0),
             tree_reads: AtomicU64::new(0),
         })
@@ -2693,18 +2764,17 @@ impl Repository for SqliteRepository {
     }
 
     fn get_blob(&self, hash: &Hash) -> Result<Option<Blob>> {
-        let conn = self.conn.lock().unwrap();
-        let result: Option<(Vec<u8>, i64, i64)> = conn
-            .prepare_cached("SELECT content, size, codec FROM blobs WHERE hash = ?1")
-            .and_then(|mut stmt| {
-                stmt.query_row(params![hash.as_str()], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        let row: Option<(Vec<u8>, i64, i64)> = self.read_object(|conn| {
+            conn.prepare_cached("SELECT content, size, codec FROM blobs WHERE hash = ?1")
+                .and_then(|mut stmt| {
+                    stmt.query_row(params![hash.as_str()], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                    })
+                    .optional()
                 })
-                .optional()
-            })
-            .map_err(|e| OakError::Database(e.to_string()))?;
-
-        match result {
+                .map_err(|e| OakError::Database(e.to_string()))
+        })?;
+        match row {
             None => Ok(None),
             Some((content, size, codec)) => Ok(Some(Blob {
                 hash: hash.clone(),
@@ -2808,22 +2878,22 @@ impl Repository for SqliteRepository {
         if hash == &Tree::empty_hash() {
             return Ok(Some(Tree::empty()));
         }
-        let conn = self.conn.lock().unwrap();
-
         // New format (migration 0008): a single compressed-content row.
         // `content` is NULL for legacy trees still stored as tree_entries rows.
-        let row: Option<Option<Vec<u8>>> = conn
-            .prepare_cached("SELECT content FROM trees WHERE hash = ?1")
-            .and_then(|mut stmt| {
-                stmt.query_row(params![hash.as_str()], |r| r.get::<_, Option<Vec<u8>>>(0))
-                    .optional()
-            })
-            .map_err(|e| OakError::Database(e.to_string()))?;
+        let row: Option<Option<Vec<u8>>> = self.read_object(|conn| {
+            conn.prepare_cached("SELECT content FROM trees WHERE hash = ?1")
+                .and_then(|mut stmt| {
+                    stmt.query_row(params![hash.as_str()], |r| r.get::<_, Option<Vec<u8>>>(0))
+                        .optional()
+                })
+                .map_err(|e| OakError::Database(e.to_string()))
+        })?;
 
         match row {
             None => Ok(None), // no such tree
             Some(Some(content)) => Ok(Some(decode_tree_row(hash, &content)?)),
-            Some(None) => Ok(Some(read_tree_entries(&conn, hash)?)), // legacy fallback
+            // legacy fallback
+            Some(None) => Ok(Some(read_tree_entries(&self.conn.lock().unwrap(), hash)?)),
         }
     }
 
@@ -4030,6 +4100,45 @@ mod tests {
         SqliteRepository::open(&db_path).unwrap();
 
         assert!(migration_succeeded(&db_path, "0008_trees_content"));
+    }
+
+    /// Objects come back right from many threads, including what only an open
+    /// transaction has, and what isn't stored isn't found.
+    #[test]
+    fn objects_read_from_many_threads_at_once() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        let content = |i: usize| format!("blob {i} ").repeat(1 + i % 50).into_bytes();
+        let mut hashes: Vec<Hash> = (0..300)
+            .map(|i| repo.put_blob(content(i)).unwrap())
+            .collect();
+        let tree = repo
+            .put_tree(vec![ManifestEntry {
+                path: "a".to_string(),
+                blob_hash: hashes[0].clone(),
+                mode: FileMode::Regular,
+            }])
+            .unwrap();
+        repo.bulk_begin().unwrap();
+        hashes.extend((300..400).map(|i| repo.put_blob(content(i)).unwrap()));
+        let absent = hash_bytes(b"absent");
+
+        std::thread::scope(|scope| {
+            for start in 0..16 {
+                let (repo, hashes, tree, absent) = (&repo, &hashes, &tree, &absent);
+                scope.spawn(move || {
+                    for k in 0..hashes.len() {
+                        let i = (k * 7 + start * 31) % hashes.len();
+                        let blob = repo.get_blob(&hashes[i]).unwrap().unwrap();
+                        assert_eq!(blob.content, content(i));
+                        assert!(repo.get_blob(absent).unwrap().is_none());
+                        assert_eq!(repo.get_tree(tree).unwrap().unwrap().entries.len(), 1);
+                    }
+                });
+            }
+        });
+        repo.bulk_commit().unwrap();
+        assert!(repo.readers.opened.load(Ordering::Relaxed) <= ReaderPool::MAX);
     }
 
     #[test]

@@ -9,6 +9,7 @@ use oak_core::Repository;
 use oak_core::{
     ChangeType, DiffLine, FileChange, FileDiff, FileMode, Hash, ManifestEntry, OakError, Result,
 };
+use rayon::prelude::*;
 
 use crate::output;
 
@@ -818,8 +819,8 @@ fn collect_source(repo: &dyn Repository, work_tree: &Path, branch: bool) -> Resu
     }
     let super::commit::StatusScan {
         changes,
-        head,
         ephemeral_blobs: worktree_blobs,
+        head_manifest,
         ..
     } = super::commit::scan_status(repo, work_tree)?;
     // Before filtering, so a path-scoped diff still surfaces a mass drop of
@@ -830,7 +831,7 @@ fn collect_source(repo: &dyn Repository, work_tree: &Path, branch: bool) -> Resu
         "will be removed from the branch by the next commit",
     );
     Ok(DiffSource {
-        base_manifest: head_entries_for_changes(repo, &head, &changes)?,
+        base_manifest: Some(head_entries_for_changes(head_manifest, &changes)),
         changes,
         worktree_blobs,
         scope_label: "working tree".to_string(),
@@ -1242,51 +1243,44 @@ pub(crate) fn filter_changes(changes: Vec<FileChange>, filters: &[String]) -> Ve
         .collect()
 }
 
-/// HEAD's entries at the paths `changes` touch (each path and rename source),
-/// resolved down the tree one path at a time. Pre-image lookups only ever ask
-/// for those paths, and flattening the whole HEAD snapshot a second time (the
-/// status scan already loaded it) cost as much as the scan itself on large
-/// trees.
+/// HEAD's entries for the changed paths, the pre-images a diff looks up.
 fn head_entries_for_changes(
-    repo: &dyn Repository,
-    head: &Option<Hash>,
+    head_manifest: oak_core::Manifest,
     changes: &[FileChange],
-) -> Result<Option<oak_core::Manifest>> {
-    let Some(head_hash) = head else {
-        return Ok(None);
-    };
-    let Some(commit) = repo.get_commit(head_hash)? else {
-        return Ok(None);
-    };
-    let mut fetch = |hash: &Hash| {
-        repo.get_tree(hash)?
-            .ok_or_else(|| oak_core::OakError::ManifestNotFound(hash.to_string()))
-    };
-    let mut entries = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for path in changes
+) -> oak_core::Manifest {
+    let changed: std::collections::HashSet<&str> = changes
         .iter()
         .flat_map(|change| std::iter::once(&change.path).chain(change.old_path.as_ref()))
-    {
-        if !seen.insert(path.as_str()) {
-            continue;
+        .map(String::as_str)
+        .collect();
+    let mut manifest = head_manifest;
+    manifest
+        .entries
+        .retain(|entry| changed.contains(entry.path.as_str()));
+    manifest
+}
+
+/// Compute something for every change, in parallel, and hand the results over
+/// in order. A bounded number of changes is in flight, so a huge diff isn't
+/// held in memory, and nothing after a failed change is handed over.
+fn for_each_change<T: Send>(
+    changes: &[FileChange],
+    compute: impl Fn(&FileChange) -> Result<T> + Sync,
+    mut emit: impl FnMut(&FileChange, T),
+) -> Result<()> {
+    // The first are small so a pager or a reader of few lines sees them soon.
+    let mut rest = changes;
+    let mut batch = 16;
+    while !rest.is_empty() {
+        let (now, later) = rest.split_at(batch.min(rest.len()));
+        let results: Vec<Result<T>> = now.par_iter().map(&compute).collect();
+        for (change, result) in now.iter().zip(results) {
+            emit(change, result?);
         }
-        let Ok(Some(entry)) = oak_core::resolve_path(&commit.manifest_hash, path, &mut fetch)
-        else {
-            continue;
-        };
-        if entry.kind == oak_core::TreeEntryKind::Blob {
-            entries.push(ManifestEntry {
-                path: path.clone(),
-                blob_hash: entry.hash,
-                mode: entry.mode,
-            });
-        }
+        rest = later;
+        batch = 64;
     }
-    Ok(Some(oak_core::Manifest {
-        hash: commit.manifest_hash,
-        entries,
-    }))
+    Ok(())
 }
 
 /// Index a manifest's entries by path for pre-image lookups.
@@ -1317,8 +1311,11 @@ fn render_stat_with_limit(
 ) -> Result<Vec<String>> {
     let mut rows = Vec::with_capacity(changes.len() + 1);
     let (mut total_added, mut total_removed) = (0usize, 0usize);
-    for (index, change) in changes.iter().enumerate() {
-        let stat = stat_counts_for_change(repo, work_tree, head_files, change, worktree_blobs)?;
+    let mut index = 0;
+    let count = |change: &FileChange| {
+        stat_counts_for_change(repo, work_tree, head_files, change, worktree_blobs)
+    };
+    for_each_change(changes, count, |change, stat| {
         let kind = match change.change_type {
             ChangeType::Added => "A",
             ChangeType::Modified => "M",
@@ -1341,7 +1338,8 @@ fn render_stat_with_limit(
             total_added += stat.added;
             total_removed += stat.removed;
         }
-    }
+        index += 1;
+    })?;
     if let Some(limit) = max_rows {
         if changes.len() > limit {
             rows.push(format!("... {} more", changes.len() - limit));
@@ -1396,41 +1394,25 @@ fn print_changes(
     worktree_blobs: BlobSource<'_>,
     options: RenderOptions,
 ) -> Result<()> {
+    let render = |change: &FileChange| {
+        render_change_with_options(repo, work_tree, head_files, change, worktree_blobs, options)
+    };
     if io::stdout().is_terminal() {
         let activity = output::activity("Rendering text diffs...");
         let mut formatted = String::new();
-        for change in changes {
-            formatted.push_str(&render_change_with_options(
-                repo,
-                work_tree,
-                head_files,
-                change,
-                worktree_blobs,
-                options,
-            )?);
+        for_each_change(changes, render, |_, block| {
+            formatted.push_str(&block);
             formatted.push('\n');
-        }
+        })?;
         activity.finish_and_clear();
         print_formatted(&formatted);
         return Ok(());
     }
 
-    for change in changes {
-        let block = render_change_with_options(
-            repo,
-            work_tree,
-            head_files,
-            change,
-            worktree_blobs,
-            options,
-        )?;
-        // `split_terminator`, not `lines`: keep the `\r` of CRLF content.
-        for line in block.split_terminator('\n') {
-            output::print_line(line);
-        }
-        output::print_line("");
-    }
-    Ok(())
+    for_each_change(changes, render, |_, mut block| {
+        block.push('\n');
+        output::print_block(&block);
+    })
 }
 
 /// Compute the change set and render it to a formatted (colorized) diff string.
@@ -1447,31 +1429,34 @@ pub fn render(repo: &dyn Repository, work_tree: &Path) -> Result<(Vec<FileChange
     // textual diff happens to render).
     let super::commit::StatusScan {
         changes,
-        head,
         ephemeral_blobs: worktree_blobs,
+        head_manifest,
         ..
     } = super::commit::scan_status(repo, work_tree)?;
 
     // HEAD's entries for the changed paths, for looking up each change's
     // pre-image blob. (The change set already restricts which paths we render.)
-    let head_manifest = head_entries_for_changes(repo, &head, &changes)?;
-    let head_files: HashMap<&str, &ManifestEntry> = head_manifest
-        .as_ref()
-        .map(|m| m.entries.iter().map(|e| (e.path.as_str(), e)).collect())
-        .unwrap_or_default();
+    let head_manifest = Some(head_entries_for_changes(head_manifest, &changes));
+    let head_files = manifest_file_map(&head_manifest);
 
     let mut formatted = String::new();
-    for change in &changes {
-        formatted.push_str(&render_change_with_options(
-            repo,
-            work_tree,
-            &head_files,
-            change,
-            BlobSource::Snapshot(&worktree_blobs),
-            RenderOptions::default(),
-        )?);
-        formatted.push('\n');
-    }
+    for_each_change(
+        &changes,
+        |change| {
+            render_change_with_options(
+                repo,
+                work_tree,
+                &head_files,
+                change,
+                BlobSource::Snapshot(&worktree_blobs),
+                RenderOptions::default(),
+            )
+        },
+        |_, block| {
+            formatted.push_str(&block);
+            formatted.push('\n');
+        },
+    )?;
     Ok((changes, formatted))
 }
 
@@ -2647,6 +2632,36 @@ mod tests {
 
     fn paths(changes: &[FileChange]) -> Vec<&str> {
         changes.iter().map(|c| c.path.as_str()).collect()
+    }
+
+    #[test]
+    fn changes_are_handed_over_in_order_up_to_the_first_failure() {
+        let changes: Vec<FileChange> = (0..500).map(|i| change(&format!("f{i}"), None)).collect();
+        for count in [0, 1, 16, 17, 80, 81, 500] {
+            let mut seen = Vec::new();
+            super::for_each_change(
+                &changes[..count],
+                |change| Ok(format!("<{}>", change.path)),
+                |change, result| {
+                    assert_eq!(result, format!("<{}>", change.path));
+                    seen.push(change.path.clone());
+                },
+            )
+            .unwrap();
+            assert_eq!(seen, paths(&changes[..count]), "{count}");
+        }
+
+        let mut seen = 0;
+        let failed = super::for_each_change(
+            &changes,
+            |change| match change.path.as_str() {
+                "f300" | "f301" => Err(OakError::InvalidArgument(change.path.clone())),
+                _ => Ok(()),
+            },
+            |_, ()| seen += 1,
+        );
+        assert!(matches!(failed, Err(OakError::InvalidArgument(path)) if path == "f300"));
+        assert_eq!(seen, 300);
     }
 
     #[test]
