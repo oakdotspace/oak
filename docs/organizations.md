@@ -70,7 +70,7 @@ Owners and admins can archive a repository from its Settings → Danger (or `POS
 
 ## Audit log
 
-Owners and admins can read who did what (membership changes, merges, merges forced past approvals, settings changes) at `GET /api/orgs/{slug}/audit`.
+Owners and admins can read who did what (membership changes, merges, merges forced past approvals, settings changes) in the organization's Settings → Audit log, or at `GET /api/orgs/{slug}/audit`. Entries are kept. The IP address and user agent on an entry are cleared after 180 days.
 
 ## The organization page
 
