@@ -14,6 +14,7 @@ pub mod merge;
 /// `local-repo` — server-side consumers need it with `default-features = false`.
 pub mod protocol;
 pub mod push_body;
+pub mod push_refusal;
 #[cfg(feature = "ssh-signature")]
 pub mod release_signature;
 /// Sparse-checkout cone matching (Perforce-style partial clones). Pure path

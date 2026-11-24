@@ -2642,6 +2642,11 @@ pub(crate) async fn merge_to_main_with_reply(
         {
             return recover_already_closed_branch(lock, repo, root, branch_name, json).await;
         }
+        if let Some(reason) = super::push::known_refusal(body.as_bytes(), std::iter::empty()) {
+            return Err(OakError::Server(format!(
+                "Merge publication was rejected with {status}: {reason}"
+            )));
+        }
         return Err(OakError::Server(format!(
             "Merge publication was rejected with {status}; response body omitted to protect remote diagnostics"
         )));

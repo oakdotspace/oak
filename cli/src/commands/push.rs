@@ -2719,6 +2719,61 @@ struct PackedPushRequest<'a> {
 
 const JSON_CONTENT_TYPE: &str = "application/json";
 
+/// What to say about a refused publication: the status, and the reason if it
+/// is one Oak knows ([`oak_core::push_refusal`]), said in our own words. The
+/// body itself isn't printed.
+async fn refusal_text<'a>(
+    response: reqwest::Response,
+    sent_paths: impl Iterator<Item = &'a str>,
+    what: &str,
+) -> String {
+    let status = response.status();
+    let body = crate::http::bounded_publication_body(response)
+        .await
+        .unwrap_or_default();
+    known_refusal(&body, sent_paths).map_or_else(
+        || {
+            format!(
+                "{what} was rejected with HTTP {status}; the response body was omitted because remote diagnostics may contain secrets"
+            )
+        },
+        |reason| format!("{what} was rejected with HTTP {status}: {reason}"),
+    )
+}
+
+/// `path`, if it or something under it is among `sent`.
+fn sent_path<'a>(path: &str, mut sent: impl Iterator<Item = &'a str>) -> String {
+    let under = format!("{path}/");
+    if sent.any(|s| s == path || s.starts_with(&under)) {
+        format!("'{path}'")
+    } else {
+        "a path in this push".to_string()
+    }
+}
+
+/// The reason in a refusal's body, if it is one Oak knows. A path is repeated
+/// only if this push sent it.
+pub(crate) fn known_refusal<'a>(
+    body: &[u8],
+    sent_paths: impl Iterator<Item = &'a str>,
+) -> Option<String> {
+    use oak_core::push_refusal::PushRefusal;
+    let body: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let refusal = PushRefusal::from_message(body.get("error")?.as_str()?)?;
+    let text = match refusal {
+        PushRefusal::PathRestricted { path } => format!(
+            "You can't change {}: a path rule restricts it",
+            sent_path(&path, sent_paths)
+        ),
+        PushRefusal::OutsideView { path } => format!(
+            "{} is outside this partial checkout: you can't read it, or didn't clone it",
+            sent_path(&path, sent_paths)
+        ),
+        known => known.message(),
+    };
+    Some(text.trim_end_matches('.').to_string())
+}
+
 /// A push as it goes on the wire.
 struct WireBody {
     bytes: Vec<u8>,
@@ -4606,9 +4661,9 @@ pub async fn push_branch_metadata(
                 reconciliation_commands,
             ));
         }
-        return Err(OakError::Server(format!(
-            "Branch metadata publication was rejected with HTTP {status}; the response body was omitted because remote diagnostics may contain secrets"
-        )));
+        return Err(OakError::Server(
+            refusal_text(resp, std::iter::empty(), "Branch metadata publication").await,
+        ));
     }
     // The push endpoint signals rejection as HTTP 200 + `success: false`
     // (e.g. the conflict check), so an OK status alone doesn't mean the
@@ -6046,9 +6101,15 @@ async fn push_async_with_endpoint_outcome(
                 if status.as_u16() == oak_core::protocol::SIGNATURES_REQUIRED_STATUS {
                     return Err(super::signing::required());
                 }
-                return Err(OakError::Server(format!(
-                "Push publication was rejected with HTTP {status}; the response body was omitted because remote diagnostics may contain secrets"
-            )));
+                let sent = ordinary_request.commits.iter().flat_map(|c| &c.files);
+                return Err(OakError::Server(
+                    refusal_text(
+                        response,
+                        sent.map(|file| file.path.as_str()),
+                        "Push publication",
+                    )
+                    .await,
+                ));
             }
             let receipt = crate::http::bounded_publication_body(response)
                 .await
@@ -6563,6 +6624,36 @@ async fn create_organization_interactive(
 
     output::success(&format!("Created organization '{slug}'"));
     Ok(slug)
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::known_refusal;
+    use oak_core::push_refusal::PushRefusal;
+
+    fn said(error: &str, sent: &[&str]) -> Option<String> {
+        let body = serde_json::json!({ "error": error }).to_string();
+        known_refusal(body.as_bytes(), sent.iter().copied())
+    }
+
+    #[test]
+    fn only_known_refusals_and_sent_paths_are_repeated() {
+        assert!(said(&PushRefusal::ContributionsOff.message(), &[])
+            .unwrap()
+            .contains("External contributions"));
+        assert_eq!(said("token abc123 is bad", &[]), None);
+        assert_eq!(known_refusal(b"<html>no</html>", std::iter::empty()), None);
+
+        let rule = PushRefusal::PathRestricted {
+            path: "secret/key".to_string(),
+        }
+        .message();
+        assert!(said(&rule, &["secret/key"]).unwrap().contains("secret/key"));
+        assert!(!said(&rule, &["README.md"]).unwrap().contains("secret"));
+        let outside = "secret is outside this view";
+        assert!(said(outside, &["secret/key"]).unwrap().contains("'secret'"));
+        assert!(!said(outside, &["README.md"]).unwrap().contains("secret"));
+    }
 }
 
 #[cfg(test)]

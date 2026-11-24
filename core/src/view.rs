@@ -411,7 +411,7 @@ where
 
 fn outside_view(path: &str) -> OakError {
     let shown = if path.is_empty() { "/" } else { path };
-    OakError::InvalidPath(format!("{shown} is outside this view"))
+    OakError::InvalidPath(format!("{shown}{}", crate::push_refusal::OUTSIDE_VIEW_END))
 }
 
 #[allow(clippy::too_many_arguments)]

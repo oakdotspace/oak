@@ -1719,7 +1719,10 @@ pub(crate) fn metadata_sync_failure(
 /// "... rejected with HTTP <status> ..." (body omitted).
 fn metadata_rejection_is_auth(error: &OakError) -> bool {
     matches!(error, OakError::Server(message)
-        if message.contains("rejected with HTTP 401") || message.contains("rejected with HTTP 403"))
+        if message.contains("rejected with HTTP 401")
+            // A 403 that says why isn't about the credential.
+            || (message.contains("rejected with HTTP 403")
+                && !message.contains("rejected with HTTP 403 Forbidden: ")))
 }
 
 #[derive(Deserialize)]
