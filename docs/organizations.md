@@ -58,6 +58,12 @@ Their branch shows on the Branches page marked External, with who opened it, and
 - **Rename a repository** from its Settings.
 - **Rename an organization** from its Settings → General. Addresses with the old name stop working, so update remotes and links.
 
+## Restoring a repository
+
+A deleted repository is kept for 30 days. Until then, owners and admins can bring it back from the organization's Settings → Deleted, under its old name or another one. Its branches, history, access and settings come back with it; its Pages sites don't. Deleting an organization is immediate and can't be restored.
+
+To put `main` back to an earlier commit, use the repository's Settings → Danger → Restore main. It makes a new commit with the files as they were, so the history in between stays and it can be undone the same way. Open branches, marks and settings aren't changed. While git leads `main`, or on an archived repository, it's refused; where a path rule requires approval, it takes what forcing a merge takes.
+
 ## Archiving a repository
 
 Owners and admins can archive a repository from its Settings → Danger (or `POST /api/{owner}/{name}/archive`). An archived repository is read-only: pushes, merges, branch changes and settings changes are refused, while it stays readable and clonable. Unarchive it from the same place (or `POST /api/{owner}/{name}/unarchive`). An archived repository can still be transferred or deleted.
