@@ -306,16 +306,6 @@ pub enum OakError {
     #[error("{message}")]
     FeedbackFailed { message: String },
 
-    /// `oak root pull|push` refused before changing anything.
-    #[error("{message}")]
-    RootRefused {
-        reason: RootRefusal,
-        message: String,
-        /// The paths in conflict (`root_conflict`), else empty.
-        paths: Vec<String>,
-        next_commands: Vec<String>,
-    },
-
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 
@@ -633,8 +623,6 @@ closed_vocabulary! {
         ApprovalInternal => "internal",
         ApprovalNotFound => "not_found",
         View => "view",
-        // `oak root pull|push`.
-        RootConflict => "root_conflict",
         PullRequired => "pull_required",
         HeadMoved => "head_moved",
         RevisionConflict => "revision_conflict",
@@ -667,15 +655,6 @@ closed_vocabulary! {
         RemoteChanged => "remote_changed",
         RemoteUnverified => "remote_unverified",
         LocalChanged => "local_changed",
-    }
-}
-
-closed_vocabulary! {
-    /// Why `oak root pull|push` refused; the wire string is the error code.
-    pub enum RootRefusal {
-        Conflict => "root_conflict",
-        PullRequired => "pull_required",
-        HeadMoved => "head_moved",
     }
 }
 
@@ -904,7 +883,6 @@ closed_vocabulary! {
         NotLoggedIn => "NotLoggedIn",
         RepoNotLinked => "RepoNotLinked",
         FeedbackFailed => "FeedbackFailed",
-        RootRefused => "RootRefused",
         RestrictedContent => "RestrictedContent",
         DescriptionStale => "DescriptionStale",
         ApprovalRefused => "ApprovalRefused",
@@ -1010,7 +988,6 @@ impl OakError {
             OakError::NotLoggedIn { .. } => OakErrorKind::NotLoggedIn,
             OakError::RepoNotLinked(_) => OakErrorKind::RepoNotLinked,
             OakError::FeedbackFailed { .. } => OakErrorKind::FeedbackFailed,
-            OakError::RootRefused { .. } => OakErrorKind::RootRefused,
             OakError::RestrictedContent(_) => OakErrorKind::RestrictedContent,
             OakError::DescriptionStale { .. } => OakErrorKind::DescriptionStale,
             OakError::ApprovalRefused { .. } => OakErrorKind::ApprovalRefused,

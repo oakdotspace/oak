@@ -2447,7 +2447,6 @@ mod tests {
             ("commands/git_clone.rs", "update_working_dir(", 1, "fresh clone"),
             ("worktree_seed.rs", "worktree_update::begin(", 1, "a new worktree, empty until now, filled with the snapshot its refs name"),
             ("worktree_seed.rs", "apply_manifest(", 1, "a new worktree: the files that could not be cloned from the source"),
-            ("commands/root.rs", "materialize_path(", 1, "oak root pull: the separate personal-root timeline under me/ (not journaled; F4 owns it)"),
             ("commands/repo.rs", "materialize_path(", 1, "oak repo move: writes into the destination repository's import directory"),
         ];
         const TOKENS: &[&str] = &[

@@ -361,7 +361,7 @@ pub fn is_metadata_dir_component(component: &str, dir: &str) -> bool {
 ///   would run code on the next `oak commit`.
 /// - No component may be `.git` (git refuses these too) or a nested `.oak`,
 ///   which would also change which repository a subdirectory resolves to.
-/// - No component may be `.oakroot`, the local state file `oak root` reads
+/// - No component may be `.oakroot`, a local state file older CLIs read
 ///   to decide where a root directory pulls from and pushes to.
 /// - On Windows, `\` and `:` would be path separators or drive prefixes.
 pub fn worktree_path_problem(path: &str) -> Option<String> {
@@ -385,7 +385,7 @@ pub fn worktree_path_problem(path: &str) -> Option<String> {
             return Some("'.git' path component is reserved".to_string());
         }
         if is_metadata_dir_component(component, crate::ignore::ROOT_STATE_FILE) {
-            // `oak root` trusts the nearest `.oakroot` above the current
+            // An older `oak root` trusts the nearest `.oakroot` above the current
             // directory (which server, repo and root a directory holds), so
             // repository content must never be able to plant one.
             return Some("'.oakroot' path component is reserved".to_string());

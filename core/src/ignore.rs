@@ -14,9 +14,8 @@ use crate::error::Result;
 /// it stays trackable so history that contains one still checks out.
 pub const TRACKED_OAK_FILES: &[&str] = &[".oak/attributes", ".oak/PERMISSIONS"];
 
-/// The state file `oak root pull` / `oak root push` keep at the top of a
-/// directory that holds a root (a separate timeline of the same repo). It is
-/// local bookkeeping and never tracked, in a root or in the checkout.
+/// The state file older CLIs keep at the top of a directory that holds a
+/// root (a separate timeline, since removed). Never tracked.
 pub const ROOT_STATE_FILE: &str = ".oakroot";
 
 /// Local, untracked list (inside `.oak/`) of the checkout directories that
@@ -106,7 +105,7 @@ impl IgnorePatterns {
             builder.add(&gitignore_path);
         }
 
-        // Directories that hold roots (`oak root pull`): never part of this
+        // Directories older CLIs pulled roots into: never part of this
         // checkout's tree. Anchored, and added last so no `!` pattern above
         // can re-include them.
         for dir in root_dirs(repo_root) {

@@ -458,7 +458,6 @@ pub mod restore;
 pub mod restricted;
 pub mod retention;
 pub mod review;
-pub mod root;
 pub mod site;
 pub mod skill;
 pub mod sparse;

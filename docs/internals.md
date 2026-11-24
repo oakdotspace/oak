@@ -42,9 +42,7 @@ Access is given to [groups](groups.md). A repository is readable by the groups a
 
 [Encrypted paths](encrypted-paths.md) are encrypted on your machine, names included, so the server stores and serves only ciphertext for them. Nothing else in a repository is encrypted that way.
 
-## Timelines and marks
-
-[Roots](roots.md) are separate timelines inside one repository, each with its own head. A root started from a `main` commit is a release line.
+## Marks
 
 [Marks](marks.md) are named pointers to commits on `main`, such as `server-prod`, that people and bots move forward to record what passed or what's deployed. A machine can follow a mark and deploy each commit it moves to. Oak runs none of your code; tests and deploys run wherever you run them.
 

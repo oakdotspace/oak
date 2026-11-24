@@ -74,7 +74,6 @@ mod repo_visibility;
 mod restore_head;
 mod retention;
 mod review_evidence_ergonomics;
-mod roots;
 mod shallow_parent_refresh;
 mod sparse;
 mod sparse_restricted;

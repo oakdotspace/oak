@@ -1012,9 +1012,6 @@ impl JsonErrorEnvelope {
                 body.hidden_missing_approvals = (*hidden > 0).then_some(*hidden);
                 body.server_code = server_code.clone();
             }
-            oak_core::OakError::RootRefused { paths, .. } => {
-                body.conflict_paths = paths.clone();
-            }
             oak_core::OakError::LocalChangesWouldBeOverwritten { paths, total, .. } => {
                 body.local_changes = Some(LocalChangesJson {
                     paths: paths

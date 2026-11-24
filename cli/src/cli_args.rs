@@ -634,18 +634,6 @@ pub(super) enum Commands {
         action: SiteCommands,
     },
 
-    /// Manage roots: separate timelines in this repo
-    ///
-    /// Roots: separate timelines in this repo, each with its own history. A
-    /// root starts empty or from a commit on main, which is how you keep a
-    /// release line that takes patches apart from main. `oak root pull NAME`
-    /// puts a root's files in `roots/NAME/`, which the checkout ignores, and
-    /// `oak root push` saves them back
-    Root {
-        #[command(subcommand)]
-        action: RootCommands,
-    },
-
     /// Manage a sparse (partial) checkout
     ///
     /// A sparse checkout holds only some directories (the "cone"). Files
@@ -2558,174 +2546,6 @@ pub(super) enum SkillCommands {
     },
 }
 
-/// Flags shared by every `oak root` subcommand.
-#[derive(clap::Args, Clone, Default)]
-pub(super) struct RootTargetArgs {
-    /// Repository as OWNER/NAME (default: this checkout's repo, or the one
-    /// the root directory you're in belongs to)
-    #[arg(long, value_name = "OWNER/NAME")]
-    pub(super) repo: Option<String>,
-
-    /// Server URL
-    #[arg(
-        long = "server",
-        short_alias = 'r',
-        alias = "remote",
-        value_name = "URL"
-    )]
-    pub(super) remote: Option<String>,
-
-    /// Machine-readable output (list/show/create/archive print the server's
-    /// JSON unchanged)
-    #[arg(long)]
-    pub(super) json: bool,
-}
-
-#[derive(Subcommand)]
-pub(super) enum RootCommands {
-    /// List the roots you can see
-    #[command(alias = "ls")]
-    List {
-        /// Include archived roots
-        #[arg(long)]
-        archived: bool,
-
-        #[command(flatten)]
-        target: RootTargetArgs,
-    },
-
-    /// Show a root's owner, head, and your access
-    ///
-    /// Show one root: its owner group, write mode, where it started, its head
-    /// and your access
-    Show {
-        /// Root name (`~name` or `name`)
-        root: String,
-
-        #[command(flatten)]
-        target: RootTargetArgs,
-    },
-
-    /// Create a root, empty or from a commit on main
-    ///
-    /// Create a root. It starts empty, or with --from at a commit on main
-    /// (`main` for main's current head), which is how you start a release line
-    Create {
-        /// Root name (`~name` or `name`)
-        name: String,
-
-        /// The group that writes it. Without one, only the org's owners and
-        /// admins can push to it
-        #[arg(long = "owner-group", value_name = "GROUP")]
-        owner_group: Option<String>,
-
-        /// Start from this commit on main's first-parent history: `main`, or
-        /// a full 64-character commit hash
-        #[arg(long, value_name = "main|HASH")]
-        from: Option<String>,
-
-        /// Make it a sync root instead of a direct one
-        #[arg(long)]
-        sync: bool,
-
-        #[command(flatten)]
-        target: RootTargetArgs,
-    },
-
-    /// Archive a root so it takes no more pushes
-    Archive {
-        /// Root name (`~name` or `name`)
-        root: String,
-
-        /// Confirm archiving
-        #[arg(long, short = 'y')]
-        yes: bool,
-
-        #[command(flatten)]
-        target: RootTargetArgs,
-    },
-
-    /// Bring a root's files into a local directory
-    ///
-    /// Bring a root's files into a local directory (default `roots/NAME/` at
-    /// the checkout root). Files you changed locally are kept; a file changed
-    /// on both sides refuses the pull (exit 5) unless --force
-    Pull {
-        /// Root name (default: the root of the directory you're in)
-        root: Option<String>,
-
-        /// Directory to hold the root
-        #[arg(long, value_name = "PATH")]
-        dir: Option<PathBuf>,
-
-        /// On a file changed both here and on the root, take the root's copy
-        #[arg(long)]
-        force: bool,
-
-        #[command(flatten)]
-        target: RootTargetArgs,
-    },
-
-    /// Save a root's directory as a commit on the root
-    ///
-    /// Save a root directory as one commit on the root (only new file content
-    /// is sent). If the root moved since your last pull, exits 5: pull, then
-    /// push again
-    Push {
-        /// Root name (default: the root of the directory you're in)
-        root: Option<String>,
-
-        /// Directory holding the root
-        #[arg(long, value_name = "PATH")]
-        dir: Option<PathBuf>,
-
-        #[command(flatten)]
-        target: RootTargetArgs,
-    },
-}
-
-impl RootCommands {
-    /// The shared flags, the action, and whether a destructive action was
-    /// confirmed.
-    pub(super) fn into_action(self) -> (RootTargetArgs, commands::root::RootAction, bool) {
-        use commands::root::RootAction;
-        match self {
-            RootCommands::List { archived, target } => {
-                (target, RootAction::List { archived }, true)
-            }
-            RootCommands::Show { root, target } => (target, RootAction::Show { root }, true),
-            RootCommands::Create {
-                name,
-                owner_group,
-                from,
-                sync,
-                target,
-            } => (
-                target,
-                RootAction::Create {
-                    name,
-                    owner_group,
-                    from,
-                    sync,
-                },
-                true,
-            ),
-            RootCommands::Archive { root, yes, target } => {
-                (target, RootAction::Archive { root }, yes)
-            }
-            RootCommands::Pull {
-                root,
-                dir,
-                force,
-                target,
-            } => (target, RootAction::Pull { root, dir, force }, true),
-            RootCommands::Push { root, dir, target } => {
-                (target, RootAction::Push { root, dir }, true)
-            }
-        }
-    }
-}
-
 /// Flags shared by every `oak page` subcommand.
 #[derive(clap::Args, Clone, Default)]
 pub(super) struct SiteTargetArgs {
@@ -3128,9 +2948,6 @@ pub(super) enum MarkCommands {
         /// The group whose members move it (org agents on it count).
         #[arg(long, value_name = "GROUP")]
         owner_group: Option<String>,
-        /// Point into this root instead of main.
-        #[arg(long)]
-        root: Option<String>,
         /// Let its owners roll it back, not only repo admins.
         #[arg(long)]
         allow_group_rollback: bool,

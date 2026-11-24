@@ -32,7 +32,6 @@ fn handwritten_top_level_help_fits_in_80_columns() {
         "retention",
         "change",
         "mark",
-        "root",
         "desc",
         "finish",
     ] {
@@ -67,7 +66,6 @@ fn integrity_workflow_flags_are_in_command_help() {
         ),
         (&["change", "export", "--help"], &["--output <FILE>"]),
         (&["doctor", "file", "--help"], &["--at <", "--json"]),
-        (&["root", "pull", "--help"], &["--dir", "--force"]),
     ] {
         let help = help_for(args);
         for flag in expected {

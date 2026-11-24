@@ -216,6 +216,7 @@ fn removed_command_message(args: &[String]) -> Option<String> {
         "ci" | "workflow" => format!(
             "`oak {command}` was removed with Oak CI. Marks replaced it: see `oak mark --help` and https://oak.space/oak/oak/docs/marks"
         ),
+        "root" => "`oak root` was removed with roots".to_string(),
         "checkout" => {
             "`oak checkout` was removed. Use `oak switch --detach <commit>`".to_string()
         }
@@ -1967,43 +1968,6 @@ fn main() {
             }
         })(),
 
-        Commands::Root { action } => (|| {
-            let (target, action, confirmed) = action.into_action();
-            if let commands::root::RootAction::Archive { root } = &action {
-                if !confirmed {
-                    let name = commands::root::display_name(root);
-                    if target.json || !output::can_prompt() {
-                        return Err(oak_core::OakError::InvalidArgument(format!(
-                            "archiving a root stops it taking pushes; re-run with --yes to archive {name}"
-                        )));
-                    }
-                    output::print_raw(&format!(
-                        "Archive {name}? Its history stays readable but it takes no more pushes. [y/N] "
-                    ));
-                    let mut answer = String::new();
-                    std::io::stdin().read_line(&mut answer)?;
-                    if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-                        output::info("Cancelled; nothing was archived.");
-                        return Ok(());
-                    }
-                }
-            }
-            let remote = remote_arg_or_env(target.remote.as_deref())?;
-            match rt.block_on(commands::root::run(
-                &cwd,
-                target.repo.as_deref(),
-                remote.as_deref(),
-                target.json,
-                action,
-            ))? {
-                0 => Ok(()),
-                code => {
-                    output::set_exit_status(code);
-                    Ok(())
-                }
-            }
-        })(),
-
         Commands::Sparse { action, json } => (|| {
             use commands::sparse::SparseAction;
             let action = match action {
@@ -2083,7 +2047,6 @@ fn main() {
                     name,
                     commit,
                     owner_group,
-                    root,
                     allow_group_rollback,
                     description,
                     followers,
@@ -2094,7 +2057,6 @@ fn main() {
                         name,
                         commit,
                         owner_group,
-                        root,
                         allow_group_rollback,
                         description,
                         followers,
@@ -3557,10 +3519,6 @@ fn help_groups() -> Vec<HelpGroup> {
                     "split",
                     "Split a branch's commits into independent branches",
                 ),
-                (
-                    "root",
-                    "Separate timelines in this repo, like release lines",
-                ),
             ],
         ),
         (
@@ -4391,6 +4349,7 @@ mod tests {
             (&["branch", "--json", "close"], "oak close"),
             (&["--timings", "ci"], "oak mark"),
             (&["mount", "acme/web", "dir"], "oak worktree add"),
+            (&["root", "list"], "removed"),
             (&["watch"], "oak commit"),
             (&["report", "main", "--name", "web"], "oak mark log"),
             (&["mark", "report", "web"], "oak mark log"),

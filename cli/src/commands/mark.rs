@@ -69,8 +69,6 @@ pub struct MarkWire {
     pub owner: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_group: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub root: Option<String>,
     pub commit: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub behind: Option<i64>,
@@ -234,13 +232,8 @@ pub async fn list(target: RepoTarget, changed: bool, json: bool) -> Result<()> {
             (None, "group") => "admins only".to_string(),
             _ => "writers".to_string(),
         };
-        let line = m
-            .root
-            .as_deref()
-            .map(|r| format!(" on ~{r}"))
-            .unwrap_or_default();
         output::print_line(&format!(
-            "{:<24} {}  {}{line}  {owner}",
+            "{:<24} {}  {}  {owner}",
             m.name,
             short(&m.commit),
             behind_text(m)
@@ -338,7 +331,6 @@ pub struct CreateArgs {
     pub name: String,
     pub commit: Option<String>,
     pub owner_group: Option<String>,
-    pub root: Option<String>,
     pub allow_group_rollback: bool,
     pub description: Option<String>,
     pub followers: Vec<String>,
@@ -353,9 +345,6 @@ pub async fn create(target: RepoTarget, args: CreateArgs, json: bool) -> Result<
     }
     if let Some(g) = &args.owner_group {
         body["owner_group"] = json!(g);
-    }
-    if let Some(r) = &args.root {
-        body["root"] = json!(r);
     }
     if args.allow_group_rollback {
         body["allow_group_rollback"] = json!(true);
@@ -1485,7 +1474,7 @@ async fn handle_move(
         Err(OakError::InvalidArgument(format!(
             "{} points into {}; follow checks out main commits only (use --no-checkout)",
             wire.mark,
-            wire.line.as_deref().unwrap_or("a root")
+            wire.line.as_deref().unwrap_or("main")
         )))
     } else {
         if args.checkout {

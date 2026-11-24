@@ -107,13 +107,10 @@ Outside the JSON API, `https://oak.space/{owner}/{name}/docs/llms.txt` is the sa
 
 [Marks](marks.md) live under `/{owner}/{name}/marks`, each mark's logs under `/{owner}/{name}/marks/{mark}/logs`, and every mark's log at a commit under `/{owner}/{name}/commits/{commit}/logs`. The routes are listed in [Marks](marks.md).
 
-## Roots, retention, path rules and encrypted paths
+## Retention, path rules and encrypted paths
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` `POST` | `/{owner}/{name}/roots` | List or create [roots](roots.md). |
-| `GET` | `/{owner}/{name}/roots/{root}` | One root. |
-| `POST` | `/{owner}/{name}/roots/{root}/archive` | Archive it. |
 | `GET` `PUT` `DELETE` | `/{owner}/{name}/retention` | [Retention](retention.md) rules. |
 | `GET` `POST` | `/{owner}/{name}/boundaries` | [Path rules](path-permissions.md). |
 | `PATCH` `DELETE` | `/{owner}/{name}/boundaries/{id}` | Change or delete one. |

@@ -49,7 +49,7 @@ Oak has repositories, branches, push, pull and diff, but some of git's defaults 
 
 ## What git has that Oak doesn't
 
-- **Tags.** Refer to commits by hash, or move a [mark](marks.md). A release line is a [root](roots.md).
+- **Tags.** Refer to commits by hash, or move a [mark](marks.md).
 - **Issues and review threads.** Review happens on the branch's page and with `oak branch review`.
 - **Submodules.** Imports leave them out.
 - **Other remotes.** You push to an Oak server. `oak export` writes a git repository you can push anywhere, and `oak bridge` keeps one in step.

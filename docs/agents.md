@@ -115,7 +115,6 @@ It returns when the branch is merged or closed, or when `main` moves and the bra
 ## Other ways to work
 
 - [MCP server](mcp.md) when your agent connects to a URL instead of running commands.
-- [Roots](roots.md) for release lines.
 
 ## Credentials for unattended agents
 

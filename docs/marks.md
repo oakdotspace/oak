@@ -34,8 +34,6 @@ The rules a move has to pass:
 - **Forward only.** `move` goes to the mark's commit or a later one on `main`'s first-parent history. A commit that isn't on `main` (a branch commit) is refused. Moving to the commit the mark is already at is allowed, which is how you run a deploy again.
 - **Rollback.** `rollback` goes to a commit before the mark's.
 
-`--root NAME` makes a mark point into a [root](roots.md) instead of `main`; the same rules apply along the root's history.
-
 ## Folders
 
 A mark names the folders (or files) of `main` it is about with `--path` (repeatable; `oak mark paths MARK PATH...` changes them later, repo admins). Whenever `main`'s head holds something different under those paths than the mark's commit, its followers hear about it: a **change**. Oak decides what changed from the tree hashes of the paths, so two commits with the same files under them count as the same however far apart they are, and changes elsewhere in the repository never wake a follower. Name every folder the build reads: a change to a folder the mark doesn't list won't rebuild it. A mark without paths covers the whole repository. `oak mark list --changed` lists the marks whose folders hold something new at `main`'s head.
@@ -76,7 +74,7 @@ The deploy runs with:
 | `OAK_EVENT` | `move` |
 | `OAK_MARK`, `OAK_MOVE_ID`, `OAK_MOVE_KIND` | The mark, the move's id, and `create`, `forward` or `rollback` |
 | `OAK_REPO`, `OAK_REMOTE` | The repository and server |
-| `OAK_LINE` | `main`, or `~NAME` for a mark on a root |
+| `OAK_LINE` | `main` |
 | `OAK_REPO_ID` | The repository's numeric id (followers only) |
 
 Secrets stay on the machine that follows: put them in its environment, not in Oak.

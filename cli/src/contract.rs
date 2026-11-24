@@ -748,20 +748,6 @@ pub fn classify_in(err: &OakError, context: &AdviceContext) -> ErrorContract {
         // `oak feedback`: a failed request exits 1 (not the remote class),
         // and repo advice is unrelated.
         OakError::FeedbackFailed { .. } => contract(Code::RemoteError, Exit::Failure),
-        // `oak root pull|push` refused before changing anything.
-        OakError::RootRefused {
-            reason,
-            next_commands,
-            ..
-        } => contract(
-            match reason {
-                oak_core::RootRefusal::Conflict => Code::RootConflict,
-                oak_core::RootRefusal::PullRequired => Code::PullRequired,
-                oak_core::RootRefusal::HeadMoved => Code::HeadMoved,
-            },
-            Exit::Conflict,
-        )
-        .next(Next::carried(next_commands)),
     }
 }
 
@@ -981,18 +967,6 @@ pub fn sample_errors() -> Vec<OakError> {
         },
         OakError::FeedbackFailed {
             message: s("could not reach https://oak.example"),
-        },
-        OakError::RootRefused {
-            reason: oak_core::RootRefusal::Conflict,
-            message: s("2 file(s) changed both here and on the root"),
-            paths: vec![s("a.txt")],
-            next_commands: vec![s("oak root pull --force")],
-        },
-        OakError::RootRefused {
-            reason: oak_core::RootRefusal::HeadMoved,
-            message: s("moved"),
-            paths: Vec::new(),
-            next_commands: vec![s("oak root pull"), s("oak root push")],
         },
         finish_preflight(
             oak_core::FinishBlocker::InvalidDescription,

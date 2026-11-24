@@ -48,10 +48,9 @@ Branches and history:
 - `oak_log`: a branch's history, newest first
 - `oak_commit_show`: one commit, its changed files and every mark's log at it
 
-Marks and roots:
+Marks:
 
 - `oak_mark_list`, `oak_mark_show`, `oak_mark_moves` and `oak_mark_log`: the repository's [marks](marks.md), their moves and their [logs](mark-logs.md)
-- `oak_root_list` and `oak_root_show`: the repository's [roots](roots.md)
 
 Access:
 

@@ -48,8 +48,7 @@ pub use diff::{
 };
 pub use error::{
     CommitPhaseError, DescriptionStaleState, ErrorCode, ExitCode, FinishBlocker, FinishPhaseError,
-    FinishPreflightError, MissingApproval, OakError, OakErrorKind, Result, RootRefusal,
-    WorktreeTransition,
+    FinishPreflightError, MissingApproval, OakError, OakErrorKind, Result, WorktreeTransition,
 };
 pub use hash::{hash_bytes, hash_string, Hash, HashKind};
 pub use hash_format::HashFormat;

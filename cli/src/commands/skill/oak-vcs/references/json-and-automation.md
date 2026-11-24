@@ -143,8 +143,6 @@ the code: `approvals_required`, `review_key_required`, `branch_moved`,
 `not_found`, `internal`. A reason from a newer server that this client does
 not know is `approval_refused` with the raw value in `error.server_code`:
 when `error.server_code` is present, key on it rather than on `error.code`.
-`oak root pull|push` refusals are `root_conflict`, `pull_required`,
-`head_moved` (exit 5).
 
 Small receipts (`schema_version`, `kind`, the operation's own result,
 `recommended_next_commands`; progress goes to stderr):

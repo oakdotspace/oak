@@ -123,12 +123,6 @@ retention	json
 retention list	json	
 retention remove	json	
 retention set	json	
-root archive	json	
-root create	json	
-root list	json	
-root pull	json	
-root push	json	
-root show	json	
 skill install	json	
 skill show	exempt	the output is the skill file itself, printed as-is
 skill status	json	

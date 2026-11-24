@@ -526,21 +526,6 @@ oak branch diff <NAME> [PATHS...] [--against BRANCH]
 
 A branch's diff without checking it out. Default mode is `tree`. `--max-bytes` is a byte budget across all `--hunks` patches, `-U/--unified N` sets context lines, `-a/--text` treats oversized text files as text, and `--changed-files-limit` / `--changed-files-offset` page the changed-file summaries. `--line-numbers` works as in `oak diff`.
 
-## Roots
-
-### oak root
-
-```text
-oak root list [--archived] [--json]
-oak root show ROOT [--json]
-oak root create NAME [--from main|HASH] [--owner-group GROUP] [--sync] [--json]
-oak root archive ROOT --yes [--json]
-oak root pull [ROOT] [--dir PATH] [--force] [--json]
-oak root push [ROOT] [--dir PATH] [--json]
-```
-
-Separate timelines inside one repository, such as a release line that takes patches apart from `main`. Every subcommand takes `--repo OWNER/NAME` and `--server URL`. See [Roots](roots.md) for the workflow, permissions and exit codes (`pull` and `push` exit 5 when the root and your copy disagree).
-
 ## Marks
 
 ### oak mark
@@ -548,7 +533,7 @@ Separate timelines inside one repository, such as a release line that takes patc
 ```text
 oak mark list [--changed] [--json]
 oak mark show MARK [--json]
-oak mark create NAME [--commit main|HASH] [--owner-group GROUP] [--root ROOT] [--allow-group-rollback] [--follower AGENT] [--path PATH,...] [--description TEXT] [--json]
+oak mark create NAME [--commit main|HASH] [--owner-group GROUP] [--allow-group-rollback] [--follower AGENT] [--path PATH,...] [--description TEXT] [--json]
 oak mark paths MARK PATH... | --clear [--json]
 oak mark move MARK COMMIT [--note TEXT] [--json]
 oak mark rollback MARK COMMIT [--note TEXT] [--json]
