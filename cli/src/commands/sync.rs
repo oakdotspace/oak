@@ -2717,6 +2717,7 @@ pub(crate) fn store_verified_commit(repo: &dyn Repository, commit: &Commit) -> R
 /// placeholder row. Transport failures and non-success statuses are `Err`
 /// (an HTTP failure, never an integrity failure); best-effort callers
 /// degrade with `unwrap_or_default()`.
+#[allow(clippy::too_many_arguments)]
 async fn fetch_commit_metadata(
     client: &reqwest::Client,
     remote: &str,
