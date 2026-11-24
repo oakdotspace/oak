@@ -160,7 +160,7 @@ pub fn run_reporting(
             let on_disk = root.join(&entry.path);
             let differs = source.is_some()
                 && on_disk.is_file()
-                && repo.hash_blob_content(&fs::read(&on_disk)?) != entry.blob_hash;
+                && repo.worktree_hash(&entry.path, &fs::read(&on_disk)?)? != entry.blob_hash;
             if !on_disk.exists() || differs {
                 withheld_skipped.push(entry.path.clone());
             }
@@ -424,7 +424,7 @@ pub(super) fn differences(
                 return Ok(Some(Difference::Changed));
             }
             let hash = if md.file_type().is_symlink() {
-                repo.hash_blob_content(&super::commit::symlink_target_bytes(&path)?)
+                repo.worktree_hash(&entry.path, &super::commit::symlink_target_bytes(&path)?)?
             } else {
                 let (size, mtime_ns, ctime_ns) = super::commit::file_stat_for_cache(&md);
                 match cache.get(&entry.path) {
@@ -435,7 +435,7 @@ pub(super) fn differences(
                     {
                         row.blob_hash.clone()
                     }
-                    _ => repo.hash_blob_content(&fs::read(&path)?),
+                    _ => repo.worktree_hash(&entry.path, &fs::read(&path)?)?,
                 }
             };
             Ok((hash != entry.blob_hash).then_some(Difference::Changed))

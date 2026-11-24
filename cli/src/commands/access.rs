@@ -51,6 +51,8 @@ pub struct Boundary {
     #[serde(default)]
     pub approvers: Vec<String>,
     #[serde(default)]
+    pub encrypted: bool,
+    #[serde(default)]
     pub can_edit: bool,
 }
 
@@ -147,6 +149,20 @@ impl RepoTarget {
         }
     }
 
+    /// The repo of an `owner/name` endpoint path, with an explicit token.
+    pub fn for_endpoint(remote: &str, endpoint: &str, token: Option<&str>) -> Option<Self> {
+        let (owner, rest) = endpoint.split_once('/')?;
+        let repo = rest.split('/').next().filter(|name| !name.is_empty())?;
+        Some(Self {
+            remote: remote.trim_end_matches('/').to_string(),
+            owner: owner.to_string(),
+            repo: repo.to_string(),
+            token: token
+                .map(str::to_string)
+                .or_else(|| super::credentials::effective_token(remote)),
+        })
+    }
+
     pub fn slug(&self) -> String {
         format!("{}/{}", self.owner, self.repo)
     }
@@ -225,15 +241,34 @@ pub async fn fetch_boundaries(
     struct List {
         boundaries: Vec<Boundary>,
     }
-    let mut list: List = serde_json::from_slice(&body)
+    // The server sends the owner under both of its names; serde takes an alias
+    // beside the name it stands for as one field given twice.
+    let mut value: Value = serde_json::from_slice(&body)
+        .map_err(|_| OakError::Server("invalid path rules response".to_string()))?;
+    for rule in value["boundaries"].as_array_mut().into_iter().flatten() {
+        if let Some(rule) = rule.as_object_mut() {
+            if rule.contains_key("owner_group") {
+                rule.remove("owner_team");
+            }
+        }
+    }
+    let mut list: List = serde_json::from_value(value)
         .map_err(|_| OakError::Server("invalid path rules response".to_string()))?;
     list.boundaries.truncate(MAX_BOUNDARIES);
     Ok(Some(list.boundaries))
 }
 
-/// How many directories the caller can't read (`hidden_directories` on
-/// `GET …/boundaries`). `None` when the repo has no path rules to offer.
-pub async fn hidden_directories(target: &RepoTarget) -> Result<Option<u64>> {
+/// What a clone needs to know of a repo's path rules.
+pub struct CloneRules {
+    /// How many directories the caller can't read.
+    pub hidden: u64,
+    /// Some path the caller can read is encrypted.
+    pub encrypted: bool,
+}
+
+/// `None` when the repo has no path rules to offer. Partial checkouts (views)
+/// come with path rules, so it doesn't serve those either.
+pub async fn clone_rules(target: &RepoTarget) -> Result<Option<CloneRules>> {
     let response = target
         .get(target.url("boundaries"), REQUEST_TIMEOUT)
         .send()
@@ -249,16 +284,12 @@ pub async fn hidden_directories(target: &RepoTarget) -> Result<Option<u64>> {
     }
     let value: Value = serde_json::from_slice(&body)
         .map_err(|_| OakError::Server("invalid path rules response".to_string()))?;
-    Ok(Some(value["hidden_directories"].as_u64().unwrap_or(0)))
-}
-
-/// Does the server serve partial (view) checkouts of this repo? It does
-/// whenever it has boundaries for it: both come with path rules.
-pub async fn serves_views(target: &RepoTarget) -> bool {
-    matches!(
-        fetch_boundaries(target, crate::http::read_only_probe_timeout()).await,
-        Ok(Some(_))
-    )
+    Ok(Some(CloneRules {
+        hidden: value["hidden_directories"].as_u64().unwrap_or(0),
+        encrypted: value["boundaries"]
+            .as_array()
+            .is_some_and(|rules| rules.iter().any(|rule| rule["encrypted"] == true)),
+    }))
 }
 
 fn covers(prefix: &str, path: &str) -> bool {
@@ -333,7 +364,7 @@ pub async fn access(target: RepoTarget, json: bool) -> Result<()> {
     sorted.sort_by(|a, b| a.path.cmp(&b.path));
     for b in &sorted {
         output::print_line(&format!(
-            "{:<32} @group/{}  approval: {}{}",
+            "{:<32} @group/{}  approval: {}{}{}",
             display_path(&b.path),
             b.owner_team,
             b.approval,
@@ -341,12 +372,17 @@ pub async fn access(target: RepoTarget, json: bool) -> Result<()> {
                 " (owners may approve their own)"
             } else {
                 ""
-            }
+            },
+            if b.encrypted { "  encrypted" } else { "" }
         ));
         output::print_line(&format!(
             "{:<32} read: {}  write: {}",
             "",
-            access_label(&b.readers, "everyone who can read the repo"),
+            if b.encrypted && b.readers.as_ref().is_some_and(Vec::is_empty) {
+                "its owner group".to_string()
+            } else {
+                access_label(&b.readers, "everyone who can read the repo")
+            },
             access_label(&b.writers, "everyone who can read it"),
         ));
     }
@@ -380,11 +416,12 @@ pub async fn owners(target: RepoTarget, path: &str, json: bool) -> Result<()> {
     }
     match boundary {
         Some(b) => output::print_line(&format!(
-            "{} is covered by the path rule on {}, owned by @group/{} (approval: {})",
+            "{} is covered by the path rule on {}, owned by @group/{} (approval: {}){}",
             display_path(&path),
             display_path(&b.path),
             b.owner_team,
-            b.approval
+            b.approval,
+            if b.encrypted { ". It is encrypted" } else { "" }
         )),
         None => output::print_line(&format!(
             "No path rule covers {}: repo access applies, and no approval is needed.",
@@ -662,6 +699,7 @@ mod tests {
             writers: None,
             approvers: vec![format!("@group/{team}")],
             can_edit: false,
+            encrypted: false,
         }
     }
 

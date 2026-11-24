@@ -179,6 +179,8 @@ fn observe(root: &Path, path: &str, repo: &dyn Repository) -> Result<(State, Opt
             "cannot journal special file '{path}'"
         )));
     };
+    // What the store would hold: the encrypted blob, in an encrypted path.
+    let bytes = repo.worktree_blob(path, bytes)?;
     let hash = repo.hash_blob_content(&bytes);
     Ok((State::File { hash, mode }, Some(bytes)))
 }

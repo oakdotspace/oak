@@ -31,7 +31,22 @@ completions	exempt	prints a shell completion script
 conflict show	json	
 conflict status	json	
 conflict take	json	
+crypt add	json	
+crypt grant	json	
+crypt init	json	
+crypt recovery clear	json	
+crypt recovery set	json	
+crypt recovery show	json	
+crypt revoke	json	
+crypt rotate	json	
+crypt status	json	
 desc	json	
+device forget	json	
+device init	json	
+device list	json	
+device new	json	
+device remove	json	
+device use	json	
 diff	json	
 docs	json	
 doctor	json	

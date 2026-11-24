@@ -18,6 +18,9 @@ pub fn inspect(
         .map(|output| prepare_output_path(cwd, &ctx.work_tree, output))
         .transpose()?;
     let repo = SqliteRepository::open_read_only(&ctx.db_path()?)?;
+    // The stored object is what is inspected: for an encrypted file that is
+    // its ciphertext, under its encrypted name.
+    let path = &oak_core::Repository::encode_path(&repo, path)?;
     let (evidence, written) = match output_path.as_deref() {
         None => (repo.inspect_pinned_file(revision, path, max_bytes)?, None),
         Some(output_path) => write_verified_output(&repo, revision, path, max_bytes, output_path)?,
@@ -345,9 +348,7 @@ pub async fn inspect_remote(
             let cached = if oak_core::ensure_empty_blob(repo, &entry.blob_hash)? {
                 Some(Vec::new())
             } else {
-                repo.get_blob(&entry.blob_hash)?
-                    .map(|blob| blob.content)
-                    .filter(|content| oak_core::hash_bytes(content) == entry.blob_hash)
+                repo.worktree_content(path, &entry.blob_hash)?
             };
             let marked = crate::commands::restricted::load_restricted_blobs(repo)
                 .contains(entry.blob_hash.as_str())
@@ -381,7 +382,7 @@ pub async fn inspect_remote(
                         &client,
                         remote,
                         &commit,
-                        path,
+                        &repo.encode_path(path)?,
                         &entry.blob_hash,
                         &mut content_budget,
                     )
@@ -389,6 +390,7 @@ pub async fn inspect_remote(
                     {
                         Ok(content) => {
                             repo.put_blob(content.clone())?;
+                            let content = crate::commands::merge::open_stored(repo, &content)?;
                             inspection.content_source = Some("remote_raw");
                             bytes = Some(content);
                         }

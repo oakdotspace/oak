@@ -753,6 +753,45 @@ commit. Principals are `@group/name`, `@name` for one person, `*` for every
 repo reader and `@public` for anyone; `@team/name` still reads as
 `@group/name`.
 
+### Encrypted paths
+
+A rule can be **encrypted**: its files and their names are encrypted on this
+machine before they are sent. Rows and entries in an encrypted path carry
+`"encrypted": true`; `oak status --json` lists the paths in
+`encrypted_paths`.
+
+```bash
+oak crypt status --json                   # each path: unlocked here? key version, key holders
+oak crypt add DIR --owner GROUP --json    # make a path encrypted (before it is on main)
+oak crypt grant DIR --json                # who is waiting, with fingerprints (grants nobody)
+oak crypt grant DIR --fingerprint FP      # the key, to a device a person has checked
+oak crypt revoke DIR @user --json         # take it back; new key version
+oak crypt rotate DIR [--rewrite] --json   # new key version; --rewrite recommits every file
+oak device init                           # this machine's key (also `oak crypt init`)
+oak start "..." --unlock DIR              # a task in there: check it out in the worktree
+oak desc --private DIR "..."              # the note only key holders read
+oak start "..." --private DIR             # the summary as a note, with a generated branch name
+oak export DEST --decrypt DIR             # an export leaves encrypted paths out otherwise
+```
+
+- Never copy anything from an encrypted path (contents, file names) into a
+  public place: another path, a branch name, the public description, a
+  feedback item. `oak commit` stops when a file leaves an encrypted path
+  (code `leaves_encrypted_path`); `--allow-decrypt` is for a person to decide.
+- A branch that changes only one encrypted path: `oak desc` keeps the whole
+  text as that path's note. A branch that also changes other files: the
+  description is public, so put the private part in `oak desc --private`.
+- `oak start` leaves encrypted paths out of the worktree (`left_out` in the
+  receipt). Pass `--unlock DIR` only when the task you were given is in there.
+- A key of your own comes in `OAK_DEVICE_KEY` or `OAK_DEVICE_KEY_FILE`; never
+  print either. `oak device init` registers it; a person then grants it.
+- Never grant, and never pass `--yes`, unless the person you work for told
+  you to and checked the fingerprint. Holding a key is their decision.
+- A locked folder is left out of the checkout; don't recreate it. `oak pull`
+  brings it in once it is granted.
+- `encrypted_path_locked` means this machine doesn't hold the key. Ask a key
+  holder; there is no way around it.
+
 ### Impact: what a branch touches
 
 `oak owners --branch --json` is read-only. From the branch's changes

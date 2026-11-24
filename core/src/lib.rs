@@ -2,6 +2,7 @@ pub mod change_set;
 pub mod chunking;
 #[cfg(feature = "ssh-signature")]
 pub mod commit_signature;
+pub mod crypt;
 pub mod diff;
 pub mod error;
 pub mod hash;
@@ -1412,6 +1413,9 @@ pub enum MetadataKey {
     /// next pull that completes the parent sync. Consumers must ignore it
     /// when empty, unparseable, or naming a different branch.
     ParentSyncDeferred,
+    /// The encrypted paths the server lists for this reader, with their key
+    /// lists ([`crypt::EncryptedPaths`] as JSON). Absent means none.
+    EncryptedPaths,
 }
 
 impl MetadataKey {
@@ -1436,6 +1440,7 @@ impl MetadataKey {
             MetadataKey::RestrictedBlobs => "restricted_blobs",
             MetadataKey::KnownLostBlobs => "known_lost_blobs",
             MetadataKey::ParentSyncDeferred => "parent_sync_deferred",
+            MetadataKey::EncryptedPaths => "encrypted_paths",
         }
     }
 }

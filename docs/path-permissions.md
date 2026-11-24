@@ -41,6 +41,8 @@ A path belongs to its deepest rule.
 
 A rule on a directory covers it and everything in it. A rule on a file covers just that file: one on `config/prod.yaml` doesn't cover `config/prod.yaml.bak`. Rules are exact paths, not patterns; `*.pem` or `secrets/**` is refused.
 
+A rule can also be [encrypted](encrypted-paths.md): its files are encrypted before they leave your machine.
+
 ## Who can change rules
 
 | To | You need to be |

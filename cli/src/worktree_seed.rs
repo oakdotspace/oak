@@ -366,7 +366,9 @@ where {
     fn link_matches(ctx: &Context<'_, '_>, entry: &ManifestEntry, path: &Path) -> bool {
         fs::symlink_metadata(path).is_ok_and(|md| md.is_symlink() && md.nlink() == 1)
             && fs::read_link(path).is_ok_and(|link| {
-                ctx.repo.hash_blob_content(link.as_os_str().as_bytes()) == entry.blob_hash
+                ctx.repo
+                    .worktree_hash(&entry.path, link.as_os_str().as_bytes())
+                    .is_ok_and(|hash| hash == entry.blob_hash)
             })
     }
 

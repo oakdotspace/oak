@@ -246,6 +246,7 @@ pub async fn checkout_agent_state(
     let changes: Vec<output::StatusChangeJson> = changes
         .into_iter()
         .map(|change| output::StatusChangeJson {
+            encrypted: crate::crypt_state::is_encrypted(&change.path),
             path: change.path,
             status: output::change_type_name(change.change_type).to_string(),
             old_path: change.old_path,
@@ -253,7 +254,9 @@ pub async fn checkout_agent_state(
         .collect();
     let progress = checkout_progress_state(&ctx);
     let dirty = !changes.is_empty();
-    let branch_description = branch.as_ref().and_then(|b| b.description.clone());
+    let branch_description = branch
+        .as_ref()
+        .and_then(|b| crate::crypt_state::readable(repo.as_ref(), b.description.clone()));
     let branch_description_present = description_present(branch_description.as_deref());
     let branch_closed = branch
         .as_ref()

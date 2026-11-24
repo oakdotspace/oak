@@ -632,6 +632,7 @@ fn main() {
     // CryptoProvider before any TLS happens. Every client constructor also does
     // this, so library/test paths are covered too.
     oak_cli::http::ensure_crypto_provider();
+    oak_cli::crypt_state::install();
 
     // CLI commands only log when OAK_LOG is set; there's no long-running
     // process here that wants always-on logging.
@@ -769,6 +770,7 @@ fn main() {
             json,
             message,
             no_verify,
+            allow_decrypt,
             push,
             quiet,
         } => {
@@ -789,6 +791,7 @@ fn main() {
                     &cwd,
                     commands::commit::CommitOptions {
                         no_verify,
+                        allow_decrypt,
                         paths,
                         push,
                         json,
@@ -1015,10 +1018,18 @@ fn main() {
             file,
             json,
             append,
+            private,
         } => {
             let retry_command = desc_retry_command(description.as_deref(), file.as_deref(), &cwd);
             read_desc_input("oak desc", description, file).and_then(|description| {
-                if append {
+                if let Some(path) = private {
+                    rt.block_on(commands::branch::set_note_current_branch(
+                        &cwd,
+                        &path,
+                        &description,
+                        json,
+                    ))
+                } else if append {
                     if json {
                         rt.block_on(commands::branch::append_current_branch_json(
                             &cwd,
@@ -1563,9 +1574,7 @@ fn main() {
                 rt.block_on(commands::pull::run_abort_json(&cwd))
             } else if json && r#continue {
                 rt.block_on(commands::pull::run_continue_json(&cwd))
-            } else if json {
-                rt.block_on(commands::pull::run_json(&cwd, remote.as_deref(), options))
-            } else {
+            } else if abort || r#continue {
                 rt.block_on(commands::pull::run_with_options(
                     &cwd,
                     remote.as_deref(),
@@ -1573,6 +1582,31 @@ fn main() {
                     r#continue,
                     abort,
                 ))
+            } else {
+                if json {
+                    output::route_narration_to_stderr();
+                }
+                let pull = || {
+                    if json {
+                        rt.block_on(commands::pull::run_json(&cwd, remote.as_deref(), options))
+                    } else {
+                        rt.block_on(commands::pull::run_with_options(
+                            &cwd,
+                            remote.as_deref(),
+                            options,
+                            false,
+                            false,
+                        ))
+                    }
+                };
+                commands::crypt::before_pull(&rt, &cwd, false).and_then(|()| match pull() {
+                    // It met an encrypted path it holds no key to, and
+                    // stopped before changing anything.
+                    Err(oak_core::OakError::EncryptedPathLocked { .. }) => {
+                        commands::crypt::before_pull(&rt, &cwd, true).and_then(|()| pull())
+                    }
+                    done => done,
+                })
             }
         }
 
@@ -1783,49 +1817,53 @@ fn main() {
                         // checkouts of this repo: a view, which leaves the
                         // other directories out of the tree entirely rather
                         // than only withholding their content.
-                        let view = match sparse.as_ref() {
-                            Some(cone) => (|| {
-                                let target =
-                                    commands::access::RepoTarget::for_spec(&remote, &name)?;
-                                if !rt.block_on(commands::access::serves_views(&target)) {
-                                    return None;
-                                }
-                                let spec = oak_core::ViewSpec::new(
-                                    cone.prefixes(),
-                                    [] as [&str; 0],
-                                    oak_core::view::DEFAULT_SPINE_FILES,
-                                )
-                                .ok()?;
-                                Some(oak_cli::http::ActiveView {
-                                    repo: target.slug(),
-                                    spec: spec.to_canonical(),
-                                })
-                            })(),
-                            // No `--path`, but the repo has directories this
-                            // caller can't read: the server serves them `main`
-                            // only as a view, so clone the whole repo as one
-                            // and the server leaves those directories out.
-                            None => (|| {
-                                let target =
-                                    commands::access::RepoTarget::for_spec(&remote, &name)?;
-                                let hidden = rt
-                                    .block_on(commands::access::hidden_directories(&target))
-                                    .ok()??;
-                                if hidden == 0 {
-                                    return None;
-                                }
-                                let spec = oak_core::ViewSpec::new(
-                                    [""],
-                                    [] as [&str; 0],
-                                    oak_core::view::DEFAULT_SPINE_FILES,
-                                )
-                                .ok()?;
-                                Some(oak_cli::http::ActiveView {
-                                    repo: target.slug(),
-                                    spec: spec.to_canonical(),
-                                })
-                            })(),
-                        };
+                        // A view leaves directories out of the tree entirely
+                        // rather than only withholding their content. It
+                        // serves `--path`, directories this caller can't
+                        // read, and encrypted paths whose key this machine
+                        // doesn't hold.
+                        let view = (|| {
+                            let Some(target) =
+                                commands::access::RepoTarget::for_spec(&remote, &name)
+                            else {
+                                return Ok(None);
+                            };
+                            let Some(rules) = rt
+                                .block_on(commands::access::clone_rules(&target))
+                                .ok()
+                                .flatten()
+                            else {
+                                return Ok(None);
+                            };
+                            let locked = if rules.encrypted {
+                                rt.block_on(commands::crypt::locked_paths(&target))?
+                            } else {
+                                Vec::new()
+                            };
+                            let include: &[String] = match sparse.as_ref() {
+                                Some(cone) => cone.prefixes(),
+                                None if rules.hidden == 0 && locked.is_empty() => return Ok(None),
+                                None => &[String::new()],
+                            };
+                            // Only locked paths were asked for.
+                            if include
+                                .iter()
+                                .all(|dir| locked.iter().any(|l| oak_core::crypt::covers(l, dir)))
+                            {
+                                return Err(oak_core::OakError::EncryptedPathLocked {
+                                    path: include[0].clone(),
+                                });
+                            }
+                            let spec = oak_core::ViewSpec::new(
+                                include,
+                                &locked,
+                                oak_core::view::DEFAULT_SPINE_FILES,
+                            )?;
+                            Ok(Some(oak_cli::http::ActiveView {
+                                repo: target.slug(),
+                                spec: spec.to_canonical(),
+                            }))
+                        })()?;
                         match view {
                             Some(view) => {
                                 oak_cli::http::set_active_view(Some(view.clone()));
@@ -2237,6 +2275,91 @@ fn main() {
                 }
             }
         })(),
+
+        Commands::Crypt { action, json } => match action {
+            CryptCommands::Init => rt.block_on(commands::device::init(
+                &device_remote(&cwd, None),
+                None,
+                json,
+            )),
+            CryptCommands::Add {
+                path,
+                owner,
+                readers,
+                recovery,
+                approval,
+            } => rt.block_on(commands::crypt::add(
+                &cwd,
+                &path,
+                &owner,
+                readers,
+                &approval,
+                recovery.as_deref(),
+                json,
+            )),
+            CryptCommands::Grant {
+                path,
+                users,
+                fingerprints,
+                yes,
+                recipient,
+                recovery,
+                name,
+            } => rt.block_on(commands::crypt::grant(
+                &cwd,
+                &path,
+                commands::crypt::GrantOptions {
+                    users,
+                    fingerprints,
+                    yes,
+                    recipient,
+                    recovery,
+                    name,
+                },
+                json,
+            )),
+            CryptCommands::Revoke { path, who } => {
+                rt.block_on(commands::crypt::revoke(&cwd, &path, &who, json))
+            }
+            CryptCommands::Rotate { path, rewrite } => {
+                rt.block_on(commands::crypt::rotate(&cwd, &path, rewrite, json))
+            }
+            CryptCommands::Recovery { action } => {
+                let remote = device_remote(&cwd, None);
+                match action {
+                    RecoveryCommands::Show { org } => {
+                        rt.block_on(commands::crypt::recovery_show(&remote, &org, json))
+                    }
+                    RecoveryCommands::Set { file, org } => {
+                        rt.block_on(commands::crypt::recovery_set(&remote, &org, &file, json))
+                    }
+                    RecoveryCommands::Clear { org } => {
+                        rt.block_on(commands::crypt::recovery_clear(&remote, &org, json))
+                    }
+                }
+            }
+            CryptCommands::Status => rt.block_on(commands::crypt::status(&cwd, json)),
+        },
+
+        Commands::Device {
+            action,
+            remote,
+            json,
+        } => {
+            let remote = device_remote(&cwd, remote.as_deref());
+            match action {
+                DeviceCommands::Init { name } => {
+                    rt.block_on(commands::device::init(&remote, name.as_deref(), json))
+                }
+                DeviceCommands::List => rt.block_on(commands::device::list(&remote, json)),
+                DeviceCommands::New { out, name } => commands::device::new(&out, &name, json),
+                DeviceCommands::Use { file } => commands::device::use_file(&cwd, &file, json),
+                DeviceCommands::Forget { file } => commands::device::forget(&cwd, &file, json),
+                DeviceCommands::Remove { device } => {
+                    rt.block_on(commands::device::remove(&remote, &device, json))
+                }
+            }
+        }
 
         Commands::Access { repo, remote, json } => (|| {
             let target =
@@ -2808,8 +2931,16 @@ fn main() {
             branch,
             git_branch,
             force,
+            decrypt,
             ..
-        } => commands::export::run(&cwd, &dest, branch.as_deref(), git_branch.as_deref(), force),
+        } => commands::export::run(
+            &cwd,
+            &dest,
+            branch.as_deref(),
+            git_branch.as_deref(),
+            force,
+            &decrypt,
+        ),
 
         Commands::Upgrade {
             force,
@@ -3178,6 +3309,8 @@ fn main() {
         Commands::Start(StartArgs {
             summary,
             name,
+            private,
+            unlock,
             no_push,
             dir,
             no_build_cache,
@@ -3194,6 +3327,8 @@ fn main() {
                 no_push,
                 dir: dir.or(worktree.flatten()),
                 build_cache: !no_build_cache,
+                private,
+                unlock,
             },
             json,
         )),
@@ -3263,6 +3398,22 @@ fn require_remote_flag(command: &str, remote: bool) -> oak_core::Result<()> {
             "`oak {command}` reads the remote: pass --remote (for the working tree, use your shell's {command})"
         )))
     }
+}
+
+/// The server a device is registered with: `--server`, else the checkout's,
+/// else the default.
+fn device_remote(cwd: &std::path::Path, remote: Option<&str>) -> String {
+    if remote.is_none() {
+        if let Some(target) = oak_cli::resolve::resolve(cwd)
+            .and_then(|ctx| ctx.open())
+            .ok()
+            .and_then(|repo| commands::access::RepoTarget::of_checkout(repo.as_ref()))
+        {
+            return target.remote;
+        }
+    }
+    remote_arg_or_env_or_default(remote)
+        .unwrap_or_else(|_| commands::push::DEFAULT_REMOTE.to_string())
 }
 
 fn remote_arg_or_env_or_default(remote: Option<&str>) -> oak_core::Result<String> {

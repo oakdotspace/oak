@@ -1371,6 +1371,20 @@ async fn get_single_repo(
         .map_err(|e| OakError::Http(format!("Failed to parse server response: {e}")))
         .inspect_err(|_| cleanup())?;
     drop(body_buf);
+    if let Some(target) = super::access::RepoTarget::for_endpoint(
+        remote,
+        &format!("{owner}/{name}"),
+        auth_token.as_deref(),
+    ) {
+        crate::crypt_state::refresh(
+            &repo,
+            &target,
+            pull_resp.encrypted_paths.as_deref(),
+            crate::crypt_state::WhenLocked::Store,
+        )
+        .await
+        .inspect_err(|_| cleanup())?;
+    }
 
     let pinned_selection =
         validate_pinned_pull_selection(&pull_resp, preflight.selected_branch.as_ref())
@@ -1658,6 +1672,9 @@ async fn get_single_repo(
     fs::remove_file(&clone_marker).inspect_err(|_| cleanup())?;
     destination_guard.disarm();
 
+    if !json {
+        crate::crypt_state::announce(&repo);
+    }
     let active = repo.get_current_branch_name()?;
     if active.is_none() && !detached {
         return Err(OakError::Server(
@@ -2303,8 +2320,8 @@ fn write_working_directory(
             // a missing blob here is a real corruption / wire-format
             // mismatch that the user needs to see. (Permission-withheld blobs
             // are the deliberate exception, split out above.)
-            let blob = match repo.get_blob(&entry.blob_hash)? {
-                Some(b) => b,
+            let content = match repo.worktree_content(&entry.path, &entry.blob_hash)? {
+                Some(content) => content,
                 None if restricted.contains(&entry.path) => {
                     restricted_skipped.push(entry.path.clone());
                     stats.restricted_paths += 1;
@@ -2334,8 +2351,8 @@ fn write_working_directory(
                     )));
                 }
             };
-            batch_bytes = batch_bytes.saturating_add(blob.content.len() as u64);
-            batch.push((entry, blob.content));
+            batch_bytes = batch_bytes.saturating_add(content.len() as u64);
+            batch.push((entry, content));
         }
         use rayon::prelude::*;
         let written: Vec<Option<(String, oak_core::StatCacheEntry)>> = batch

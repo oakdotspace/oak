@@ -178,7 +178,8 @@ pub fn list_branches(path: &Path) -> Result<()> {
 
         let mut line = format!("{marker}{name_display} [{status_str}]");
 
-        if let Some(ref desc) = br.description {
+        if let Some(ref desc) = crate::crypt_state::readable(repo.as_ref(), br.description.clone())
+        {
             line.push_str(&format!(" - {desc}"));
         }
 
@@ -441,7 +442,7 @@ pub fn show_branch(path: &Path, name: &str) -> Result<()> {
     );
     output::detail("status:", &status_display);
 
-    if let Some(ref desc) = br.description {
+    if let Some(ref desc) = crate::crypt_state::readable(repo.as_ref(), br.description.clone()) {
         output::detail("description:", desc);
     }
 
@@ -503,6 +504,8 @@ pub fn show_branch(path: &Path, name: &str) -> Result<()> {
         output::blank();
         output::header(&format!("Commits ({})", commits.len()));
         for commit in &commits {
+            let mut commit = commit.clone();
+            crate::crypt_state::readable_commit(repo.as_ref(), &mut commit)?;
             output::item(&format!(
                 "{}{}{} {} {}{}{}",
                 output::colors::CYAN,
@@ -588,7 +591,7 @@ fn branch_json_row(
         current: current == Some(branch.name.as_str()),
         name: branch.name,
         head,
-        description: branch.description,
+        description: crate::crypt_state::readable(repo, branch.description),
         status: branch.status.as_str().to_string(),
         close_reason: branch.close_reason.as_ref().map(|r| r.as_str().to_string()),
         created_at: branch.created_at.to_rfc3339(),
@@ -1097,7 +1100,9 @@ async fn edit_current_branch_with_outcome(
     repo.get_branch(&name)?
         .ok_or_else(|| OakError::BranchNotFound(name.clone()))?;
 
-    repo.edit_branch_description(&name, description)?;
+    let stored =
+        crate::crypt_state::seal_description(repo.as_ref(), &ctx.work_tree, &name, description)?;
+    repo.edit_branch_description(&name, &stored)?;
 
     if human {
         output::success(&format!("Updated description for branch '{name}'"));
@@ -1114,6 +1119,54 @@ async fn edit_current_branch_with_outcome(
     .await;
 
     Ok((name, outcome))
+}
+
+/// `oak desc --private PATH`: the note of one encrypted path.
+pub async fn set_note_current_branch(
+    path: &Path,
+    encrypted: &str,
+    text: &str,
+    json: bool,
+) -> Result<()> {
+    let receipt = set_note_with(path, encrypted, text, !json).await?;
+    if json {
+        output::print_json(&receipt)?;
+    }
+    Ok(())
+}
+
+/// [`set_note_current_branch`] as a receipt, printing nothing.
+pub async fn set_note_receipt(path: &Path, encrypted: &str, text: &str) -> Result<DescReceiptJson> {
+    set_note_with(path, encrypted, text, false).await
+}
+
+async fn set_note_with(
+    path: &Path,
+    encrypted: &str,
+    text: &str,
+    human: bool,
+) -> Result<DescReceiptJson> {
+    let ctx = crate::resolve::resolve(path)?;
+    let repo = ctx.open()?;
+    let name = current_branch_for_description(repo.as_ref())?;
+    let stored = crate::crypt_state::set_note(repo.as_ref(), &name, encrypted, text)?;
+    repo.edit_branch_description(&name, &stored)?;
+    if human {
+        output::success(&format!(
+            "Set the encrypted note for {encrypted} on '{name}'"
+        ));
+    }
+    let outcome = sync_branch_metadata_to_server(
+        repo.as_ref(),
+        &name,
+        "Description synced to server",
+        "couldn't sync to server",
+        DESC_RETRY_HINT,
+        human,
+    )
+    .await;
+    let shown = crate::crypt_state::readable_message(repo.as_ref(), &stored);
+    Ok(DescReceiptJson::new(name, &shown, &outcome, None))
 }
 
 fn current_branch_for_description(repo: &dyn Repository) -> Result<String> {
@@ -1367,6 +1420,9 @@ async fn append_current_branch_with_outcome(
     let description = match local.as_deref() {
         // The previous text is kept byte for byte; only the blank-line
         // separator is inserted.
+        Some(previous) if repo.codec()?.is_some() => {
+            crate::crypt_state::append_description(&repo, previous, addition)?
+        }
         Some(previous) => format!("{previous}\n\n{addition}"),
         None => addition.to_string(),
     };

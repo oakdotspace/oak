@@ -2836,6 +2836,20 @@ pub(crate) async fn pull_async_with_stats(
         .map_err(|e| OakError::Http(e.to_string()))?;
     let pull_resp: PullResponse =
         serde_json::from_slice(&response_body).map_err(|e| OakError::Http(e.to_string()))?;
+    if let Some(target) =
+        super::access::RepoTarget::for_endpoint(remote, endpoint_pull_path, api_key)
+    {
+        let learned = crate::crypt_state::refresh(
+            repo,
+            &target,
+            pull_resp.encrypted_paths.as_deref(),
+            crate::crypt_state::WhenLocked::Refuse,
+        )
+        .await?;
+        if learned && emit_human_output {
+            crate::crypt_state::announce(repo);
+        }
+    }
     let mut acquisition = PullAcquisitionStats {
         response_body_bytes: Some(response_body.len() as u64),
         commits_received: pull_resp.commits.len() as u64,
@@ -3449,13 +3463,16 @@ pub(crate) fn update_working_dir(
             .ok_or_else(|| OakError::ManifestNotFound(hash.to_string()))
     };
     let mut plan = super::merge_tree::WorktreeDiff::between(
+        repo,
         &old_root,
         &new_root,
         super::merge_tree::Removed::Delete,
         &mut fetch,
     )?;
     if rewrite == PullRewrite::Everything {
-        plan = plan.rewrite_everything(oak_core::flatten_tree(&new_root, &mut fetch)?);
+        plan = plan.rewrite_everything(
+            repo.decode_entries(oak_core::flatten_tree(&new_root, &mut fetch)?)?,
+        );
     }
     let target = plan.target();
 
@@ -4091,6 +4108,7 @@ mod pull_ingest_publish_tests {
                 missing_content: Vec::new(),
                 tags: None,
                 view: None,
+                encrypted_paths: None,
             },
             commit_hash,
         )
@@ -4132,6 +4150,7 @@ mod pull_ingest_publish_tests {
             missing_content: Vec::new(),
             tags: None,
             view: None,
+            encrypted_paths: None,
         };
 
         validate_known_loss_absent_from_selected_head(
@@ -4187,6 +4206,7 @@ mod pull_ingest_publish_tests {
             missing_content: Vec::new(),
             tags: None,
             view: None,
+            encrypted_paths: None,
         };
         pull.branches[0].created_at = "not a timestamp".to_string();
         let known_lost = vec!["ab".repeat(32)];
@@ -4237,6 +4257,7 @@ mod pull_ingest_publish_tests {
             missing_content: Vec::new(),
             tags: None,
             view: None,
+            encrypted_paths: None,
         };
         let branch_heads_seen =
             std::collections::HashMap::from([("feature".to_string(), missing_hash.clone())]);
@@ -4348,6 +4369,7 @@ mod pull_ingest_publish_tests {
             missing_content: Vec::new(),
             tags: None,
             view: None,
+            encrypted_paths: None,
         };
 
         let heads = stage_pull_objects(&repo, &pull).unwrap();

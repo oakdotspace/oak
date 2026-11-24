@@ -136,7 +136,7 @@ pub trait Repository: Send + Sync {
     /// object produced. Returns the root tree hash. Default impl uses
     /// [`crate::build_tree`] and the per-tree `store_tree`.
     fn put_tree(&self, entries: Vec<ManifestEntry>) -> Result<Hash> {
-        let built = crate::build_tree(&entries)?;
+        let built = crate::build_tree(&self.encode_entries(entries)?)?;
         for tree in &built.trees {
             self.store_tree(tree)?;
         }
@@ -149,7 +149,7 @@ pub trait Repository: Send + Sync {
             self.get_tree(h)?
                 .ok_or_else(|| crate::OakError::ManifestNotFound(h.to_string()))
         };
-        crate::flatten_tree(root, &mut fetch)
+        self.decode_entries(crate::flatten_tree(root, &mut fetch)?)
     }
 
     /// Resolve a `/`-separated path to a TreeEntry within the tree at `root`.
@@ -158,7 +158,7 @@ pub trait Repository: Send + Sync {
             self.get_tree(h)?
                 .ok_or_else(|| crate::OakError::ManifestNotFound(h.to_string()))
         };
-        crate::resolve_path(root, path, &mut fetch)
+        crate::resolve_path(root, &self.encode_path(path)?, &mut fetch)
     }
 
     /// Return the hash of the subtree at `path` (must be a directory).
@@ -168,7 +168,231 @@ pub trait Repository: Send + Sync {
             self.get_tree(h)?
                 .ok_or_else(|| crate::OakError::ManifestNotFound(h.to_string()))
         };
-        crate::subtree_at_path(root, path, &mut fetch)
+        crate::subtree_at_path(root, &self.encode_path(path)?, &mut fetch)
+    }
+
+    // Encrypted paths.
+    //
+    // Trees and blobs hold encrypted names and contents; everything that
+    // works with the working tree speaks plaintext paths. `get_manifest`,
+    // `walk_tree`, `put_manifest`, `put_tree` and `put_commit` translate, so a
+    // flat entry list is always in plaintext paths, with the hashes of the
+    // stored (encrypted) blobs. `get_tree`/`store_tree` and `get_blob`/
+    // `put_blob` stay raw: they are what sync sends and receives.
+
+    /// The codec for this repository's encrypted paths, or `None` when it has
+    /// none (or the program installed no provider).
+    fn codec(&self) -> Result<Option<std::sync::Arc<dyn crate::crypt::WorktreeCodec>>> {
+        Ok(None)
+    }
+
+    /// Entries with repository paths → entries with working-tree paths.
+    fn decode_entries(&self, entries: Vec<ManifestEntry>) -> Result<Vec<ManifestEntry>> {
+        let Some(codec) = self.codec()? else {
+            return Ok(entries);
+        };
+        let mut entries = entries;
+        let mut changed = false;
+        for entry in &mut entries {
+            if let std::borrow::Cow::Owned(path) = codec.decode_path(&entry.path) {
+                changed |= path != entry.path;
+                entry.path = path;
+            }
+        }
+        if changed {
+            entries.sort_by(|a, b| a.path.cmp(&b.path));
+        }
+        Ok(entries)
+    }
+
+    /// Entries with working-tree paths → entries with repository paths.
+    fn encode_entries(&self, entries: Vec<ManifestEntry>) -> Result<Vec<ManifestEntry>> {
+        let Some(codec) = self.codec()? else {
+            return Ok(entries);
+        };
+        let mut entries = entries;
+        for entry in &mut entries {
+            if let std::borrow::Cow::Owned(path) = codec.encode_path(&entry.path)? {
+                entry.path = path;
+            }
+        }
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(entries)
+    }
+
+    /// [`Self::get_manifest`] in repository paths, for checks of what is sent.
+    fn get_stored_manifest(&self, hash: &Hash) -> Result<Option<Manifest>> {
+        match self.get_manifest(hash)? {
+            Some(manifest) => Ok(Some(Manifest {
+                entries: self.encode_entries(manifest.entries)?,
+                hash: manifest.hash,
+            })),
+            None => Ok(None),
+        }
+    }
+
+    /// One working-tree path as the repository stores it.
+    fn encode_path(&self, path: &str) -> Result<String> {
+        Ok(match self.codec()? {
+            Some(codec) => codec.encode_path(path)?.into_owned(),
+            None => path.to_string(),
+        })
+    }
+
+    /// One repository path as the working tree spells it.
+    fn decode_path(&self, path: &str) -> Result<String> {
+        Ok(match self.codec()? {
+            Some(codec) => codec.decode_path(path).into_owned(),
+            None => path.to_string(),
+        })
+    }
+
+    /// A commit's or a tree diff's changes with working-tree paths.
+    fn decode_changes(&self, changes: Vec<FileChange>) -> Result<Vec<FileChange>> {
+        let Some(codec) = self.codec()? else {
+            return Ok(changes);
+        };
+        Ok(changes
+            .into_iter()
+            .map(|mut change| {
+                change.path = codec.decode_path(&change.path).into_owned();
+                change.old_path = change
+                    .old_path
+                    .map(|path| codec.decode_path(&path).into_owned());
+                change
+            })
+            .collect())
+    }
+
+    /// Changes with repository paths, for storing in a commit.
+    fn encode_changes(&self, changes: Vec<FileChange>) -> Result<Vec<FileChange>> {
+        let Some(codec) = self.codec()? else {
+            return Ok(changes);
+        };
+        changes
+            .into_iter()
+            .map(|mut change| {
+                change.path = codec.encode_path(&change.path)?.into_owned();
+                change.old_path = match change.old_path {
+                    Some(path) => Some(codec.encode_path(&path)?.into_owned()),
+                    None => None,
+                };
+                Ok(change)
+            })
+            .collect()
+    }
+
+    /// [`Manifest::new`] over working-tree entries: the hash is the one their
+    /// stored tree has.
+    fn manifest_of(&self, entries: Vec<ManifestEntry>) -> Result<Manifest> {
+        if self.codec()?.is_none() {
+            return Ok(Manifest::new(entries));
+        }
+        let hash = Manifest::new(self.encode_entries(entries.clone())?).hash;
+        let mut manifest = Manifest::new(entries);
+        manifest.hash = hash;
+        Ok(manifest)
+    }
+
+    /// The bytes stored for a file at working-tree path `path`: the content
+    /// itself, or its encrypted blob.
+    ///
+    /// A file whose content HEAD already holds at this path keeps HEAD's blob,
+    /// and one stored under another version of the path's key keeps that, so
+    /// neither rotating a key nor another compressor makes an unchanged file
+    /// look changed.
+    fn worktree_blob(&self, path: &str, content: Vec<u8>) -> Result<Vec<u8>> {
+        let Some(codec) = self.codec()? else {
+            return Ok(content);
+        };
+        if codec.covering(path).is_none() {
+            return Ok(content);
+        }
+        if crate::crypt::rewriting() {
+            return Ok(codec.seal(path, &content, None)?.unwrap_or(content));
+        }
+        if let Some(head) = self.head_blob(path)? {
+            if matches!(codec.open(&head), Ok(Some(held)) if held == content) {
+                return Ok(head);
+            }
+        }
+        let Some(current) = codec.seal(path, &content, None)? else {
+            return Ok(content);
+        };
+        if !self.has_blob(&self.hash_blob_content(&current))? {
+            for version in codec.key_versions(path).into_iter().skip(1) {
+                if let Some(older) = codec.seal(path, &content, Some(version))? {
+                    if self.has_blob(&self.hash_blob_content(&older))? {
+                        return Ok(older);
+                    }
+                }
+            }
+        }
+        Ok(current)
+    }
+
+    /// The stored blob HEAD has at working-tree path `path`.
+    fn head_blob(&self, path: &str) -> Result<Option<Vec<u8>>> {
+        let Some(head) = self.get_head()? else {
+            return Ok(None);
+        };
+        let Some(commit) = self.get_commit(&head)? else {
+            return Ok(None);
+        };
+        if !self.has_tree(&commit.manifest_hash)? {
+            return Ok(None);
+        }
+        match self.resolve_path_in_tree(&commit.manifest_hash, path) {
+            Ok(Some(entry)) if entry.kind == crate::TreeEntryKind::Blob => {
+                Ok(self.get_blob(&entry.hash)?.map(|blob| blob.content))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// The hash a working-tree file at `path` has in the repository.
+    fn worktree_hash(&self, path: &str, content: &[u8]) -> Result<Hash> {
+        if self.codec()?.is_none() {
+            return Ok(self.hash_blob_content(content));
+        }
+        Ok(self.hash_blob_content(&self.worktree_blob(path, content.to_vec())?))
+    }
+
+    /// Store a working-tree file's content and return its hash.
+    fn put_worktree_blob(&self, path: &str, content: Vec<u8>) -> Result<Hash> {
+        self.put_blob(self.worktree_blob(path, content)?)
+    }
+
+    /// A stored blob as the working tree holds it at `path`: decrypted when
+    /// the path is encrypted.
+    fn worktree_content(&self, path: &str, hash: &Hash) -> Result<Option<Vec<u8>>> {
+        let Some(blob) = self.get_blob(hash)? else {
+            return Ok(None);
+        };
+        if let Some(codec) = self.codec()? {
+            if codec.covering(path).is_some() {
+                if let Some(content) = codec.open(&blob.content)? {
+                    return Ok(Some(content));
+                }
+            }
+        }
+        Ok(Some(blob.content))
+    }
+
+    /// A stored blob for showing: decrypted when it is an encrypted blob
+    /// whose key is held, and otherwise as it is.
+    fn readable_content(&self, hash: &Hash) -> Result<Option<Vec<u8>>> {
+        let Some(blob) = self.get_blob(hash)? else {
+            return Ok(None);
+        };
+        if crate::crypt::BlobHeader::parse(&blob.content).is_some() {
+            if let Some(codec) = self.codec()? {
+                if let Ok(Some(content)) = codec.open(&blob.content) {
+                    return Ok(Some(content));
+                }
+            }
+        }
+        Ok(Some(blob.content))
     }
 
     // Branch operations
@@ -435,7 +659,7 @@ pub trait Repository: Send + Sync {
     /// Build and store a manifest from the given entries. Returns the backend's
     /// canonical hash for the manifest.
     fn put_manifest(&self, entries: Vec<ManifestEntry>) -> Result<Hash> {
-        let manifest = Manifest::new(entries);
+        let manifest = self.manifest_of(entries)?;
         let hash = manifest.hash.clone();
         self.store_manifest(&manifest)?;
         Ok(hash)
@@ -459,6 +683,7 @@ pub trait Repository: Send + Sync {
         // fine for SQLite's existing callers (they compute "now" themselves and don't
         // depend on bit-for-bit timestamp preservation). Backends that need to honor
         // the supplied timestamp (git) should override this method.
+        let files = self.encode_changes(files)?;
         let commit = Commit::new(
             branch_name,
             parent_hash,

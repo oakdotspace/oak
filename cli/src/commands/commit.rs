@@ -554,7 +554,7 @@ fn scan_working_dir_inner(
     // target path (read via `readlink`), never the bytes it points at — that's
     // what makes it round-trip with the symlink entry the git import / commit
     // recorded.
-    let sources: Vec<BlobSource> = misses
+    let mut sources: Vec<BlobSource> = misses
         .iter()
         .map(|f| {
             let abs_path = f.abs_path(root);
@@ -615,6 +615,12 @@ fn scan_working_dir_inner(
         activity.set_message(format!("Hashing {} changed file(s)...", misses.len()));
     }
     let mut ephemeral_blobs = HashMap::new();
+    seal_encrypted_sources(
+        repo,
+        misses.iter().map(|f| f.rel_path.as_str()),
+        &mut sources,
+        policy.retain_unstored.then_some(&mut ephemeral_blobs),
+    )?;
     let hashes: Vec<Hash> = if policy.store_misses {
         repo.put_blob_sources(sources)?
     } else if policy.retain_unstored {
@@ -694,6 +700,33 @@ fn scan_working_dir_inner(
         entries,
         ephemeral_blobs,
     })
+}
+
+/// Replace the sources under encrypted paths with their encrypted blobs, so
+/// the hashing and storing below only ever see ciphertext for them. `retain`
+/// keeps each file's plaintext under its blob's hash, for showing.
+fn seal_encrypted_sources<'a>(
+    repo: &dyn Repository,
+    paths: impl Iterator<Item = &'a str>,
+    sources: &mut [BlobSource],
+    mut retain: Option<&mut HashMap<Hash, Vec<u8>>>,
+) -> Result<()> {
+    let Some(codec) = repo.codec()? else {
+        return Ok(());
+    };
+    for (path, source) in paths.zip(sources) {
+        if codec.covering(path).is_none() {
+            continue;
+        }
+        let plain = std::mem::replace(source, BlobSource::from_content(Vec::new()));
+        let content = (plain.read)()?;
+        let sealed = repo.worktree_blob(path, content.clone())?;
+        if let Some(retain) = retain.as_deref_mut() {
+            retain.insert(repo.hash_blob_content(&sealed), content);
+        }
+        *source = BlobSource::from_content(sealed);
+    }
+    Ok(())
 }
 
 fn verify_capture_file_metadata(
@@ -861,6 +894,9 @@ pub struct CommitOptions {
     /// --no-verify`.
     pub no_verify: bool,
 
+    /// Commit files that leave an encrypted path.
+    pub allow_decrypt: bool,
+
     /// Commit only changes under these paths (files or directories, absolute
     /// or cwd-relative). Empty — the default — commits every change.
     pub paths: Vec<PathBuf>,
@@ -890,6 +926,10 @@ pub struct CommitJson {
     pub change_counts: output::StatusChangeCountsJson,
     pub paths_sample: Vec<String>,
     pub paths_sample_omitted: usize,
+    /// Files encrypted into this commit, when the repository has encrypted
+    /// paths.
+    #[serde(skip_serializing_if = "usize_is_zero")]
+    pub encrypted_files: usize,
     pub unpushed_commit_count: usize,
     /// Whether the pushed branch still merges into its parent (`--push`).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -898,6 +938,10 @@ pub struct CommitJson {
     pub recommended_next_commands: Vec<String>,
     /// Older name for `recommended_next_commands`, kept for existing parsers.
     pub next_commands: Vec<String>,
+}
+
+fn usize_is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 #[derive(Debug)]
@@ -911,6 +955,8 @@ struct CommitOutcome {
     head_before: Option<String>,
     head_after: Option<String>,
     changes: Vec<FileChange>,
+    /// How many of them were encrypted.
+    encrypted: usize,
     unpushed_commit_count: usize,
     merge_check: Option<super::merge_check::MergeCheckJson>,
 }
@@ -950,6 +996,7 @@ impl CommitOutcome {
                 .changes
                 .len()
                 .saturating_sub(output::COMPACT_CHANGE_LIMIT),
+            encrypted_files: self.encrypted,
             unpushed_commit_count: self.unpushed_commit_count,
             merge_check: self.merge_check.clone(),
             recommended_next_commands: next_commands.clone(),
@@ -1087,7 +1134,7 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
     // Compute file changes. The manifest-level diff catches exact-hash
     // renames (pure moves with no edit); content-similarity promotes any
     // rename-with-edit pairs in the same pass.
-    let load = |h: &Hash| Ok(repo.get_blob(h)?.map(|b| b.content));
+    let load = |h: &Hash| repo.readable_content(h);
     let mut changes = match cone.as_ref() {
         None => {
             old_manifest.diff_with_content_renames(&new_manifest, load, &RenameConfig::default())?
@@ -1145,6 +1192,7 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
             head_before: parent_hash.as_ref().map(|h| h.to_string()),
             head_after: parent_hash.as_ref().map(|h| h.to_string()),
             changes: Vec::new(),
+            encrypted: 0,
             unpushed_commit_count: unmerged_commit_count(repo.as_ref(), &branch_name)?,
             merge_check: None,
         };
@@ -1231,6 +1279,7 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
             head_before: parent_hash.as_ref().map(|h| h.to_string()),
             head_after: parent_hash.as_ref().map(|h| h.to_string()),
             changes: Vec::new(),
+            encrypted: 0,
             unpushed_commit_count: unmerged_commit_count(repo.as_ref(), &branch_name)?,
             merge_check: None,
         };
@@ -1243,6 +1292,13 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
             Some("No changes to commit in the given paths"),
         )?;
         return Ok(());
+    }
+
+    if !opts.allow_decrypt {
+        let leaving = crate::crypt_state::leaving(repo.as_ref(), &changes)?;
+        if !leaving.is_empty() && !confirm_leaving(&leaving, opts.json)? {
+            return Err(OakError::LeavesEncryptedPath { paths: leaving });
+        }
     }
 
     // Tracked files dropped solely because they're now ignored get a loud
@@ -1339,6 +1395,7 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
         head_before: parent_hash.as_ref().map(|h| h.to_string()),
         head_after: Some(commit_hash.to_string()),
         changes: changes.clone(),
+        encrypted: crate::crypt_state::encrypted_count(repo.as_ref(), &changes),
         unpushed_commit_count: unmerged_commit_count(repo.as_ref(), &branch_name)?,
         merge_check: None,
     };
@@ -1363,6 +1420,26 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Ask a person whether files may leave their encrypted path. `false` without
+/// asking when there is nobody to ask.
+fn confirm_leaving(paths: &[String], json: bool) -> Result<bool> {
+    if json || !output::can_prompt() {
+        return Ok(false);
+    }
+    output::warning(&format!(
+        "{} file(s) would leave an encrypted path, and the server would store them in plaintext:",
+        paths.len()
+    ));
+    for path in paths.iter().take(output::COMPACT_CHANGE_LIMIT) {
+        output::info(&format!("  {path}"));
+    }
+    dialoguer::Confirm::new()
+        .with_prompt("Commit them anyway?")
+        .default(false)
+        .interact()
+        .map_err(|e| OakError::Io(std::io::Error::other(e)))
 }
 
 /// Manifest entries for a path-scoped commit: the parent commit's entries
@@ -1430,6 +1507,11 @@ fn edit_head_tree(
         repo.get_tree(hash)?
             .ok_or_else(|| OakError::ManifestNotFound(hash.to_string()))
     };
+    let upserts = repo.encode_entries(upserts)?;
+    let removals = removals
+        .iter()
+        .map(|path| repo.encode_path(path))
+        .collect::<Result<Vec<_>>>()?;
     oak_core::edit_tree(&old.hash, &upserts, &removals, &mut fetch)
 }
 
@@ -1576,6 +1658,13 @@ fn print_commit_human(outcome: &CommitOutcome, unselected: usize) {
         }
     }
 
+    if outcome.encrypted > 0 {
+        output::info(&format!(
+            "{} file{} encrypted",
+            outcome.encrypted,
+            if outcome.encrypted == 1 { "" } else { "s" },
+        ));
+    }
     if unselected > 0 {
         output::info(&format!(
             "{unselected} other change{} left uncommitted (see `oak status`)",
@@ -2257,14 +2346,14 @@ fn scan_matches_head_by_tree(
         repo.get_metadata(MetadataKey::SparsePaths)?.as_deref(),
     );
     let Some(cone) = cone else {
-        return Ok(Manifest::new(scan.to_vec()).hash == head_root);
+        return Ok(repo.manifest_of(scan.to_vec())?.hash == head_root);
     };
     let in_cone: Vec<ManifestEntry> = scan
         .iter()
         .filter(|entry| cone.covers(&entry.path))
         .cloned()
         .collect();
-    let Ok(built) = oak_core::build_tree(&in_cone) else {
+    let Ok(built) = oak_core::build_tree(&repo.encode_entries(in_cone)?) else {
         return Ok(false);
     };
     let scanned: HashMap<&Hash, &oak_core::Tree> =
@@ -2610,7 +2699,7 @@ fn changes_vs_manifest(
             if let Some(content) = scan.ephemeral_blobs.get(h) {
                 Ok(Some(content.clone()))
             } else {
-                Ok(repo.get_blob(h)?.map(|b| b.content))
+                repo.readable_content(h)
             }
         },
         &RenameConfig::default(),
@@ -2684,7 +2773,7 @@ fn reject_mismatched_known_loss_replacements(
     Ok(())
 }
 
-fn manifest_for_head_or_empty(
+pub(crate) fn manifest_for_head_or_empty(
     repo: &dyn Repository,
     head: Option<&Hash>,
     branch_name: &str,
@@ -2746,7 +2835,7 @@ fn scoped_head_manifest(
     collect_in_cone(&root, "", cone, &mut fetch, &mut entries)?;
     let manifest = Manifest {
         hash: root,
-        entries,
+        entries: repo.decode_entries(entries)?,
     };
     oak_core::ensure_empty_blobs_in_manifest(repo, &manifest)?;
     let restricted = super::restricted::load_restricted_blobs(repo);
@@ -2841,7 +2930,7 @@ fn changes_outside_cone(
         let tracked = if old.hash == oak_core::Tree::empty_hash() || !repo.has_tree(&old.hash)? {
             None
         } else {
-            oak_core::resolve_path(&old.hash, &e.path, &mut fetch)?
+            oak_core::resolve_path(&old.hash, &repo.encode_path(&e.path)?, &mut fetch)?
         };
         let same = tracked.is_some_and(|t| {
             t.kind == oak_core::TreeEntryKind::Blob && t.hash == e.blob_hash && t.mode == e.mode

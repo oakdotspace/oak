@@ -6,6 +6,7 @@
 //! without a request. Prints just the username on stdout (so it's
 //! scriptable). Exits non-zero when there's no credential for that server.
 
+use oak_core::crypt::keylist::display_fingerprint;
 use oak_core::{OakError, Result};
 
 use crate::output;
@@ -22,15 +23,32 @@ pub async fn run(remote: &str, json: bool) -> Result<()> {
         Some(key) => Some(server_username(&remote, &key).await?),
         None => get_username_for_server(&remote),
     };
+    // This machine's device identity, when it has one.
+    let device = crate::crypt_state::device()
+        .ok()
+        .flatten()
+        .map(|device| device.public().clone());
     match username {
         Some(username) if json => output::print_json(&serde_json::json!({
             "schema_version": 1,
             "kind": "whoami",
             "remote": crate::http::redact_url_userinfo(&remote),
             "username": username,
+            "device": device.map(|device| serde_json::json!({
+                "name": device.name,
+                "fingerprint": device.fingerprint(),
+            })),
         })),
         Some(username) => {
             output::info(&username);
+            // Not on stdout, which is the username alone for scripts.
+            if let Some(device) = device {
+                eprintln!(
+                    "device {} ({})",
+                    display_fingerprint(&device.fingerprint()),
+                    device.name
+                );
+            }
             Ok(())
         }
         None => Err(OakError::NotLoggedIn { remote }),

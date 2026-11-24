@@ -62,8 +62,16 @@ pub fn run(
     branch_override: Option<&str>,
     branch_name_override: Option<&str>,
     force: bool,
+    decrypt: &[String],
 ) -> Result<()> {
-    let outcome = export(cwd, dest, branch_override, branch_name_override, force)?;
+    let outcome = export_decrypting(
+        cwd,
+        dest,
+        branch_override,
+        branch_name_override,
+        force,
+        decrypt,
+    )?;
     let dest = absolute(cwd, dest);
     output::success(&format!(
         "Exported {} commit(s) to git branch '{}' at {}",
@@ -101,7 +109,7 @@ fn absolute(cwd: &Path, path: &Path) -> std::path::PathBuf {
     }
 }
 
-/// [`run`] without the narration.
+/// [`run`] without the narration, leaving encrypted paths out.
 pub fn export(
     cwd: &Path,
     dest: &Path,
@@ -109,8 +117,44 @@ pub fn export(
     branch_name_override: Option<&str>,
     force: bool,
 ) -> Result<ExportOutcome> {
+    export_decrypting(cwd, dest, branch_override, branch_name_override, force, &[])
+}
+
+/// [`export`], writing the encrypted paths in `decrypt` as plaintext.
+fn export_decrypting(
+    cwd: &Path,
+    dest: &Path,
+    branch_override: Option<&str>,
+    branch_name_override: Option<&str>,
+    force: bool,
+    decrypt: &[String],
+) -> Result<ExportOutcome> {
     let ctx = crate::resolve::resolve(cwd)?;
     let oak_repo = SqliteRepository::open(&ctx.db_path()?)?;
+    let encrypted = crate::crypt_state::paths(&oak_repo)?;
+    let decrypt: Vec<String> = decrypt
+        .iter()
+        .map(|p| p.trim_matches('/').to_string())
+        .collect();
+    for path in &decrypt {
+        match encrypted.iter().find(|e| e.path == *path) {
+            None => {
+                return Err(OakError::InvalidArgument(format!(
+                    "{path} is not an encrypted path here; `oak crypt status` lists them"
+                )))
+            }
+            Some(state) if !state.unlocked => {
+                return Err(OakError::EncryptedPathLocked { path: path.clone() })
+            }
+            Some(_) => {}
+        }
+    }
+    for path in encrypted.iter().filter(|e| !decrypt.contains(&e.path)) {
+        output::info(&format!(
+            "{} is encrypted and is left out (--decrypt {} writes it as plaintext)",
+            path.path, path.path
+        ));
+    }
 
     let branch_name = match branch_override {
         Some(n) => n.to_string(),
@@ -162,7 +206,7 @@ pub fn export(
         branch_name,
         dest.display()
     ));
-    stream_to_fast_import(&oak_repo, &history, &dest, &git_branch, force)?;
+    stream_to_fast_import(&oak_repo, &history, &dest, &git_branch, force, &decrypt)?;
 
     if fresh {
         // Fill the new repository's index and working tree from the branch
@@ -344,6 +388,7 @@ fn stream_to_fast_import(
     dest: &Path,
     branch: &str,
     force: bool,
+    decrypt: &[String],
 ) -> Result<()> {
     let mut cmd = Command::new("git");
     cmd.arg("-C")
@@ -360,7 +405,7 @@ fn stream_to_fast_import(
         .map_err(git_spawn_error)?;
     let stdin = child.stdin.take().expect("piped stdin");
 
-    let written = write_stream(repo, history, branch, BufWriter::new(stdin));
+    let written = write_stream(repo, history, branch, decrypt, BufWriter::new(stdin));
     let out = child.wait_with_output()?;
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
     match written {
@@ -380,6 +425,7 @@ fn write_stream(
     repo: &SqliteRepository,
     history: &History,
     branch: &str,
+    decrypt: &[String],
     mut w: impl Write,
 ) -> Result<()> {
     let refname = format!("refs/heads/{branch}");
@@ -415,7 +461,7 @@ fn write_stream(
             ))
         })?;
         reject_git_internal_paths(&manifest)?;
-        let current = file_map(&manifest);
+        let current = file_map(repo, &manifest, decrypt)?;
 
         let parents = history.parents(commit, &kept);
         let base = match parents.first() {
@@ -457,13 +503,23 @@ fn write_stream(
     Ok(())
 }
 
-/// A commit's files by path.
-pub(crate) fn file_map(manifest: &oak_core::Manifest) -> FileMap {
-    manifest
+/// A commit's files by path, without its encrypted paths except those in
+/// `decrypt`.
+pub(crate) fn file_map(
+    repo: &dyn Repository,
+    manifest: &oak_core::Manifest,
+    decrypt: &[String],
+) -> Result<FileMap> {
+    let codec = repo.codec()?;
+    Ok(manifest
         .entries
         .iter()
+        .filter(|e| match codec.as_ref().and_then(|c| c.covering(&e.path)) {
+            Some(state) => decrypt.contains(&state.path),
+            None => true,
+        })
         .map(|e| (e.path.clone(), (e.blob_hash.clone(), e.mode)))
-        .collect()
+        .collect())
 }
 
 /// A parent as a fast-import stream names it: a commit written earlier in
@@ -529,14 +585,14 @@ pub(crate) fn write_commit(
         if marks.blobs.contains_key(hash) {
             continue;
         }
-        let blob = repo.get_blob(hash)?.ok_or_else(|| {
+        let content = repo.worktree_content(path, hash)?.ok_or_else(|| {
             OakError::BlobNotFound(format!(
                 "the content of '{path}' (commit {}) isn't stored locally, so it can't be exported. Widen a sparse checkout with `oak sparse add`, or export from a full clone.",
                 commit.hash.short()
             ))
         })?;
-        writeln!(w, "blob\nmark :{}\ndata {}", marks.next, blob.content.len())?;
-        w.write_all(&blob.content)?;
+        writeln!(w, "blob\nmark :{}\ndata {}", marks.next, content.len())?;
+        w.write_all(&content)?;
         w.write_all(b"\n")?;
         marks.blobs.insert(hash.clone(), marks.next);
         marks.next += 1;
@@ -553,7 +609,9 @@ pub(crate) fn write_commit(
     let when = format!("{} +0000", commit.timestamp.timestamp());
     let mut message = commit
         .message
-        .clone()
+        .as_deref()
+        // What only key holders read isn't exported.
+        .map(|m| oak_core::crypt::notes::split(m).0)
         .filter(|m| !m.trim().is_empty())
         .unwrap_or_else(|| format!("oak: {}", commit.hash.short()));
     if !message.ends_with('\n') {

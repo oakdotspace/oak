@@ -1223,6 +1223,10 @@ pub struct StatusJson {
     /// Not deletions; excluded from `changes`. Absent means none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub restricted: Vec<String>,
+    /// The repository's encrypted paths, locked or unlocked here. Absent
+    /// means none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub encrypted_paths: Vec<crate::crypt_state::EncryptedPathJson>,
     pub merge_in_progress: bool,
     pub sync_in_progress: bool,
     pub progress_state: ProgressStateJson,
@@ -1587,6 +1591,10 @@ pub struct StatusChangeJson {
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub old_path: Option<String>,
+    /// The path is encrypted: the server holds neither its name nor its
+    /// content. Absent means it isn't.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub encrypted: bool,
 }
 
 /// `oak log --json`. Version 2 wrapped the rows (a bare array before) and
@@ -1869,7 +1877,14 @@ pub fn format_change_type(change_type: ChangeType, path: &str) -> String {
         ChangeType::Renamed => (colors::CYAN, "R"),
     };
 
-    format!("{}{}{} {}", color, prefix, colors::RESET, path)
+    format!(
+        "{}{}{} {}{}",
+        color,
+        prefix,
+        colors::RESET,
+        path,
+        crate::crypt_state::mark(path)
+    )
 }
 
 /// Canonical lowercase change name for JSON output.
@@ -1885,11 +1900,12 @@ pub fn change_type_name(change_type: ChangeType) -> &'static str {
 /// Format a rename change for display (includes old_path -> new_path)
 pub fn format_rename(old_path: &str, new_path: &str) -> String {
     format!(
-        "{}R{} {} -> {}",
+        "{}R{} {} -> {}{}",
         colors::CYAN,
         colors::RESET,
         old_path,
-        new_path
+        new_path,
+        crate::crypt_state::mark(new_path)
     )
 }
 

@@ -3556,7 +3556,8 @@ fn test_export_from_subdirectory_resolves_repo_root() {
     fs::create_dir_all(temp.path().join("sub")).unwrap();
 
     let dest = output.path().join("exported");
-    oak_cli::commands::export::run(&temp.path().join("sub"), &dest, None, None, false).unwrap();
+    oak_cli::commands::export::run(&temp.path().join("sub"), &dest, None, None, false, &[])
+        .unwrap();
 
     assert_eq!(
         fs::read_to_string(dest.join("README.md")).unwrap(),

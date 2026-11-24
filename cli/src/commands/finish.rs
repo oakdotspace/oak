@@ -180,7 +180,13 @@ async fn run_inner(path: &Path, description: &str) -> Result<FinishJson> {
 
     let mut completed_phases = vec!["preflight".to_string()];
 
-    repo.edit_branch_description(&branch_name, description)
+    let stored = crate::crypt_state::seal_description(
+        repo.as_ref(),
+        &ctx.work_tree,
+        &branch_name,
+        description,
+    )?;
+    repo.edit_branch_description(&branch_name, &stored)
         .map_err(|e| {
             finish_phase_failed(
                 "description",

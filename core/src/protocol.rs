@@ -443,6 +443,11 @@ pub struct PullResponse {
     /// without `view_protocol`) omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view: Option<ViewResponseData>,
+    /// Present when the caller can read encrypted paths: what
+    /// `/encrypted-paths` would answer, as [`crate::crypt::EncryptedPaths::version`].
+    /// A client whose stored version differs asks for them again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encrypted_paths: Option<String>,
 }
 
 /// Query value for `/pull?tags=` and the `release_protocol` capability.

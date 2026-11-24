@@ -38,8 +38,8 @@ pub(crate) struct MergedTree {
 impl MergedTree {
     /// A snapshot given as a flat entry list — the `--continue` paths, whose
     /// result comes from scanning the working tree.
-    pub(crate) fn from_entries(entries: &[ManifestEntry]) -> Result<Self> {
-        let built = oak_core::build_tree(entries)?;
+    pub(crate) fn from_entries(repo: &dyn Repository, entries: &[ManifestEntry]) -> Result<Self> {
+        let built = oak_core::build_tree(&repo.encode_entries(entries.to_vec())?)?;
         Ok(MergedTree {
             root: built.root_hash,
             trees: built.trees,
@@ -141,7 +141,19 @@ pub(crate) fn merge_roots(
     let mut fetch = |hash: &Hash| fetch_tree(repo, hash, branch_name, parent_name);
     let mut outcome =
         oak_core::three_way_merge_trees(base_root, branch_root, parent_root, &mut fetch)?;
-    let ambiguous = super::merge::ambiguous_merge_base_conflicts(repo, heads.0, heads.1)?;
+    // The merge and its resolutions are in repository paths, which is what
+    // the trees are edited with; the conflict lists at the end are read by
+    // people and matched against the working tree.
+    let mut ambiguous = super::merge::ambiguous_merge_base_conflicts(repo, heads.0, heads.1)?;
+    for conflict in &mut ambiguous {
+        conflict.path = repo.encode_path(&conflict.path)?;
+        for entry in [&mut conflict.branch_entry, &mut conflict.parent_entry]
+            .into_iter()
+            .flatten()
+        {
+            entry.path = repo.encode_path(&entry.path)?;
+        }
+    }
     outcome
         .conflicts
         .retain(|c| !ambiguous.iter().any(|a| a.path == c.path));
@@ -151,6 +163,14 @@ pub(crate) fn merge_roots(
         resolution.conflict_paths.push(conflict.path);
         if let Some(entry) = conflict.branch_entry.or(conflict.parent_entry) {
             resolution.entries.push(entry);
+        }
+    }
+    for paths in [
+        &mut resolution.conflict_paths,
+        &mut resolution.binary_conflict_paths,
+    ] {
+        for path in paths.iter_mut() {
+            *path = repo.decode_path(path)?;
         }
     }
     resolution.conflict_paths.sort();
@@ -240,14 +260,16 @@ pub(crate) fn commit_file_changes(
         &mut fetch,
         &oak_core::RenameConfig::default(),
     )?;
-    Ok(changes
-        .into_iter()
-        .map(|c| FileChange {
-            old_mode: None,
-            new_mode: None,
-            ..c
-        })
-        .collect())
+    repo.decode_changes(
+        changes
+            .into_iter()
+            .map(|c| FileChange {
+                old_mode: None,
+                new_mode: None,
+                ..c
+            })
+            .collect(),
+    )
 }
 
 /// What [`apply_tree_diff`] does with paths the new snapshot dropped.
@@ -294,7 +316,7 @@ impl WorktreeDiff {
     ) -> Result<Self> {
         let index = pending(created);
         let mut fetch = |hash: &Hash| fetch_pending(repo, &index, hash, left, right);
-        let plan = Self::between(old_root, new_root, removed, &mut fetch)?;
+        let plan = Self::between(repo, old_root, new_root, removed, &mut fetch)?;
         crate::materialize::require_blobs_for_apply(repo, &plan.target)?;
         Ok(plan)
     }
@@ -304,6 +326,7 @@ impl WorktreeDiff {
     /// `fetch` reads both sides' trees and decides how a missing one is
     /// reported.
     pub(crate) fn between<F>(
+        repo: &dyn Repository,
         old_root: &Hash,
         new_root: &Hash,
         removed: Removed,
@@ -315,7 +338,12 @@ impl WorktreeDiff {
         let (old_side, new_side) = if old_root == new_root {
             (Vec::new(), Vec::new())
         } else {
-            oak_core::diff_tree_entries(Some(old_root), Some(new_root), fetch)?
+            let (old_side, new_side) =
+                oak_core::diff_tree_entries(Some(old_root), Some(new_root), fetch)?;
+            (
+                repo.decode_entries(old_side)?,
+                repo.decode_entries(new_side)?,
+            )
         };
         let written: HashSet<&str> = new_side.iter().map(|e| e.path.as_str()).collect();
         let (replaced, dropped): (Vec<ManifestEntry>, Vec<ManifestEntry>) = old_side
@@ -473,15 +501,16 @@ pub(crate) fn begin_reset_after_refs(
         repo.get_tree(hash)?
             .ok_or_else(|| OakError::ManifestNotFound(hash.to_string()))
     };
-    let diff = old_root
-        .and_then(|old| WorktreeDiff::between(old, new_root, Removed::Delete, &mut fetch).ok());
+    let diff = old_root.and_then(|old| {
+        WorktreeDiff::between(repo, old, new_root, Removed::Delete, &mut fetch).ok()
+    });
     let whole;
     let (target, dropped, replaced): (&Manifest, &[ManifestEntry], &[ManifestEntry]) = match &diff {
         Some(diff) => (&diff.target, &diff.dropped.entries, &diff.replaced),
         None => {
             whole = Manifest {
                 hash: new_root.clone(),
-                entries: oak_core::flatten_tree(new_root, &mut fetch)?,
+                entries: repo.decode_entries(oak_core::flatten_tree(new_root, &mut fetch)?)?,
             };
             (&whole, &[], &[])
         }
@@ -617,6 +646,20 @@ fn merge_manifests_by_tree(
         Some(&outcome.root),
         &mut |hash: &Hash| fetch_from(&outcome.trees, hash),
     )?;
+    let (old_side, new_side) = (
+        repo.decode_entries(old_side)?,
+        repo.decode_entries(new_side)?,
+    );
+    let mut conflicts = outcome.conflicts;
+    for conflict in &mut conflicts {
+        conflict.path = repo.decode_path(&conflict.path)?;
+        for entry in [&mut conflict.branch_entry, &mut conflict.parent_entry]
+            .into_iter()
+            .flatten()
+        {
+            entry.path = repo.decode_path(&entry.path)?;
+        }
+    }
     let changed: HashSet<&str> = old_side
         .iter()
         .chain(new_side.iter())
@@ -631,7 +674,7 @@ fn merge_manifests_by_tree(
     clean_entries.extend(new_side);
     Ok(MergeOutcome {
         clean_entries,
-        conflicts: outcome.conflicts,
+        conflicts,
     })
 }
 

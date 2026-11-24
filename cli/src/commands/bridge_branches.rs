@@ -924,6 +924,13 @@ pub async fn sync(
         head,
         ..
     } = open_mirror(cwd, options)?;
+    if !crate::crypt_state::paths(&repo)?.is_empty() {
+        return Err(OakError::InvalidArgument(
+            "this repository has encrypted paths, so its branches can't be sent to git and back: \
+             git holds nothing of them. `oak bridge push` mirrors main without them"
+                .to_string(),
+        ));
+    }
     let main_git = state.git_of.get(&head).cloned().ok_or_else(|| {
         OakError::InvalidArgument(format!(
             "the git repository doesn't have {}'s newest commits yet. Send them with `oak bridge push` first",

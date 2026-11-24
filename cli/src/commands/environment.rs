@@ -52,6 +52,20 @@ pub(crate) const REGISTRY: &[EnvVar] = &[
     },
     EnvVar {
         read_by: "oak",
+        name: "OAK_DEVICE_KEY",
+        category: "credential",
+        policy: ValuePolicy::PresenceOnly,
+        description: "A device key (`oak device new`) to use instead of this machine's, for opening encrypted paths. Never sent anywhere.",
+    },
+    EnvVar {
+        read_by: "oak",
+        name: "OAK_DEVICE_KEY_FILE",
+        category: "credential",
+        policy: ValuePolicy::Shown,
+        description: "A file holding a device key, read when OAK_DEVICE_KEY is not set.",
+    },
+    EnvVar {
+        read_by: "oak",
         name: "OAK_REPO",
         category: "remote",
         policy: ValuePolicy::Shown,

@@ -252,7 +252,9 @@ fn print_status_json(
     output::print_json(&output::StatusJson {
         schema_version: output::STATUS_SCHEMA_VERSION,
         branch: branch_name,
-        branch_description: branch.as_ref().and_then(|b| b.description.clone()),
+        branch_description: branch
+            .as_ref()
+            .and_then(|b| crate::crypt_state::readable(repo, b.description.clone())),
         parent: branch.as_ref().and_then(|b| b.parent_branch.clone()),
         head: head.map(|h| h.to_string()),
         branch_status: branch.as_ref().map(|b| b.status.as_str().to_string()),
@@ -260,6 +262,7 @@ fn print_status_json(
         working_changes,
         branch_changes,
         restricted,
+        encrypted_paths: crate::crypt_state::paths_json(repo),
         merge_in_progress: progress.merge_in_progress,
         sync_in_progress: progress.sync_in_progress,
         progress_state: progress.json,
@@ -308,6 +311,7 @@ fn branch_change_set(
 
 fn status_change_json(change: oak_core::FileChange) -> output::StatusChangeJson {
     output::StatusChangeJson {
+        encrypted: crate::crypt_state::is_encrypted(&change.path),
         path: change.path,
         status: output::change_type_name(change.change_type).to_string(),
         old_path: change.old_path,
@@ -347,6 +351,10 @@ fn print_status(
             eprintln!("oak: {}", detached_note());
         }
         print_status_porcelain(changes);
+        // Notes stay off the porcelain rows.
+        for path in crate::crypt_state::paths(repo)? {
+            eprintln!("oak: {}", crate::crypt_state::describe_path(&path));
+        }
         return Ok(());
     }
 
@@ -380,7 +388,9 @@ fn print_status(
                 branch.status,
                 output::colors::RESET,
             ));
-            if let Some(desc) = branch.description.as_deref() {
+            if let Some(desc) =
+                crate::crypt_state::readable(repo, branch.description.clone()).as_deref()
+            {
                 // Descriptions are squash-merge messages and can run long;
                 // status is re-read constantly (especially by agents), so
                 // show the subject line only and note what's been elided.
@@ -451,6 +461,10 @@ fn print_status(
             note,
             output::colors::RESET,
         ));
+    }
+
+    for path in crate::crypt_state::paths(repo)? {
+        output::print_line(&crate::crypt_state::describe_path(&path));
     }
 
     output::blank();

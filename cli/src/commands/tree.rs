@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 fn open_snapshot(cwd: &Path) -> Result<(PathBuf, SqliteRepository)> {
     let ctx = crate::resolve::resolve(cwd)?;
     let repo = SqliteRepository::open_read_only(&ctx.db_path()?)?;
+    // Which paths are encrypted, for output and for what an export leaves out.
+    oak_core::Repository::codec(&repo)?;
     Ok((ctx.work_tree, repo))
 }
 
@@ -45,7 +47,10 @@ pub fn inspect(
     json: bool,
 ) -> Result<bool> {
     let (work_tree, repo) = open_snapshot(cwd)?;
-    let inspection = repo.inspect_pinned_tree(revision, limits)?;
+    let mut inspection = repo.inspect_pinned_tree(revision, limits)?;
+    for file in &mut inspection.files {
+        file.path = oak_core::Repository::decode_path(&repo, &file.path)?;
+    }
     let complete = inspection.complete;
 
     #[derive(Serialize)]
@@ -79,7 +84,7 @@ pub fn inspect(
         for file in &inspection.files {
             let status = serde_json::to_value(file.status)?;
             crate::output::print_line(&format!(
-                "{} {:>10} {} {}",
+                "{} {:>10} {} {}{}",
                 mode_label(file.mode),
                 file.size
                     .map(|size| size.to_string())
@@ -87,7 +92,8 @@ pub fn inspect(
                 file.sha256
                     .as_deref()
                     .unwrap_or(status.as_str().unwrap_or("unverified")),
-                file.path
+                file.path,
+                crate::crypt_state::mark(&file.path)
             ));
         }
         crate::output::print_line(&format!(
@@ -403,6 +409,8 @@ struct StagingWriter {
 enum Staged {
     File(std::io::BufWriter<std::fs::File>),
     Symlink(Vec<u8>),
+    /// In an encrypted path: verified, and left out.
+    Encrypted,
 }
 
 /// Symlink targets are buffered (they are created last); real targets are
@@ -554,6 +562,10 @@ impl StagingWriter {
 impl TreeFileSink for StagingWriter {
     fn begin(&mut self, path: &str, mode: FileMode) -> Result<()> {
         Self::check_path(path)?;
+        if crate::crypt_state::is_encrypted(path) {
+            self.current = Some((path.to_string(), Staged::Encrypted));
+            return Ok(());
+        }
         self.ensure_parents(path)?;
         let staged = if mode == FileMode::Symlink {
             Staged::Symlink(Vec::new())
@@ -579,6 +591,7 @@ impl TreeFileSink for StagingWriter {
 
     fn write_chunk(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         match self.current.as_mut() {
+            Some((_, Staged::Encrypted)) => Ok(()),
             Some((_, Staged::File(writer))) => writer.write_all(bytes),
             Some((_, Staged::Symlink(target))) => {
                 if target.len() + bytes.len() > MAX_SYMLINK_TARGET_BYTES {
@@ -607,6 +620,7 @@ impl TreeFileSink for StagingWriter {
             return Ok(());
         }
         match staged {
+            Staged::Encrypted => {}
             Staged::Symlink(target) => self.symlinks.push((path, target)),
             Staged::File(writer) => {
                 let handle = writer.into_inner().map_err(|error| error.into_error())?;

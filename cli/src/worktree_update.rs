@@ -457,7 +457,9 @@ pub(crate) fn classify(repo: &dyn Repository, root: &Path, plan: &Plan<'_>) -> R
         .filter_map(|entry| {
             let full = root.join(&entry.path);
             let mode = entry_mode(&fs::symlink_metadata(&full).ok()?)?;
-            let hash = repo.hash_blob_content(&read_entry(&full, mode).ok()?);
+            let hash = repo
+                .worktree_hash(&entry.path, &read_entry(&full, mode).ok()?)
+                .ok()?;
             Some((entry.path.as_str(), (hash, mode)))
         })
         .collect();
@@ -511,8 +513,10 @@ pub(crate) fn classify(repo: &dyn Repository, root: &Path, plan: &Plan<'_>) -> R
                                 // Stored, so a rollback puts back the edit
                                 // and not the committed file.
                                 let mode = entry_mode(&md).unwrap_or(entry.mode);
-                                let hash =
-                                    repo.put_blob(read_entry(&root.join(&entry.path), mode)?)?;
+                                let hash = repo.put_worktree_blob(
+                                    &entry.path,
+                                    read_entry(&root.join(&entry.path), mode)?,
+                                )?;
                                 Side::File { hash, mode }
                             } else {
                                 committed
@@ -546,8 +550,7 @@ pub(crate) fn classify(repo: &dyn Repository, root: &Path, plan: &Plan<'_>) -> R
                             let side = match (capture, entry_mode(&md)) {
                                 (true, Some(mode)) => {
                                     let bytes = read_entry(&root.join(&entry.path), mode)?;
-                                    let hash = repo.hash_blob_content(&bytes);
-                                    repo.put_blob(bytes)?;
+                                    let hash = repo.put_worktree_blob(&actual, bytes)?;
                                     Side::File { hash, mode }
                                 }
                                 _ => Side::Unknown,
@@ -568,7 +571,10 @@ pub(crate) fn classify(repo: &dyn Repository, root: &Path, plan: &Plan<'_>) -> R
                             OverlapKind::Untracked
                         });
                         if capture {
-                            repo.put_blob(read_entry(&root.join(&entry.path), mode)?)?;
+                            repo.put_worktree_blob(
+                                &entry.path,
+                                read_entry(&root.join(&entry.path), mode)?,
+                            )?;
                             Side::File { hash, mode }
                         } else {
                             Side::Unknown
@@ -1380,9 +1386,9 @@ impl<'a> Disk<'a> {
             return Probe::Other;
         };
         match read_entry(&full, mode) {
-            Ok(bytes) => Probe::File {
-                hash: self.repo.hash_blob_content(&bytes),
-                mode,
+            Ok(bytes) => match self.repo.worktree_hash(path, &bytes) {
+                Ok(hash) => Probe::File { hash, mode },
+                Err(_) => Probe::Other,
             },
             Err(_) => Probe::Other,
         }

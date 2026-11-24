@@ -877,7 +877,7 @@ impl WorkingDirMove {
             repo.get_tree(hash)?
                 .ok_or_else(|| OakError::ManifestNotFound(hash.to_string()))
         };
-        match WorktreeDiff::between(from, to, Removed::Delete, &mut fetch) {
+        match WorktreeDiff::between(repo, from, to, Removed::Delete, &mut fetch) {
             Ok(diff) => Ok(Self {
                 plan: MovePlan::Diff(diff),
             }),

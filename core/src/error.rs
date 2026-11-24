@@ -465,6 +465,19 @@ pub enum OakError {
         paths: Vec<String>,
         recommended_next_commands: Vec<String>,
     },
+
+    /// An encrypted path's key isn't held on this machine.
+    #[error("{path} is encrypted and locked: this device doesn't hold its key. Ask someone who does to run `oak crypt grant {path}`")]
+    EncryptedPathLocked { path: String },
+
+    /// Files would leave an encrypted path and be published in plaintext.
+    #[error("{} file(s) would leave an encrypted path and be stored in plaintext (first: {}). Move them back, or pass --allow-decrypt", paths.len(), paths.first().map(String::as_str).unwrap_or_default())]
+    LeavesEncryptedPath { paths: Vec<String> },
+
+    /// Something about an encrypted path was refused: a blob, name, note or
+    /// key list that didn't verify.
+    #[error("{0}")]
+    EncryptedPath(String),
 }
 
 /// An ownership boundary a merge still needs an approval for.
@@ -573,6 +586,9 @@ closed_vocabulary! {
         DirtyWorktree => "dirty_worktree",
         InterruptedWorktreeUpdate => "interrupted_worktree_update",
         PathOutsideView => "path_outside_view",
+        EncryptedPathLocked => "encrypted_path_locked",
+        LeavesEncryptedPath => "leaves_encrypted_path",
+        EncryptedPath => "encrypted_path",
         LocalChangesWouldBeOverwritten => "local_changes_would_be_overwritten",
         // Change capture.
         WorktreeCaptureRaced => "worktree_capture_raced",
@@ -916,6 +932,9 @@ closed_vocabulary! {
         ApprovalRefused => "ApprovalRefused",
         PushCapabilityUnavailable => "PushCapabilityUnavailable",
         PathOutsideView => "PathOutsideView",
+        EncryptedPathLocked => "EncryptedPathLocked",
+        LeavesEncryptedPath => "LeavesEncryptedPath",
+        EncryptedPath => "EncryptedPath",
         LocalChangesWouldBeOverwritten => "LocalChangesWouldBeOverwritten",
     }
 }
@@ -1019,6 +1038,9 @@ impl OakError {
             OakError::ApprovalRefused { .. } => OakErrorKind::ApprovalRefused,
             OakError::PushCapabilityUnavailable { .. } => OakErrorKind::PushCapabilityUnavailable,
             OakError::PathOutsideView { .. } => OakErrorKind::PathOutsideView,
+            OakError::EncryptedPathLocked { .. } => OakErrorKind::EncryptedPathLocked,
+            OakError::LeavesEncryptedPath { .. } => OakErrorKind::LeavesEncryptedPath,
+            OakError::EncryptedPath(_) => OakErrorKind::EncryptedPath,
         }
     }
 }

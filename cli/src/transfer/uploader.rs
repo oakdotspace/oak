@@ -1154,6 +1154,7 @@ mod tests {
                             .len() as u64
                     })
                     .sum(),
+                encrypted_files: 0,
             },
             "the receipt counts unique chunks"
         );

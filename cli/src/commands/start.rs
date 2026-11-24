@@ -36,6 +36,11 @@ pub struct StartOptions {
     pub dir: Option<std::path::PathBuf>,
     /// Copy build caches into the worktree.
     pub build_cache: bool,
+    /// The encrypted path the summary is a note of. The branch name and the
+    /// public description then say nothing of it.
+    pub private: Option<String>,
+    /// The encrypted paths to check out. The others are left out.
+    pub unlock: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -77,6 +82,12 @@ pub struct StartJson {
     /// Why `base_head` could not be verified, when it could not.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_head_error: Option<String>,
+    /// Encrypted paths checked out in the worktree (`--unlock`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unlocked: Vec<String>,
+    /// Encrypted paths left out of it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<String>,
     /// Build caches copied into the worktree from this checkout.
     pub build_caches: Vec<super::worktree::BuildCacheJson>,
     pub recommended_next_commands: Vec<String>,
@@ -163,6 +174,30 @@ fn linked(repo: &dyn Repository) -> bool {
     .all(|key| repo.get_metadata(*key).ok().flatten().is_some())
 }
 
+/// The encrypted paths a worktree holds that `unlock` doesn't name, and the
+/// ones it names that the worktree doesn't hold.
+fn encrypted_choice(
+    ctx: &crate::resolve::RepoContext,
+    unlock: &[String],
+) -> Result<(Vec<String>, Vec<String>)> {
+    let repo = ctx.open()?;
+    let named = |path: &str| unlock.iter().any(|u| u.trim_matches('/') == path);
+    let paths = crate::crypt_state::paths(repo.as_ref())?;
+    let left_out = super::view::left_out(repo.as_ref());
+    let outside = super::view::outside_view(repo.as_ref(), paths.iter().map(|p| p.path.as_str()));
+    let leave = paths
+        .iter()
+        .map(|p| p.path.clone())
+        .filter(|p| !named(p) && !outside.contains(p))
+        .collect();
+    let bring = paths
+        .iter()
+        .map(|p| p.path.clone())
+        .filter(|p| named(p) && left_out.contains(p))
+        .collect();
+    Ok((leave, bring))
+}
+
 /// `oak start "<summary>" [--name NAME] [--dir DIR] [--no-push] [--json]`.
 pub async fn run(
     path: &Path,
@@ -184,6 +219,20 @@ pub async fn run(
 
     let ctx = crate::resolve::resolve(path)?;
     let repo = ctx.open()?;
+    if let Some(private) = &options.private {
+        // Before anything is made: the path is encrypted and its key is here.
+        crate::crypt_state::set_note(repo.as_ref(), oak_core::DEFAULT_BRANCH, private, summary)?;
+    }
+    for path in &options.unlock {
+        let path = path.trim_matches('/');
+        let state = crate::crypt_state::paths(repo.as_ref())?
+            .into_iter()
+            .find(|p| p.path == path)
+            .ok_or_else(|| OakError::InvalidArgument(format!("{path} is not an encrypted path")))?;
+        if !state.unlocked {
+            return Err(OakError::EncryptedPathLocked { path: state.path });
+        }
+    }
     let branch = match name {
         Some(name) => {
             super::branch::validate_branch_name(name)?;
@@ -192,6 +241,10 @@ pub async fn run(
             }
             super::worktree::ensure_branch_free(repo.as_ref(), &ctx.work_tree, name)?;
             name.to_string()
+        }
+        // Named after the work, the branch would say what the note hides.
+        None if options.private.is_some() => {
+            super::merge::next_open_personal_branch_name(repo.as_ref())?
         }
         None => {
             let slug = slugify(summary);
@@ -256,7 +309,11 @@ pub async fn run(
     // the push below fails.
     prepared.keep()?;
     let repo = ctx.open()?;
-    repo.edit_branch_description(&branch, summary)?;
+    let description = match &options.private {
+        Some(private) => crate::crypt_state::set_note(repo.as_ref(), &branch, private, summary)?,
+        None => summary.to_string(),
+    };
+    repo.edit_branch_description(&branch, &description)?;
 
     let intended_head = repo.get_branch_head(&branch)?.map(|head| head.to_string());
     let is_linked = linked(repo.as_ref());
@@ -277,6 +334,8 @@ pub async fn run(
         base_head_source,
         base_head_observed_at,
         base_head_error,
+        unlocked: Vec::new(),
+        left_out: Vec::new(),
         build_caches,
         recommended_next_commands: vec![format!(
             "cd {}",
@@ -304,7 +363,11 @@ pub async fn run(
     } else {
         // Metadata visibility and content publication are separate outcomes.
         // A headless row is not a cloneable branch.
-        match super::branch::edit_current_branch_json(path, summary, None).await {
+        let described = match &options.private {
+            Some(private) => super::branch::set_note_receipt(path, private, summary).await,
+            None => super::branch::edit_current_branch_json(path, summary, None).await,
+        };
+        match described {
             Ok(desc) => {
                 receipt.metadata_synced = desc.remote_synced == serde_json::Value::Bool(true);
                 if receipt.metadata_synced {
@@ -352,6 +415,34 @@ pub async fn run(
         }
     }
 
+    // Holding a key is a choice made per task: the worktree an agent works in
+    // has only the encrypted paths it was started with. Changing what a
+    // checkout holds needs its branch on the server.
+    if receipt.pushed {
+        let (leave_out, bring_in) = encrypted_choice(&ctx, &options.unlock)?;
+        if !leave_out.is_empty() || !bring_in.is_empty() {
+            let (root, out, add) = (worktree_root.clone(), leave_out.clone(), bring_in);
+            let adjusted = tokio::task::spawn_blocking(move || {
+                let rt = tokio::runtime::Runtime::new()?;
+                super::view::adjust(&rt, &root, &out, &add)
+            })
+            .await
+            .map_err(|e| OakError::Io(std::io::Error::other(e)))?;
+            if let Err(error) = adjusted {
+                return Err(OakError::EncryptedPath(format!(
+                    "the worktree is ready, but its encrypted paths could not be set up: {error}"
+                )));
+            }
+            // This process goes on working for the checkout it runs in.
+            crate::http::set_active_view(None);
+            let repo = ctx.open()?;
+            receipt.pushed_head = repo.get_branch_head(&branch)?.map(|head| head.to_string());
+            receipt.base_head = receipt.pushed_head.clone().or(receipt.base_head);
+        }
+        receipt.left_out = leave_out;
+        receipt.unlocked = options.unlock.clone();
+    }
+
     if receipt.push_error.is_some()
         && !receipt
             .recommended_next_commands
@@ -376,6 +467,11 @@ pub async fn run(
     }
     output::success(&format!("Started task on branch '{branch}': {summary}"));
     output::item(&format!("In a new worktree: {}", receipt.worktree));
+    for path in &receipt.left_out {
+        output::item(&format!(
+            "Encrypted path left out: {path} (`--unlock {path}` starts with it)"
+        ));
+    }
     match (&created.base, &receipt.base_head) {
         (BranchBase::Main(main), Some(head)) if main.is_verified() => output::item(&format!(
             "Based on main {} (verified against the remote)",

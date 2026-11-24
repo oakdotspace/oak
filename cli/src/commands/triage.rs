@@ -445,10 +445,10 @@ fn text_hunk_included(
     branch_blob: &oak_core::Hash,
     against_blob: &oak_core::Hash,
 ) -> Result<bool> {
-    let Some(branch_bytes) = repo.get_blob(branch_blob)?.map(|b| b.content) else {
+    let Some(branch_bytes) = repo.readable_content(branch_blob)? else {
         return Ok(false);
     };
-    let Some(against_bytes) = repo.get_blob(against_blob)?.map(|b| b.content) else {
+    let Some(against_bytes) = repo.readable_content(against_blob)? else {
         return Ok(false);
     };
     let (Ok(branch_text), Ok(against_text)) = (

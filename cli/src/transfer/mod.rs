@@ -103,6 +103,13 @@ pub struct TransferCounts {
     pub chunks_uploaded: u64,
     /// Content bytes (before transport compression) of the uploaded chunks.
     pub bytes_uploaded: u64,
+    /// Files of the published commits that are encrypted.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub encrypted_files: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 struct Progress {
@@ -146,6 +153,7 @@ pub(crate) struct TransferSession {
     already_present: AtomicU64,
     uploaded: AtomicU64,
     bytes: AtomicU64,
+    encrypted: AtomicU64,
     concurrency: usize,
     upload_slots: Arc<tokio::sync::Semaphore>,
     /// HTTP/1.1 pool for chunk bytes.
@@ -168,6 +176,7 @@ impl TransferSession {
             already_present: AtomicU64::new(0),
             uploaded: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
+            encrypted: AtomicU64::new(0),
             concurrency,
             upload_slots: Arc::new(tokio::sync::Semaphore::new(concurrency)),
             upload_client: uploader::upload_client(concurrency),
@@ -188,7 +197,13 @@ impl TransferSession {
             chunks_already_present: self.already_present.load(Ordering::Relaxed),
             chunks_uploaded: self.uploaded.load(Ordering::Relaxed),
             bytes_uploaded: self.bytes.load(Ordering::Relaxed),
+            encrypted_files: self.encrypted.load(Ordering::Relaxed),
         }
+    }
+
+    /// How many files of the commits being published are encrypted.
+    pub(crate) fn record_encrypted(&self, files: u64) {
+        self.encrypted.store(files, Ordering::Relaxed);
     }
 
     /// Ask for `hash`: the first caller owns it, later callers learn that it
@@ -631,6 +646,7 @@ mod tests {
                 chunks_already_present: 2,
                 chunks_uploaded: 5,
                 bytes_uploaded: 320,
+                encrypted_files: 0,
             }
         );
     }

@@ -72,6 +72,9 @@ use oak_core::protocol::{
 #[derive(Deserialize)]
 struct RepoResponse {
     head: Option<String>,
+    /// The version of the encrypted paths this reader is given.
+    #[serde(default)]
+    encrypted_paths: Option<String>,
     #[serde(default)]
     push_body: Option<String>,
 }
@@ -516,6 +519,7 @@ struct ObservedPushBoundaries {
     /// The repo GET answered 404: the first publication must create it.
     repo_needs_creation: bool,
     boundaries: PushBoundaries,
+    encrypted_paths: Option<String>,
 }
 
 /// Resolve the server boundaries a push plans against: the repo head and,
@@ -574,11 +578,13 @@ async fn fetch_push_boundaries(
     // the repo: creation is a persistent mutation and must wait until the
     // exact outgoing commit/tree DTOs pass local admission.
     let mut repo_needs_creation = false;
+    let mut encrypted_paths = None;
     let repo_head: Option<Hash> = if resp.status().is_success() {
         let repo_info: RepoResponse = resp
             .json()
             .await
             .map_err(|e| OakError::Http(e.to_string()))?;
+        encrypted_paths = repo_info.encrypted_paths;
         crate::http::note_push_body(remote, endpoint_path, repo_info.push_body.as_deref());
         repo_info.head.map(Hash)
     } else if resp.status().as_u16() == 404 {
@@ -613,6 +619,7 @@ async fn fetch_push_boundaries(
             repo_head,
             remote_head,
         },
+        encrypted_paths,
     })
 }
 /// The server heads a branch push plans against: the repo head (server
@@ -1174,7 +1181,9 @@ fn order_for_packs(
     tip: &oak_core::Commit,
     blobs: &mut [PlannedBlob],
 ) -> Result<()> {
-    let Some(manifest) = repo.get_manifest(&tip.manifest_hash)? else {
+    // By stored path: the order of a pack shouldn't say how the names in an
+    // encrypted path sort.
+    let Some(manifest) = repo.get_stored_manifest(&tip.manifest_hash)? else {
         return Ok(());
     };
     let mut places = std::collections::HashMap::with_capacity(manifest.entries.len());
@@ -4885,6 +4894,11 @@ async fn push_async_with_endpoint_outcome(
         if owns_transfer_session && transfer_session.counts().chunks_required > 0 {
             push_success(&transfer_session.summary());
         }
+        match transfer_session.counts().encrypted_files {
+            0 => {}
+            1 => push_success("1 file encrypted"),
+            n => push_success(&format!("{n} files encrypted")),
+        }
     };
     let finish = |published: bool, head: Option<Hash>| {
         if owns_transfer_session {
@@ -4918,7 +4932,17 @@ async fn push_async_with_endpoint_outcome(
             repo_head,
             remote_head,
         },
+        encrypted_paths,
     } = fetch_push_boundaries(&client, remote, endpoint_path, branch_name, api_key).await?;
+    if let Some(target) = super::access::RepoTarget::for_endpoint(remote, endpoint_path, api_key) {
+        crate::crypt_state::refresh(
+            repo,
+            &target,
+            encrypted_paths.as_deref(),
+            crate::crypt_state::WhenLocked::Skip,
+        )
+        .await?;
+    }
     let mut repo_needs_creation = repo_needs_creation;
     if let Some(batch) = &preplanned_batch {
         if remote_head != batch.expected_head {
@@ -5282,6 +5306,11 @@ async fn push_async_with_endpoint_outcome(
         for commit in &commits {
             admit_commit_file_changes(repo, commit)?;
         }
+    }
+    crate::crypt_state::refuse_plain_commits(repo, commits.iter())?;
+    if owns_transfer_session {
+        transfer_session
+            .record_encrypted(crate::crypt_state::encrypted_files(repo, &commits) as u64);
     }
 
     // Any outgoing branch can exceed one safe publication envelope. Admit

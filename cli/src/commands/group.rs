@@ -1105,7 +1105,7 @@ pub async fn switch(
         .ok()
         .flatten()
         .is_some();
-    if let Some(hidden) = super::access::hidden_directories(&target).await? {
+    if let Some(hidden) = super::access::clone_rules(&target).await?.map(|r| r.hidden) {
         if hidden > 0 && !checkout_is_view {
             revoke(key_id).await;
             return Err(OakError::InvalidArgument(format!(

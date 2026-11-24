@@ -137,7 +137,12 @@ pub struct SqliteRepository {
     /// ([`Repository::get_tree`]) — what any flatten, however it is spelled,
     /// is made of.
     tree_reads: AtomicU64,
+    /// The codec for the stored [`MetadataKey::EncryptedPaths`], built on
+    /// first use and dropped when that key changes. Outer `None`: not built.
+    codec: Mutex<Option<StoredCodec>>,
 }
+
+type StoredCodec = Option<std::sync::Arc<dyn crate::crypt::WorktreeCodec>>;
 
 /// Spare read-only connections, opened as threads need them. Objects are
 /// content-addressed and immutable, so one found on any connection is the one
@@ -1209,6 +1214,19 @@ impl std::io::Read for StoredBlobReader {
 }
 
 impl SqliteRepository {
+    /// A stored tree flattened, with the paths it stores.
+    fn flatten_stored(&self, root: &Hash) -> Result<Vec<ManifestEntry>> {
+        if root == &Tree::empty_hash() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock().unwrap();
+        Self::with_read_txn(&conn, |conn| {
+            let (entries, reads) = flatten_stored_tree(conn, root)?;
+            self.tree_reads.fetch_add(reads, Ordering::Relaxed);
+            Ok(entries)
+        })
+    }
+
     /// Run `f` inside one read transaction when the connection isn't already
     /// in one. In WAL mode every autocommit statement takes and releases the
     /// shared-memory read lock itself, which dominates a loop of point lookups.
@@ -1384,6 +1402,7 @@ impl SqliteRepository {
             readers: ReaderPool::none(),
             tree_flattens: AtomicU64::new(0),
             tree_reads: AtomicU64::new(0),
+            codec: Mutex::new(None),
         })
     }
 
@@ -1406,6 +1425,7 @@ impl SqliteRepository {
                 readers: ReaderPool::of(db_path),
                 tree_flattens: AtomicU64::new(0),
                 tree_reads: AtomicU64::new(0),
+                codec: Mutex::new(None),
             })
         })()
         .map_err(|error| diagnose_open_storage_error(db_path, error))
@@ -2038,6 +2058,7 @@ impl SqliteRepository {
             readers: ReaderPool::none(),
             tree_flattens: AtomicU64::new(0),
             tree_reads: AtomicU64::new(0),
+            codec: Mutex::new(None),
         })
     }
 
@@ -2906,15 +2927,33 @@ impl Repository for SqliteRepository {
 
     fn walk_tree(&self, root: &Hash) -> Result<Vec<ManifestEntry>> {
         self.tree_flattens.fetch_add(1, Ordering::Relaxed);
-        if root == &Tree::empty_hash() {
-            return Ok(Vec::new());
+        let entries = self.flatten_stored(root)?;
+        self.decode_entries(entries)
+    }
+
+    fn get_stored_manifest(&self, hash: &Hash) -> Result<Option<Manifest>> {
+        if !self.has_tree(hash)? {
+            return Ok(None);
         }
-        let conn = self.conn.lock().unwrap();
-        Self::with_read_txn(&conn, |conn| {
-            let (entries, reads) = flatten_stored_tree(conn, root)?;
-            self.tree_reads.fetch_add(reads, Ordering::Relaxed);
-            Ok(entries)
-        })
+        self.tree_flattens.fetch_add(1, Ordering::Relaxed);
+        Ok(Some(Manifest {
+            hash: hash.clone(),
+            entries: self.flatten_stored(hash)?,
+        }))
+    }
+
+    fn codec(&self) -> Result<Option<std::sync::Arc<dyn crate::crypt::WorktreeCodec>>> {
+        let mut codec = self.codec.lock().unwrap();
+        if let Some(codec) = codec.as_ref() {
+            return Ok(codec.clone());
+        }
+        let stored = self.get_metadata(MetadataKey::EncryptedPaths)?;
+        let built = match stored.as_deref().filter(|text| !text.is_empty()) {
+            Some(text) => crate::crypt::codec_for(&crate::crypt::EncryptedPaths::parse(text)?)?,
+            None => None,
+        };
+        *codec = Some(built.clone());
+        Ok(built)
     }
 
     fn get_tree(&self, hash: &Hash) -> Result<Option<Tree>> {
@@ -2995,7 +3034,7 @@ impl Repository for SqliteRepository {
     /// objects in a single transaction, skipping subtrees whose hash already
     /// exists. This is the key write-path optimization for tree storage.
     fn put_tree(&self, entries: Vec<ManifestEntry>) -> Result<Hash> {
-        let built = crate::build_tree(&entries)?;
+        let built = crate::build_tree(&self.encode_entries(entries)?)?;
         let mut conn = self.conn.lock().unwrap();
         // Savepoint, not `transaction()`: clone/pull ingest can call this
         // while a bulk transaction is already open, and standalone tree writes
@@ -3822,6 +3861,10 @@ impl Repository for SqliteRepository {
             params![key.as_str(), value],
         )
         .map_err(|e| OakError::Database(e.to_string()))?;
+        drop(conn);
+        if key == MetadataKey::EncryptedPaths {
+            *self.codec.lock().unwrap() = None;
+        }
         Ok(())
     }
 
@@ -3996,7 +4039,8 @@ impl Repository for SqliteRepository {
     ) -> Result<Hash> {
         // Build tree structure and hash the commit before opening the
         // transaction so the SQLite write lock is held only for publication.
-        let built = crate::build_tree(&entries)?;
+        let built = crate::build_tree(&self.encode_entries(entries)?)?;
+        let files = self.encode_changes(files)?;
         let manifest_hash = built.root_hash.clone();
         let commit = Commit::with_timestamp(
             branch_name,
@@ -4026,6 +4070,7 @@ impl Repository for SqliteRepository {
         timestamp: chrono::DateTime<chrono::Utc>,
         files: Vec<FileChange>,
     ) -> Result<Hash> {
+        let files = self.encode_changes(files)?;
         let commit = Commit::with_timestamp(
             branch_name,
             parent_hash,

@@ -525,9 +525,14 @@ fn api_client_builder(view: Option<&ActiveView>) -> reqwest::ClientBuilder {
             .user_agent(USER_AGENT)
             .redirect(reqwest::redirect::Policy::none()),
     );
-    if let Some(view) = view {
-        builder = builder.default_headers(view_headers(view));
-    }
+    // Every request says this client understands encrypted paths, so a server
+    // knows it won't write plaintext under one.
+    let mut headers = view.map(view_headers).unwrap_or_default();
+    headers.insert(
+        reqwest::header::HeaderName::from_static(oak_core::crypt::CLIENT_SUPPORT_HEADER),
+        reqwest::header::HeaderValue::from_static(oak_core::crypt::CLIENT_SUPPORT_VALUE),
+    );
+    builder = builder.default_headers(headers);
     builder
 }
 

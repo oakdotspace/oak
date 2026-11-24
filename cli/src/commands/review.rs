@@ -276,6 +276,9 @@ struct ReviewMergePreviewJson {
 #[derive(Debug, Serialize, PartialEq, Eq, Clone)]
 struct FileSummaryJson {
     path: String,
+    /// The path is encrypted: the server holds only its ciphertext.
+    #[serde(skip_serializing_if = "is_false")]
+    encrypted: bool,
     status: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     old_path: Option<String>,
@@ -1267,7 +1270,7 @@ fn change_bytes_from_store_with_overlay(
         _ => match &change.new_blob_hash {
             Some(hash) => match merged_blobs.get(hash) {
                 Some(content) => Some(content.clone()),
-                None => repo.get_blob(hash)?.map(|blob| blob.content),
+                None => repo.readable_content(hash)?,
             },
             None => None,
         },
@@ -1285,7 +1288,7 @@ fn blob_bytes_from_store(
         .as_ref()
         .or_else(|| base_files.get(path).map(|entry| &entry.blob_hash));
     match hash {
-        Some(hash) => Ok(repo.get_blob(hash)?.map(|blob| blob.content)),
+        Some(hash) => repo.readable_content(hash),
         None => Ok(Some(Vec::new())),
     }
 }
@@ -3725,11 +3728,7 @@ pub(crate) fn diff_manifests_with_content_renames(
     old: &Manifest,
     new: &Manifest,
 ) -> Result<Vec<FileChange>> {
-    old.diff_with_content_renames(
-        new,
-        |h| Ok(repo.get_blob(h)?.map(|b| b.content)),
-        &RenameConfig::default(),
-    )
+    old.diff_with_content_renames(new, |h| repo.readable_content(h), &RenameConfig::default())
 }
 
 /// [`diff_manifests_with_content_renames`] between two stored trees, walking
@@ -3747,11 +3746,8 @@ pub(crate) fn diff_roots_with_content_renames(
             .ok_or_else(|| OakError::ManifestNotFound(h.to_string()))
     };
     let mut changes = oak_core::diff_trees(Some(old_root), Some(new_root), &mut fetch, &config)?;
-    oak_core::detect_renames_by_content(
-        &mut changes,
-        |h| Ok(repo.get_blob(h)?.map(|b| b.content)),
-        &config,
-    )?;
+    changes = repo.decode_changes(changes)?;
+    oak_core::detect_renames_by_content(&mut changes, |h| repo.readable_content(h), &config)?;
     Ok(changes)
 }
 
@@ -3770,7 +3766,7 @@ fn diff_manifests_with_merged_blobs(
             if let Some(content) = merged_blobs.get(h) {
                 return Ok(Some(content.clone()));
             }
-            Ok(repo.get_blob(h)?.map(|b| b.content))
+            repo.readable_content(h)
         },
         &RenameConfig::default(),
     )
@@ -3851,7 +3847,7 @@ fn bytes_for_hash(repo: &dyn Repository, hash: Option<&Hash>) -> Result<Option<V
     let Some(hash) = hash else {
         return Ok(None);
     };
-    Ok(repo.get_blob(hash)?.map(|b| b.content))
+    repo.readable_content(hash)
 }
 
 fn file_summary(
@@ -3864,6 +3860,7 @@ fn file_summary(
     if missing_blob {
         return FileSummaryJson {
             path: change.path.clone(),
+            encrypted: crate::crypt_state::is_encrypted(&change.path),
             status: output::change_type_name(change.change_type),
             old_path: change.old_path.clone(),
             additions: None,
@@ -3888,6 +3885,7 @@ fn file_summary(
         line_stats(old_bytes.unwrap_or(&[]), new_bytes.unwrap_or(&[]));
     FileSummaryJson {
         path: change.path.clone(),
+        encrypted: crate::crypt_state::is_encrypted(&change.path),
         status: output::change_type_name(change.change_type),
         old_path: change.old_path.clone(),
         additions,
@@ -4175,7 +4173,7 @@ fn overlay_bytes(
     hash: &Hash,
 ) -> Result<Option<Vec<u8>>> {
     match blobs.get(hash) {
-        Some(bytes) => Ok(Some(bytes.clone())),
+        Some(bytes) => super::merge::open_stored(repo, bytes).map(Some),
         None => bytes_for_hash(repo, Some(hash)),
     }
 }

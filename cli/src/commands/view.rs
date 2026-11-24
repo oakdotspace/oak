@@ -121,7 +121,7 @@ pub fn run(cwd: &Path, rt: &tokio::runtime::Runtime, action: ViewAction, json: b
                 add.push(normalize(p)?);
             }
             let next = widen(&spec, add)?;
-            change(rt, &ctx.work_tree, repo, &active, &spec, next, json)
+            show_change(rt, &ctx.work_tree, repo, &active, &spec, next, json)
         }
         ViewAction::Remove { paths } => {
             let mut drop_paths = Vec::new();
@@ -129,7 +129,7 @@ pub fn run(cwd: &Path, rt: &tokio::runtime::Runtime, action: ViewAction, json: b
                 drop_paths.push(normalize(p)?);
             }
             let next = narrow(&spec, drop_paths)?;
-            change(rt, &ctx.work_tree, repo, &active, &spec, next, json)
+            show_change(rt, &ctx.work_tree, repo, &active, &spec, next, json)
         }
         ViewAction::Set { paths } => {
             let include = paths
@@ -145,9 +145,59 @@ pub fn run(cwd: &Path, rt: &tokio::runtime::Runtime, action: ViewAction, json: b
             }
             let next = ViewSpec::new(&include, [] as [&str; 0], spec.spine_files())
                 .map_err(|e| OakError::InvalidArgument(e.to_string()))?;
-            change(rt, &ctx.work_tree, repo, &active, &spec, next, json)
+            show_change(rt, &ctx.work_tree, repo, &active, &spec, next, json)
         }
     }
+}
+
+/// Change which of `leave_out` and `bring_in` the checkout holds: a full
+/// checkout becomes a view of everything but `leave_out`. Refuses while there
+/// is work the server doesn't have, like any change of view.
+pub fn adjust(
+    rt: &tokio::runtime::Runtime,
+    cwd: &Path,
+    leave_out: &[String],
+    bring_in: &[String],
+) -> Result<()> {
+    let ctx = crate::resolve::resolve(cwd)?;
+    let repo = SqliteRepository::open(&ctx.db_path()?)?;
+    let (active, current) = match crate::http::view_of_checkout(&repo) {
+        Some(active) => {
+            let spec = ViewSpec::parse(&active.spec)
+                .map_err(|e| OakError::InvalidArgument(format!("stored view is invalid: {e}")))?;
+            (active, spec)
+        }
+        None => {
+            let spec = ViewSpec::new([""], [] as [&str; 0], oak_core::view::DEFAULT_SPINE_FILES)
+                .map_err(|e| OakError::InvalidArgument(e.to_string()))?;
+            let target = super::access::RepoTarget::of_checkout(&repo)
+                .ok_or(OakError::RemoteNotConfigured)?;
+            let active = ActiveView {
+                repo: target.slug(),
+                spec: spec.to_canonical(),
+            };
+            (active, spec)
+        }
+    };
+    let mut next = current.clone();
+    if !bring_in.is_empty() {
+        next = widen(&next, bring_in.to_vec())?;
+    }
+    if !leave_out.is_empty() {
+        next = narrow(&next, leave_out.to_vec())?;
+    }
+    if next.to_canonical() == current.to_canonical() {
+        return Ok(());
+    }
+    change(rt, &ctx.work_tree, repo, &active, &current, next, true).map(|_| ())
+}
+
+/// The directories a view checkout's view excludes.
+pub fn left_out(repo: &dyn Repository) -> Vec<String> {
+    crate::http::view_of_checkout(repo)
+        .and_then(|view| ViewSpec::parse(&view.spec).ok())
+        .map(|spec| spec.exclude().to_vec())
+        .unwrap_or_default()
 }
 
 /// The paths among `paths` a view checkout's view doesn't hold (`None` for a
@@ -291,7 +341,7 @@ fn head_manifest(repo: &SqliteRepository) -> Result<(String, Option<oak_core::Ma
     Ok((branch, Some(manifest)))
 }
 
-fn change(
+fn show_change(
     rt: &tokio::runtime::Runtime,
     work_tree: &Path,
     repo: SqliteRepository,
@@ -304,6 +354,21 @@ fn change(
         output::info("The checkout already holds exactly that; nothing to change.");
         return show(work_tree, active, current, None, json);
     }
+    let (view, changed) = change(rt, work_tree, repo, active, current, next.clone(), json)?;
+    show(work_tree, &view, &next, Some(changed), json)
+}
+
+/// `quiet` keeps the clone's own narration out of what a person or a caller
+/// sees.
+fn change(
+    rt: &tokio::runtime::Runtime,
+    work_tree: &Path,
+    repo: SqliteRepository,
+    active: &ActiveView,
+    current: &ViewSpec,
+    next: ViewSpec,
+    quiet: bool,
+) -> Result<(ActiveView, ChangeJson)> {
     let (branch, old_manifest) = head_manifest(&repo)?;
 
     // Nothing local may be lost: no uncommitted or untracked files...
@@ -382,7 +447,7 @@ fn change(
     crate::http::set_active_view(Some(next_view.clone()));
     // The clone's own narration is progress for a person; a `--json` caller
     // gets only this command's document.
-    if json {
+    if quiet {
         output::begin_capture();
     }
     let keep_guard = super::repo::KeepExistingFiles::install(keep.clone());
@@ -419,7 +484,7 @@ fn change(
         acquire(false)
     });
     drop(keep_guard);
-    if json {
+    if quiet {
         let _ = output::end_capture();
     }
     if let Err(e) = acquired.and_then(|()| record_view(&staging, &next_view)) {
@@ -432,18 +497,13 @@ fn change(
     let new_repo = SqliteRepository::open(&crate::resolve::resolve(work_tree)?.db_path()?)?;
     carry_stat_cache(&new_repo, work_tree, &keep, &old_stat_cache, &moved)?;
     let new_branch = new_repo.get_current_branch_name()?.unwrap_or(branch);
-    show(
-        work_tree,
-        &next_view,
-        &next,
-        Some(ChangeJson {
-            previous_view: current.to_canonical(),
-            branch: new_branch,
-            files_added: added,
-            files_removed: removed,
-        }),
-        json,
-    )
+    let changed = ChangeJson {
+        previous_view: current.to_canonical(),
+        branch: new_branch,
+        files_added: added,
+        files_removed: removed,
+    };
+    Ok((next_view, changed))
 }
 
 /// Replace `work_tree`'s `.oak` with `staging`'s and move the working files

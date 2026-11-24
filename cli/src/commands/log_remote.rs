@@ -398,6 +398,8 @@ pub async fn run_json(
         {
             merge_source_unavailable = Some("commit_unavailable");
         }
+        let mut shown = commit.clone();
+        crate::crypt_state::readable_commit(walker.repo, &mut shown)?;
         rows.push(RemoteLogCommitJson {
             hash: commit.hash.to_string(),
             parent: commit.parent_hash.as_ref().map(ToString::to_string),
@@ -407,7 +409,7 @@ pub async fn run_json(
             branch: commit.branch_name.clone(),
             timestamp: commit.timestamp.to_rfc3339(),
             author: commit.author.clone(),
-            description: output::commit_description_or_subject(&commit),
+            description: output::commit_description_or_subject(&shown),
             feedback_refs: feedback_refs(commit.message.as_deref()),
             files_changed: commit.files.len(),
         });

@@ -43,6 +43,15 @@ rayon = { workspace = true, optional = true }
 # Ed25519 and ECDSA P-256 for SSH signatures (releases and commits).
 ed25519-dalek = { version = "2", default-features = false, features = ["alloc"], optional = true }
 p256 = { version = "0.14", default-features = false, features = ["ecdsa"], optional = true }
+data-encoding = "2.11"
+# Encrypted paths (feature `crypt`): age wraps folder keys to devices,
+# AES-SIV encrypts names, ChaCha20-Poly1305 encrypts contents.
+age = { version = "0.12.1", default-features = false, features = ["plugin", "ssh"], optional = true }
+aes-siv = { version = "0.7", optional = true }
+chacha20poly1305 = { version = "0.10", optional = true }
+getrandom = { version = "0.3", optional = true }
+bech32 = { version = "0.11", optional = true }
+zeroize = { version = "1", optional = true }
 
 [features]
 default = ["local-repo", "ssh-signature"]
@@ -54,6 +63,19 @@ local-repo = ["dep:rusqlite", "dep:zstd", "dep:rayon", "dep:sha2", "dep:libc"]
 # Verifying SSH signatures (`ssh-keygen -Y sign`): release manifests
 # (`release_signature`) and commits (`commit_signature`).
 ssh-signature = ["dep:sha2", "dep:ed25519-dalek", "dep:p256"]
+# Encrypt and decrypt encrypted paths, and this machine's device identity.
+# Without it the crate still recognises encrypted names, blobs and notes and
+# verifies key lists, which is all a server needs.
+crypt = [
+    "ssh-signature",
+    "dep:age",
+    "dep:aes-siv",
+    "dep:chacha20poly1305",
+    "dep:getrandom",
+    "dep:bech32",
+    "dep:zeroize",
+    "dep:zstd",
+]
 
 [dev-dependencies]
 tempfile = "3.27"

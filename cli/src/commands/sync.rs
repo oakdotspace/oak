@@ -713,7 +713,7 @@ pub fn sync_continue(path: &Path) -> Result<SyncContinued> {
     // (the foreign-blob bug). This path runs once per conflicted pull, so
     // the extra hashing is cheap.
     let entries = crate::commands::commit::scan_working_dir_no_cache(root, root, &repo, &ignore)?;
-    let scanned = Manifest::new(entries);
+    let scanned = repo.manifest_of(entries)?;
 
     let branch_head = repo.get_branch_head(&branch_name)?;
 
@@ -767,7 +767,7 @@ pub fn sync_continue(path: &Path) -> Result<SyncContinued> {
         &parent_name,
         commit_parent,
         commit_merge_parent,
-        &MergedTree::from_entries(&final_manifest.entries)?,
+        &MergedTree::from_entries(&repo, &final_manifest.entries)?,
         if reset_workdir {
             SyncWorktree::Reset(&final_manifest)
         } else {
@@ -858,7 +858,7 @@ fn scope_sync_commit_to_merge(
             entries.push(entry.clone());
         }
     }
-    let final_manifest = Manifest::new(entries);
+    let final_manifest = repo.manifest_of(entries)?;
     let final_paths: HashSet<&str> = final_manifest
         .entries
         .iter()
@@ -1399,6 +1399,8 @@ pub(crate) fn complete_reparent(
 struct RepoInfoResponse {
     #[serde(default)]
     head: Option<String>,
+    #[serde(default)]
+    encrypted_paths: Option<String>,
 }
 
 /// Fetch the parent branch's HEAD commit + manifest + missing blobs from
@@ -1571,6 +1573,19 @@ pub(crate) async fn fetch_parent_with_bounds(
         .json()
         .await
         .map_err(|e| OakError::Http(e.to_string()))?;
+    if let Some(target) = super::access::RepoTarget::for_endpoint(
+        &remote,
+        &format!("{owner}/{repo_name}"),
+        api_key.as_deref(),
+    ) {
+        crate::crypt_state::refresh(
+            repo,
+            &target,
+            info.encrypted_paths.as_deref(),
+            crate::crypt_state::WhenLocked::Refuse,
+        )
+        .await?;
+    }
     // No HEAD means the parent branch (`main`) hasn't been bootstrapped by
     // any squash-merge yet. That's a legitimate state — a repo where peers
     // have only pushed feature branches — not an error. Report "no parent
@@ -2560,7 +2575,8 @@ pub(crate) fn files_for_remote_commit(
         }
         None => Manifest::empty(),
     };
-    Ok(old_manifest.diff(&new_manifest))
+    // A commit's file list is in repository paths.
+    repo.encode_changes(old_manifest.diff(&new_manifest))
 }
 
 #[derive(Serialize)]
@@ -5971,7 +5987,7 @@ mod canonical_main_tests {
         ]);
         fs::create_dir(temp.path().join("z-obstruction")).unwrap();
         fs::write(temp.path().join("z-obstruction/scratch"), b"keep").unwrap();
-        let merged = MergedTree::from_entries(&entries).unwrap();
+        let merged = MergedTree::from_entries(&repo, &entries).unwrap();
         let lock = WorkdirLock::acquire(&temp.path().join(".oak")).unwrap();
         assert!(complete_sync(
             &lock,
@@ -6003,11 +6019,14 @@ mod canonical_main_tests {
         let seed_root = repo.get_commit(&old_tip).unwrap().unwrap().manifest_hash;
         // A merged entry whose blob is not local: materialization errors.
         let absent = Hash("cd".repeat(32));
-        let merged = MergedTree::from_entries(&[ManifestEntry {
-            path: "remote.txt".to_string(),
-            blob_hash: absent,
-            mode: FileMode::Regular,
-        }])
+        let merged = MergedTree::from_entries(
+            &repo,
+            &[ManifestEntry {
+                path: "remote.txt".to_string(),
+                blob_hash: absent,
+                mode: FileMode::Regular,
+            }],
+        )
         .unwrap();
         let plan = ReparentPlan {
             seed: old_tip.clone(),

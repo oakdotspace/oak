@@ -227,8 +227,8 @@ pub(crate) fn apply_manifest_unrecorded(
             continue;
         }
         let file_path = root.join(&entry.path);
-        let blob = match repo.get_blob(&entry.blob_hash)? {
-            Some(b) => b,
+        let content = match repo.worktree_content(&entry.path, &entry.blob_hash)? {
+            Some(content) => content,
             None => match opts.missing_blobs {
                 MissingBlobs::Skip => {
                     report.skipped.push(entry.path.clone());
@@ -271,7 +271,7 @@ pub(crate) fn apply_manifest_unrecorded(
             batch.flush(root, &staging, &replaceable_paths, &mut sink)?;
             batch.forget_dirs();
         }
-        batch.push(root, entry, file_path, blob)?;
+        batch.push(root, entry, file_path, content)?;
         if alone || batch.full() {
             batch.flush(root, &staging, &replaceable_paths, &mut sink)?;
         }
@@ -398,7 +398,7 @@ enum Written {
 /// order the files land in can't be observed.
 #[derive(Default)]
 struct WriteBatch<'a> {
-    files: Vec<(&'a ManifestEntry, std::path::PathBuf, oak_core::Blob)>,
+    files: Vec<(&'a ManifestEntry, std::path::PathBuf, Vec<u8>)>,
     bytes: usize,
     /// Directories this run has made, or found to be real directories.
     dirs: HashSet<&'a str>,
@@ -449,7 +449,7 @@ impl<'a> WriteBatch<'a> {
         root: &Path,
         entry: &'a ManifestEntry,
         file_path: std::path::PathBuf,
-        blob: oak_core::Blob,
+        content: Vec<u8>,
     ) -> Result<()> {
         // Check every ancestor before even reading for preservation. Opening
         // only the final component with O_NOFOLLOW still follows a stale
@@ -463,8 +463,8 @@ impl<'a> WriteBatch<'a> {
             create_parent_dirs(root, &entry.path)?;
             self.dirs.insert(parent);
         }
-        self.bytes += blob.content.len();
-        self.files.push((entry, file_path, blob));
+        self.bytes += content.len();
+        self.files.push((entry, file_path, content));
         Ok(())
     }
 
@@ -496,23 +496,22 @@ impl<'a> WriteBatch<'a> {
                 })
                 .flatten()
         };
-        let write =
-            |(entry, path, blob): &(&'a ManifestEntry, std::path::PathBuf, oak_core::Blob)| {
-                if let Some(md) = matching_regular_file(path, entry.mode, &blob.content) {
-                    return Ok(Written::Kept(md));
-                }
-                if fs::symlink_metadata(path).is_ok_and(|md| md.is_dir()) {
-                    return Ok(Written::Blocked);
-                }
-                materialize_path_inner(path, entry.mode, &blob.content, None, Some(staging))?;
-                Ok(Written::Wrote(cache_row(entry, path)))
-            };
+        let write = |(entry, path, content): &(&'a ManifestEntry, std::path::PathBuf, Vec<u8>)| {
+            if let Some(md) = matching_regular_file(path, entry.mode, content) {
+                return Ok(Written::Kept(md));
+            }
+            if fs::symlink_metadata(path).is_ok_and(|md| md.is_dir()) {
+                return Ok(Written::Blocked);
+            }
+            materialize_path_inner(path, entry.mode, content, None, Some(staging))?;
+            Ok(Written::Wrote(cache_row(entry, path)))
+        };
         let outcomes: Vec<Result<Written>> = if files.len() < Self::MIN_PARALLEL {
             files.iter().map(write).collect()
         } else {
             files.par_iter().map(write).collect()
         };
-        for ((entry, path, blob), outcome) in files.iter().zip(outcomes) {
+        for ((entry, path, content), outcome) in files.iter().zip(outcomes) {
             let row = match outcome? {
                 Written::Kept(md) => {
                     // Cache the metadata that was checked with these bytes, not a
@@ -543,7 +542,7 @@ impl<'a> WriteBatch<'a> {
                         staging,
                         path,
                         entry.mode,
-                        &blob.content,
+                        content,
                         replaceable_paths,
                     )?;
                     sink.written += 1;
@@ -898,7 +897,7 @@ impl<'a> ReplaceablePaths<'a> {
         let Some(entry) = self.entry(path)? else {
             return Ok(false);
         };
-        let Some(blob) = self.repo.get_blob(&entry.blob_hash)? else {
+        let Some(expected) = self.repo.worktree_content(path, &entry.blob_hash)? else {
             return Ok(false);
         };
         let path = root.join(path);
@@ -909,7 +908,7 @@ impl<'a> ReplaceablePaths<'a> {
         };
         if md.file_type().is_symlink() {
             return Ok(entry.mode == FileMode::Symlink
-                && fs::read_link(&path)?.as_os_str().as_encoded_bytes() == blob.content);
+                && fs::read_link(&path)?.as_os_str().as_encoded_bytes() == expected);
         }
         if !md.is_file() || entry.mode == FileMode::Symlink {
             return Ok(false);
@@ -934,7 +933,7 @@ impl<'a> ReplaceablePaths<'a> {
         }
         let mut content = Vec::new();
         file.read_to_end(&mut content)?;
-        Ok(content == blob.content)
+        Ok(content == expected)
     }
 
     /// The replaceable paths at or under `dir` (repo-relative).
@@ -949,11 +948,10 @@ impl<'a> ReplaceablePaths<'a> {
                             .get_tree(h)?
                             .ok_or_else(|| OakError::ManifestNotFound(h.to_string()))
                     };
-                    paths.extend(
-                        oak_core::flatten_tree(&subtree, &mut fetch)?
-                            .into_iter()
-                            .map(|entry| format!("{prefix}{}", entry.path)),
-                    );
+                    let raw = self.repo.encode_path(dir)?;
+                    for entry in oak_core::flatten_tree(&subtree, &mut fetch)? {
+                        paths.insert(self.repo.decode_path(&format!("{raw}/{}", entry.path))?);
+                    }
                 }
             }
         }

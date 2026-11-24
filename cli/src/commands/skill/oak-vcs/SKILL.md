@@ -142,6 +142,9 @@ may read or write. Directories you can't read are simply absent.
   covering a path. `oak ls|cat --remote` peeks without cloning.
 - On `path_outside_view`, run its `recommended_next_commands`
   (`oak sparse add DIR`). Don't recreate the files by hand.
+- Files in an **encrypted path** (`oak crypt status --json`) never go, by
+  content or by name, into anything public: other paths, branch names, the
+  description (`oak desc --private PATH` is for that).
 - Before finishing, `oak owners --branch --json` names the groups whose
   approval is needed. Put them in the description and your report. Never try
   to approve your own branch.

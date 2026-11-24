@@ -274,7 +274,8 @@ pub(crate) fn resolve_conflicts_with_markers(
                         // the output for markers instead once missed markers
                         // glued onto an unterminated last line, and the sync
                         // committed the markered file as clean.)
-                        let blob_hash = repo.put_blob(merged.content.into_bytes())?;
+                        let blob_hash =
+                            repo.put_worktree_blob(&path, merged.content.into_bytes())?;
                         entries.push(ManifestEntry {
                             path: path.clone(),
                             blob_hash,
@@ -319,8 +320,12 @@ pub(crate) fn resolve_conflicts_with_markers(
 /// manifests without it).
 fn conflict_blob(repo: &dyn Repository, path: &str, hash: &Hash) -> Result<oak_core::Blob> {
     oak_core::ensure_empty_blob(repo, hash)?;
-    if let Some(blob) = repo.get_blob(hash)? {
-        return Ok(blob);
+    if let Some(content) = repo.worktree_content(path, hash)? {
+        return Ok(oak_core::Blob {
+            hash: hash.clone(),
+            size: content.len() as u64,
+            content,
+        });
     }
     Err(unreadable_conflict_error(repo, path, hash)?)
 }
@@ -1125,10 +1130,9 @@ fn merge_virtual_bases(
                             return Ok(Vec::new());
                         };
                         if let Some(bytes) = blobs.get(&entry.blob_hash) {
-                            return Ok(bytes.clone());
+                            return open_stored(repo, bytes);
                         }
-                        repo.get_blob(&entry.blob_hash)?
-                            .map(|b| b.content)
+                        repo.worktree_content(&entry.path, &entry.blob_hash)?
                             .ok_or_else(|| {
                                 incomplete_blob_error(
                                     "virtual merge base",
@@ -1145,7 +1149,8 @@ fn merge_virtual_bases(
                         ) {
                             let merged = create_conflict_content(a, b, c, "base-a", "base-b");
                             if !merged.conflicted {
-                                let content = merged.content.into_bytes();
+                                let content = repo
+                                    .worktree_blob(&conflict.path, merged.content.into_bytes())?;
                                 let hash = oak_core::hash_bytes(&content);
                                 blobs.insert(hash.clone(), content);
                                 clean = Some(ManifestEntry {
@@ -1169,10 +1174,20 @@ fn merge_virtual_bases(
         }
     }
     Ok(VirtualMergeBase {
-        manifest: Manifest::new(entries),
+        manifest: repo.manifest_of(entries)?,
         blobs,
         conflicts,
     })
+}
+
+/// The content of a blob in stored form that isn't in the store yet.
+pub(crate) fn open_stored(repo: &dyn Repository, bytes: &[u8]) -> Result<Vec<u8>> {
+    if let Some(codec) = repo.codec()? {
+        if let Some(content) = codec.open(bytes)? {
+            return Ok(content);
+        }
+    }
+    Ok(bytes.to_vec())
 }
 
 /// Unresolved virtual-base conflicts require an explicit final resolution;
@@ -1664,7 +1679,7 @@ fn scope_merge_commit_to_recorded_merge(
             entries.push(entry.clone());
         }
     }
-    let final_manifest = Manifest::new(entries);
+    let final_manifest = repo.manifest_of(entries)?;
     let final_paths: HashSet<&str> = final_manifest
         .entries
         .iter()
@@ -1858,7 +1873,7 @@ fn merge_continue(path: &Path) -> Result<()> {
     // recorded merge result plus the user's conflict resolutions.
     let entries =
         crate::commands::commit::scan_working_dir_no_cache(root, root, repo.as_ref(), &ignore)?;
-    let scanned = Manifest::new(entries);
+    let scanned = repo.manifest_of(entries)?;
 
     let parent_head = repo.get_branch_head(&parent_name)?;
     let branch_head = repo.get_branch_head(&branch_name)?;
@@ -1891,7 +1906,7 @@ fn merge_continue(path: &Path) -> Result<()> {
         &parent_name,
         parent_head,
         branch_head,
-        &MergedTree::from_entries(&merged_manifest.entries)?,
+        &MergedTree::from_entries(repo.as_ref(), &merged_manifest.entries)?,
         None,
     )?;
 
@@ -2082,6 +2097,7 @@ fn restore_abort_worktree(
                 .ok_or_else(|| OakError::ManifestNotFound(hash.to_string()))
         };
         merge_tree::WorktreeDiff::between(
+            repo,
             &recorded.hash,
             &commit.manifest_hash,
             merge_tree::Removed::Delete,

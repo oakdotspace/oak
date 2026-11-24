@@ -105,7 +105,9 @@ pub fn run(cwd: &Path, request: &Request) -> Result<()> {
     let head = repo
         .get_commit_header(&head)?
         .ok_or_else(|| OakError::CommitNotFound(head.to_string()))?;
-    let committed = file_at(repo, &head, &path)?;
+    // The walk is over stored trees, which spell an encrypted path their way.
+    let stored_path = repo.encode_path(&path)?;
+    let committed = file_at(repo, &head, &stored_path)?;
     if committed
         .as_ref()
         .is_some_and(|(_, mode)| *mode == FileMode::Symlink)
@@ -160,14 +162,20 @@ pub fn run(cwd: &Path, request: &Request) -> Result<()> {
         range.end = range.start + fits.max(1).min(lines.len());
     }
 
-    let blame = blame_file(
+    let mut blame = blame_file(
         repo,
         &head,
-        &path,
+        &stored_path,
         working.as_deref().filter(|_| modified),
         range.clone(),
     )?
     .expect("the file is in HEAD or the working tree");
+    for hunk in &mut blame.hunks {
+        hunk.source_path = repo.decode_path(&hunk.source_path)?;
+    }
+    for commit in blame.commits.values_mut() {
+        commit.message = crate::crypt_state::readable(repo, commit.message.take());
+    }
     let view = View {
         path: &path,
         arg: request.path,
@@ -352,6 +360,9 @@ impl View<'_> {
             schema_version: u32,
             kind: &'static str,
             path: &'a str,
+            /// The path is encrypted: the server holds only its ciphertext.
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            encrypted: bool,
             commit: &'a str,
             /// The lines are the working tree's, with uncommitted edits.
             working_tree_modified: bool,
@@ -421,6 +432,7 @@ impl View<'_> {
             schema_version: SCHEMA_VERSION,
             kind: "blame",
             path: self.path,
+            encrypted: crate::crypt_state::is_encrypted(self.path),
             commit: self.head.hash.as_str(),
             working_tree_modified: self.modified,
             total_lines: self.total,

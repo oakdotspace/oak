@@ -390,7 +390,7 @@ fn content(repo: &dyn Repository, blob: &Hash) -> Result<Option<Arc<Vec<u8>>>> {
     if crate::Blob::is_empty_hash(blob) {
         return Ok(Some(Arc::new(Vec::new())));
     }
-    Ok(repo.get_blob(blob)?.map(|blob| Arc::new(blob.content)))
+    Ok(repo.readable_content(blob)?.map(Arc::new))
 }
 
 /// Lines waiting at one path of one commit.
@@ -580,7 +580,7 @@ impl Walk<'_> {
             .retain(|change| change.path == item.path || change.change_type == ChangeType::Deleted);
         crate::detect_renames_by_content(
             &mut changes,
-            |hash| Ok(self.repo.get_blob(hash)?.map(|blob| blob.content)),
+            |hash| self.repo.readable_content(hash),
             &config,
         )?;
         Ok(Some(

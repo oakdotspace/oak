@@ -255,7 +255,12 @@ pub(super) async fn hydrate_diff_files(
                         } else {
                             requests += 1;
                             match read_raw_verified(
-                                &client, remote, side.head, lookup, &hash, budget,
+                                &client,
+                                remote,
+                                side.head,
+                                &repo.encode_path(lookup)?,
+                                &hash,
+                                budget,
                             )
                             .await
                             {

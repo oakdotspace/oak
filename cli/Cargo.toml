@@ -30,7 +30,7 @@ path = "src/lib.rs"
 # lives in a single place; see there for why both version and path are set.
 # oak-core also carries the client storage layer:
 # Repository, SqliteRepository, BulkImporter, StatCacheEntry.
-oak-core = { workspace = true }
+oak-core = { workspace = true, features = ["crypt"] }
 # `color` (on top of the workspace's derive+env) lets clap colorize its
 # auto-generated `oak <cmd> --help`, matching the hand-rolled `oak --help`
 # banner. oak-cli is the only crate that depends on clap, so this stays
@@ -57,6 +57,7 @@ futures-util.workspace = true
 chrono.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+zeroize = "1"
 dialoguer = { version = "0.12", features = ["fuzzy-select"] }
 urlencoding = "2"
 zip.workspace = true

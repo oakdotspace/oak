@@ -69,7 +69,7 @@ oak logout [-r URL]
 oak whoami [-r URL] [--json]
 ```
 
-`oak login` signs in through your browser (or prints a URL and asks for a one-time code when there's no browser) and saves a token in `~/.config/oak/credentials`. `whoami` prints the signed-in username; with `OAK_API_KEY` set it asks the server whose key it is. See [Install and sign in](install.md).
+`oak login` signs in through your browser (or prints a URL and asks for a one-time code when there's no browser) and saves a token in `~/.config/oak/credentials`. `whoami` prints the signed-in username, and this machine's device fingerprint when it has one; with `OAK_API_KEY` set it asks the server whose key it is. See [Install and sign in](install.md).
 
 ### oak auth status
 
@@ -169,7 +169,7 @@ Show changes. With no revision: the working tree against your last checkpoint. O
 oak commit [PATHS...] [--push] [--no-verify] [--json] [--quiet]
 ```
 
-Save a local checkpoint of every change (or only those under `PATHS`). Takes no message: `-m` is refused; describe the branch with `oak desc`. `--push` publishes afterwards; `--no-verify` skips [hooks](making-changes.md).
+Save a local checkpoint of every change (or only those under `PATHS`). Takes no message: `-m` is refused; describe the branch with `oak desc`. `--push` publishes afterwards; `--no-verify` skips [hooks](making-changes.md). A commit that takes a file out of an [encrypted path](encrypted-paths.md) stops unless `--allow-decrypt` is given.
 
 ### oak restore
 
@@ -201,7 +201,7 @@ Store uncommitted changes as an immutable capture without committing or touching
 ### oak start
 
 ```text
-oak start SUMMARY [--name NAME] [--no-push] [--dir DIR] [--no-build-cache] [--json]
+oak start SUMMARY [--name NAME] [--private PATH] [--unlock PATH]... [--no-push] [--dir DIR] [--no-build-cache] [--json]
 ```
 
 Begin a task in a new worktree: make a checkout beside this one, create a branch there from `main`'s head named after `SUMMARY`, set its description to `SUMMARY`, and push it. This checkout is left as it is. Build caches (`target/`, `node_modules/`) are copied in as reflinks where the file system allows. The receipt's `worktree` names the folder; work there, and `oak finish` there removes it. A push failure keeps the branch, and the receipt says what to retry. See [Working with agents](agents.md).
@@ -209,6 +209,8 @@ Begin a task in a new worktree: make a checkout beside this one, create a branch
 | Flag | Effect |
 |---|---|
 | `--name <NAME>` | Branch name to use instead of the slugified summary. |
+| `--private <PATH>` | Keep the summary as the note of this [encrypted path](encrypted-paths.md), and give the branch a generated name. |
+| `--unlock <PATH>` | Check out this encrypted path in the worktree. Encrypted paths are left out otherwise (unless the branch isn't pushed). |
 | `--no-push` | Don't push the new branch. Also skipped when the checkout isn't linked to a remote yet. |
 | `--dir <DIR>` | Folder for the new worktree (default: beside this checkout, named after the branch). |
 | `--no-build-cache` | Don't copy build caches (`target/`, `node_modules/`) into the worktree. |
@@ -245,10 +247,10 @@ Switch to a branch (fetching it if needed). With no name, pick from a list; that
 ### oak desc
 
 ```text
-oak desc [DESCRIPTION | --file FILE] [--append] [--json]
+oak desc [DESCRIPTION | --file FILE] [--append | --private PATH] [--json]
 ```
 
-Set the current branch's description, the commit message it will merge with. `--file -` reads stdin; `--append` adds a paragraph and refuses if your copy is stale. See [Descriptions](branches.md).
+Set the current branch's description, the commit message it will merge with. `--file -` reads stdin; `--append` adds a paragraph and refuses if your copy is stale. `--private PATH` sets the note of an [encrypted path](encrypted-paths.md) instead. See [Descriptions](branches.md).
 
 ### oak branch
 
@@ -420,6 +422,37 @@ oak approve [BRANCH] [--path DIR] [--head HASH] [--json]
 
 `oak owners PATH` shows the [boundary](path-permissions.md) that owns a path: its owner group, approval setting, readers and writers. `oak owners --branch` shows what the current branch touches and which approvals it still needs. `oak access` lists the repo's boundaries you can see. `oak approve` approves every touched boundary you may approve, or one with `--path`; `--head HASH` is the head you reviewed, and a branch that has moved since is refused. It needs an API key with the **Review** scope.
 
+### oak crypt
+
+```text
+oak crypt init [--json]
+oak crypt add PATH --owner GROUP [--reader WHO]... [--recovery FINGERPRINT] [--approval required|advisory|off] [--json]
+oak crypt grant PATH [@USER]... [--fingerprint FINGERPRINT]... [--yes] [--json]
+oak crypt grant PATH --recipient RECIPIENT [--name NAME] [--json]
+oak crypt grant PATH --recovery [--fingerprint FINGERPRINT] [--json]
+oak crypt revoke PATH WHO... [--json]
+oak crypt rotate PATH [--rewrite] [--json]
+oak crypt status [--json]
+oak crypt recovery show --org ORG [--json]
+oak crypt recovery set FILE --org ORG [--json]
+oak crypt recovery clear --org ORG [--json]
+```
+
+[Encrypted paths](encrypted-paths.md). `init` makes this machine's device key. `add` makes a folder or file encrypted, owned by a group. `grant` gives waiting readers the key; `--fingerprint` names the ones you checked, and `--yes` skips checking. `--recipient` grants an SSH, hardware or age key instead, and `--recovery` the organization's recovery key, which `recovery` shows and sets. `revoke` takes it from a reader (`@user`, or a fingerprint) and makes a new one. `rotate` makes a new one; `--rewrite` also commits every file again under it. `status` lists the encrypted paths here, whether they're unlocked, who holds each key and who is waiting.
+
+### oak device
+
+```text
+oak device init [--name NAME] [--server URL] [--json]
+oak device list [--server URL] [--json]
+oak device remove DEVICE [--server URL] [--json]
+oak device new --name NAME --out FILE [--json]
+oak device use FILE [--json]
+oak device forget FILE [--json]
+```
+
+This machine's [device key](encrypted-paths.md) and the ones on your account. `new` writes one to a file, for an agent or to keep offline. `use` opens keys with an SSH or hardware key too, and `forget` stops.
+
 ### oak retention
 
 ```text
@@ -585,11 +618,11 @@ Publish folders of the current repo as static websites at `https://NAME.oak.page
 ### oak export
 
 ```text
-oak export <DEST> [-b BRANCH] [--git-branch NAME] [-f]
+oak export <DEST> [-b BRANCH] [--git-branch NAME] [--decrypt PATH]... [-f]
 oak export <DEST> --tree-only --at <HEAD|HASH> [--max-files N] [--max-bytes N]
 ```
 
-Replay a branch's history into a new Git repo, or write one commit's files. See [Export back to Git](git.md).
+Replay a branch's history into a new Git repo, or write one commit's files. [Encrypted paths](encrypted-paths.md) are left out; `--decrypt PATH` writes one decrypted. See [Export back to Git](git.md).
 
 ### oak bridge
 

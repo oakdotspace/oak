@@ -548,6 +548,13 @@ pub fn classify_in(err: &OakError, context: &AdviceContext) -> ErrorContract {
             ..
         } => contract(Code::PathOutsideView, Exit::WorktreeBlocked)
             .next(Next::carried(recommended_next_commands)),
+        OakError::EncryptedPathLocked { .. } => {
+            contract(Code::EncryptedPathLocked, Exit::WorktreeBlocked).next([Next::StatusJson])
+        }
+        OakError::LeavesEncryptedPath { .. } => {
+            contract(Code::LeavesEncryptedPath, Exit::WorktreeBlocked).next([Next::StatusJson])
+        }
+        OakError::EncryptedPath(_) => contract(Code::EncryptedPath, Exit::Failure),
 
         // ---- change capture ------------------------------------------------
         OakError::WorktreeCaptureRaced { .. } => {
@@ -1083,6 +1090,11 @@ pub fn sample_errors() -> Vec<OakError> {
             paths: vec![s("other/x")],
             recommended_next_commands: vec![s("oak sparse add other")],
         },
+        OakError::EncryptedPathLocked { path: s("secrets") },
+        OakError::LeavesEncryptedPath {
+            paths: vec![s("a.env")],
+        },
+        OakError::EncryptedPath(s("could not be decrypted")),
     ]
 }
 
@@ -1191,6 +1203,9 @@ mod tests {
             let (code, exit) = match error.kind() {
                 OakErrorKind::InterruptedWorktreeUpdate => ("interrupted_worktree_update", 4),
                 OakErrorKind::PathOutsideView => ("path_outside_view", 4),
+                OakErrorKind::EncryptedPathLocked => ("encrypted_path_locked", 4),
+                OakErrorKind::LeavesEncryptedPath => ("leaves_encrypted_path", 4),
+                OakErrorKind::EncryptedPath => ("encrypted_path", 1),
                 OakErrorKind::IncompleteAncestry => ("incomplete_ancestry", 5),
                 OakErrorKind::IncompleteManifestData => ("incomplete_manifest_data", 5),
                 OakErrorKind::IncompleteCommitData => ("incomplete_commit_data", 5),

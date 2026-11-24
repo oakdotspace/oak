@@ -303,6 +303,7 @@ pub fn run_json(
 /// that display data from the verified trees, including for repositories
 /// imported before this fix. Never rewrite stored commits or their hashes.
 fn derive_display_files(repo: &dyn Repository, commit: &mut Commit) -> Result<()> {
+    crate::crypt_state::readable_commit(repo, commit)?;
     if !commit.files.is_empty() {
         return Ok(());
     }
@@ -327,7 +328,7 @@ fn derive_display_files(repo: &dyn Repository, commit: &mut Commit) -> Result<()
         &oak_core::RenameConfig::default(),
     );
     match changes {
-        Ok(files) => commit.files = files,
+        Ok(files) => commit.files = repo.decode_changes(files)?,
         Err(oak_core::OakError::IncompleteManifestData { .. }) => {
             output::warning(&format!(
                 "File changes for {} are unavailable: required history trees are not local",
@@ -689,7 +690,7 @@ fn blob_bytes(
     let Some(blob_hash) = index.get(path) else {
         return Ok(Some(Vec::new()));
     };
-    Ok(repo.get_blob(blob_hash)?.map(|b| b.content))
+    repo.readable_content(blob_hash)
 }
 
 fn resolve_effective_head(repo: &dyn Repository, name: &str) -> Result<Option<Hash>> {
@@ -914,7 +915,7 @@ fn build_detail(commits: &[Commit], ctx: &RepoContext, commit_idx: usize) -> Vec
             };
             let display_path = match (file.change_type, &file.old_path) {
                 (oak_core::ChangeType::Renamed, Some(old)) => format!("{old} -> {}", file.path),
-                _ => file.path.clone(),
+                _ => format!("{}{}", file.path, crate::crypt_state::mark(&file.path)),
             };
             lines.push(Line::from(vec![
                 Span::styled(format!("  {prefix} "), Style::default().fg(color)),
@@ -995,7 +996,7 @@ fn compute_diff_lines(ctx: &RepoContext, commit: &Commit) -> Result<Vec<Line<'st
 
     let read_bytes = |hash: Option<&Hash>| -> Result<Vec<u8>> {
         match hash {
-            Some(hash) => Ok(repo.get_blob(hash)?.map(|b| b.content).unwrap_or_default()),
+            Some(hash) => Ok(repo.readable_content(hash)?.unwrap_or_default()),
             None => Ok(Vec::new()),
         }
     };

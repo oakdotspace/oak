@@ -712,7 +712,9 @@ fn plan_working_tree_change_set(
         }
         // The same validating tree builder `put_tree` stores through, run
         // in memory: identical root hash, nothing written.
-        PlanStorage::Ephemeral => oak_core::build_tree(&result_entries)?.root_hash,
+        PlanStorage::Ephemeral => {
+            oak_core::build_tree(&repo.encode_entries(result_entries.clone())?)?.root_hash
+        }
     };
     let result_manifest = Manifest {
         hash: result_tree,
@@ -978,7 +980,7 @@ fn verify_captured_tree(
     // tree rows can carry a wrong storage identity or extra empty subtrees
     // while flattening to the same files. Exact canonical node equality also
     // verifies every subtree link without traversing untrusted stored links.
-    let built = oak_core::build_tree(expected)?;
+    let built = oak_core::build_tree(&repo.encode_entries(expected.to_vec())?)?;
     if &built.root_hash != result_tree {
         return Err(OakError::CapturedTreeIntegrity {
             hash: result_tree.to_string(),

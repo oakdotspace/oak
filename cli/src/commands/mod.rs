@@ -409,6 +409,8 @@ pub mod commit;
 pub mod completions;
 pub mod conflict;
 pub mod credentials;
+pub mod crypt;
+pub mod device;
 pub mod diff;
 pub mod docs;
 pub mod environment;

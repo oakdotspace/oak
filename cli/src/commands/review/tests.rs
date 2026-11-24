@@ -2778,6 +2778,7 @@ fn omitted_summary(path: &str, patch_omitted: bool) -> FileSummaryJson {
     FileSummaryJson {
         content_unavailable_reason: None,
         path: path.to_string(),
+        encrypted: false,
         status: "modified",
         old_path: None,
         additions: None,

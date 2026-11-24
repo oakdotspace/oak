@@ -1327,6 +1327,7 @@ fn render_stat_with_limit(
             _ => change.path.clone(),
         };
         let show_row = max_rows.is_none_or(|limit| index < limit);
+        let label = format!("{label}{}", crate::crypt_state::mark(&change.path));
         if stat.binary {
             if show_row {
                 rows.push(format!("{kind} {label}  bin"));
@@ -1644,8 +1645,8 @@ pub(crate) fn read_blob_bytes(repo: &dyn Repository, hash: &Hash) -> Result<Vec<
     if hash == &oak_core::hash_bytes(&[]) {
         return Ok(Vec::new());
     }
-    match repo.get_blob(hash)? {
-        Some(blob) => Ok(blob.content),
+    match repo.readable_content(hash)? {
+        Some(content) => Ok(content),
         // The server declared this version gone (retention or adjudicated
         // loss): fetching again won't help, so don't suggest it.
         None if super::known_loss::load_known_lost_blobs(repo).contains(hash.as_str()) => {

@@ -792,7 +792,7 @@ pub(crate) fn load_files(repo: &SqliteRepository, commit: &Commit) -> Result<Fil
         ))
     })?;
     reject_git_internal_paths(&manifest)?;
-    Ok(file_map(&manifest))
+    file_map(repo, &manifest, &[])
 }
 
 /// Append `pending` to `refs/heads/<git_branch>` in the cache.
@@ -1146,7 +1146,7 @@ fn same_commit(oak: &Commit, git: &GitCommitFacts) -> bool {
     match oak
         .message
         .as_deref()
-        .map(str::trim)
+        .map(|m| oak_core::crypt::notes::split(m).0.trim().to_string())
         .filter(|m| !m.is_empty())
     {
         Some(message) => message == git.message,

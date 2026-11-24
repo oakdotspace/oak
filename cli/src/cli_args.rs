@@ -99,6 +99,11 @@ pub(super) enum Commands {
         #[arg(long)]
         no_verify: bool,
 
+        /// Commit files that leave an encrypted path, which stores them in
+        /// plaintext
+        #[arg(long)]
+        allow_decrypt: bool,
+
         /// After checkpointing locally, explicitly publish pending branch commits
         #[arg(long)]
         push: bool,
@@ -263,6 +268,11 @@ pub(super) enum Commands {
         /// exact refresh command.
         #[arg(long)]
         append: bool,
+
+        /// Set the note only key holders of the encrypted path PATH can read.
+        /// The rest of the description stays
+        #[arg(long, value_name = "PATH", conflicts_with = "append")]
+        private: Option<String>,
     },
 
     /// Make and manage parallel checkouts of this repository
@@ -743,6 +753,43 @@ pub(super) enum Commands {
         json: bool,
     },
 
+    /// Encrypted files and folders
+    ///
+    /// Files in an encrypted path, and their names, are encrypted on this
+    /// machine before they are sent, so the server can't read them. Everyone
+    /// who reads the path needs its key as well as access to it.
+    Crypt {
+        #[command(subcommand)]
+        action: CryptCommands,
+
+        /// Emit machine-readable JSON.
+        #[arg(long, global = true)]
+        json: bool,
+    },
+
+    /// This machine's device key
+    ///
+    /// The key that encrypted paths give their keys to. One per machine; its
+    /// private half never leaves it.
+    Device {
+        #[command(subcommand)]
+        action: DeviceCommands,
+
+        /// Server URL.
+        #[arg(
+            long = "server",
+            short_alias = 'r',
+            alias = "remote",
+            global = true,
+            value_name = "URL"
+        )]
+        remote: Option<String>,
+
+        /// Emit machine-readable JSON.
+        #[arg(long, global = true)]
+        json: bool,
+    },
+
     /// List a repo's path rules and the groups that own them
     ///
     /// List a repo's ownership boundaries: each directory or file with its
@@ -1047,6 +1094,11 @@ pub(super) enum Commands {
         /// repository this overwrites the branch and leaves its files alone.
         #[arg(short, long, conflicts_with = "tree_only")]
         force: bool,
+
+        /// Write this encrypted path as plaintext (encrypted paths are left
+        /// out otherwise). Needs its key here. Repeatable
+        #[arg(long, value_name = "PATH", conflicts_with = "tree_only")]
+        decrypt: Vec<String>,
 
         /// Materialize exactly one pinned tree (no history replay, no git):
         /// every file is hash-verified before the staged directory is renamed
@@ -2519,6 +2571,16 @@ pub(super) struct StartArgs {
     #[arg(long)]
     pub(super) name: Option<String>,
 
+    /// Keep the summary as the encrypted note of this encrypted path, and
+    /// give the branch a generated name.
+    #[arg(long, value_name = "PATH")]
+    pub(super) private: Option<String>,
+
+    /// Check out this encrypted path in the worktree. Without it, encrypted
+    /// paths are left out. Repeatable.
+    #[arg(long, value_name = "PATH", conflicts_with = "no_push")]
+    pub(super) unlock: Vec<String>,
+
     /// Do not push the new branch.
     #[arg(long)]
     pub(super) no_push: bool,
@@ -3455,6 +3517,169 @@ pub(super) enum MarkCommands {
         /// Seconds each request waits for a move.
         #[arg(long, default_value_t = 50, hide = true)]
         wait: u64,
+    },
+}
+
+#[derive(Subcommand)]
+pub(super) enum CryptCommands {
+    /// Make this machine's device key, like `oak device init`
+    Init,
+    /// Make a path encrypted
+    ///
+    /// Creates the path's rule and its key, held by this device. The path
+    /// must not be on main yet, and can be a folder or a single file. Only
+    /// its owner group can read it unless you name readers.
+    Add {
+        /// The folder or file.
+        path: String,
+        /// The group that owns it.
+        #[arg(long, value_name = "GROUP")]
+        owner: String,
+        /// Someone else who may read it (`@user`, `@group/name`). They still
+        /// need its key. Repeatable.
+        #[arg(long = "reader", value_name = "WHO")]
+        readers: Vec<String>,
+        /// Give the organization's recovery key, with this fingerprint, the
+        /// key too.
+        #[arg(long, value_name = "FINGERPRINT")]
+        recovery: Option<String>,
+        /// Whether a change there needs the owner group's approval.
+        #[arg(long, value_parser = ["required", "advisory", "off"], default_value = "required")]
+        approval: String,
+    },
+    /// Give waiting readers the key
+    ///
+    /// Readers are people the path's rule lets in who don't hold its key.
+    /// Each is shown with their device's fingerprint; check it with them
+    /// before you confirm. Without a terminal, name the fingerprints you
+    /// checked.
+    Grant {
+        /// The encrypted path.
+        path: String,
+        /// Only these people (`@user`).
+        #[arg(value_name = "@USER")]
+        users: Vec<String>,
+        /// Grant the device with this fingerprint. Repeatable.
+        #[arg(long = "fingerprint", value_name = "FINGERPRINT")]
+        fingerprints: Vec<String>,
+        /// Grant everyone waiting (or named) without checking fingerprints.
+        #[arg(long)]
+        yes: bool,
+        /// Grant an age recipient instead: an SSH public key, a hardware key,
+        /// or an age key kept offline. It can read, and can't grant.
+        #[arg(long, value_name = "RECIPIENT", conflicts_with_all = ["users", "fingerprints", "yes"])]
+        recipient: Option<String>,
+        /// Grant the organization's recovery key.
+        #[arg(long, conflicts_with_all = ["users", "recipient"])]
+        recovery: bool,
+        /// What to call that recipient.
+        #[arg(
+            long,
+            value_name = "NAME",
+            requires = "recipient",
+            default_value = "recovery key"
+        )]
+        name: String,
+    },
+    /// Take the key from a reader, and make a new one
+    ///
+    /// Files written from here on use the new key. The reader keeps what they
+    /// already had.
+    Revoke {
+        /// The encrypted path.
+        path: String,
+        /// Who: `@user`, or a device or recipient by fingerprint.
+        #[arg(value_name = "WHO", required = true)]
+        who: Vec<String>,
+    },
+    /// Make a new key for a path
+    ///
+    /// New writes use it. Files move to it as they are next changed.
+    Rotate {
+        /// The encrypted path.
+        path: String,
+        /// Also commit every file under the path again with the new key.
+        #[arg(long)]
+        rewrite: bool,
+    },
+    /// An organization's recovery key
+    ///
+    /// The public half of a device key kept offline. Key holders add it to
+    /// each encrypted path (`oak crypt grant PATH --recovery`), and whoever
+    /// has its file can then read the path and grant others again.
+    Recovery {
+        #[command(subcommand)]
+        action: RecoveryCommands,
+    },
+    /// Show encrypted paths and whether they are unlocked here
+    Status,
+}
+
+#[derive(Subcommand)]
+pub(super) enum RecoveryCommands {
+    /// Show it
+    Show {
+        /// The organization.
+        #[arg(long, value_name = "ORG")]
+        org: String,
+    },
+    /// Set it, from a key `oak device new` made
+    Set {
+        /// The key's file. Only its public half is sent.
+        file: std::path::PathBuf,
+        /// The organization.
+        #[arg(long, value_name = "ORG")]
+        org: String,
+    },
+    /// Remove it. Paths it was added to keep it until it is revoked.
+    Clear {
+        /// The organization.
+        #[arg(long, value_name = "ORG")]
+        org: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub(super) enum DeviceCommands {
+    /// Make this machine's device key and register it
+    Init {
+        /// A name for this machine (default: its hostname).
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Your devices
+    List,
+    /// Make a key for an agent, or to keep offline
+    ///
+    /// Writes it to a file and stores nothing else. An agent uses it through
+    /// `OAK_DEVICE_KEY` or `OAK_DEVICE_KEY_FILE`, and registers it with its
+    /// own API key by running `oak device init`.
+    New {
+        /// The file to write. It must not exist.
+        #[arg(long, value_name = "FILE")]
+        out: std::path::PathBuf,
+        /// A name for it.
+        #[arg(long)]
+        name: String,
+    },
+    /// Open keys with an SSH or hardware key too
+    ///
+    /// The file is an SSH private key, or an age identity file
+    /// (`age-plugin-yubikey` writes one). Someone who holds a path's key
+    /// grants it with `oak crypt grant PATH --recipient`.
+    Use {
+        /// The key's file.
+        file: std::path::PathBuf,
+    },
+    /// Stop using a key file
+    Forget {
+        /// The key's file.
+        file: std::path::PathBuf,
+    },
+    /// Remove one of your devices
+    Remove {
+        /// Its number, name or fingerprint.
+        device: String,
     },
 }
 
