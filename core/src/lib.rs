@@ -80,8 +80,8 @@ pub use view::{
 // repository implementation. Gated behind the default `local-repo` feature.
 #[cfg(feature = "local-repo")]
 pub use sqlite::{
-    BulkImporter, ChangeCaptureProvenance, CompactStats, PreparedBlob, SqliteRepository,
-    StoredBlobReader, StoredChangeCapture,
+    BulkImporter, ChangeCaptureProvenance, CompactStats, EncodedBlob, PreparedBlob,
+    SqliteRepository, StoredBlobReader, StoredChangeCapture,
 };
 #[cfg(feature = "local-repo")]
 pub use traits::{BlobSource, CommitLinks, Repository, StatCacheEntry};

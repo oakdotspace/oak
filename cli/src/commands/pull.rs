@@ -100,6 +100,10 @@ pub(crate) const BATCH_DOWNLOAD_SIZE: usize = 40;
 /// `OAK_DOWNLOAD_CONCURRENCY` is lower).
 const MAX_CONCURRENT_BATCHES: usize = 24;
 
+/// Hashes per `chunks/download` request, and requests at once.
+const DOWNLOAD_PAGE_HASHES: usize = 10_000;
+const DOWNLOAD_PAGES_AT_ONCE: usize = 4;
+
 /// A decoded chunk batch: `(hash, bytes)` pairs.
 pub(crate) type ChunkBatch = Vec<(String, Vec<u8>)>;
 
@@ -489,6 +493,7 @@ pub async fn fetch_and_store_blobs(
             name,
             api_key,
             emit_human_output: true,
+            early: None,
         },
     )
     .await
@@ -502,6 +507,86 @@ pub(crate) struct BlobFetchContext<'a> {
     pub(crate) name: &'a str,
     pub(crate) api_key: Option<&'a str>,
     pub(crate) emit_human_output: bool,
+    /// Write files as they arrive.
+    pub(crate) early: Option<&'a Arc<crate::early_files::EarlyFiles>>,
+}
+
+/// Stored bytes as they came, checked and ready to keep: on a thread of their
+/// own, since decoding and hashing is the work of a download that isn't
+/// waiting.
+enum Arrived {
+    /// A file that is one chunk, kept as its blob.
+    File(oak_core::EncodedBlob),
+    /// A chunk of a larger file.
+    Chunk(Hash, Vec<u8>),
+}
+
+/// What decoding a download needs to know.
+struct Arrivals {
+    /// Files that are their own single chunk, and their sizes.
+    files: std::collections::HashMap<String, u64>,
+    early: Option<Arc<crate::early_files::EarlyFiles>>,
+}
+
+impl Arrivals {
+    fn check(&self, hash: String, stored: Vec<u8>) -> Result<Arrived> {
+        let hash = Hash(hash);
+        let Some(&size) = self.files.get(hash.as_str()) else {
+            let content = oak_core::chunk_decode(stored, &hash);
+            return Ok(Arrived::Chunk(hash, content));
+        };
+        let content = oak_core::chunk_decode(stored.clone(), &hash);
+        if content.len() as u64 != size || oak_core::hash_bytes(&content) != hash {
+            return Err(OakError::InvalidHash(format!(
+                "chunk {hash} does not match content hash {}",
+                oak_core::hash_bytes(&content)
+            )));
+        }
+        if let Some(early) = &self.early {
+            early.write(&hash, &content);
+        }
+        let zstd = stored != content;
+        // Kept as it came, unless it came larger than it is.
+        let keep = stored.len() <= content.len();
+        Ok(Arrived::File(oak_core::EncodedBlob {
+            hash,
+            size,
+            zstd: zstd && keep,
+            stored: if keep { stored } else { content },
+        }))
+    }
+
+    async fn check_all(self: &Arc<Self>, files: Vec<(String, Vec<u8>)>) -> Result<Vec<Arrived>> {
+        let arrivals = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            files
+                .into_iter()
+                .map(|(hash, stored)| arrivals.check(hash, stored))
+                .collect()
+        })
+        .await
+        .map_err(|e| OakError::Http(format!("Download task panicked: {e}")))?
+    }
+}
+
+/// Keep what arrived; returns its content's bytes.
+fn store_arrived(repo: &SqliteRepository, arrived: Vec<Arrived>) -> Result<u64> {
+    let mut bytes = 0;
+    let mut files = Vec::with_capacity(arrived.len());
+    for item in arrived {
+        match item {
+            Arrived::File(file) => {
+                bytes += file.size;
+                files.push(file);
+            }
+            Arrived::Chunk(hash, content) => {
+                bytes += content.len() as u64;
+                repo.store_chunk(&hash, &content)?;
+            }
+        }
+    }
+    repo.store_encoded_blobs(&files)?;
+    Ok(bytes)
 }
 
 pub(crate) async fn fetch_and_store_blobs_with_stats(
@@ -516,6 +601,7 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
         name,
         api_key,
         emit_human_output,
+        early,
     } = context;
     let validated_mappings: Vec<(Hash, Vec<ChunkInfo>)> = blobs
         .iter()
@@ -540,6 +626,7 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
     let mut all_missing_sizes: std::collections::HashMap<String, u32> =
         std::collections::HashMap::new();
     let mut stats = BlobFetchStats::default();
+    let mut whole_files: std::collections::HashMap<String, u64> = Default::default();
 
     for (blob_data, (blob_hash, chunks)) in blobs.iter().zip(&validated_mappings) {
         if chunks.is_empty() {
@@ -558,9 +645,15 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
         }
         for chunk in chunks {
             if stats.required.insert(chunk.hash.clone()) {
-                if chunk_is_present_and_valid(repo, &chunk.hash)? {
+                let is_the_file = chunks.len() == 1 && chunk.hash == *blob_hash;
+                if chunk_is_present_and_valid(repo, &chunk.hash)?
+                    || (is_the_file && repo.has_blob(blob_hash)?)
+                {
                     stats.valid_before_fetch.insert(chunk.hash.clone());
                 } else {
+                    if is_the_file {
+                        whole_files.insert(chunk.hash.to_string(), u64::from(chunk.length));
+                    }
                     all_missing_hashes.push(chunk.hash.to_string());
                     all_missing_sizes.insert(chunk.hash.to_string(), chunk.length);
                 }
@@ -585,37 +678,53 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
             pack_ranges: Vec::new(),
             pack_batch_url: None,
         };
-        for page in all_missing_hashes.chunks(10_000) {
-            let dl_request = with_auth(
-                client
-                    .post(format!("{remote}/api/{owner}/{name}/chunks/download"))
-                    .json(&serde_json::json!({
-                        "hashes": page,
-                        "chunk_batch_protocol": oak_core::protocol::CHUNK_BATCH_PROTOCOL,
-                        "pack_ranges": oak_core::protocol::PACK_RANGES_PROTOCOL,
-                    })),
-                api_key,
-            );
-            let dl_resp = crate::http::send_idempotent_with_retry_until(
-                dl_request,
-                "chunk download metadata",
-                tokio::time::Instant::now() + std::time::Duration::from_secs(60),
-            )
-            .await?;
-
-            if !dl_resp.status().is_success() {
-                return Err(OakError::Server(format!(
-                    "Failed to get chunk download info: {}",
-                    crate::http::error_text(dl_resp).await
-                )));
-            }
-
-            let page: ChunkDownloadResponse = dl_resp
-                .json()
-                .await
-                .map_err(|e| OakError::Http(e.to_string()))?;
+        // The pages are independent, and each is a wait on the server.
+        let pages: Vec<_> = all_missing_hashes
+            .chunks(DOWNLOAD_PAGE_HASHES)
+            .map(|page| {
+                let request = with_auth(
+                    client
+                        .post(format!("{remote}/api/{owner}/{name}/chunks/download"))
+                        .json(&serde_json::json!({
+                            "hashes": page,
+                            "chunk_batch_protocol": oak_core::protocol::CHUNK_BATCH_PROTOCOL,
+                            "pack_ranges": oak_core::protocol::PACK_RANGES_PROTOCOL,
+                        })),
+                    api_key,
+                );
+                async move {
+                    let dl_resp = crate::http::send_idempotent_with_retry_until(
+                        request,
+                        "chunk download metadata",
+                        tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+                    )
+                    .await?;
+                    if !dl_resp.status().is_success() {
+                        return Err(OakError::Server(format!(
+                            "Failed to get chunk download info: {}",
+                            crate::http::error_text(dl_resp).await
+                        )));
+                    }
+                    dl_resp
+                        .json::<ChunkDownloadResponse>()
+                        .await
+                        .map_err(|e| OakError::Http(e.to_string()))
+                }
+            })
+            .collect();
+        let pages: Vec<ChunkDownloadResponse> = {
+            use futures_util::stream::{StreamExt, TryStreamExt};
+            futures_util::stream::iter(pages)
+                .buffered(DOWNLOAD_PAGES_AT_ONCE)
+                .try_collect()
+                .await?
+        };
+        for page in pages {
             if dl_result.batch_url.is_none() {
                 dl_result.batch_url = page.batch_url;
+            }
+            if dl_result.pack_batch_url.is_none() {
+                dl_result.pack_batch_url = page.pack_batch_url;
             }
             dl_result.chunks.extend(page.chunks);
             dl_result.restricted.extend(page.restricted);
@@ -651,7 +760,8 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
         // connection instead of being multiplexed (and throttled) onto one
         // shared HTTP/2 connection — see `download_client`.
         let dl_client = download_client(concurrency);
-        let mut join_set: JoinSet<Result<(Hash, Vec<u8>, u64)>> = JoinSet::new();
+        let mut join_set: JoinSet<Result<(Vec<Arrived>, tokio::sync::OwnedSemaphorePermit)>> =
+            JoinSet::new();
         let chunk_count = dl_result.chunks.len();
         let inline_count = dl_result
             .chunks
@@ -678,7 +788,12 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
 
         // Files the server keeps packed together come down a range at a
         // time, each range cut into its files (`pack_ranges`).
-        let mut range_set: JoinSet<Result<crate::pack_ranges::RangeFiles>> = JoinSet::new();
+        let arrivals = Arc::new(Arrivals {
+            files: whole_files,
+            early: early.cloned(),
+        });
+        let mut range_set: JoinSet<Result<(Vec<Arrived>, u64, tokio::sync::OwnedSemaphorePermit)>> =
+            JoinSet::new();
         if !dl_result.pack_ranges.is_empty() {
             output::vlog(&format!(
                 "pull: {} packed file(s) in {} range(s)",
@@ -690,15 +805,30 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
                 dl_result.pack_ranges.len()
             ));
         }
-        for range in std::mem::take(&mut dl_result.pack_ranges) {
+        let pack_batch_url = dl_result.pack_batch_url.take().map(Arc::<str>::from);
+        let groups = crate::pack_ranges::plan(
+            std::mem::take(&mut dl_result.pack_ranges),
+            pack_batch_url.as_deref(),
+        );
+        for group in groups {
             let client = dl_client.clone();
             let sem = semaphore.clone();
+            let batch_url = pack_batch_url.clone();
+            let arrivals = arrivals.clone();
+            let sizes = all_missing_sizes.clone();
             range_set.spawn(async move {
-                let _permit = sem
+                // Kept until the files are stored, like a batch's.
+                let permit = sem
                     .acquire_owned()
                     .await
                     .map_err(|e| OakError::Http(e.to_string()))?;
-                crate::pack_ranges::fetch(&client, &range).await
+                let files =
+                    crate::pack_ranges::fetch_group(&client, group, batch_url.as_deref()).await?;
+                let bytes = files
+                    .iter()
+                    .map(|(hash, _)| u64::from(*sizes.get(hash).unwrap_or(&0)))
+                    .sum();
+                Ok((arrivals.check_all(files).await?, bytes, permit))
             });
         }
 
@@ -706,13 +836,11 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
             let chunk_size = *all_missing_sizes.get(&chunk_info.hash).unwrap_or(&0) as u64;
 
             if let Some(content) = chunk_info.content {
-                let chunk_hash = Hash(chunk_info.hash);
-                // R2 chunks may be stored zstd-compressed; decode (raw passes
-                // through) so local storage holds plaintext keyed by its hash.
-                let content = oak_core::chunk_decode(content, &chunk_hash);
-                repo.store_chunk(&chunk_hash, &content)?;
+                // R2 chunks may be stored zstd-compressed; decoding (raw passes
+                // through) is part of checking them.
+                let arrived = arrivals.check(chunk_info.hash, content)?;
+                bytes_since_flush += store_arrived(repo, vec![arrived])?;
                 pb.inc(chunk_size);
-                bytes_since_flush += content.len() as u64;
                 if bytes_since_flush >= BULK_FLUSH_BYTES {
                     bulk.flush()?;
                     bytes_since_flush = 0;
@@ -728,9 +856,10 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
                 let pb = pb.clone();
                 let sem = semaphore.clone();
                 let hash = chunk_info.hash;
+                let arrivals = arrivals.clone();
 
                 join_set.spawn(async move {
-                    let _permit = sem
+                    let permit = sem
                         .acquire_owned()
                         .await
                         .map_err(|e| OakError::Http(e.to_string()))?;
@@ -774,7 +903,7 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
                         (chunk_bytes.len() as f64 / 1024.0) / dt.max(0.001),
                     ));
                     pb.inc(chunk_size);
-                    Ok((Hash(hash), chunk_bytes, chunk_size))
+                    Ok((arrivals.check_all(vec![(hash, chunk_bytes)]).await?, permit))
                 });
             } else {
                 pb.finish_and_clear();
@@ -792,7 +921,7 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
         // included — onto the tail of the slowest per-chunk GET.
         // Each batch keeps its permit until it is stored, so when the local
         // store is the slower side, no more than that many wait in memory.
-        let mut batch_set: JoinSet<Result<(ChunkBatch, tokio::sync::OwnedSemaphorePermit)>> =
+        let mut batch_set: JoinSet<Result<(Vec<Arrived>, tokio::sync::OwnedSemaphorePermit)>> =
             JoinSet::new();
         if let Some(batch_url) = batch_url {
             if !batch_hashes.is_empty() {
@@ -813,6 +942,7 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
                     let url = batch_url.clone();
                     let sizes = all_missing_sizes.clone();
                     let urls = batch_urls.clone();
+                    let arrivals = arrivals.clone();
                     batch_set.spawn(async move {
                         let permit = sem
                             .acquire_owned()
@@ -923,7 +1053,7 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
                                 }
                             }
                         }
-                        Ok((decoded, permit))
+                        Ok((arrivals.check_all(decoded).await?, permit))
                     });
                 }
             }
@@ -936,10 +1066,8 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
         // errors are checked afterwards so no spawned task is left running
         // against a rolled-back transaction.
         let bytes_cell = std::cell::Cell::new(bytes_since_flush);
-        let store_chunk_flushing = |chunk_hash: Hash, data: Vec<u8>| -> Result<()> {
-            let data = oak_core::chunk_decode(data, &chunk_hash);
-            bytes_cell.set(bytes_cell.get() + data.len() as u64);
-            repo.store_chunk(&chunk_hash, &data)?;
+        let store_flushing = |arrived: Vec<Arrived>| -> Result<()> {
+            bytes_cell.set(bytes_cell.get() + store_arrived(repo, arrived)?);
             if bytes_cell.get() >= BULK_FLUSH_BYTES {
                 bulk.flush()?;
                 bytes_cell.set(0);
@@ -948,30 +1076,26 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
         };
         let drain_large = async {
             while let Some(result) = join_set.join_next().await {
-                let (chunk_hash, chunk_data, _) = result
+                let (arrived, _permit) = result
                     .map_err(|e| OakError::Http(format!("Download task panicked: {e}")))??;
-                store_chunk_flushing(chunk_hash, chunk_data)?;
+                store_flushing(arrived)?;
             }
             Ok::<(), OakError>(())
         };
         let drain_batches = async {
             while let Some(res) = batch_set.join_next().await {
-                let (decoded, _permit) =
+                let (arrived, _permit) =
                     res.map_err(|e| OakError::Http(format!("Batch task panicked: {e}")))??;
-                for (hash, data) in decoded {
-                    store_chunk_flushing(Hash(hash), data)?;
-                }
+                store_flushing(arrived)?;
             }
             Ok::<(), OakError>(())
         };
         let drain_ranges = async {
             while let Some(res) = range_set.join_next().await {
-                let files =
+                let (arrived, bytes, _permit) =
                     res.map_err(|e| OakError::Http(format!("Range task panicked: {e}")))??;
-                for (hash, data) in files {
-                    pb.inc(u64::from(*all_missing_sizes.get(&hash).unwrap_or(&0)));
-                    store_chunk_flushing(Hash(hash), data)?;
-                }
+                pb.inc(bytes);
+                store_flushing(arrived)?;
             }
             Ok::<(), OakError>(())
         };
@@ -992,7 +1116,14 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
         // flush is needed for `has_chunk` to observe what we just stored.
         let mut still_missing: Vec<&String> = Vec::new();
         for h in &all_missing_hashes {
-            if !chunk_is_present_and_valid(repo, &Hash(h.clone()))? {
+            let hash = Hash(h.clone());
+            // A file was checked when it arrived, and is its blob now.
+            let present = if arrivals.files.contains_key(h) {
+                repo.has_blob(&hash)?
+            } else {
+                chunk_is_present_and_valid(repo, &hash)?
+            };
+            if !present {
                 still_missing.push(h);
             }
         }
@@ -1029,6 +1160,9 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
     let mut repaired = 0usize;
     for (_blob_data, (expected, mapping)) in blobs.iter().zip(&validated_mappings) {
         if mapping.is_empty() {
+            continue;
+        }
+        if mapping.len() == 1 && mapping[0].hash == *expected && repo.has_blob(expected)? {
             continue;
         }
         let mut chunk_data_vec: Vec<Vec<u8>> = Vec::new();
@@ -2965,6 +3099,7 @@ pub(crate) async fn pull_async_with_stats(
             name: &repo_pull,
             api_key,
             emit_human_output,
+            early: None,
         },
     )
     .await?;

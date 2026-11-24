@@ -1355,6 +1355,26 @@ impl SqliteRepository {
         })
     }
 
+    /// Store blobs whose content the caller has checked against their hashes,
+    /// as the bytes they arrived in: a zstd frame, or the content itself.
+    pub fn store_encoded_blobs(&self, blobs: &[EncodedBlob]) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let db = |e: rusqlite::Error| OakError::Database(e.to_string());
+        let mut insert = conn.prepare_cached(BLOB_INSERT_SQL).map_err(db)?;
+        for blob in blobs {
+            let codec = if blob.zstd { CODEC_ZSTD } else { CODEC_RAW };
+            insert
+                .execute(params![
+                    blob.hash.as_str(),
+                    blob.stored,
+                    blob.size as i64,
+                    codec
+                ])
+                .map_err(db)?;
+        }
+        Ok(())
+    }
+
     /// Inspect an existing repository in one SQLite read transaction. Does not
     /// create a database, migrate schema, chmod, or change journal mode. Normal
     /// SQLite locking remains enabled (WAL coordination sidecars may be used).
@@ -2621,6 +2641,16 @@ const BLOB_BATCH_BUDGET_BYTES: i64 = 64 * 1024 * 1024;
 /// few-KB commit it's pure fixed cost per call — measurable as lost snapshot
 /// throughput when many tiny commits contend for the same repository.
 const BLOB_STREAMING_THRESHOLD_BYTES: i64 = 8 * 1024 * 1024;
+
+/// A blob in its stored form; see [`SqliteRepository::store_encoded_blobs`].
+pub struct EncodedBlob {
+    pub hash: Hash,
+    pub stored: Vec<u8>,
+    /// `stored` is a zstd frame of the content rather than the content.
+    pub zstd: bool,
+    /// The content's length.
+    pub size: u64,
+}
 
 const BLOB_INSERT_SQL: &str =
     "INSERT OR IGNORE INTO blobs (hash, content, size, codec) VALUES (?1, ?2, ?3, ?4)";

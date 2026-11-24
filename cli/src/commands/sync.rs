@@ -2405,7 +2405,10 @@ fn local_ancestry_has_missing_edges(
 /// manifest entries. Returns `None` when the root or any referenced subtree
 /// is missing from `trees` — the caller then falls back to walking the remote
 /// `tree` endpoint.
-fn entries_from_trees(root: &Hash, trees: &[oak_core::Tree]) -> Option<Vec<ManifestEntry>> {
+pub(crate) fn entries_from_trees(
+    root: &Hash,
+    trees: &[oak_core::Tree],
+) -> Option<Vec<ManifestEntry>> {
     use std::collections::HashMap;
     if *root == oak_core::Tree::empty_hash() {
         return Some(Vec::new());

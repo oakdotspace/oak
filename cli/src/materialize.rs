@@ -265,8 +265,9 @@ pub(crate) fn apply_manifest_unrecorded(
         // A path that this filesystem could take for another one (by case or
         // by Unicode form), a symlink, and a run under a crash test go through
         // alone, in manifest order, with everything before them on disk.
-        let alone =
-            !batch.tells_apart(&entry.path) || entry.mode == FileMode::Symlink || crash.set();
+        let alone = !batch.spellings.tells_apart(&entry.path)
+            || entry.mode == FileMode::Symlink
+            || crash.set();
         if alone {
             batch.flush(root, &staging, &replaceable_paths, &mut sink)?;
             batch.forget_dirs();
@@ -389,33 +390,15 @@ enum Written {
     Blocked,
 }
 
-/// Files gathered to be written at once. Creating, filling and renaming a
-/// small file is almost all system time, so a checkout of many files is
-/// bound by one thread's file system calls unless they overlap.
-///
-/// Within a batch no two paths can name the same file or directory on any
-/// file system, and the directories above every file already exist, so the
-/// order the files land in can't be observed.
+/// Every path and ancestor seen, case-folded, with its spelling and whether
+/// that told it apart from the ones before it.
 #[derive(Default)]
-struct WriteBatch<'a> {
-    files: Vec<(&'a ManifestEntry, std::path::PathBuf, Vec<u8>)>,
-    bytes: usize,
-    /// Directories this run has made, or found to be real directories.
-    dirs: HashSet<&'a str>,
-    /// Every path and ancestor seen, case-folded, with its spelling and
-    /// whether that told it apart from the ones before it.
-    spellings: std::collections::HashMap<String, (&'a str, bool)>,
-}
+pub(crate) struct Spellings<'a>(std::collections::HashMap<String, (&'a str, bool)>);
 
-impl<'a> WriteBatch<'a> {
-    const MAX_FILES: usize = 512;
-    const MAX_BYTES: usize = 32 * 1024 * 1024;
-    /// Fewer files than this are written on this thread.
-    const MIN_PARALLEL: usize = 8;
-
+impl<'a> Spellings<'a> {
     /// Whether `path` and its ancestors can't be another spelling of any
     /// path this manifest named before.
-    fn tells_apart(&mut self, path: &'a str) -> bool {
+    pub(crate) fn tells_apart(&mut self, path: &'a str) -> bool {
         // Unicode folding and normalization differ between file systems.
         if !path.is_ascii() {
             return false;
@@ -424,7 +407,7 @@ impl<'a> WriteBatch<'a> {
         let mut added: Vec<&'a str> = Vec::new();
         let mut rest = Some(path);
         while let Some(prefix) = rest {
-            match self.spellings.get(&prefix.to_ascii_lowercase()) {
+            match self.0.get(&prefix.to_ascii_lowercase()) {
                 Some((spelling, spelled_apart)) => {
                     // The ancestors of one spelled the same were checked when
                     // it was added.
@@ -438,11 +421,33 @@ impl<'a> WriteBatch<'a> {
             rest = prefix.rfind('/').map(|slash| &prefix[..slash]);
         }
         for prefix in added {
-            self.spellings
-                .insert(prefix.to_ascii_lowercase(), (prefix, apart));
+            self.0.insert(prefix.to_ascii_lowercase(), (prefix, apart));
         }
         apart
     }
+}
+
+/// Files gathered to be written at once. Creating, filling and renaming a
+/// small file is almost all system time, so a checkout of many files is
+/// bound by one thread's file system calls unless they overlap.
+///
+/// Within a batch no two paths can name the same file or directory on any
+/// file system, and the directories above every file already exist, so the
+/// order the files land in can't be observed.
+#[derive(Default)]
+struct WriteBatch<'a> {
+    files: Vec<(&'a ManifestEntry, std::path::PathBuf, Vec<u8>)>,
+    bytes: usize,
+    /// Directories this run has made, or found to be real directories.
+    dirs: HashSet<&'a str>,
+    spellings: Spellings<'a>,
+}
+
+impl<'a> WriteBatch<'a> {
+    const MAX_FILES: usize = 512;
+    const MAX_BYTES: usize = 32 * 1024 * 1024;
+    /// Fewer files than this are written on this thread.
+    const MIN_PARALLEL: usize = 8;
 
     fn push(
         &mut self,
@@ -2477,7 +2482,7 @@ mod tests {
 
     #[test]
     fn write_batches_tell_apart_only_paths_no_file_system_confuses() {
-        let mut batch = super::WriteBatch::default();
+        let mut batch = super::Spellings::default();
         for path in ["a/b/c", "a/b/d", "a/e", "f"] {
             assert!(batch.tells_apart(path), "{path}");
         }

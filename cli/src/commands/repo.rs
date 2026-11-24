@@ -1463,6 +1463,11 @@ async fn get_single_repo(
         }
         None => None,
     };
+    // The tree this clone will check out is known already, so its files are
+    // written as they arrive.
+    let early = plan_early_files(&repo, &repo_dir, &pull_resp, content_head)
+        .inspect_err(|_| cleanup())?
+        .map(std::sync::Arc::new);
     let initial_blob_stats = super::pull::fetch_and_store_blobs_with_stats(
         &repo,
         &pull_resp.blobs,
@@ -1473,6 +1478,7 @@ async fn get_single_repo(
             name,
             api_key: auth_token.as_deref(),
             emit_human_output: !json,
+            early: early.as_ref(),
         },
     )
     .await
@@ -1661,9 +1667,10 @@ async fn get_single_repo(
     // happened to be picked by `store_pull_response`'s scan.
     let mut materialization = if let Some(ref head) = chosen_head {
         repo.set_head(head).inspect_err(|_| cleanup())?;
-        let mut stats = write_working_directory(&repo, head, &repo_dir).inspect_err(|_| {
-            cleanup();
-        })?;
+        let mut stats = write_working_directory(&repo, head, &repo_dir, early.as_deref())
+            .inspect_err(|_| {
+                cleanup();
+            })?;
         stats.passes_observed += 1;
         stats
     } else {
@@ -2005,6 +2012,42 @@ const BULK_FLUSH_ROWS: usize = 10_000;
 /// leave the on-disk files written from a different branch than the one
 /// the user lands on (a stale-WD bug under random HashSet iteration order
 /// in `pull_resp.branches`).
+/// The files of `head`'s tree, to write while the clone downloads them.
+fn plan_early_files(
+    repo: &SqliteRepository,
+    repo_dir: &Path,
+    pull_resp: &PullResponse,
+    head: Option<&Hash>,
+) -> Result<Option<crate::early_files::EarlyFiles>> {
+    let Some(root) = head.and_then(|head| {
+        pull_resp
+            .commits
+            .iter()
+            .find(|commit| commit.hash == head.as_str())
+            .map(|commit| Hash(commit.manifest_hash.to_string()))
+    }) else {
+        return Ok(None);
+    };
+    let trees: Vec<oak_core::Tree> = pull_resp
+        .trees
+        .iter()
+        .map(super::pull::wire_to_core_tree)
+        .collect::<Result<_>>()?;
+    let Some(entries) = super::sync::entries_from_trees(&root, &trees) else {
+        return Ok(None);
+    };
+    let cone = oak_core::SparseCone::from_metadata(
+        repo.get_metadata(MetadataKey::SparsePaths)?.as_deref(),
+    );
+    let codec = repo.codec()?;
+    let encrypted = |path: &str| {
+        codec
+            .as_ref()
+            .is_some_and(|codec| codec.covering(path).is_some())
+    };
+    crate::early_files::EarlyFiles::plan(repo_dir, entries, cone.as_ref(), &encrypted)
+}
+
 async fn store_pull_response(repo: &SqliteRepository, pull_resp: &PullResponse) -> Result<usize> {
     repo.set_foreign_keys(false)?;
     let _fk_guard = super::FkGuard { repo };
@@ -2190,6 +2233,7 @@ fn write_working_directory(
     repo: &SqliteRepository,
     head: &Hash,
     repo_dir: &Path,
+    early: Option<&crate::early_files::EarlyFiles>,
 ) -> Result<CloneMaterializationCounts> {
     let commit = repo.get_commit(head)?.ok_or_else(|| {
         OakError::Server(format!(
@@ -2224,9 +2268,34 @@ fn write_working_directory(
                 .is_none_or(|(hash, mode)| *hash != e.blob_hash || *mode != e.mode)
         })
         .collect();
+    let observed_eligible = entries_to_write.len() as u64;
+    // Files written as they downloaded are this tree's if it names them with
+    // the same content and mode; anything else there goes.
+    let mut early = early.map(|early| early.finish()).unwrap_or_default();
+    let mut early_rows = Vec::new();
+    let mut early_bytes = 0u64;
+    let entries_to_write: Vec<&ManifestEntry> = entries_to_write
+        .into_iter()
+        .filter(|entry| match early.remove(&entry.path) {
+            Some(written)
+                if written.mode == entry.mode && written.row.blob_hash == entry.blob_hash =>
+            {
+                early_bytes += u64::try_from(written.row.size).unwrap_or(0);
+                early_rows.push((entry.path.clone(), written.row));
+                false
+            }
+            // Written over below.
+            Some(_) | None => true,
+        })
+        .collect();
+    for path in early.keys() {
+        let _ = fs::remove_file(repo_dir.join(path));
+    }
     let mut stats = CloneMaterializationCounts {
-        observed_eligible_paths: entries_to_write.len() as u64,
-        observed_out_of_cone_paths: (manifest.entries.len() - entries_to_write.len()) as u64,
+        written_paths: early_rows.len() as u64,
+        logical_bytes: early_bytes,
+        observed_eligible_paths: observed_eligible,
+        observed_out_of_cone_paths: manifest.entries.len() as u64 - observed_eligible,
         ..CloneMaterializationCounts::default()
     };
 
@@ -2266,7 +2335,7 @@ fn write_working_directory(
             .into_iter()
             .collect();
     let mut known_lost_skipped: Vec<String> = Vec::new();
-    let mut cache_upserts = Vec::new();
+    let mut cache_upserts = early_rows;
 
     // Validate availability before touching the working tree. This keeps a
     // malformed or incomplete pull from partially overwriting an existing

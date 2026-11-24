@@ -9,6 +9,7 @@ pub mod config_dir;
 pub mod contract;
 pub mod crypt_state;
 mod dir_listing;
+mod early_files;
 pub mod file_permissions;
 pub mod http;
 pub mod materialize;
