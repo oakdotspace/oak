@@ -24,6 +24,7 @@ A push that would go over either allowance is refused, and nothing it carried is
 | Data in one push | 25 GiB |
 | File versions in one push | 50,000 |
 | Organizations you can own | 10 |
+| Organizations you can own with no repositories | 3 |
 
 ## Request rates
 
