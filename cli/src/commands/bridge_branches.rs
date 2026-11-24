@@ -427,7 +427,8 @@ fn safe_path(path: &str) -> bool {
         && p.components().all(|c| match c {
             std::path::Component::Normal(part) => {
                 let part = part.to_string_lossy();
-                !part.eq_ignore_ascii_case(".oak") && !part.eq_ignore_ascii_case(".git")
+                !oak_core::is_metadata_dir_component(&part, ".oak")
+                    && !oak_core::is_metadata_dir_component(&part, ".git")
             }
             _ => false,
         })

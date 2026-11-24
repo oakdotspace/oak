@@ -327,9 +327,23 @@ pub fn validate_tree_path(path: &str) -> Result<()> {
 /// Whether `component` names the metadata directory `dir` (`.oak` or `.git`)
 /// on some filesystem a working tree can live on. Case-insensitive, and
 /// ignoring the trailing dots and spaces Windows strips, because `.OAK` and
-/// `.oak.` open the same directory on default macOS and Windows volumes.
+/// `.oak.` open the same directory on default macOS and Windows volumes. So
+/// do characters those filesystems fold to ASCII (the Kelvin sign is a `k` on
+/// APFS) and, on HFS+, invisible characters, which it ignores.
 pub fn is_metadata_dir_component(component: &str, dir: &str) -> bool {
     component
+        .chars()
+        .filter(|c| {
+            !matches!(c,
+                '\u{200c}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'
+                | '\u{206a}'..='\u{206f}'
+                | '\u{feff}')
+        })
+        // The only non-ASCII character that lowercases to an ASCII one.
+        .map(|c| if c == '\u{212a}' { 'k' } else { c })
+        .collect::<String>()
         .trim_end_matches(['.', ' '])
         .eq_ignore_ascii_case(dir)
 }
@@ -1964,6 +1978,12 @@ mod tests {
             ".oakroot ",
             "roots/stable/.oakroot",
             ".oakroot/x",
+            ".oa\u{212a}/hooks/pre-commit",
+            ".OA\u{212a}/attributes",
+            ".oa\u{212a}root",
+            "sub/.oa\u{212a}/oak.db",
+            ".o\u{200c}ak/hooks/pre-commit",
+            ".g\u{200d}it/config",
         ] {
             assert!(
                 worktree_path_problem(bad).is_some(),
