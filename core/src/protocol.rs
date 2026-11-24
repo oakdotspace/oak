@@ -139,11 +139,6 @@ pub struct CreateRepoRequest {
 // Shared object carriers
 // ---------------------------------------------------------------------------
 
-/// What a push answers when the repo takes only commits with a verified
-/// signature (428). Nothing else answers it, so the refusal can be told
-/// without reading its body.
-pub const SIGNATURES_REQUIRED_STATUS: u16 = 428;
-
 /// Commit data for transfer.
 #[derive(Serialize, Deserialize, Clone)]
 pub struct CommitData {
@@ -161,12 +156,6 @@ pub struct CommitData {
     pub message: Option<String>,
     pub timestamp: String,
     pub files: Vec<FileChangeData>,
-    /// An SSH signature (armored) over the commit's
-    /// `commit_signature::statement`, sent with a push. Not part of the
-    /// commit: its hash is the same with or without one, and servers that
-    /// don't know the field ignore it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub signature: Option<String>,
 }
 
 /// File change data.
@@ -1580,7 +1569,6 @@ mod tests {
                     new_mode: f.new_mode.map(|mode| file_mode_to_wire(mode).to_string()),
                 })
                 .collect(),
-            signature: None,
         }
     }
 

@@ -40,7 +40,6 @@ Oak has repositories, branches, push, pull and diff, but some of git's defaults 
 | `git reset --hard` | `oak reset` | Discards uncommitted changes. |
 | `git log` | `oak log` | `-S` / `-G` pickaxe search work as in Git. |
 | `git blame` | `oak blame` | `-L` works as in Git, for line numbers. |
-| `git commit -S` | `oak key use <key>` | `oak push` then signs the commits it sends. See [signing](signing.md). |
 | `git rev-parse HEAD` | `oak hash` | |
 | `git archive` | `oak export --tree-only` | Writes one commit's files to a directory. |
 | `.gitignore` | `.oakignore` | Same syntax. Oak reads `.gitignore` when there's no `.oakignore`. |

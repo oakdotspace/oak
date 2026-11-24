@@ -48,7 +48,6 @@ Sends the branch's new commits and its description to the server. Only chunks th
 |---|---|
 | First push of a repository made with `oak init` | `oak push --repo <org>/<name>`, or answer the prompt on a terminal. |
 | Refused because the branch moved on the server | `oak pull`, then push again. |
-| Refused because the repository takes only signed commits | Set up a [signing key](signing.md), then push again. |
 | Overwrite the branch on the server | `oak push --force` |
 | See what would be sent | `oak push --plan --json` |
 

@@ -2970,29 +2970,6 @@ fn main() {
             rt.block_on(commands::whoami::run(&remote, json))
         })(),
 
-        Commands::Key { action } => (|| match action {
-            KeyCommands::Add {
-                path,
-                title,
-                remote,
-                json,
-            } => {
-                let remote = remote_arg_or_env_or_default(remote.as_deref())?;
-                rt.block_on(commands::key::add(&remote, &path, title, json))
-            }
-            KeyCommands::List { remote, json } => {
-                let remote = remote_arg_or_env_or_default(remote.as_deref())?;
-                rt.block_on(commands::key::list(&remote, json))
-            }
-            KeyCommands::Remove { id, remote, json } => {
-                let remote = remote_arg_or_env_or_default(remote.as_deref())?;
-                rt.block_on(commands::key::remove(&remote, id, json))
-            }
-            KeyCommands::Use { path, off: _, json } => {
-                commands::key::use_key(path.as_deref(), json)
-            }
-        })(),
-
         Commands::Repo {
             action:
                 RepoCommands::List {
@@ -3617,7 +3594,6 @@ fn help_groups() -> Vec<HelpGroup> {
                 ("login", "Log in to an Oak server"),
                 ("logout", "Log out of an Oak server"),
                 ("whoami", "Show the logged-in username"),
-                ("key", "Manage the SSH keys that sign your commits"),
                 ("crypt", "Encrypted files and folders"),
                 ("device", "This machine's key for encrypted paths"),
                 ("auth", "Show which credential is in use and who you are"),

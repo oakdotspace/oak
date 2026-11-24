@@ -429,7 +429,6 @@ pub mod integrity;
 // Shared key bindings for the full-screen viewers (`oak log`, `oak diff`).
 pub mod approve;
 pub mod group;
-pub mod key;
 pub mod keys;
 pub mod known_loss;
 pub mod log;
@@ -460,7 +459,6 @@ pub mod restricted;
 pub mod retention;
 pub mod review;
 pub mod root;
-pub mod signing;
 pub mod site;
 pub mod skill;
 pub mod sparse;

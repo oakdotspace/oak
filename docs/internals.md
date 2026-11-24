@@ -42,8 +42,6 @@ Access is given to [groups](groups.md). A repository is readable by the groups a
 
 [Encrypted paths](encrypted-paths.md) are encrypted on your machine, names included, so the server stores and serves only ciphertext for them. Nothing else in a repository is encrypted that way.
 
-A commit can be [signed](signing.md) with an SSH key. The signature travels beside the commit, so signing doesn't change its hash.
-
 ## Timelines and marks
 
 [Roots](roots.md) are separate timelines inside one repository, each with its own head. A root started from a `main` commit is a release line.

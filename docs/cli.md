@@ -79,18 +79,6 @@ oak auth status [--json] [-r URL]
 
 Show which credential the CLI would use (`OAK_API_KEY`, the checkout's key, or your login) and who the server says it belongs to. Never prints the secret.
 
-### oak key
-
-```text
-oak key add PATH [--title NAME] [-r URL] [--json]
-oak key list [-r URL] [--json]
-oak key remove ID [-r URL] [--json]
-oak key use PATH [--json]
-oak key use --off
-```
-
-Manage the SSH keys that [sign your commits](signing.md). `add` registers a public key with your account (give it the `.pub` file, or the private key beside one), `list` shows the registered keys and which key this machine signs with, and `remove` takes one off. `use` picks the local key `oak push` signs with; `--off` stops signing.
-
 ### oak repo list
 
 ```text
@@ -342,7 +330,7 @@ One JSON document with the repository's state and `recommended_next_commands`. `
 oak push [--repo ORG/REPO] [-f] [--json] [--plan --json] [-r URL]
 ```
 
-Publish the current branch, signing its new commits when [`oak key use`](signing.md) has picked a key. `--repo` (or `OAK_REPO`) links a new repo on its first push without a prompt; the organization must exist, and the repo is created. `-f` overwrites a diverged remote branch. `--plan --json` reports what would be sent without sending it; before a first push, add `--repo ORG/REPO` to name the destination (nothing is linked or created).
+Publish the current branch. `--repo` (or `OAK_REPO`) links a new repo on its first push without a prompt; the organization must exist, and the repo is created. `-f` overwrites a diverged remote branch. `--plan --json` reports what would be sent without sending it; before a first push, add `--repo ORG/REPO` to name the destination (nothing is linked or created).
 
 ### oak pull
 

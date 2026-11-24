@@ -40,9 +40,9 @@ zstd = { version = "0.14", optional = true }
 sha2 = { version = "0.11", optional = true }
 # Parallel hashing/encoding for batched blob writes in the SQLite backend.
 rayon = { workspace = true, optional = true }
-# Ed25519 and ECDSA P-256 for SSH signatures (releases and commits).
+# Ed25519 for release signatures (SSH signatures from a security key) and key
+# lists.
 ed25519-dalek = { version = "2", default-features = false, features = ["alloc"], optional = true }
-p256 = { version = "0.14", default-features = false, features = ["ecdsa"], optional = true }
 data-encoding = "2.11"
 # Encrypted paths (feature `crypt`): age wraps folder keys to devices,
 # AES-SIV encrypts names, ChaCha20-Poly1305 encrypts contents.
@@ -60,9 +60,9 @@ default = ["local-repo", "ssh-signature"]
 # what the `oak` CLI uses. Depend with `default-features = false` to get only
 # the data model + hashing (no rusqlite), which is what the Oak server does.
 local-repo = ["dep:rusqlite", "dep:zstd", "dep:rayon", "dep:sha2", "dep:libc"]
-# Verifying SSH signatures (`ssh-keygen -Y sign`): release manifests
-# (`release_signature`) and commits (`commit_signature`).
-ssh-signature = ["dep:sha2", "dep:ed25519-dalek", "dep:p256"]
+# Ed25519 checks: release manifests signed with `ssh-keygen -Y sign` on a
+# security key (`release_signature`), and encrypted paths' key lists.
+ssh-signature = ["dep:sha2", "dep:ed25519-dalek"]
 # Encrypt and decrypt encrypted paths, and this machine's device identity.
 # Without it the crate still recognises encrypted names, blobs and notes and
 # verifies key lists, which is all a server needs.

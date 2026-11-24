@@ -1,7 +1,5 @@
 pub mod change_set;
 pub mod chunking;
-#[cfg(feature = "ssh-signature")]
-pub mod commit_signature;
 pub mod crypt;
 pub mod diff;
 pub mod error;
@@ -21,8 +19,6 @@ pub mod release_signature;
 /// logic with no I/O, so it is available to both the CLI client and any
 /// server-side consumer without the `local-repo` feature.
 pub mod sparse;
-#[cfg(feature = "ssh-signature")]
-pub mod ssh_signature;
 pub mod tree;
 /// Views: pruned, hash-verifiable slices of a repository (partial clones,
 /// restricted readers). Pure tree logic, no I/O.

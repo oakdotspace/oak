@@ -159,7 +159,6 @@ Small receipts (`schema_version`, `kind`, the operation's own result,
 | `oak restore [PATHS] --force --json` | `restore` | same as `reset` |
 | `oak split --plan FILE --json` | `split` | `branch`, `dry_run`, `written`, `branches` (`name`, `head`) |
 | `oak whoami --json` | `whoami` | `remote`, `username`, `device` (`name`, `fingerprint`, when there is one) |
-| `oak key use PATH --json` | `signing_key` | `key`, `fingerprint` |
 | `oak sparse set\|add\|remove\|disable --json` | `sparse` | `sparse`, `paths` (the stored scope, as `oak sparse list --json`) |
 
 `oak status --reconcile --json` reconciles, then prints the ordinary status
@@ -293,8 +292,6 @@ These are interactive without flags and will hang or fail unattended:
   preload requests in flight at once (default 3).
 - `OAK_ALLOW_PARTIAL_CLONE` — recovery only: skip blobs a broken server failed
   to ship instead of erroring.
-- `OAK_SIGNING_KEY` — SSH key file that signs the commits you push, instead
-  of `oak key use`'s (`off` signs nothing).
 - `OAK_DEVICE_KEY` / `OAK_DEVICE_KEY_FILE` — a device key (`oak device new`)
   to open encrypted paths with. Secret: never print it.
 - `OAK_GITHUB_TOKEN` (then `GITHUB_TOKEN`, `GH_TOKEN`), or `OAK_GITHUB_APP_ID`

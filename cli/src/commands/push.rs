@@ -118,7 +118,6 @@ fn commit_to_wire(commit: &oak_core::Commit) -> CommitData {
                     .map(|mode| oak_core::protocol::file_mode_to_wire(mode).to_string()),
             })
             .collect(),
-        signature: None,
     }
 }
 
@@ -5617,9 +5616,8 @@ async fn push_async_with_endpoint_outcome(
         pb.finish_and_clear();
     }
 
-    let mut commit_data: Vec<CommitData> = commits.iter().map(commit_to_wire).collect();
+    let commit_data: Vec<CommitData> = commits.iter().map(commit_to_wire).collect();
     admit_outgoing_wire_objects(&commit_data, &trees)?;
-    super::signing::sign_outgoing(&commits, &mut commit_data)?;
     let intended_published_head = commit_data.last().map(|commit| Hash(commit.hash.clone()));
     let (publication_reconciliation_commands, publication_reconciliation_note) =
         publication_reconciliation_context(repo, remote, branch_name)?;
@@ -6098,9 +6096,6 @@ async fn push_async_with_endpoint_outcome(
                     ));
                 }
                 reject_and_retire_publication_attempt(&mut publication_attempt);
-                if status.as_u16() == oak_core::protocol::SIGNATURES_REQUIRED_STATUS {
-                    return Err(super::signing::required());
-                }
                 let sent = ordinary_request.commits.iter().flat_map(|c| &c.files);
                 return Err(OakError::Server(
                     refusal_text(

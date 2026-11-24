@@ -76,10 +76,6 @@ groups	json
 hash	exempt	prints one bare commit hash, already machine-readable
 import	json	
 init	json	
-key add	json	
-key list	json	
-key remove	json	
-key use	json	
 log	json	
 login	exempt	interactive browser/device flow
 logout	exempt	interactive credential removal; no state an agent needs back

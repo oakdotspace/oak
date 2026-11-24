@@ -24,13 +24,12 @@ With two keys, **Turn off password sign-in** stops the password from working, re
 
 ## Confirming it's you
 
-An account with keys is asked to confirm it's you before changing how it signs in, its email, its [signing keys](signing.md) or its GitHub link, or being deleted, unless it did so in the last 15 minutes.
+An account with keys is asked to confirm it's you before changing how it signs in, its email or its GitHub link, or being deleted, unless it did so in the last 15 minutes.
 
 ## Other keys
 
 | Key | For |
 |---|---|
 | Passkey or security key | Signing in to oak.space. This page. |
-| [Signing key](signing.md) | An SSH key that signs your commits. |
 | [Device key](encrypted-paths.md) | Opens encrypted paths on one machine. |
 | [API key](api-keys.md) | A token for scripts and agents. |

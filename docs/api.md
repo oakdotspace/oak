@@ -33,8 +33,6 @@ When the server can't read its storage it answers with a 5xx, never with an empt
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/whoami` | The user (or organization agent) behind the token. |
-| `GET` `POST` | `/signing-keys` | List or add your [signing keys](signing.md) (`title`, `public_key`). Needs a login session. |
-| `DELETE` | `/signing-keys/{id}` | Remove a signing key. |
 | `GET` | `/version` | Server version. |
 | `GET` | `/api-keys` | Your personal API keys (prefixes only). |
 | `POST` | `/api-keys` | Create a key: `{"name", "scope": "full"\|"read", "repo"?: "owner/name", "expires_in"?, "org"?, "groups"?}` (see [API keys](api-keys.md)). Returns the full key **once**. |
@@ -90,7 +88,6 @@ When the server can't read its storage it answers with a 5xx, never with an empt
 |---|---|---|
 | `POST` | `/{owner}/{name}/commits/info` | Commits for a list of hashes, with their trees unless `"metadata_only": true`. `"base": HASH` names a commit you hold the whole tree of; directories that are the same in it are left out. `"first_parent": N` with one hash walks back from it instead (up to 200; `first_parent.next` continues). If some directory is hidden from you, only metadata requests are answered, and commits that changed a hidden directory are left out. |
 | `POST` | `/{owner}/{name}/commits/{hash}/revert` | Land a commit that undoes `{hash}` on its branch. `409` if the affected files have changed since. |
-| `GET` | `/{owner}/{name}/commits/{hash}/signature` | What the server made of a commit's [signature](signing.md), and the text it covers. |
 | `GET` | `/{owner}/{name}/tree/{commit}` | The root directory listing at a commit. |
 | `GET` | `/{owner}/{name}/tree/{commit}/{path}` | A subdirectory listing. |
 | `GET` | `/{owner}/{name}/raw/{commit}/{path}` | A file's bytes at a commit. |
