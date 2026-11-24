@@ -1,6 +1,6 @@
 # Oak command reference
 
-First compiled from `oak <command> --help` at v0.101 and updated incrementally since; `oak <command> --help` on your installed version is authoritative. Global: `oak [--timings] <command>`.
+`oak <command> --help` on your installed version is authoritative. Global: `oak [--timings] <command>`.
 
 ## Contents
 
@@ -11,8 +11,8 @@ First compiled from `oak <command> --help` at v0.101 and updated incrementally s
 - [History & inspection](#history--inspection): log, blame, hash, agent state, doctor file/tree/refs
 - [Sparse checkouts](#sparse-checkouts): sparse, restricted content
 - [Sync with the server](#sync-with-the-server): push, pull, fetch
-- [Account & repos](#account--repos): login/logout/whoami, auth status, repo list, repo visibility
-- [Groups and path rules](#groups-and-path-rules): groups, group, access, owners, approve, partial checkouts, repo move/adopt
+- [Account & repos](#account--repos): key, login/logout/whoami, auth status, repo list, repo visibility
+- [Groups and path rules](#groups-and-path-rules): groups, group, access, owners, encrypted paths (crypt, device), approve, partial checkouts, repo move/adopt
 - [Roots](#roots): root list, show, create, archive, pull, push (separate timelines, release lines)
 - [Marks](#marks): mark list, show, create, move, rollback, moves, log, follow (what has passed what; deploys)
 - [Sites](#sites): Oak Pages
@@ -252,7 +252,7 @@ not migrate or backfill them.
 
 ## Branches & tasks
 
-### oak branch [list|show|diff|review|triage|rename|close] [--json]
+### oak branch [list|show|diff|review|wait|triage|rename] [--json]
 - bare / `list` — list branches; `--show-current` prints the current name
 - `show NAME` — one branch
 - `diff NAME` — checkout-free diff summary of a branch in this checkout;
@@ -263,9 +263,7 @@ not migrate or backfill them.
 - `triage` — batch analysis over the open branches (`--against`,
   `--status closed|all`, `--only BUCKET`, `--limit`, `--analysis-depth`);
   output is always JSON
-- `rename OLD NEW`
-- `close [NAME]` — alias for `oak close` with the same arguments, output and
-  exit codes
+- `rename OLD NEW` — turned off for now (the server answers 503)
 
 Remote review and triage prepare source/target trees and the exact verified
 merge-base tree closure through the existing commit-info endpoint. Shared bases
@@ -286,7 +284,7 @@ fetch arbitrary ancestry or all base blob contents: missing ancestry, denied or
 missing objects, budget exhaustion, and missing merge-content bytes remain
 explicit failures/unavailable evidence, never a clean merge certification.
 
-### oak start "SUMMARY" [--name NAME] [--dir DIR] [--no-push] [--no-build-cache] [--json]
+### oak start "SUMMARY" [--name NAME] [--dir DIR] [--private PATH] [--unlock PATH]... [--no-push] [--no-build-cache] [--json]
 Begin a task in one step, always in a new worktree: make a checkout beside
 this one (`../<checkout>-<branch>`, or `--dir`; run inside a worktree, it
 still goes beside the ordinary checkout) and create a branch there from
@@ -580,11 +578,12 @@ sidecars while keeping its normal locking and read-snapshot semantics.
 
 ## Sparse checkouts
 
-A Perforce-style partial checkout: the cone is your client view, and the
-server's ownership boundaries play the part of protections.
+A partial checkout of some directories. In a clone made with `--path` against
+a current server it is a view, and [Partial checkouts](#partial-checkouts-views)
+says how a change works there; the rest of this section is the cone an
+ordinary checkout gets from `oak sparse set`.
 
 ```bash
-oak clone acme/monorepo --path services/billing,libs/shared  # download only these
 oak sparse add docs/api        # widen: downloads + writes docs/api, then re-syncs
 oak sparse set services/billing # narrow: removes the other paths from disk
 oak sparse remove docs/api     # drop one prefix from the cone
@@ -610,9 +609,10 @@ returns to a full checkout; each re-syncs the working tree in place.
   out-of-cone path stops with "widen the cone with `oak sparse add <path>`".
 
 ### Restricted (server-withheld) content
-Files under a path you aren't granted on keep their names and hashes (so
-clone/pull verify) but their content is withheld. Clone, pull and switch
-skip them with `N file(s) are under restricted paths — content withheld by
+Clones of a repo with directories you can't read leave those directories out
+(a view). In an older full checkout, files under such a path keep their names and hashes but their content is
+withheld, and `oak pull` turns the checkout into a partial one once your work
+is pushed. Pull and switch skip them with `N file(s) are under restricted paths — content withheld by
 the server (ask an org admin for access)`; status and commit never treat
 them as deleted, and commits carry them forward unchanged. Restoring one, or
 a merge conflict on one, fails with the same access message. Changes you
@@ -673,7 +673,8 @@ asks the person for a touch per commit, so expect the push to wait.
 
 ### oak login / logout / whoami [-r URL]
 Authenticate against an Oak server; `whoami` prints the logged-in username
-(`--json`: `remote`, `username`).
+(`--json`: `remote`, `username`, and `device` when this machine has a device
+key). `oak login` signs in through a browser, by password, GitHub or a passkey.
 
 ### oak auth status [-r URL] [--json]
 Which credential is in use (its source, never the secret) and who you are.
@@ -747,9 +748,8 @@ oak owners apps/web/src/app.ts --json     # `path_rule`: the deepest rule coveri
 oak owners --branch --json                # what the current branch touches, with approval state
 ```
 
-Path rules are shown and edited on the folders in the repo's file list on
-the web (a badge on each folder that has one), or over the API, never in a
-commit. Principals are `@group/name`, `@name` for one person, `*` for every
+Path rules are edited in the repo's Settings → Access on the web, or over the
+API, never in a commit. Principals are `@group/name`, `@name` for one person, `*` for every
 repo reader and `@public` for anyone; `@team/name` still reads as
 `@group/name`.
 
@@ -768,6 +768,8 @@ oak crypt grant DIR --fingerprint FP      # the key, to a device a person has ch
 oak crypt revoke DIR @user --json         # take it back; new key version
 oak crypt rotate DIR [--rewrite] --json   # new key version; --rewrite recommits every file
 oak device init                           # this machine's key (also `oak crypt init`)
+oak device list|new|use|forget|remove     # your devices; a key for an agent; SSH or hardware keys
+oak crypt recovery show|set|clear --org ORG   # the organization's offline recovery key
 oak start "..." --unlock DIR              # a task in there: check it out in the worktree
 oak desc --private DIR "..."              # the note only key holders read
 oak start "..." --private DIR             # the summary as a note, with a generated branch name
@@ -979,7 +981,7 @@ oak mark watch web [--log] [--timeout S] [--json]   # follow its run; exit 0 pas
   `OAK_MOVE_ID`, `OAK_MOVE_KIND`, `OAK_LINE` and `OAK_REPO_ID`, and files the
   mark's log there: "deploying (move #N …)", then "live (move #N)" or
   "failed (move #N)" followed by the output's tail. Newest move
-  wins; the state file makes restarts safe. `--once` exits after one move (0
+  wins; the state file makes restarts safe. `--once` exits after one event (0
   when none came). Under `--json` the script's stdout goes to stderr.
 - Scripts mark steps with `::step <name>` lines. While one runs, the
   follower replaces its log every ~5 s and at each step:

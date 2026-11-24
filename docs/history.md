@@ -12,7 +12,7 @@ oak log src/parser/            # only commits touching these paths
 oak log --json                 # machine-readable
 ```
 
-On your branch, the log shows your checkpoints. `main`'s history (the History tab on oak.space, or `oak log --remote`) is one squash commit per merged branch, with that branch's description as its message.
+On your branch, the log shows your checkpoints. `main`'s history (the History tab on oak.space, or `oak log --remote`) is one squash commit per merged branch, with that branch's description as its message. On oak.space, a [signed commit](signing.md) says Verified or Unverified.
 
 The viewer takes arrow, vi and emacs keys; `?` lists them. See [reviewing](reviewing.md).
 

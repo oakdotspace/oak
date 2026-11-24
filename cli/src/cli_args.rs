@@ -35,8 +35,8 @@ Exit codes:
     evidence of missing content — narrow the scope, e.g. `--shallow`/`--depth`)
 
 Partial clones:
-  oak clone <org>/<repo> --path <prefix>   sparse (partial) clone, Perforce-style
-  oak sparse                               manage the checked-out cone
+  oak clone <org>/<repo> --path <prefix>   clone only these directories
+  oak sparse                               show or change them
   OAK_ALLOW_PARTIAL_CLONE=1                 recovery: skip blobs a broken server
                                            failed to ship (instead of erroring)";
 
@@ -83,9 +83,8 @@ pub(super) enum Commands {
 
     /// Create a local checkpoint within the current branch.
     ///
-    /// Local commits no longer carry messages — branch descriptions are the
-    /// source of truth for "what happened." Set the current branch's
-    /// description with `oak desc "..."`.
+    /// Commits carry no message. The branch description says what the branch
+    /// does: set it with `oak desc "..."`.
     Commit {
         /// Commit only changes under these paths (files or directories).
         /// With no paths, every change in the working tree is committed.
@@ -647,12 +646,16 @@ pub(super) enum Commands {
         action: RootCommands,
     },
 
-    /// Manage a sparse (partial) checkout — Perforce-style.
+    /// Manage a sparse (partial) checkout
     ///
-    /// A sparse checkout scopes the working tree to a set of path prefixes
-    /// (the "cone"). Files outside the cone aren't written to disk and their
-    /// content isn't downloaded, but they stay in the repo and commits carry
-    /// them forward untouched. With no subcommand, prints the active cone.
+    /// A sparse checkout holds only some directories (the "cone"). Files
+    /// outside it aren't written to disk and their content isn't downloaded,
+    /// but they stay in the repo and commits leave them as they are. With no
+    /// subcommand, prints the cone.
+    ///
+    /// In a clone made with `--path`, a change fetches the checkout again, so
+    /// commit and push first. `disable` is refused there: clone again with
+    /// `--path /` for everything.
     Sparse {
         #[command(subcommand)]
         action: Option<SparseCommands>,
@@ -792,11 +795,10 @@ pub(super) enum Commands {
 
     /// List a repo's path rules and the groups that own them
     ///
-    /// List a repo's ownership boundaries: each directory or file with its
-    /// owner group, whether a change there needs that group's approval
-    /// (`required`, `advisory` or `off`), and who may read and write it.
-    /// Boundaries live on the server; ones over paths you can't read aren't
-    /// listed.
+    /// Each rule is a directory or file with its owner group, whether a change
+    /// there needs that group's approval (`required`, `advisory` or `off`),
+    /// and who may read and write it. Rules live on the server; ones over
+    /// paths you can't read aren't listed.
     Access {
         /// The repository as OWNER/NAME, instead of this checkout's.
         #[arg(long, value_name = "OWNER/NAME")]
@@ -818,10 +820,10 @@ pub(super) enum Commands {
 
     /// Show who owns a path, or what this branch touches
     ///
-    /// Who owns a path: the deepest ownership boundary covering it. With
-    /// --branch, the boundaries the current branch touches, with their owner
-    /// groups, approval settings and approval state (the same block rides on
-    /// `oak finish --json` and `oak merge --json`). Read-only.
+    /// The deepest path rule covering a path says who owns it. With --branch,
+    /// the rules the current branch touches, with their owner groups, approval
+    /// settings and approval state (the same block is in `oak finish --json`
+    /// and `oak merge --json`). Read-only.
     Owners {
         /// A repo-relative path.
         #[arg(
@@ -831,7 +833,7 @@ pub(super) enum Commands {
         )]
         path: Option<String>,
 
-        /// The boundaries the current branch touches.
+        /// The path rules the current branch touches.
         #[arg(long)]
         branch: bool,
 
@@ -952,7 +954,7 @@ pub(super) enum Commands {
 
     /// Approve a branch's changes in paths your groups own
     ///
-    /// Where a boundary's approval setting is `required`, `oak merge` is
+    /// Where a path rule's approval setting is `required`, `oak merge` is
     /// refused (HTTP 409, `approvals_required`) until someone in its owner
     /// group, who didn't work on the branch, approves the branch's changes
     /// there. Editing them needs a new approval; other pushes keep it.
@@ -961,7 +963,7 @@ pub(super) enum Commands {
     /// created with the `Review` scope under Settings → API keys
     /// (`OAK_API_KEY=<key> oak approve`). `oak login` tokens, ordinary keys and
     /// org agents' keys are refused. With no --path, approves every touched
-    /// boundary you may. Run from a checkout, or name the target with --repo.
+    /// rule you may. Run from a checkout, or name the target with --repo.
     Approve {
         /// The branch (defaults to the current one).
         #[arg(value_name = "BRANCH", conflicts_with = "branch_flag")]
@@ -971,7 +973,7 @@ pub(super) enum Commands {
         #[arg(long = "branch", value_name = "NAME")]
         branch_flag: Option<String>,
 
-        /// Approve one boundary, named by its path (a directory or file).
+        /// Approve one path rule, named by its path (a directory or file).
         #[arg(long = "path", value_name = "PATH")]
         boundary: Option<String>,
 
@@ -1130,8 +1132,7 @@ pub(super) enum Commands {
     /// Upgrade oak to the latest version
     ///
     /// Downloads the latest release from oak.space and checks its signature
-    /// before replacing this binary. There is one release line, published
-    /// daily.
+    /// before replacing this binary. There is one release line.
     Upgrade {
         /// Skip confirmation prompt (also -y/--yes)
         #[arg(short, long, visible_short_alias = 'y', visible_alias = "yes")]
@@ -1180,7 +1181,7 @@ pub(super) enum Commands {
         )]
         remote: Option<String>,
 
-        /// Emit machine-readable JSON (`remote`, `username`).
+        /// Emit machine-readable JSON (`remote`, `username`, `device`).
         #[arg(long)]
         json: bool,
     },
@@ -1196,7 +1197,7 @@ pub(super) enum Commands {
         action: KeyCommands,
     },
 
-    /// List repositories on an Oak server (read-only)
+    /// List, move, or change the visibility of repositories
     Repo {
         #[command(subcommand)]
         action: RepoCommands,
@@ -1481,9 +1482,10 @@ pub(super) enum BridgeCommands {
     /// schedule; a run with nothing new changes nothing.
     ///
     /// The first run takes the git repository as a URL or a path and
-    /// remembers it. The git branch must be empty or one this command wrote:
-    /// it only moves the branch forward, and stops if the branch holds
-    /// commits that didn't come from Oak.
+    /// remembers it. The git branch can be empty, one this command wrote, or
+    /// the history the Oak repository was imported from. It only moves the
+    /// branch forward, and stops if the branch holds other commits that didn't
+    /// come from Oak.
     ///
     /// What has been sent is recorded in the git repository under
     /// refs/oak/bridge, so any full clone can carry on from the last run. A
@@ -1526,16 +1528,21 @@ pub(super) enum BridgeCommands {
     /// on main it is based on, so the git branch only moves forward.
     ///
     /// On github.com, with a token in OAK_GITHUB_TOKEN, GITHUB_TOKEN or
-    /// GH_TOKEN, each branch gets a pull request whose title and body are the
+    /// GH_TOKEN, or a GitHub App in OAK_GITHUB_APP_ID and OAK_GITHUB_APP_KEY,
+    /// each branch gets a pull request whose title and body are the
     /// branch's description. A pull request merged or closed on GitHub
     /// closes its Oak branch, and an Oak branch merged or closed in Oak
     /// closes its pull request and removes its git branch.
     ///
     /// Commits pushed to oak/NAME in git come back: the files they changed
     /// are written to the Oak branch as one commit by the last git commit's
-    /// author. If both sides changed the same file, or the git branch was
-    /// rewritten or had main merged into it, the branch is left alone and
-    /// the run says why.
+    /// author. Main merged into the git branch is merged into the Oak branch,
+    /// and a pull request opened in git gets an Oak branch of the same name.
+    /// If both sides changed the same file, or the git branch was rewritten,
+    /// the branch is left alone and the run says why.
+    ///
+    /// While git leads main, a merge asked for with `oak merge` is made here,
+    /// by squash-merging the branch's pull request on GitHub.
     Branches {
         /// For this branch, put Oak's files on top of whatever the git
         /// branch holds, keeping git's commits only as history. Repeatable.
@@ -1604,9 +1611,10 @@ pub(super) enum BridgeCommands {
     /// Show or set which side leads main
     ///
     /// `git`: the git repository's branch is the source of main. `oak
-    /// bridge pull` brings its commits in, and merges, uploads and reverts
-    /// on the server are refused, so the two can't go separate ways. Use
-    /// this while a team still merges in git.
+    /// bridge pull` brings its commits in. Uploads and reverts on the
+    /// server are refused, so the two can't go separate ways, and `oak merge`
+    /// asks for the merge to be made in git by `oak bridge branches`. Use this
+    /// while a team still merges in git.
     ///
     /// `oak`: main is made here, and `oak bridge push` sends it to git.
     ///
@@ -2175,7 +2183,7 @@ pub(super) enum RepoCommands {
     /// Move a repo, with history, into another repo
     ///
     /// Move a repo, with its history, into a directory of another repo. The
-    /// source is archived and records where it went; the directory gets an path
+    /// source is archived and records where it went; the directory gets a path
     /// rule owned by --owner-group. Org owners and admins only; with the
     /// default force policy the start has to come from the web.
     Move {
@@ -3008,7 +3016,7 @@ pub(super) enum SiteCommands {
         target: SiteTargetArgs,
     },
 
-    /// Delete a site; its name becomes available to others
+    /// Delete a site; its organization keeps the name for 30 days
     #[command(alias = "delete")]
     Rm {
         name: String,

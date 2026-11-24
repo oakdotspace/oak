@@ -12,7 +12,7 @@ Oak doesn't run agents or make AI calls on your behalf, and it doesn't train on 
 4. **Merging squashes.** A merged branch becomes one commit on `main` whose message is the branch description.
 5. **You don't need the whole repo.** [Shallow and sparse clones](sparse-clones.md) leave out history or folders, and [`oak ls --remote` and `oak cat --remote`](remote-inspection.md) read a repo without cloning it.
 
-Around that, oak.space has [groups](groups.md) and [path rules](path-permissions.md) for who can see and change each folder, [encrypted paths](encrypted-paths.md) for files the server can't read, [marks](marks.md) for recording what passed and what's deployed, [roots](roots.md) for separate timelines, [Pages](pages.md) for static sites, [webhooks](webhooks.md) and an [HTTP API](api.md).
+Around that, oak.space has [groups](groups.md) and [path rules](path-permissions.md) for who can see and change each folder, [encrypted paths](encrypted-paths.md) for files the server can't read, [signed commits](signing.md), [marks](marks.md) for recording what passed and what's deployed, [roots](roots.md) for separate timelines, [Pages](pages.md) for static sites, [webhooks](webhooks.md) and an [HTTP API](api.md).
 
 ## Where to start
 

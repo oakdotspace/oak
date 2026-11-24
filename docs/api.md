@@ -18,13 +18,15 @@ Requests without a token can read public resources only.
 
 **Format:** request and response bodies are JSON (`Content-Type: application/json`). `{owner}` is an organization slug (including personal organizations, which are named after their user).
 
-**Errors** use the usual status codes: `400` bad request, `401` not signed in, `403` signed in but not allowed (including a key missing a scope), `404` not found (also returned for things you can't see), `409` conflict, `412` precondition failed, `503` temporarily unavailable. The body looks like:
+**Errors** use the usual status codes: `400` bad request, `401` not signed in, `403` signed in but not allowed (including a key missing a scope), `404` not found (also returned for things you can't see), `409` conflict, `410` content a [retention rule](retention.md) has expired, `412` precondition failed, `429` too many requests (see [limits](limits.md)), `500` something went wrong on our side, `503` temporarily unavailable. The body looks like:
 
 ```json
 { "error": "human-readable message" }
 ```
 
-Some errors add a machine-readable `code` and `retryable: true`.
+Some errors add a machine-readable `code` and `retryable: true`. A `429`, or a `503` sent because the server is busy, has a `Retry-After` header.
+
+When the server can't read its storage it answers with a 5xx, never with an empty file or an empty listing.
 
 ## Account and keys
 
@@ -33,11 +35,12 @@ Some errors add a machine-readable `code` and `retryable: true`.
 | `GET` | `/whoami` | The user (or organization agent) behind the token. |
 | `GET` `POST` | `/signing-keys` | List or add your [signing keys](signing.md) (`title`, `public_key`). Needs a login session. |
 | `DELETE` | `/signing-keys/{id}` | Remove a signing key. |
-| `GET` | `/{owner}/{repo}/commits/{hash}/signature` | What the server made of a commit's signature, and the text it covers. |
 | `GET` | `/version` | Server version. |
 | `GET` | `/api-keys` | Your personal API keys (prefixes only). |
 | `POST` | `/api-keys` | Create a key: `{"name", "scope": "full"\|"read", "repo"?: "owner/name", "expires_in"?, "org"?, "groups"?}` (see [API keys](api-keys.md)). Returns the full key **once**. |
 | `DELETE` | `/api-keys/{id}` | Revoke a key. |
+| `GET` `POST` | `/device-keys` | List or register your [device keys](encrypted-paths.md). |
+| `DELETE` | `/device-keys/{id}` | Remove one. |
 
 ## Repositories
 
@@ -46,7 +49,7 @@ Some errors add a machine-readable `code` and `retryable: true`.
 | `GET` | `/repos?sort=name\|updated\|created` | Repositories you can access. |
 | `POST` | `/repos` | Create one: `{"name", "description"?, "is_public"?, "organization_slug"?}`. |
 | `GET` | `/{owner}/{name}` | A repository: name, visibility, head, and more. |
-| `DELETE` | `/{owner}/{name}` | Delete a repository. |
+| `DELETE` | `/{owner}/{name}` | Delete a repository. It can be [restored](organizations.md) for 30 days, on the web. |
 | `PATCH` | `/{owner}/{name}/visibility` | `{"is_public": true\|false}`. |
 | `POST` | `/{owner}/{name}/transfer` | Move it to another organization: `{"to_organization": "slug"}`. |
 | `POST` | `/{owner}/{name}/archive` | Archive it: every write except unarchive, transfer, and delete then gets `403` (org owners and admins). |
@@ -57,15 +60,17 @@ Some errors add a machine-readable `code` and `retryable: true`.
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/{owner}/{name}/branches` | List branches, with descriptions, heads, and status. |
-| `POST` | `/{owner}/{name}/branches` | Create one: `{"name", "description"?, "parent_branch"?}`. |
+| `POST` | `/{owner}/{name}/branches` | Create one: `{"name", "description"?, "parent_branch"?}`. For an open branch that already exists, sets its description. |
 | `GET` | `/{owner}/{name}/branches/{branch}` | One branch. Add `?record_read=1` to record that you've read it; the response includes who else has. |
+| `GET` | `/{owner}/{name}/branches/{branch}/changes` | What the branch changes, with patches. `?path=` for one file, `?max_bytes=` to cap the patches. |
+| `GET` | `/{owner}/{name}/branches/{branch}/conflicts` | Whether it would merge cleanly now (`clean`), and the `conflict_files` if not. |
+| `GET` | `/{owner}/{name}/branches/{branch}/wait` | Held until the branch or its target moves, or it closes: `?head=`, `?target_head=` are what you saw, `?timeout=` up to 50 seconds. Answers `state` (`open`, `merged`, `closed`) and the heads. |
+| `GET` `POST` | `/{owner}/{name}/branches/{branch}/approvals` | The approvals [path rules](path-permissions.md) want, or approve: `{"path"?, "expected_head"?}`. Approving takes a key with the Review scope. |
 | `POST` | `/{owner}/{name}/branches/{branch}/merge` | Squash-merge onto the parent. See below. |
 | `POST` | `/{owner}/{name}/branches/{branch}/sync` | Merge the parent into the branch. `409` with `code: "branch_moved"` (retryable) if it received new commits meanwhile. |
 | `POST` | `/{owner}/{name}/branches/{branch}/close` | Close a branch. Idempotent. |
 | `POST` | `/{owner}/{name}/branches/{branch}/reopen` | Reopen a closed branch. |
 | `POST` | `/{owner}/{name}/branches/{branch}/rename` | Turned off for now; answers `503`. |
-
-Branch descriptions are set by pushing (`oak desc` then `oak push`); there's no separate endpoint.
 
 ### Merge responses
 
@@ -85,6 +90,7 @@ Branch descriptions are set by pushing (`oak desc` then `oak push`); there's no 
 |---|---|---|
 | `POST` | `/{owner}/{name}/commits/info` | Commits for a list of hashes, with their trees unless `"metadata_only": true`. `"base": HASH` names a commit you hold the whole tree of; directories that are the same in it are left out. `"first_parent": N` with one hash walks back from it instead (up to 200; `first_parent.next` continues). If some directory is hidden from you, only metadata requests are answered, and commits that changed a hidden directory are left out. |
 | `POST` | `/{owner}/{name}/commits/{hash}/revert` | Land a commit that undoes `{hash}` on its branch. `409` if the affected files have changed since. |
+| `GET` | `/{owner}/{name}/commits/{hash}/signature` | What the server made of a commit's [signature](signing.md), and the text it covers. |
 | `GET` | `/{owner}/{name}/tree/{commit}` | The root directory listing at a commit. |
 | `GET` | `/{owner}/{name}/tree/{commit}/{path}` | A subdirectory listing. |
 | `GET` | `/{owner}/{name}/raw/{commit}/{path}` | A file's bytes at a commit. |
@@ -103,6 +109,19 @@ Outside the JSON API, `https://oak.space/{owner}/{name}/docs/llms.txt` is the sa
 ## Marks
 
 [Marks](marks.md) live under `/{owner}/{name}/marks`, each mark's logs under `/{owner}/{name}/marks/{mark}/logs`, and every mark's log at a commit under `/{owner}/{name}/commits/{commit}/logs`. The routes are listed in [Marks](marks.md).
+
+## Roots, retention, path rules and encrypted paths
+
+| Method | Path | Description |
+|---|---|---|
+| `GET` `POST` | `/{owner}/{name}/roots` | List or create [roots](roots.md). |
+| `GET` | `/{owner}/{name}/roots/{root}` | One root. |
+| `POST` | `/{owner}/{name}/roots/{root}/archive` | Archive it. |
+| `GET` `PUT` `DELETE` | `/{owner}/{name}/retention` | [Retention](retention.md) rules. |
+| `GET` `POST` | `/{owner}/{name}/boundaries` | [Path rules](path-permissions.md). |
+| `PATCH` `DELETE` | `/{owner}/{name}/boundaries/{id}` | Change or delete one. |
+| `GET` | `/{owner}/{name}/owners?path=P` | The rule that covers a path. |
+| `GET` | `/{owner}/{name}/encrypted-paths` | [Encrypted paths](encrypted-paths.md), with their key lists. |
 
 ## Organizations
 

@@ -108,8 +108,7 @@ but not recorded is recognized by its tip, and the first window after a
 resume asks the server which blobs it already holds. A repository with any
 branch history of its own is refused up front.
 
-Tests in `server/crates/cli-tests/tests/it/git_import_windows.rs` publish a
-branchy history (two merged side branches, an executable, a deletion, an
+The end-to-end tests publish a branchy history (two merged side branches, an executable, a deletion, an
 11 MB file that travels as chunks) in windows of four commits. They check
 that clone plus `oak export` gives back the same git commit ids, that an
 import stopped after two windows resumes and finishes with the same result,

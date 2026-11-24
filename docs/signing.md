@@ -13,7 +13,7 @@ From then on `oak push`, `oak finish` and `oak merge` sign the commits they send
 
 Ed25519 and ECDSA P-256 keys work, plain or on a security key. `oak key use --off` stops signing, and `OAK_SIGNING_KEY` picks a key (or `off`) for one command.
 
-You can also register keys under **Settings → Signing keys**.
+You can also register keys under **Settings → Signing keys**. An account can have 100. Adding and removing them takes a signed-in session, not an API key.
 
 ## What Verified means
 
@@ -27,7 +27,7 @@ Removing a key (`oak key remove ID`) stops it verifying later pushes. Commits it
 
 ## Requiring signatures
 
-A repository owner can require them under **Settings → General → Signed commits**. A push is then refused unless every new commit in it has a verified signature by the pusher or by someone who can write to the repository.
+A repository owner can require them under **Settings → General → Signed commits**. A push is then refused unless every new commit in it has a verified signature by the pusher or by someone who can write to the repository. Commits the server makes, such as merges and web uploads, aren't covered. An [import or a bridge](git.md) carries other people's commits, so it doesn't go with this setting.
 
 ## Checking one yourself
 

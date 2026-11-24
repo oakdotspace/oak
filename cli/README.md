@@ -68,7 +68,7 @@ links the local repo to that org/name and creates the server repo on first
 push if it does not already exist.
 
 Run `oak --help` for the full command list, or `oak <command> --help` for
-details on any command. Docs live at <https://oak.space/docs>.
+details on any command. Docs live at <https://oak.space/oak/oak/docs>.
 
 ## License
 

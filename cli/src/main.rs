@@ -238,7 +238,7 @@ fn removed_command_message(args: &[String]) -> Option<String> {
         "branch" if words.next().map(String::as_str) == Some("close") => {
             "`oak branch close` was removed. Use `oak close`".to_string()
         }
-        "mount" => "`oak mount` was removed. For a parallel task, use `oak worktree add DIR` or `oak start \"summary\" --worktree`".to_string(),
+        "mount" => "`oak mount` was removed. For a parallel task, use `oak worktree add DIR` or `oak start \"summary\"`".to_string(),
         "grep" => "`oak grep --remote` was removed. Search a clone instead: `oak clone ORG/REPO --shallow DIR`, then grep there".to_string(),
         "mcp" => "`oak mcp` was removed. Agents with a shell use the CLI and `oak skill install`; others connect to https://oak.space/mcp".to_string(),
         "watch" => "`oak watch` was removed. Commit with `oak commit` and publish with `oak push`".to_string(),
@@ -3734,6 +3734,8 @@ fn help_groups() -> Vec<HelpGroup> {
                 ("logout", "Log out of an Oak server"),
                 ("whoami", "Show the logged-in username"),
                 ("key", "Manage the SSH keys that sign your commits"),
+                ("crypt", "Encrypted files and folders"),
+                ("device", "This machine's key for encrypted paths"),
                 ("auth", "Show which credential is in use and who you are"),
                 ("repo", "List, move, or change the visibility of repos"),
                 ("open", "Open the repo or branch in a browser"),

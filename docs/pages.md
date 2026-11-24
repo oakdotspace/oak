@@ -113,9 +113,9 @@ A rollback points the site back at an older deployment's commit and folder, and 
 
 If your site needs a build step, commit the build output to a folder and point the site at it. Uploading a build from CI is on our list.
 
-## Private repos and path permissions
+## Private repos and path rules
 
-You can publish a site from a private repo. The site itself is public, so only publish folders you mean to share. Files that [path permissions](path-permissions.md) hide from a repo's readers are never published, whatever folder the site points at. Path permissions apply as they are now, not as they were when the site was deployed: restricting a folder takes it off the site straight away, and a rollback can't bring it back.
+You can publish a site from a private repo. The site itself is public, so only publish folders you mean to share. Files that [path rules](path-permissions.md) hide from a repo's readers, and files in [encrypted paths](encrypted-paths.md), are never published, whatever folder the site points at. Path rules apply as they are now, not as they were when the site was deployed: restricting a folder takes it off the site straight away, and a rollback can't bring it back.
 
 To keep a site private, set a password in **Settings → Pages** or with `oak page set NAME --password-user USER --password-file FILE`. Visitors then get a browser sign-in prompt (HTTP Basic Auth).
 
@@ -142,7 +142,7 @@ Pages is for project pages, documentation, personal sites and similar sites. Ple
 
 ## Moving and deleting
 
-Transferring a repo to another organization deletes its sites, and their names stay with the old organization for 30 days. Deleting a repo deletes its sites the same way.
+Transferring a repo to another organization deletes its sites, and their names stay with the old organization for 30 days. Deleting a repo deletes its sites the same way, and [restoring the repo](organizations.md) doesn't bring them back.
 
 ## Reporting abuse
 

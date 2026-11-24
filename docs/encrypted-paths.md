@@ -81,7 +81,7 @@ oak start "rotate the database password" --private secrets
 
 ## Device keys
 
-Each machine has its own key, made by `oak device init` (or `oak crypt init`) and kept in `~/.config/oak/device/`, readable only by you. The private half never leaves the machine. `oak device list` shows the ones on your account, with fingerprints; `oak device remove` takes one off. Adding and removing take a signed-in session (`oak login`), not an API key. They're on the web too, in your account settings.
+Each machine has its own key, made by `oak device init` (or `oak crypt init`) and kept in `~/.config/oak/device/`, readable only by you. The private half never leaves the machine. `oak device list` shows the ones on your account, with fingerprints; `oak device remove` takes one off. Adding and removing take a signed-in session (`oak login`), not an API key. They're on the web too, in **Settings → Device keys**. An account can have 50.
 
 ### SSH and hardware keys
 

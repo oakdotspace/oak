@@ -48,6 +48,7 @@ Sends the branch's new commits and its description to the server. Only chunks th
 |---|---|
 | First push of a repository made with `oak init` | `oak push --repo <org>/<name>`, or answer the prompt on a terminal. |
 | Refused because the branch moved on the server | `oak pull`, then push again. |
+| Refused because the repository takes only signed commits | Set up a [signing key](signing.md), then push again. |
 | Overwrite the branch on the server | `oak push --force` |
 | See what would be sent | `oak push --plan --json` |
 
@@ -107,7 +108,7 @@ cargo clippy --workspace -- -D warnings
 
 ## Large files
 
-There's nothing to set up. Files are split into chunks and stored once, so pushes and pulls move only the chunks that changed. One push can carry up to 25 GiB; see [limits](limits.md).
+There's nothing to set up. Files are split into chunks and stored once, so pushes and pulls move only the chunks that changed. One push can carry up to 25 GiB; see [limits](limits.md). To keep a file from everyone without its key, the server included, put it in an [encrypted path](encrypted-paths.md).
 
 ## Exit codes
 

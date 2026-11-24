@@ -92,5 +92,6 @@ Open the commit on oak.space and press Revert: Oak lands a new commit on `main` 
 |---|---|---|
 | Conflicts (409 with `conflict_paths`) | The branch and `main` changed the same lines. | `oak pull`, resolve, push, merge again. |
 | `main_moved` / `branch_moved` (409, retryable) | Someone landed on `main`, or pushed to the branch, during the merge. Nothing was merged. | Retry. |
+| `approvals_required` (409) | A [path rule](path-permissions.md) needs an approval the branch doesn't have. | Ask the owner group; `oak owners --branch` names it. |
 | "already closed" (400) | The branch was already merged or closed. | Check `oak branch show <name> --remote`. |
 | "Repository isn't linked to an organization yet" | The repo has never been pushed. | `oak push --repo <org>/<name>` first. |

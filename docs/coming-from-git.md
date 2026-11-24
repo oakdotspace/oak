@@ -40,6 +40,7 @@ Oak has repositories, branches, push, pull and diff, but some of git's defaults 
 | `git reset --hard` | `oak reset` | Discards uncommitted changes. |
 | `git log` | `oak log` | `-S` / `-G` pickaxe search work as in Git. |
 | `git blame` | `oak blame` | `-L` works as in Git, for line numbers. |
+| `git commit -S` | `oak key use <key>` | `oak push` then signs the commits it sends. See [signing](signing.md). |
 | `git rev-parse HEAD` | `oak hash` | |
 | `git archive` | `oak export --tree-only` | Writes one commit's files to a directory. |
 | `.gitignore` | `.oakignore` | Same syntax. Oak reads `.gitignore` when there's no `.oakignore`. |
@@ -49,7 +50,7 @@ Oak has repositories, branches, push, pull and diff, but some of git's defaults 
 
 ## What git has that Oak doesn't
 
-- **Tags.** Refer to commits by hash, or move a [mark](marks.md).
+- **Tags.** Refer to commits by hash, or move a [mark](marks.md). A release line is a [root](roots.md).
 - **Issues and review threads.** Review happens on the branch's page and with `oak branch review`.
 - **Submodules.** Imports leave them out.
 - **Other remotes.** You push to an Oak server. `oak export` writes a git repository you can push anywhere, and `oak bridge` keeps one in step.

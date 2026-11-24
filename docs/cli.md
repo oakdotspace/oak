@@ -2,7 +2,7 @@
 
 Every public `oak` command, grouped by what it's for. Run `oak <command> --help` for the same information in your terminal; `oak` with no arguments prints a grouped overview.
 
-This page follows CLI version 0.113.0. Check `oak --version`, and `oak <command> --help` for the build you have. Commands for Oak staff and for recovery (`oak doctor blob`, `oak feedback list|show|transition`, `oak agent publication`) are listed under Staff and recovery commands.
+This page follows the source on `main`, so it can be ahead of the release you have; `oak <command> --help` describes your build. Commands for Oak staff and for recovery (`oak doctor blob`, `oak feedback list|show|transition`, `oak agent publication`) are listed under Staff and recovery commands.
 
 ## Global options
 
@@ -69,7 +69,7 @@ oak logout [-r URL]
 oak whoami [-r URL] [--json]
 ```
 
-`oak login` signs in through your browser (or prints a URL and asks for a one-time code when there's no browser) and saves a token in `~/.config/oak/credentials`. `whoami` prints the signed-in username, and this machine's device fingerprint when it has one; with `OAK_API_KEY` set it asks the server whose key it is. See [Install and sign in](install.md).
+`oak login` signs in through your browser, with a password, GitHub or a [passkey](sign-in.md) (or prints a URL and asks for a one-time code when there's no browser) and saves a token in `~/.config/oak/credentials`. `whoami` prints the signed-in username, and this machine's device fingerprint when it has one; with `OAK_API_KEY` set it asks the server whose key it is. See [Install and sign in](install.md).
 
 ### oak auth status
 
@@ -342,7 +342,7 @@ One JSON document with the repository's state and `recommended_next_commands`. `
 oak push [--repo ORG/REPO] [-f] [--json] [--plan --json] [-r URL]
 ```
 
-Publish the current branch. `--repo` (or `OAK_REPO`) links a new repo on its first push without a prompt; the organization must exist, and the repo is created. `-f` overwrites a diverged remote branch. `--plan --json` reports what would be sent without sending it; before a first push, add `--repo ORG/REPO` to name the destination (nothing is linked or created).
+Publish the current branch, signing its new commits when [`oak key use`](signing.md) has picked a key. `--repo` (or `OAK_REPO`) links a new repo on its first push without a prompt; the organization must exist, and the repo is created. `-f` overwrites a diverged remote branch. `--plan --json` reports what would be sent without sending it; before a first push, add `--repo ORG/REPO` to name the destination (nothing is linked or created).
 
 ### oak pull
 
@@ -372,7 +372,7 @@ oak sparse disable
 oak sparse remove <PREFIX...>
 ```
 
-Show or change a [sparse checkout's](sparse-clones.md) cone, or the directories a `--path` view holds.
+Show or change the directories a [sparse checkout](sparse-clones.md) holds. In a clone made with `--path`, a change needs a clean working tree with everything pushed, and `disable` is refused.
 
 ## History and inspection
 
@@ -420,7 +420,7 @@ oak access [--json]
 oak approve [BRANCH] [--path DIR] [--head HASH] [--json]
 ```
 
-`oak owners PATH` shows the [boundary](path-permissions.md) that owns a path: its owner group, approval setting, readers and writers. `oak owners --branch` shows what the current branch touches and which approvals it still needs. `oak access` lists the repo's boundaries you can see. `oak approve` approves every touched boundary you may approve, or one with `--path`; `--head HASH` is the head you reviewed, and a branch that has moved since is refused. It needs an API key with the **Review** scope.
+`oak owners PATH` shows the [path rule](path-permissions.md) that covers a path: its owner group, approval setting, readers and writers. `oak owners --branch` shows what the current branch touches and which approvals it still needs. `oak access` lists the repo's path rules you can see. `oak approve` approves every touched rule you may approve, or one with `--path`; `--head HASH` is the head you reviewed, and a branch that has moved since is refused. It needs an API key with the **Review** scope.
 
 ### oak crypt
 

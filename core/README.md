@@ -13,10 +13,10 @@ feature: a SQLite backend), which the server leaves off.
 - **Content hashing** — BLAKE3-based, content-addressed object IDs.
 - **Content-defined chunking** — [`fastcdc`](https://crates.io/crates/fastcdc)-based
   splitting for efficient large-file storage and deduplication.
-- **Data model** — `Blob`, `Manifest`, `Commit`, `Tree`, `Branch`, `Tag`,
+- **Data model** — `Blob`, `Manifest`, `Commit`, `Tree`, `Branch`,
   and the related wire types that travel between client and server.
 - **Diff & merge** — line-level diffing and 3-way merge helpers.
-- **Ignore handling** — `.gitignore`/`.ignore`-style pattern matching.
+- **Ignore handling** — `.oakignore` and `.gitignore` pattern matching.
 
 Because these types define both the on-disk hashes and the sync wire
 format, the CLI and server must build against the *same* `oak-core` —
@@ -29,7 +29,7 @@ but the library is imported as `oak_core`:
 
 ```toml
 [dependencies]
-oakvcs-core = "0.115.0"
+oakvcs-core = "0.124.0"
 ```
 
 ```rust
@@ -41,7 +41,7 @@ SQLite/git layer:
 
 ```toml
 [dependencies]
-oakvcs-core = { version = "0.115.0", default-features = false }
+oakvcs-core = { version = "0.124.0", default-features = false }
 ```
 
 ## License

@@ -18,7 +18,7 @@ Everything is addressed by its BLAKE3 hash. Storing the same content twice costs
 
 ## Chunks
 
-Files are split into variable-length chunks with [FastCDC](https://www.usenix.org/system/files/conference/atc16/atc16-paper-xia.pdf). The content decides where a chunk ends, so an edit near the top of a large file changes only the chunks around it. Each chunk is hashed, each file records its list of chunks, and push and pull send only the chunks the other side doesn't have.
+Files are split into variable-length chunks with [FastCDC](https://www.usenix.org/system/files/conference/atc16/atc16-paper-xia.pdf). The content decides where a chunk ends, so an edit near the top of a large file changes only the chunks around it. Each chunk is hashed, each file records its list of chunks, and push and pull send only the chunks the other side doesn't have. Small files are sent and stored together in packs, which a clone downloads in ranges.
 
 On the server, an organization's repositories share chunk storage, but a repository can only read content that was published to it or sent to it. Knowing a file's hash doesn't get you its content.
 
@@ -39,6 +39,10 @@ The client recomputes the hash of every commit and tree it receives and refuses 
 Access is given to [groups](groups.md). A repository is readable by the groups and people it is granted to, by its organization's owners and admins, and by everyone if it is public.
 
 [Path rules](path-permissions.md) narrow that per folder: a rule names a folder, the group that owns it, who else may read or write it, and whether changes to it need the owner group's approval before they merge. A folder you can't read is left out of clones, pulls, the web pages and the API, and so are branches and commits that touch it.
+
+[Encrypted paths](encrypted-paths.md) are encrypted on your machine, names included, so the server stores and serves only ciphertext for them. Nothing else in a repository is encrypted that way.
+
+A commit can be [signed](signing.md) with an SSH key. The signature travels beside the commit, so signing doesn't change its hash.
 
 ## Timelines and marks
 

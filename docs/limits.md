@@ -25,6 +25,10 @@ A push that would go over either allowance is refused, and nothing it carried is
 | File versions in one push | 50,000 |
 | Organizations you can own | 10 |
 
+## Request rates
+
+Pushes, pulls, merges and page views have no rate limit. Changes to settings and access have one of 20 a second, after a burst of 600, and making, deleting, moving or archiving repositories and organizations has one of 2 a second, after a burst of 200. One account can have 4,096 requests running at once. Past any of these the answer is `429` with a `Retry-After` header.
+
 ## New accounts
 
 An account made with the email signup form can push and create repositories and organizations once you open the link we email you; Settings can send a new one. For its first 7 days an account can own 2 organizations and create 10 repositories a day.

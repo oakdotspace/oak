@@ -1,6 +1,6 @@
 # Oak
 
-Version control for agents.
+Version control built for you and your agents.
 
 We're building a new collaboration system for a non-human future. Below is
 why you might use Oak instead of git.
