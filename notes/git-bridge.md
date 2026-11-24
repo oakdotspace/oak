@@ -120,7 +120,6 @@ head commit id equal to `oak export --branch main`. The cache was 101 MB.
 - A file larger than the git host allows fails the push, with git's message.
 - The commit map is read into memory on each run (52 bytes a commit on disk).
   That is fine into the low millions of commits and wants an index beyond.
-- Nothing runs it for you yet: it is a command, to put in a scheduled job.
 
 ## What exists: following a git repository
 
@@ -252,30 +251,35 @@ Everything above is commands someone has to run. A link can instead be
 marked hosted (`oak bridge lead ... --hosted on`), and the server then runs
 them itself.
 
-- **The server runs the CLI.** For each hosted link, when a run is due, the
-  server starts `oak bridge push`, `oak bridge pull` (when git leads) and
-  `oak bridge branches` as child processes in a working folder of the
-  link's own. There is one implementation of the bridge, and the server adds
-  only "when" and "where".
-- **It acts as a person.** A run uses a session made for it, for the owner or
-  admin who turned hosting on, which expires on its own shortly after the
-  run's longest possible end and is deleted afterwards. What the bridge may
-  do is what that person may do, and the audit log names them.
-- **Only repositories the organization owns on GitHub.** The GitHub App can
-  reach every repository it is installed on, whoever installed it, so the
-  server hosts a link only to `https://github.com/OWNER/NAME` where the
-  server's operator has set up OWNER for that organization, asks GitHub for
-  a token limited to that one repository, and checks again before every
-  run. Changing a hosted link's URL turns hosting off.
-- **A run is due** when one was asked for (a GitHub webhook, a merge
-  requested in Oak, hosting being turned on) or the last one is older than
-  an interval. Runs go one at a time.
+- **The CLI does the work.** For each hosted link, when a run is due, the
+  server hands it to a worker, which starts `oak bridge push`, `oak bridge
+  pull` (when git leads) and `oak bridge branches` in a working folder of the
+  link's own. There is one implementation of the bridge, and hosting adds
+  only "when" and "where". When git leads and Oak's `main` is empty, the
+  first run starts with the pull, which is the import.
+- **The worker is a process of its own,** with a user and limits of its own
+  and none of the server's secrets, because it runs git on repositories
+  anyone may have written. It asks the server for work over HTTP, reports
+  that a run is still going, and reports how it ended.
+- **It acts as a person, in one repository.** A run uses an API key made for
+  it, for the owner or admin who connected the repository, which reaches that
+  repository only, expires, and is deleted when the run ends. The key is also
+  what names the run: deleting it (disconnecting, changing the link) stops
+  the run.
+- **Only repositories the person administers on GitHub.** The GitHub App can
+  reach every repository it is installed on, whoever installed it. So the
+  server asks GitHub, through the app, whether the person's linked GitHub
+  account (by its id) is an admin of that repository, when it is connected
+  and before every run. The GitHub token a run gets is limited to that one
+  repository. Both sides have to be public or both private.
+- **A run is due** when one was asked for (a GitHub webhook, a branch that
+  changed in Oak, a merge requested in Oak, "Sync now") or the last one is
+  older than an interval. Several links run at once; one link runs once.
 - **The webhook is only a nudge.** `POST /api/github/webhook` checks GitHub's
   signature and, if the delivery names a repository a hosted link points at,
   asks for a run. What the run does comes from reading git and GitHub.
-- **A child process gets an environment built from nothing**: a path, a home
-  folder inside the link's folder, the session, and the GitHub App's id and
-  key path. Nothing else of the server's is passed on.
+- **The lead changes only in step.** Which side leads a hosted link can be
+  changed only when its last run was clean and none is waiting.
 - **State.** The link's row records when the last run was, whether it
   worked, and each step's receipt or error. The working folder is a cache.
 - **Not where a path rule hides a folder.** A hosted run acts as an owner or
@@ -315,10 +319,10 @@ Phases:
    branches and pull requests, GitHub App sign-in, commits made on a pull
    request's git branch coming back into the Oak branch (`main` merged in
    git included), pull requests opened in git becoming Oak branches, and
-   `oak merge` merging the pull request. Still to build: pull requests from
-   forks, a service account as the bridge's identity in place of an
-   owner's session, a page in repo Settings for the link, and running more
-   than one link at a time.
+   `oak merge` merging the pull request, hosted links with a page in repo
+   Settings. Still to build: pull requests from forks, and a service account
+   as a hosted run's identity, which would let a repository with path rules
+   be hosted.
 3. Oak leads `main`, and detach.
 4. By demand: other forges, large files through LFS pointers, keeping raw git
    commit headers so `oak export` reproduces every original git id after a

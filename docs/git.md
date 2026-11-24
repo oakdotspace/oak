@@ -9,9 +9,30 @@ Import a git history into Oak, export an Oak history back to git, or keep one si
 | Bring over a large repository without a local Oak copy | `oak import` |
 | Start a repo from a folder in the browser | Upload a folder |
 | Get the history back out as Git | `oak export` |
+| Keep a repository in step with GitHub | Settings → GitHub |
 | Keep a Git repository following `main` | `oak bridge push` |
 | Keep `main` following a Git repository | `oak bridge pull` |
 | Review Oak branches as GitHub pull requests | `oak bridge branches` |
+
+## Sync with GitHub
+
+Open the repository's **Settings → GitHub**, name a GitHub repository as `owner/name`, and say where `main` is made:
+
+- **GitHub:** `main` follows GitHub's default branch. Merging a branch in Oak merges its pull request there, so GitHub's checks and branch rules apply. An empty Oak repository is filled with the GitHub history by the first sync. Changes made straight on Oak's `main`, such as an upload, are refused.
+- **Oak:** merges happen in Oak, and `main` is sent to the GitHub branch. Commits pushed straight to that branch on GitHub stop the sync, which says so; move them to a pull request.
+
+Either way, open branches and pull requests go in both directions, the way [Branches as pull requests](#branches-as-pull-requests) describes. A sync runs when you push, when GitHub reports a push or a pull request, and every few minutes. The page shows when the last one was, what went wrong if it failed, and any branches it left alone.
+
+To connect a repository:
+
+- You're an owner or admin of the Oak organization, and an admin of the GitHub repository. Link your GitHub account to Oak first, so GitHub can confirm that.
+- Oak's GitHub App is installed on the GitHub repository. The page links to it.
+- Both repositories are public, or both are private.
+- No [path rule](path-permissions.md) keeps a folder from some readers. A sync reads as an owner or admin, so it would send that folder to GitHub. Run `oak bridge` yourself there, as an account that reads only what GitHub should hold.
+
+Syncs act as the person who connected it. If they stop being an admin on either side, syncs stop and say so until another admin connects it again. You can change where `main` is made once the two are in step. **Disconnect** stops syncing and leaves both repositories as they are.
+
+Oak keeps no GitHub token. Each sync uses one that reaches that repository only and lasts an hour.
 
 ## Import with oak clone
 
@@ -196,18 +217,15 @@ For a GitHub App instead of a token, set `OAK_GITHUB_APP_ID` to the app's id and
 
 ## Let the server run it
 
+[Sync with GitHub](#sync-with-github) is the same thing from the repository's settings. From the CLI:
+
 ```bash
 oak bridge lead git --repo acme/web --git https://github.com/acme/web.git --hosted on
 oak bridge lead --repo acme/web          # shows the last run
 ```
 
-With `--hosted on`, the server runs the same `oak bridge` commands itself, a few minutes apart and whenever GitHub reports a push or a pull request, so nobody has to schedule them. It acts as the owner or admin who turned hosting on, and signs in to GitHub as the Oak GitHub App, which has to be installed on the repository.
-
 - `oak bridge lead --repo acme/web` shows when the last run was and whether it worked. Owners and admins also see what each step did, or the error.
 - `--hosted off` stops it. The link, and everything already in step, stays.
-- If the person who turned hosting on leaves the organization or stops being an admin, runs fail and say so until another owner or admin turns it on again.
-- The server hosts only `https://github.com/OWNER/NAME` repositories, and only for GitHub accounts its operator has set up for your organization. Anything else is refused with `--hosted on`; run the commands yourself for it.
+- `--hosted on` asks for the same things connecting in settings does, and is refused with the reason otherwise.
 - Pointing a hosted link at another repository turns hosting off. Turn it on again to confirm.
 - A server that isn't set up to run the bridge refuses `--hosted on`; run the commands yourself there.
-- Hosting is also refused for a repository with a [path rule](path-permissions.md) that keeps a folder from some readers. The server's bridge acts as an owner or admin, who reads every folder, so it would send that folder to Git. Run the bridge yourself there, as an account that reads only what the Git repository should hold.
-
