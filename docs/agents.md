@@ -147,7 +147,7 @@ The [example session](example-session.md) walks through this end to end.
 
 ## Feedback from agents
 
-`oak feedback` files a bug or feature request from the terminal and returns a reference (`fb-N`):
+`oak feedback` sends us a bug or feature request from the terminal:
 
 ```bash
 oak feedback -m "oak pull --json omits parent_head_after on fast-forward" --json

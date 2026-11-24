@@ -559,8 +559,7 @@ async fn fb410_remote_endpoints_must_be_full_hashes_and_nothing_is_requested_oth
 // fb-432: `oak log --remote --json`
 // ---------------------------------------------------------------------------
 
-/// Remote main: M0 (root) <- M1 <- M2 (merge of feature@F1, message cites
-/// feedback). None of them is in the local store.
+/// Remote main: M0 (root) <- M1 <- M2 (merge of feature@F1). None of them is in the local store.
 async fn remote_log_fixture() -> (Remote, Vec<Commit>, Commit) {
     let fx = remote().await;
     let m = remote_manifest(&[("a.txt", BASE_A)]);
@@ -652,10 +651,6 @@ async fn fb432_remote_log_walks_verified_first_parents_with_merge_source_and_hon
     assert_eq!(rows[0]["hash"], main[0].hash.to_string());
     assert_eq!(rows[0]["merge_parent"], feature.hash.to_string());
     assert_eq!(rows[0]["merge_source_branch"], "feature-x");
-    assert_eq!(
-        rows[0]["feedback_refs"],
-        serde_json::json!(["fb-432", "fb-410"])
-    );
     assert_eq!(rows[1]["hash"], main[1].hash.to_string());
     assert!(rows[1].get("merge_source_branch").is_none());
     let next = page["recommended_next_commands"][0].as_str().unwrap();

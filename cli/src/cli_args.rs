@@ -1234,10 +1234,6 @@ pub(super) enum Commands {
     /// interactive prompt (cached in ~/.config/oak/feedback.json).
     #[command(alias = "feature-request")]
     Feedback {
-        /// Admin-only inventory, conditional transition, or link/unlink; omit to submit feedback.
-        #[command(subcommand)]
-        action: Option<FeedbackCommands>,
-
         /// Feedback text to send
         #[arg(
             short = 'm',
@@ -1925,166 +1921,6 @@ pub(super) enum AgentPublicationCommands {
 }
 
 #[derive(Subcommand)]
-pub(super) enum FeedbackCommands {
-    /// Change a feedback ticket's status (admin)
-    ///
-    /// Conditionally edit one ticket using an explicitly observed revision
-    /// (admin-only).
-    ///
-    /// Requires feedback_transition_v1 on the server. Conflicts and UNCONFIRMED
-    /// outcomes require refresh and reconciliation; no automatic retry or fallback.
-    Transition {
-        /// Ticket reference: fb-N, N, or storage ID.
-        item: String,
-        /// Exact opaque token from feedback show/list; never replaced by a later read.
-        #[arg(long, value_name = "TOKEN")]
-        expected_revision: String,
-        /// New status: new, triaged, reviewed, planned, in_progress, blocked, done, wontfix, duplicate, spam.
-        #[arg(long)]
-        status: Option<String>,
-        /// Replace notes (20,000 characters max); omit to preserve. Empty text clears.
-        #[arg(long, conflicts_with = "clear_notes")]
-        notes: Option<String>,
-        /// Explicitly clear notes without changing omitted fields.
-        #[arg(long)]
-        clear_notes: bool,
-        /// Server URL; credentials are scoped to this remote and redirects are refused.
-        #[arg(
-            long = "server",
-            short_alias = 'r',
-            alias = "remote",
-            value_name = "URL"
-        )]
-        remote: Option<String>,
-        /// Emit the validated minimal receipt, excluding private note content.
-        #[arg(long)]
-        json: bool,
-    },
-    /// List the feedback queue (admin)
-    ///
-    /// Read a bounded platform-admin work queue (reporter metadata omitted).
-    List {
-        #[arg(long, default_value = "nonterminal")]
-        status: String,
-        #[arg(short = 'n', long, default_value_t = 50, value_parser = clap::value_parser!(u16).range(1..=100))]
-        limit: u16,
-        /// Opaque next-page cursor returned by the preceding list response.
-        #[arg(long)]
-        cursor: Option<String>,
-        #[arg(
-            long = "server",
-            short_alias = 'r',
-            alias = "remote",
-            value_name = "URL"
-        )]
-        remote: Option<String>,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Show one feedback report (admin)
-    ///
-    /// Read one feedback report, using fb-N, N, or a storage ID (admin-only).
-    Show {
-        item: String,
-        #[arg(
-            long = "server",
-            short_alias = 'r',
-            alias = "remote",
-            value_name = "URL"
-        )]
-        remote: Option<String>,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Link a feedback item to a branch or commit
-    ///
-    /// Admin-only: the server answers everyone else with a quiet 404, which
-    /// this reports as "not authorized (or unknown item)".
-    Link {
-        /// The feedback item: fb-165, 165, or its raw id.
-        #[arg(value_name = "ITEM")]
-        item: String,
-
-        /// Branch that addresses the item (default: the current branch).
-        #[arg(long, value_name = "NAME")]
-        branch: Option<String>,
-
-        /// Repository as <org>/<repo> (default: the current checkout's repo)
-        #[arg(long, value_name = "ORG/REPO")]
-        repo: Option<String>,
-
-        /// Commit hash to record. On its own (no --branch) this files a
-        /// commit link instead of a branch link.
-        #[arg(long, value_name = "HASH")]
-        commit: Option<String>,
-
-        /// Server base URL (default: OAK_REMOTE, then the current repo's
-        /// remote, then https://oak.space)
-        #[arg(
-            long = "server",
-            short_alias = 'r',
-            alias = "remote",
-            value_name = "URL"
-        )]
-        remote: Option<String>,
-
-        /// Emit a machine-readable JSON result
-        #[arg(long)]
-        json: bool,
-    },
-
-    /// Unlink a feedback item from a branch or commit
-    ///
-    /// Name the link one of three ways: --link-id (exact, as printed by
-    /// `link --json`), --commit (matches commit-only *and* branch+commit
-    /// links), or --branch (default: the current branch). An ambiguous
-    /// match is never guessed at — it is reported with each candidate's link
-    /// id and the exact --link-id command that resolves it.
-    Unlink {
-        /// The feedback item: fb-165, 165, or its raw id.
-        #[arg(value_name = "ITEM")]
-        item: String,
-
-        /// The link's own id, as printed by `link --json` and by an
-        /// ambiguous unlink. Identifies the link outright.
-        #[arg(
-            long = "link-id",
-            value_name = "ID",
-            conflicts_with_all = ["branch", "commit"]
-        )]
-        link_id: Option<String>,
-
-        /// Commit hash to unlink. Matches commit-only links and
-        /// branch-plus-commit links alike.
-        #[arg(long, value_name = "HASH", conflicts_with = "branch")]
-        commit: Option<String>,
-
-        /// Branch to unlink (default: the current branch).
-        #[arg(long, value_name = "NAME")]
-        branch: Option<String>,
-
-        /// Repository as <org>/<repo> (default: the current checkout's
-        /// repo). Narrows --branch/--commit matching; ignored by --link-id.
-        #[arg(long, value_name = "ORG/REPO")]
-        repo: Option<String>,
-
-        /// Server base URL (default: OAK_REMOTE, then the current repo's
-        /// remote, then https://oak.space)
-        #[arg(
-            long = "server",
-            short_alias = 'r',
-            alias = "remote",
-            value_name = "URL"
-        )]
-        remote: Option<String>,
-
-        /// Emit a machine-readable JSON result
-        #[arg(long)]
-        json: bool,
-    },
-}
-
-#[derive(Subcommand)]
 pub(super) enum ConflictCommands {
     /// Summarize any in-progress conflict
     ///
@@ -2242,8 +2078,8 @@ pub(super) enum RepoCommands {
 pub(super) enum AuthCommands {
     /// Show which credential is in use and who you are
     ///
-    /// Report the credential source (never the secret), the remote, the
-    /// server-resolved identity, and whether feedback-admin routes answer.
+    /// Report the credential source (never the secret), the remote, and
+    /// the server-resolved identity.
     /// Exits 0 whenever a report was produced, even when unauthenticated.
     Status {
         /// Emit machine-readable JSON
@@ -2529,8 +2365,7 @@ pub(super) struct LogArgs {
     /// Read the history of a remote branch without fetching it: a
     /// bounded, read-only first-parent walk from a head pinned by one
     /// branch listing. Each row is hash-verified and carries
-    /// merge_source_branch (the merge parent's branch) and the fb-N
-    /// feedback_refs parsed from its message; truncation is explicit, with
+    /// merge_source_branch (the merge parent's branch); truncation is explicit, with
     /// a --from continuation. Output is JSON; -n defaults to 20 (max 200)
     #[arg(
         long,

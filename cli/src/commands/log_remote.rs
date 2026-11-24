@@ -65,9 +65,6 @@ struct RemoteLogCommitJson {
     timestamp: String,
     author: String,
     description: String,
-    /// `fb-N` references parsed from the commit message, in first-seen order.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    feedback_refs: Vec<String>,
     files_changed: usize,
 }
 
@@ -239,21 +236,6 @@ impl Walker<'_> {
     }
 }
 
-fn feedback_refs(message: Option<&str>) -> Vec<String> {
-    use std::sync::OnceLock;
-    static PATTERN: OnceLock<regex::Regex> = OnceLock::new();
-    let pattern = PATTERN
-        .get_or_init(|| regex::Regex::new(r"(?i)\bfb-?(\d{1,7})\b").expect("static pattern"));
-    let mut refs: Vec<String> = Vec::new();
-    for capture in pattern.captures_iter(message.unwrap_or_default()) {
-        let reference = format!("fb-{}", &capture[1]);
-        if !refs.contains(&reference) {
-            refs.push(reference);
-        }
-    }
-    refs
-}
-
 fn continuation(branch: Option<&str>, next: &Hash, limit: usize) -> String {
     let mut command = String::from("oak log --remote --json");
     if let Some(branch) = branch {
@@ -410,7 +392,6 @@ pub async fn run_json(
             timestamp: commit.timestamp.to_rfc3339(),
             author: commit.author.clone(),
             description: output::commit_description_or_subject(&shown),
-            feedback_refs: feedback_refs(commit.message.as_deref()),
             files_changed: commit.files.len(),
         });
         cursor = commit.parent_hash.clone();
@@ -454,20 +435,4 @@ pub async fn run_json(
         acquisition: walker.budget.acquisition(),
         caveats,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn feedback_refs_are_unique_and_normalized() {
-        assert_eq!(
-            feedback_refs(Some(
-                "Fixes fb-334, FB-410 and fb453; see fb-334 again. prefix-fb-1x"
-            )),
-            vec!["fb-334", "fb-410", "fb-453"]
-        );
-        assert!(feedback_refs(None).is_empty());
-    }
 }

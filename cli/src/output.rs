@@ -889,10 +889,6 @@ pub struct JsonErrorBody {
     /// of the codes this client knows (`code` is then `approval_refused`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub server_code: Option<String>,
-    /// `oak feedback transition` only: whether the transition was sent and
-    /// its outcome.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub feedback_transition: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -958,7 +954,6 @@ impl JsonErrorEnvelope {
             missing_approvals: Vec::new(),
             hidden_missing_approvals: None,
             server_code: None,
-            feedback_transition: None,
         };
         // Detail blocks: each is a projection of one variant's own fields.
         // They add to the envelope; they never decide code/exit/advice.
@@ -1016,9 +1011,6 @@ impl JsonErrorEnvelope {
                 body.missing_approvals = missing.clone();
                 body.hidden_missing_approvals = (*hidden > 0).then_some(*hidden);
                 body.server_code = server_code.clone();
-            }
-            oak_core::OakError::FeedbackFailed { transition, .. } => {
-                body.feedback_transition = transition.clone();
             }
             oak_core::OakError::RootRefused { paths, .. } => {
                 body.conflict_paths = paths.clone();

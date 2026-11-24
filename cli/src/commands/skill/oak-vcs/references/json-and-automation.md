@@ -95,8 +95,7 @@ still appear there.)
   failure is: `true` for `repo_locked`, `integrity_admission_busy`,
   `worktree_capture_raced` and `description_stale` with state
   `remote_unverified`; `false` for parser-rejected usage errors, approval
-  refusals, the other `description_stale` states and a failed `oak feedback
-  link|unlink`. Absent means not known — in particular an `invalid_argument`
+  refusals and the other `description_stale` states. Absent means not known — in particular an `invalid_argument`
   raised by a command (not the parser) says nothing about retrying.
 - `error.recommended_next_commands` are exact invocations that parse; ones
   that need a checkout are only offered inside one.
@@ -122,7 +121,6 @@ still appear there.)
     answer;
   - `oak doctor --json` exit 6/8: the report's `outcome` is the answer.
 - `oak feedback` keeps its own exit codes (usage 2, failed request 1).
-  `oak feedback transition` failures add `error.feedback_transition`.
 
 Other codes:
 `branch_not_found`, `branch_already_exists`, `branch_closed`,

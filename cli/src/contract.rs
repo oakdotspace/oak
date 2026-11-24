@@ -397,11 +397,6 @@ impl ErrorContract {
         self
     }
 
-    fn retryable_if_known(mut self, retryable: Option<bool>) -> Self {
-        self.retryable = retryable;
-        self
-    }
-
     fn next(mut self, next: impl IntoIterator<Item = NextCommand>) -> Self {
         self.next = next.into_iter().collect();
         self
@@ -751,16 +746,8 @@ pub fn classify_in(err: &OakError, context: &AdviceContext) -> ErrorContract {
 
         // ---- commands with their own established exit codes ---------------------
         // `oak feedback`: a failed request exits 1 (not the remote class),
-        // and repo advice is unrelated — only what the failure carries.
-        OakError::FeedbackFailed {
-            usage,
-            code,
-            retryable,
-            next_commands,
-            ..
-        } => contract(*code, if *usage { Exit::Usage } else { Exit::Failure })
-            .retryable_if_known(*retryable)
-            .next(Next::carried(next_commands)),
+        // and repo advice is unrelated.
+        OakError::FeedbackFailed { .. } => contract(Code::RemoteError, Exit::Failure),
         // `oak root pull|push` refused before changing anything.
         OakError::RootRefused {
             reason,
@@ -994,11 +981,6 @@ pub fn sample_errors() -> Vec<OakError> {
         },
         OakError::FeedbackFailed {
             message: s("could not reach https://oak.example"),
-            usage: false,
-            code: ErrorCode::RemoteError,
-            retryable: None,
-            next_commands: vec![s("oak feedback show fb-1 --json")],
-            transition: None,
         },
         OakError::RootRefused {
             reason: oak_core::RootRefusal::Conflict,

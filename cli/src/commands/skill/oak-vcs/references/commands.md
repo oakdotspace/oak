@@ -456,7 +456,7 @@ the server before or after the merge. See
 - `-G PATTERN` — commits whose changed lines match a regex (git log -G);
   not together with `-S`
 - `--remote --json` — a remote branch's first-parent history without
-  fetching it (hash-verified; `merge_source_branch`, `feedback_refs`; `-n`
+  fetching it (hash-verified; `merge_source_branch`; `-n`
   defaults to 20, max 200). `--branch NAME` walks another branch (default
   `main`); `--from FULL_HASH` continues from a commit (the page's
   `recommended_next_commands`). Output is JSON; no paths, `-v`, `--oneline`, `-S`/`-G`
@@ -777,8 +777,8 @@ oak export DEST --decrypt DIR             # an export leaves encrypted paths out
 ```
 
 - Never copy anything from an encrypted path (contents, file names) into a
-  public place: another path, a branch name, the public description, a
-  feedback item. `oak commit` stops when a file leaves an encrypted path
+  public place: another path, a branch name, the public description,
+  feedback. `oak commit` stops when a file leaves an encrypted path
   (code `leaves_encrypted_path`); `--allow-decrypt` is for a person to decide.
 - A branch that changes only one encrypted path: `oak desc` keeps the whole
   text as that path's note. A branch that also changes other files: the
@@ -1250,139 +1250,7 @@ Pages site at `https://NAME.oak.page/` (JSON `target: "pages_site"`).
 
 ### oak feedback [-m TEXT|--file FILE]
 Send feedback to the Oak team. Non-interactive callers must pass `-m` or
-`--file` (`-` for stdin); otherwise the command exits 2. The
-`feature-request` alias, optional attribution flags, and submit JSON
-`{"id", "ref", "status"}` remain unchanged.
-
-### oak feedback list / oak feedback show ITEM
-
-Read the platform-admin feedback queue with reporter metadata omitted.
-`list --status nonterminal --limit 50 --json` returns one bounded page;
-use its `recommended_next_commands` or pass `--cursor` for the next page.
-`--status all` includes terminal tickets; an exact lifecycle status filters
-to that state. Limits are 1–100. `show fb-165 --json` reads one report directly.
-Both commands accept `--remote` and `--json` before or after the subcommand;
-the child remote wins. Credentials follow the same isolation as link/unlink.
-With `--json`, failures emit one standard `schema_version: 1` error envelope
-on stdout; human failures use stderr. Exit codes remain 1 for remote errors
-and 2 for usage errors.
-
-Responses identify `platform_admin` scope and `live_keyset` consistency:
-new insertions do not shift page offsets, but status edits may change
-membership. This is not a snapshot or an incremental change feed;
-`updated_since` is intentionally unsupported. Contact/identity and internal
-metadata are omitted; authored report text can still contain private data.
-An old-server or unauthorized 404 is explicit and never falls back to the
-unbounded export. This requires the server inventory API to be deployed;
-releasing the CLI alone does not activate it.
-
-Newer inventory responses include an opaque per-ticket `revision`; older
-responses may omit it. `show` also prints it in human output when available.
-
-### oak feedback transition ITEM
-
-Platform-admin conditional edit, never a legacy PATCH fallback:
-
-```bash
-oak feedback show fb-165 --json
-oak feedback transition fb-165 --expected-revision TOKEN --status in_progress --json
-oak feedback transition fb-165 --expected-revision TOKEN --notes "Investigating" --json
-oak feedback transition fb-165 --expected-revision TOKEN --clear-notes --json
-```
-
-At least one edit is required. Status and notes may be edited together;
-omitted fields are preserved. `--notes` conflicts with `--clear-notes`;
-empty notes also clear them. Notes allow 20,000 Unicode characters without
-NUL; revision tokens allow 128 bytes without control characters. The ten
-lifecycle statuses are unchanged (`nonterminal`/`all` are list filters only).
-`--remote` and `--json` work before or after the subcommand, child values win.
-
-The command requires schema1 and numeric `feedback_transition_v1: 1` from
-the server capability endpoint. An omitted field (the server's disabled
-response) or numeric zero means unavailable, not malformed. Unknown schema or
-protocol versions are unsupported; invalid JSON or wrong field types are invalid.
-Unsupported/disabled/unauthorized/malformed capabilities cause no mutation.
-Use the authorized feedback web interface while unavailable (an older
-server); current servers always offer it to platform admins.
-Resolution uses bounded redacted detail,
-never the legacy private export. Credentials remain scoped to that remote;
-redirects are not followed. Reads and mutation responses have 30-second
-request deadlines; capability/receipt bodies are capped at1MiB, detail at4MiB.
-
-The exact caller-supplied token is sent even if the detail lookup observes
-a newer revision. Success JSON contains `confirmed`, `changed`, feedback ID/ref,
-status, previous/new revision, schema and protocol—not notes or reporter fields.
-A no-op confirms unchanged state without inventing a new revision. Receipts
-must match the requested ticket, token and edits before success is printed.
-
-With `--json`, failures produce the standard `schema_version: 1` error envelope
-with `error.code`, `message`, and read-only `recommended_next_commands`.
-`error.feedback_transition` adds `transition_sent` and `outcome`: `not_sent`
-before any mutation attempt, `rejected` after a definite rejection, or
-`unconfirmed` when a sent request may have committed. `transition_sent: true`
-means dispatch was attempted, not proof of delivery. Omitted/zero capability
-uses code `feedback_transition_unavailable`; endpoint absence/access denial,
-unsupported versions, and invalid responses have distinct capability codes.
-Do not infer a safe replay from a nonzero exit code.
-
-412 `revision_conflict` requires refresh and reconciliation. A transport error,
-5xx, interrupted/oversized/malformed success or inconsistent receipt is
-`UNCONFIRMED`: it may have committed. Neither case is automatically retried;
-never blindly substitute a refreshed token. The command prints the exact
-read-only refresh invocation. Exit codes are0 confirmed,1 remote/unconfirmed
-failure,2 invalid arguments or missing credentials. No batch or incremental
-feed is implied.
-
-### oak feedback link ITEM / oak feedback unlink ITEM
-
-Admin-only manual links between a feedback item and a branch or commit.
-`ITEM` is `fb-165`, `165`, or its raw id.
-
-```bash
-oak feedback link fb-165                         # current repo and branch
-oak feedback link fb-165 --commit HASH            # commit-only link
-oak feedback link fb-165 --branch NAME --commit HASH
-oak feedback unlink fb-165 --link-id ID           # unambiguous row
-oak feedback unlink fb-165 --commit HASH
-oak feedback unlink fb-165 --branch NAME
-```
-
-- `--repo ORG/REPO` defaults to the current checkout's repository.
-- `link --commit` without `--branch` does not infer the current branch.
-- `unlink` accepts only one of `--link-id`, `--commit`, or `--branch`.
-  With no selector it uses the current branch. `--link-id` needs no repo;
-  commit matching includes branch-plus-commit links. Ambiguity deletes
-  nothing and lists exact link IDs to choose from.
-- `--server URL` and `--json` work before or after `link`/`unlink`.
-  Child `--remote` takes precedence if both positions are supplied.
-- JSON schema v1 includes `status`, `feedback_id`, optional `feedback_ref`,
-  `link` (or `removed` and `removed_link_id`), and
-  `recommended_next_commands`. Unknown link fields and optional `source`
-  are preserved. A link's undo recommendation names its exact link ID.
-  Undo/relink recommendations and ambiguity commands retain the effective
-  remote, so an override cannot silently revert to the checkout origin.
-  Every argument is POSIX-shell quoted when needed; response-derived names
-  are data, never executable shell syntax. Parse-failure diagnostics do not
-  include response values (including serde type-error excerpts).
-
-Credentials are explicit `OAK_API_KEY`, then the login saved for the effective
-remote, never a checkout repository key or another server's login. Missing
-credentials fail before network access. URL userinfo, query, and fragment
-are stripped before lookup or network use; URL basic-auth is not supported.
-
-Number lookup requires the updated server's `GET /api/feedback?status=all`
-so spam-marked items remain addressable. Older servers rejecting that query
-fail clearly before any write; there is no incomplete default-list fallback.
-A raw item ID bypasses number lookup, but link/unlink still requires the
-deployed admin feedback-links API. This command does not activate rollout
-flags or prove that production has deployed that API.
-
-Exit codes follow feedback's narrow contract: 0 success, 1 server/network or
-ambiguity, 2 usage. With `--json`, failures emit one standard error envelope
-on stdout; human failures use stderr. Link/unlink errors do not claim whether
-a remote mutation committed; remote failures set `retryable: false` and do
-not prescribe an automatic retry. The
-anonymous-capable feedback submission command retains its separate reporting.
+`--file` (`-` for stdin); otherwise the command exits 2. JSON: `{"status": "ok"}`.
 
 ### oak completions SHELL / oak completions --install [SHELL] / oak upgrade [-f]
 Shell completions: print the script, or `--install` it into the shell's

@@ -58,11 +58,6 @@ doctor tree	json
 environment	json	
 export	json	
 feedback	json	
-feedback link	json	
-feedback list	json	
-feedback show	json	
-feedback transition	json	
-feedback unlink	json	
 fetch	json	
 finish	json	
 group add	json	

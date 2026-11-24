@@ -179,8 +179,8 @@ data loss).
 ## Reference files: read when the task needs them
 
 - [references/commands.md](references/commands.md): every command and flag,
-  including clone integrity options, marks, sites, roots, retention and
-  feedback administration.
+  including clone integrity options, marks, sites, roots and
+  retention.
 - [references/merging.md](references/merging.md): merging, approvals, marks,
   checkout-free review, and "did this branch land?". Read before merging or
   moving a mark.

@@ -2,7 +2,7 @@
 
 Every public `oak` command, grouped by what it's for. Run `oak <command> --help` for the same information in your terminal; `oak` with no arguments prints a grouped overview.
 
-This page follows the source on `main`, so it can be ahead of the release you have; `oak <command> --help` describes your build. Commands for Oak staff and for recovery (`oak doctor blob`, `oak feedback list|show|transition`, `oak agent publication`) are listed under Staff and recovery commands.
+This page follows the source on `main`, so it can be ahead of the release you have; `oak <command> --help` describes your build. Commands for Oak staff and for recovery (`oak doctor blob`, `oak agent publication`) are listed under Staff and recovery commands.
 
 ## Global options
 
@@ -650,7 +650,7 @@ Publish a Git repository's history to a new repository on the server, one window
 oak feedback [-m TEXT | --file FILE] [--title TITLE] [--name NAME] [--email EMAIL] [--json]
 ```
 
-Send a bug report or feature request; prints a tracking reference (`fb-N`). Opens your editor on a terminal when no text is given. Alias: `oak feature-request`.
+Send a bug report or feature request. Opens your editor on a terminal when no text is given. Alias: `oak feature-request`.
 
 ### oak docs
 
@@ -707,18 +707,6 @@ oak doctor blob HASH --repo ORG/REPO [--depth N [--branch NAME]] [--json]
 ```
 
 Privileged: prove one blob's metadata, chunk mapping, stored objects and affected paths. It needs administrator access to the server; `--depth` bounds how many of a branch's newest commits it inspects.
-
-### oak feedback list / show / transition / link / unlink
-
-```text
-oak feedback list [--status STATUS] [--limit N] [--cursor CURSOR] [--json]
-oak feedback show ITEM [--json]
-oak feedback transition ITEM --expected-revision TOKEN [--status STATUS] [--notes TEXT | --clear-notes] [--json]
-oak feedback link ITEM [--branch NAME | --commit HASH] [--repo ORG/REPO] [--json]
-oak feedback unlink ITEM [--link-id ID | --branch NAME | --commit HASH] [--repo ORG/REPO] [--json]
-```
-
-`list`, `show` and `transition` are platform-admin views of the feedback queue (`list` is bounded and omits reporter details). `transition` edits one ticket only if it is still at the revision you observed (`--expected-revision`, taken from a fresh `show` or `list`), needs server support (`feedback_transition_v1`), and never retries: a conflict or an unconfirmed outcome means re-read and reconcile. `link` and `unlink` (also admin-only) connect a feedback item to the branch (default: the current one) or commit that addresses it; `unlink` never guesses between several matches and prints the `--link-id` that resolves it.
 
 ### oak agent publication forget
 

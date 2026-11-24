@@ -486,11 +486,6 @@ async fn auth_status_reports_source_identity_and_quiet_admin_404() {
         })))
         .mount(&server)
         .await;
-    Mock::given(method("GET"))
-        .and(path("/api/feedback/capabilities"))
-        .respond_with(ResponseTemplate::new(404).set_body_string("not found"))
-        .mount(&server)
-        .await;
     let fixture = Fixture::new();
     let uri = server.uri();
     let output = tokio::task::spawn_blocking(move || {
@@ -506,7 +501,6 @@ async fn auth_status_reports_source_identity_and_quiet_admin_404() {
     assert_eq!(value["credential"]["present"], true);
     assert_eq!(value["identity"]["state"], "authenticated");
     assert_eq!(value["identity"]["username"], "ada");
-    assert_eq!(value["capabilities"]["feedback_admin"], "absent_or_denied");
     let all = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
@@ -522,11 +516,6 @@ async fn auth_status_without_credential_is_unauthenticated_not_an_error() {
     Mock::given(method("GET"))
         .and(path("/api/whoami"))
         .respond_with(ResponseTemplate::new(401))
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/api/feedback/capabilities"))
-        .respond_with(ResponseTemplate::new(404))
         .mount(&server)
         .await;
     let fixture = Fixture::new();

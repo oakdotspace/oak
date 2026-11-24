@@ -302,19 +302,9 @@ pub enum OakError {
     RepoNotLinked(String),
 
     /// An `oak feedback` request failed. Feedback keeps its own exit code
-    /// (1) for remote failures; `code` is the closed machine code, and
-    /// `retryable` is set only where the caller knows the answer.
+    /// (1) for remote failures.
     #[error("{message}")]
-    FeedbackFailed {
-        message: String,
-        /// The request was malformed and nothing was sent (exit 2).
-        usage: bool,
-        code: ErrorCode,
-        retryable: Option<bool>,
-        next_commands: Vec<String>,
-        /// `oak feedback transition` only: what was sent and its outcome.
-        transition: Option<serde_json::Value>,
-    },
+    FeedbackFailed { message: String },
 
     /// `oak root pull|push` refused before changing anything.
     #[error("{message}")]
@@ -647,18 +637,6 @@ closed_vocabulary! {
         RootConflict => "root_conflict",
         PullRequired => "pull_required",
         HeadMoved => "head_moved",
-        // `oak feedback transition` (keeps its own exit codes).
-        FeedbackTransitionPreflightFailed => "feedback_transition_preflight_failed",
-        FeedbackTransitionUnavailable => "feedback_transition_unavailable",
-        FeedbackTransitionUnconfirmed => "feedback_transition_unconfirmed",
-        FeedbackTransitionRejected => "feedback_transition_rejected",
-        FeedbackTransitionOutputFailed => "feedback_transition_output_failed",
-        FeedbackCapabilityRequestFailed => "feedback_capability_request_failed",
-        FeedbackCapabilityUnauthorized => "feedback_capability_unauthorized",
-        FeedbackCapabilityUnavailable => "feedback_capability_unavailable",
-        FeedbackCapabilityRedirect => "feedback_capability_redirect",
-        FeedbackCapabilityInvalid => "feedback_capability_invalid",
-        FeedbackCapabilityUnsupported => "feedback_capability_unsupported",
         RevisionConflict => "revision_conflict",
     }
 }

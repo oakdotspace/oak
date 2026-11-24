@@ -1,10 +1,7 @@
 //! `oak auth status --json` — read-only account/credential diagnosis (fb-480).
 //!
 //! Reports which credential the CLI would send to a remote (by *source*,
-//! never the secret), what identity the server resolves it to, and whether
-//! the feedback-admin surface answers. The admin routes deliberately answer
-//! non-admins with a quiet 404, which is indistinguishable from "not
-//! deployed", so that probe reports `absent_or_denied` rather than guessing.
+//! never the secret) and what identity the server resolves it to.
 
 use std::path::Path;
 
@@ -25,7 +22,6 @@ pub struct AuthStatusJson {
     pub remote_source: String,
     pub credential: CredentialJson,
     pub identity: IdentityJson,
-    pub capabilities: CapabilitiesJson,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub recommended_next_commands: Vec<String>,
 }
@@ -59,16 +55,6 @@ pub struct IdentityJson {
     pub display_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct CapabilitiesJson {
-    /// `available`, `absent_or_denied` (quiet 404/405: either not deployed
-    /// or not an admin — the server does not say which),
-    /// `unauthenticated`, `unreachable`, or `unknown`.
-    pub feedback_admin: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub feedback_admin_http_status: Option<u16>,
 }
 
 #[derive(Deserialize)]
@@ -217,34 +203,6 @@ pub async fn status(remote: &str, remote_source: &str, cwd: &Path) -> Result<Aut
         },
     };
 
-    let capabilities = if identity.state == "unreachable" {
-        CapabilitiesJson {
-            feedback_admin: "unreachable",
-            feedback_admin_http_status: None,
-        }
-    } else {
-        match probe(
-            format!("{remote}/api/feedback/capabilities"),
-            token.as_deref(),
-        )
-        .await
-        {
-            Ok((status, _)) => CapabilitiesJson {
-                feedback_admin: match status {
-                    200 => "available",
-                    404 | 405 => "absent_or_denied",
-                    401 => "unauthenticated",
-                    _ => "unknown",
-                },
-                feedback_admin_http_status: Some(status),
-            },
-            Err(_) => CapabilitiesJson {
-                feedback_admin: "unreachable",
-                feedback_admin_http_status: None,
-            },
-        }
-    };
-
     // Requests used the remote as given; everything printed drops userinfo.
     let remote = crate::http::redact_url_userinfo(&remote);
     let mut recommended_next_commands = Vec::new();
@@ -261,7 +219,6 @@ pub async fn status(remote: &str, remote_source: &str, cwd: &Path) -> Result<Aut
         remote_source: remote_source.to_string(),
         credential,
         identity,
-        capabilities,
         recommended_next_commands,
     })
 }
@@ -285,10 +242,6 @@ pub fn print_human(status: &AuthStatusJson) {
         (Some(username), _) => output::print_line(&format!("Identity: {username}")),
         (None, state) => output::print_line(&format!("Identity: {state}")),
     }
-    output::print_line(&format!(
-        "Feedback admin: {}",
-        status.capabilities.feedback_admin
-    ));
     for command in &status.recommended_next_commands {
         output::print_line(&format!("Next: {command}"));
     }
