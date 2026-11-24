@@ -3420,8 +3420,8 @@ fn branch_comparison_with<S>(
         Err(err) => return Err(err),
     };
     let against_head = repo.get_branch_head(against)?;
-    let commits = repo.get_commits_for_branch(branch)?;
-    let fork_head = commits.first().and_then(|c| c.parent_hash.clone());
+    let commits = repo.get_commit_links_for_branch(branch)?;
+    let fork_head = commits.first().and_then(|(_, c)| c.parent_hash.clone());
     let (comparison_head, comparison_source) = if against_head.is_some() {
         (against_head.clone(), format!("local_branch_head:{against}"))
     } else if let Some(fork) = fork_head.clone() {
@@ -3652,9 +3652,9 @@ pub(crate) fn branch_fork_base_root(
             // `against` in, the true fork point depends on its head, so the
             // caveats stay.
             let pulled_against_in = repo
-                .get_commits_for_branch(branch)?
+                .get_commit_links_for_branch(branch)?
                 .iter()
-                .any(|c| c.merge_parent_hash.is_some());
+                .any(|(_, c)| c.merge_parent_hash.is_some());
             let caveats = if pulled_against_in {
                 comparison.caveats.clone()
             } else {
@@ -3691,7 +3691,7 @@ pub(crate) fn root_for_head(repo: &dyn Repository, head: Option<&Hash>) -> Resul
         return Ok(oak_core::Tree::empty_hash());
     };
     let commit = repo
-        .get_commit(head)?
+        .get_commit_links(head)?
         .ok_or_else(|| OakError::CommitNotFound(head.to_string()))?;
     Ok(commit.manifest_hash)
 }
@@ -3701,7 +3701,7 @@ pub(crate) fn manifest_for_head(repo: &dyn Repository, head: Option<&Hash>) -> R
         return Ok(Manifest::empty());
     };
     let commit = repo
-        .get_commit(head)?
+        .get_commit_links(head)?
         .ok_or_else(|| OakError::CommitNotFound(head.to_string()))?;
     repo.get_manifest(&commit.manifest_hash)?
         .ok_or_else(|| OakError::ManifestNotFound(commit.manifest_hash.to_string()))

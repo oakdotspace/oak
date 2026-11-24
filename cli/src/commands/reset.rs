@@ -46,7 +46,7 @@ pub fn run_reporting(
 
     // Get the manifest for HEAD commit
     let commit = repo
-        .get_commit(&head)?
+        .get_commit_links(&head)?
         .ok_or_else(|| OakError::CommitNotFound(head.to_string()))?;
 
     let manifest = repo
@@ -281,7 +281,7 @@ pub fn run_reporting(
     if let Some(target) = target_path {
         output::success(&format!("Reset '{}'", target.display()));
     } else {
-        output::success(&format!("Reset to {}", &commit.hash.to_string()[..12]));
+        output::success(&format!("Reset to {}", &head.to_string()[..12]));
     }
 
     // Even after a successful reset, now-ignored tracked paths keep showing

@@ -84,7 +84,7 @@ pub use sqlite::{
     StoredBlobReader, StoredChangeCapture,
 };
 #[cfg(feature = "local-repo")]
-pub use traits::{BlobSource, Repository, StatCacheEntry};
+pub use traits::{BlobSource, CommitLinks, Repository, StatCacheEntry};
 
 use chrono::{DateTime, Utc};
 use std::collections::{HashMap, HashSet, VecDeque};

@@ -635,7 +635,7 @@ fn resolve_merge_base_impl_from_heads(
             return Ok(MergeBaseResolution::Unavailable(reason))
         }
     };
-    let commit = repo.get_commit(&hash)?.ok_or_else(|| {
+    let commit = repo.get_commit_links(&hash)?.ok_or_else(|| {
         incomplete_ancestry_error(branch_a, branch_b, std::slice::from_ref(&hash))
     })?;
     let Some(manifest) = repo.get_manifest(&commit.manifest_hash)? else {
@@ -814,9 +814,20 @@ pub(crate) fn manifest_for_commit_or_unavailable_in_cone(
     right: &str,
     cone: Option<&oak_core::SparseCone>,
 ) -> Result<Manifest> {
-    let manifest = repo.get_manifest(&commit.manifest_hash)?.ok_or_else(|| {
-        incomplete_manifest_error(left, right, std::slice::from_ref(&commit.manifest_hash))
-    })?;
+    manifest_for_root_or_unavailable(repo, &commit.manifest_hash, left, right, cone)
+}
+
+/// [`manifest_for_commit_or_unavailable_in_cone`] by the commit's root tree.
+pub(crate) fn manifest_for_root_or_unavailable(
+    repo: &dyn Repository,
+    root: &Hash,
+    left: &str,
+    right: &str,
+    cone: Option<&oak_core::SparseCone>,
+) -> Result<Manifest> {
+    let manifest = repo
+        .get_manifest(root)?
+        .ok_or_else(|| incomplete_manifest_error(left, right, std::slice::from_ref(root)))?;
     let missing_blobs = missing_blobs_in_manifest(repo, &manifest, cone)?;
     if !missing_blobs.is_empty() {
         return Err(incomplete_blob_error(
@@ -885,7 +896,7 @@ fn declared_root_base_with_parent(
     let mut root_count = 0usize;
     let mut branch_owned_root_count = 0usize;
     for hash in a_ancestors {
-        let Some(commit) = repo.get_commit(hash)? else {
+        let Some(commit) = repo.get_commit_links(hash)? else {
             continue;
         };
         if commit.parent_hash.is_none() && commit.merge_parent_hash.is_none() {
@@ -954,7 +965,7 @@ pub(crate) struct VirtualMergeBase {
 }
 
 fn base_manifest(repo: &dyn Repository, head: &Hash) -> Result<Manifest> {
-    let commit = repo.get_commit(head)?.ok_or_else(|| {
+    let commit = repo.get_commit_links(head)?.ok_or_else(|| {
         incomplete_ancestry_error("merge bases", "ancestor", std::slice::from_ref(head))
     })?;
     repo.get_manifest(&commit.manifest_hash)?.ok_or_else(|| {
@@ -1355,7 +1366,7 @@ pub(crate) fn nearby_ancestor_base(
             if !seen.insert(cursor.clone()) {
                 break;
             }
-            let Some(commit) = repo.get_commit(&cursor)? else {
+            let Some(commit) = repo.get_commit_links(&cursor)? else {
                 break;
             };
             if &cursor == ancestor {
@@ -1434,7 +1445,7 @@ fn collect_ancestors_bounded(
         if !visited.insert(hash.to_string()) {
             continue;
         }
-        let Some(commit) = repo.get_commit(&hash)? else {
+        let Some(commit) = repo.get_commit_links(&hash)? else {
             missing_edges.push(hash);
             continue;
         };

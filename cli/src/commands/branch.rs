@@ -65,7 +65,7 @@ pub fn new_branch(
     let seed_move = match &seed_hash {
         Some(hash) => {
             let commit = repo
-                .get_commit(hash)?
+                .get_commit_links(hash)?
                 .ok_or_else(|| OakError::CommitNotFound(hash.to_string()))?;
             // A seed whose snapshot isn't stored locally materializes as
             // empty, as it always has.

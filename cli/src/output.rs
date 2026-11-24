@@ -1972,11 +1972,18 @@ fn format_commit_row(
 /// changed-file count so the line still says something useful. Used by the
 /// non-TTY `oak log`.
 pub fn format_commit_compact(commit: &Commit, current_branch: Option<&str>) -> String {
-    format_commit_row(
-        commit,
-        current_branch,
-        Some(&commit_description_or_subject(commit)),
-    )
+    format_commit_compact_counted(commit, commit.files.len(), current_branch)
+}
+
+/// [`format_commit_compact`] for a commit read without its file list, of which
+/// there are `files`.
+pub fn format_commit_compact_counted(
+    commit: &Commit,
+    files: usize,
+    current_branch: Option<&str>,
+) -> String {
+    let subject = commit_subject(commit).unwrap_or_else(|| file_count(files));
+    format_commit_row(commit, current_branch, Some(&subject))
 }
 
 /// Piped verbose log block: the one-line commit row, then one
@@ -2004,7 +2011,7 @@ pub fn format_commit_compact_verbose(commit: &Commit, current_branch: Option<&st
 }
 
 /// First meaningful message line, if the commit has one.
-fn commit_subject(commit: &Commit) -> Option<String> {
+pub(crate) fn commit_subject(commit: &Commit) -> Option<String> {
     commit
         .message
         .as_deref()
@@ -2014,10 +2021,11 @@ fn commit_subject(commit: &Commit) -> Option<String> {
 
 /// First meaningful message line, or a file-count fallback for messageless commits.
 pub fn commit_description_or_subject(commit: &Commit) -> String {
-    commit_subject(commit).unwrap_or_else(|| {
-        let n = commit.files.len();
-        format!("{n} file{}", if n == 1 { "" } else { "s" })
-    })
+    commit_subject(commit).unwrap_or_else(|| file_count(commit.files.len()))
+}
+
+fn file_count(n: usize) -> String {
+    format!("{n} file{}", if n == 1 { "" } else { "s" })
 }
 
 /// The "there's more history" trailer printed after a truncated piped log.

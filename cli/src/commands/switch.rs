@@ -697,7 +697,7 @@ fn root_for_head(repo: &dyn Repository, head: Option<&Hash>) -> Result<Hash> {
         return Ok(Tree::empty_hash());
     };
     Ok(repo
-        .get_commit(head)?
+        .get_commit_links(head)?
         .ok_or_else(|| OakError::CommitNotFound(head.to_string()))?
         .manifest_hash)
 }

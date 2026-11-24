@@ -72,7 +72,24 @@ pub fn run(
 
     let mut pickaxe =
         searching.then(|| Pickaxe::new(repo.as_ref(), search, regex, &path_filters, false));
+    // A compact row says how many files a commit without a message changed,
+    // and nothing else about them, so the walk doesn't load the lists. With
+    // encrypted paths, names and messages have to be decrypted to be read.
+    let compact = (piped || oneline) && !verbose;
+    let counts_only = compact && !searching && repo.codec()?.is_none();
+    let mut file_counts: HashMap<Hash, usize> = HashMap::new();
     let mut keep = |commit: &mut Commit| -> Result<bool> {
+        if counts_only && branch_name.is_some() {
+            if output::commit_subject(commit).is_some() && path_filters.is_empty() {
+                return Ok(true);
+            }
+            let count = repo.count_commit_files(&commit.hash)?;
+            if count > 0 {
+                file_counts.insert(commit.hash.clone(), count);
+                return Ok(path_filters.is_empty()
+                    || repo.commit_lists_path(&commit.hash, &path_filters)?);
+            }
+        }
         derive_display_files(repo.as_ref(), commit)?;
         if !path_filters.is_empty()
             && !commit
@@ -95,7 +112,13 @@ pub fn run(
     // `oak status` and `oak commit` see at HEAD.
     let commits = match &branch_name {
         Some(name) => {
-            let walk = walk_history_from_branch_filtered(repo.as_ref(), name, cap, &mut keep)?;
+            let walk = walk_history_from_branch_filtered(
+                repo.as_ref(),
+                name,
+                cap,
+                !counts_only,
+                &mut keep,
+            )?;
             warn_if_history_missing(&walk);
             walk.commits
         }
@@ -149,7 +172,13 @@ pub fn run(
             }
         } else {
             for commit in commits.iter().take(shown) {
-                output::print_line(&output::format_commit_compact(commit, current));
+                let files = file_counts
+                    .get(&commit.hash)
+                    .copied()
+                    .unwrap_or(commit.files.len());
+                output::print_line(&output::format_commit_compact_counted(
+                    commit, files, current,
+                ));
             }
         }
         if truncated {
@@ -249,7 +278,8 @@ pub fn run_json(
 
     let commits = match &branch_name {
         Some(name) => {
-            let walk = walk_history_from_branch_filtered(repo.as_ref(), name, limit, &mut keep)?;
+            let walk =
+                walk_history_from_branch_filtered(repo.as_ref(), name, limit, true, &mut keep)?;
             warn_if_history_missing(&walk);
             walk.commits
         }
@@ -308,7 +338,7 @@ fn derive_display_files(repo: &dyn Repository, commit: &mut Commit) -> Result<()
         return Ok(());
     }
     let parent_root = match &commit.parent_hash {
-        Some(hash) => match repo.get_commit(hash)? {
+        Some(hash) => match repo.get_commit_links(hash)? {
             Some(parent) => Some(parent.manifest_hash),
             None => {
                 output::warning(&format!(
@@ -388,10 +418,11 @@ fn walk_history_from_branch_filtered(
     repo: &dyn Repository,
     branch_name: &str,
     cap: Option<usize>,
+    load_files: bool,
     keep: impl FnMut(&mut Commit) -> Result<bool>,
 ) -> Result<HistoryWalk> {
     let head = resolve_effective_head(repo, branch_name)?;
-    walk_ancestry_filtered(repo, head, cap, keep)
+    walk_ancestry_filtered(repo, head, cap, load_files, keep)
 }
 
 use oak_core::blame::IMPORTED_HISTORY_PREFIX;
@@ -404,20 +435,22 @@ fn imported_history(repo: &dyn Repository, commit: &Commit) -> Result<Option<Has
         return Ok(None);
     };
     Ok(repo
-        .get_commit(merge_parent)?
+        .get_commit_links(merge_parent)?
         .filter(|parent| parent.branch_name.starts_with(IMPORTED_HISTORY_PREFIX))
-        .map(|parent| parent.hash))
+        .map(|_| merge_parent.clone()))
 }
 
 /// Walk `head`'s parent chain newest-first, collecting commits `keep`
 /// accepts, until `cap` matches are found or the chain ends. Cycle-guarded
 /// via a seen set. Imported history is walked where it landed. The early exit is a contract, not an optimization:
 /// callers pass predicates that read blobs, so "stop at the cap" is what
-/// keeps `oak log -n 1 -G pat` from diffing an entire history.
+/// keeps `oak log -n 1 -G pat` from diffing an entire history. Without
+/// `load_files` the commits come with empty file lists.
 fn walk_ancestry_filtered(
     repo: &dyn Repository,
     head: Option<Hash>,
     cap: Option<usize>,
+    load_files: bool,
     mut keep: impl FnMut(&mut Commit) -> Result<bool>,
 ) -> Result<HistoryWalk> {
     let mut commits = Vec::new();
@@ -434,7 +467,12 @@ fn walk_ancestry_filtered(
         if !seen.insert(hash.clone()) {
             continue;
         }
-        match repo.get_commit(&hash)? {
+        let commit = if load_files {
+            repo.get_commit(&hash)?
+        } else {
+            repo.get_commit_without_files(&hash)?
+        };
+        match commit {
             Some(mut commit) => {
                 cur = commit.parent_hash.clone();
                 if let Some(imported) = imported_history(repo, &commit)? {
@@ -1713,7 +1751,7 @@ mod pickaxe_tests {
 
         // Every commit matches: cap 2 → exactly 2 evaluations, walk stops.
         let mut evaluated = 0;
-        let walk = walk_ancestry_filtered(&repo, head.clone(), Some(2), |_| {
+        let walk = walk_ancestry_filtered(&repo, head.clone(), Some(2), true, |_| {
             evaluated += 1;
             Ok(true)
         })
@@ -1728,7 +1766,7 @@ mod pickaxe_tests {
         // Sparse matches: the walk keeps going until the cap is *matched*,
         // then stops — here the 4th-newest commit fills a cap of 2.
         let mut evaluated = 0;
-        let walk = walk_ancestry_filtered(&repo, head, Some(2), |_| {
+        let walk = walk_ancestry_filtered(&repo, head, Some(2), true, |_| {
             evaluated += 1;
             Ok(evaluated % 2 == 0)
         })

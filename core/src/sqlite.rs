@@ -14,7 +14,7 @@ use crate::{
     OakError, Result, Tree, TreeEntry, TreeEntryKind, CHANGE_SET_OBJECT_FORMAT_V1,
 };
 
-use crate::traits::{BlobSource, Repository, StatCacheEntry};
+use crate::traits::{BlobSource, CommitLinks, Repository, StatCacheEntry};
 
 /// Decode one stored `branches` row. A column that cannot be decoded yields
 /// an [`crate::UnreadableBranch`] naming the branch and column (fb-118);
@@ -485,6 +485,16 @@ fn read_tree_entries(conn: &Connection, hash: &Hash) -> Result<Tree> {
     Ok(Tree {
         hash: hash.clone(),
         entries,
+    })
+}
+
+/// A row of `branch_name, parent_hash, merge_parent_hash, manifest_hash`.
+fn commit_links_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CommitLinks> {
+    Ok(CommitLinks {
+        branch_name: row.get(0)?,
+        parent_hash: row.get::<_, Option<String>>(1)?.map(Hash),
+        merge_parent_hash: row.get::<_, Option<String>>(2)?.map(Hash),
+        manifest_hash: Hash(row.get(3)?),
     })
 }
 
@@ -3538,33 +3548,12 @@ impl Repository for SqliteRepository {
     }
 
     fn get_commit(&self, hash: &Hash) -> Result<Option<Commit>> {
-        let conn = self.conn.lock().unwrap();
-
-        #[allow(clippy::type_complexity)]
-        let result: Option<(String, Option<String>, Option<String>, String, String, Option<String>, String)> = conn
-            .query_row(
-                "SELECT branch_name, parent_hash, merge_parent_hash, manifest_hash, author, message, timestamp FROM commits WHERE hash = ?1",
-                params![hash.as_str()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?)),
-            )
-            .optional()
-            .map_err(|e| OakError::Database(e.to_string()))?;
-
-        let (
-            branch_name,
-            parent_hash,
-            merge_parent_hash,
-            manifest_hash,
-            author,
-            message,
-            timestamp_str,
-        ) = match result {
-            Some(r) => r,
-            None => return Ok(None),
+        let Some(mut commit) = self.get_commit_without_files(hash)? else {
+            return Ok(None);
         };
-
+        let conn = self.conn.lock().unwrap();
         let mut stmt = conn
-            .prepare("SELECT path, change_type, old_blob_hash, new_blob_hash, old_path FROM commit_files WHERE commit_hash = ?1")
+            .prepare_cached("SELECT path, change_type, old_blob_hash, new_blob_hash, old_path FROM commit_files WHERE commit_hash = ?1")
             .map_err(|e| OakError::Database(e.to_string()))?;
 
         let files: Vec<FileChange> = stmt
@@ -3595,6 +3584,69 @@ impl Repository for SqliteRepository {
             .map_err(|e| OakError::Database(e.to_string()))?
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|e| OakError::Database(e.to_string()))?;
+        commit.files = files;
+        Ok(Some(commit))
+    }
+
+    fn count_commit_files(&self, hash: &Hash) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        conn.prepare_cached("SELECT COUNT(*) FROM commit_files WHERE commit_hash = ?1")
+            .and_then(|mut stmt| stmt.query_row(params![hash.as_str()], |row| row.get::<_, i64>(0)))
+            .map(|count| count as usize)
+            .map_err(|e| OakError::Database(e.to_string()))
+    }
+
+    fn commit_lists_path(&self, hash: &Hash, paths: &[String]) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        // Everything under `a/b` sorts between `a/b/` and `a/b0`, the next
+        // string that doesn't start with it.
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM commit_files WHERE commit_hash = ?1 AND (
+                     path = ?2 OR (path >= ?2 || '/' AND path < ?2 || '0') OR
+                     old_path = ?2 OR (old_path >= ?2 || '/' AND old_path < ?2 || '0')))",
+            )
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        for path in paths {
+            if stmt
+                .query_row(params![hash.as_str(), path], |row| row.get(0))
+                .map_err(|e| OakError::Database(e.to_string()))?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn get_commit_without_files(&self, hash: &Hash) -> Result<Option<Commit>> {
+        let conn = self.conn.lock().unwrap();
+
+        #[allow(clippy::type_complexity)]
+        let result: Option<(String, Option<String>, Option<String>, String, String, Option<String>, String)> = conn
+            .prepare_cached(
+                "SELECT branch_name, parent_hash, merge_parent_hash, manifest_hash, author, message, timestamp FROM commits WHERE hash = ?1",
+            )
+            .and_then(|mut stmt| {
+                stmt.query_row(
+                    params![hash.as_str()],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?)),
+                )
+                .optional()
+            })
+            .map_err(|e| OakError::Database(e.to_string()))?;
+
+        let (
+            branch_name,
+            parent_hash,
+            merge_parent_hash,
+            manifest_hash,
+            author,
+            message,
+            timestamp_str,
+        ) = match result {
+            Some(r) => r,
+            None => return Ok(None),
+        };
 
         let timestamp = chrono::DateTime::parse_from_rfc3339(&timestamp_str)
             .map_err(|e| OakError::Database(e.to_string()))?
@@ -3609,8 +3661,35 @@ impl Repository for SqliteRepository {
             author,
             message,
             timestamp,
-            files,
+            files: Vec::new(),
         }))
+    }
+
+    fn get_commit_links(&self, hash: &Hash) -> Result<Option<CommitLinks>> {
+        let conn = self.conn.lock().unwrap();
+        conn.prepare_cached(
+            "SELECT branch_name, parent_hash, merge_parent_hash, manifest_hash FROM commits WHERE hash = ?1",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_row(params![hash.as_str()], commit_links_row)
+                .optional()
+        })
+        .map_err(|e| OakError::Database(e.to_string()))
+    }
+
+    fn get_commit_links_for_branch(&self, branch_name: &str) -> Result<Vec<(Hash, CommitLinks)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT branch_name, parent_hash, merge_parent_hash, manifest_hash, hash FROM commits WHERE branch_name = ?1 ORDER BY timestamp ASC")
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        let links = stmt
+            .query_map(params![branch_name], |row| {
+                Ok((Hash(row.get(4)?), commit_links_row(row)?))
+            })
+            .map_err(|e| OakError::Database(e.to_string()))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        Ok(links)
     }
 
     fn get_commit_header(&self, hash: &Hash) -> Result<Option<Commit>> {
@@ -4338,6 +4417,112 @@ mod tests {
         assert_eq!(repo.stat_cache_rows().unwrap(), []);
         repo.write_txn_rollback();
         assert_eq!(repo.load_stat_cache().unwrap()["a"], entry);
+    }
+
+    #[test]
+    fn commit_lists_path_matches_files_and_directories_on_either_side() {
+        let repo = SqliteRepository::in_memory().unwrap();
+        let change = |path: &str, old_path: Option<&str>| FileChange {
+            path: path.to_string(),
+            change_type: ChangeType::Added,
+            old_blob_hash: None,
+            new_blob_hash: None,
+            old_path: old_path.map(str::to_string),
+            old_mode: None,
+            new_mode: None,
+        };
+        let commit = Commit::new(
+            "a".to_string(),
+            None,
+            None,
+            hash_bytes(b"root"),
+            "author".to_string(),
+            None,
+            vec![
+                change("dir/sub/file", None),
+                change("dir-2", None),
+                change("new/name", Some("old/name")),
+                change("100%_x/y", None),
+            ],
+        )
+        .unwrap();
+        repo.store_commit(&commit).unwrap();
+        for (path, listed) in [
+            ("dir", true),
+            ("dir/sub", true),
+            ("dir/sub/file", true),
+            ("dir/su", false),
+            ("dir/sub/file/x", false),
+            ("dir-", false),
+            ("dir-2", true),
+            ("new", true),
+            ("old", true),
+            ("old/name", true),
+            ("ol", false),
+            ("100%_x", true),
+            ("100", false),
+            ("Dir", false),
+            ("", false),
+        ] {
+            let found = repo
+                .commit_lists_path(&commit.hash, &["other".to_string(), path.to_string()])
+                .unwrap();
+            assert_eq!(found, listed, "{path}");
+        }
+        assert!(!repo.commit_lists_path(&commit.hash, &[]).unwrap());
+    }
+
+    #[test]
+    fn commit_links_are_the_commits_own() {
+        let repo = SqliteRepository::in_memory().unwrap();
+        let commit = |branch: &str, parent: Option<&Commit>, merged: Option<&Commit>| {
+            let commit = Commit::new(
+                branch.to_string(),
+                parent.map(|c| c.hash.clone()),
+                merged.map(|c| c.hash.clone()),
+                hash_bytes(format!("{branch} {}", parent.is_some()).as_bytes()),
+                "author".to_string(),
+                None,
+                vec![FileChange {
+                    path: "f".to_string(),
+                    change_type: ChangeType::Added,
+                    old_blob_hash: None,
+                    new_blob_hash: Some(hash_bytes(b"f")),
+                    old_path: None,
+                    old_mode: None,
+                    new_mode: None,
+                }],
+            )
+            .unwrap();
+            repo.store_commit(&commit).unwrap();
+            commit
+        };
+        let root = commit("a", None, None);
+        let other = commit("b", Some(&root), None);
+        let merge = commit("a", Some(&root), Some(&other));
+
+        for stored in [&root, &other, &merge] {
+            let links = repo.get_commit_links(&stored.hash).unwrap().unwrap();
+            assert_eq!(links.branch_name, stored.branch_name);
+            assert_eq!(links.parent_hash, stored.parent_hash);
+            assert_eq!(links.merge_parent_hash, stored.merge_parent_hash);
+            assert_eq!(links.manifest_hash, stored.manifest_hash);
+            assert_eq!(repo.count_commit_files(&stored.hash).unwrap(), 1);
+            let full = repo.get_commit(&stored.hash).unwrap().unwrap();
+            assert_eq!(full.files.len(), 1);
+            let bare = repo
+                .get_commit_without_files(&stored.hash)
+                .unwrap()
+                .unwrap();
+            assert!(bare.files.is_empty());
+            assert_eq!((bare.hash, bare.timestamp), (full.hash, full.timestamp));
+        }
+        assert_eq!(repo.get_commit_links(&hash_bytes(b"no")).unwrap(), None);
+        let on_a = repo.get_commit_links_for_branch("a").unwrap();
+        let hashes: Vec<&Hash> = on_a.iter().map(|(hash, _)| hash).collect();
+        assert_eq!(hashes, [&root.hash, &merge.hash]);
+        assert_eq!(on_a[1].1.merge_parent_hash.as_ref(), Some(&other.hash));
+        assert!(repo.get_commit_links_for_branch("c").unwrap().is_empty());
     }
 
     #[test]

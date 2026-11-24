@@ -33,6 +33,17 @@ pub struct StatCacheEntry {
     pub blob_hash: Hash,
 }
 
+/// What a commit points at: everything walking history or finding a snapshot
+/// needs, without the commit's list of changed files. See
+/// [`Repository::get_commit_links`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitLinks {
+    pub branch_name: String,
+    pub parent_hash: Option<Hash>,
+    pub merge_parent_hash: Option<Hash>,
+    pub manifest_hash: Hash,
+}
+
 /// A deferred blob content producer for [`Repository::put_blob_sources`]:
 /// `read` is invoked exactly once — possibly on a worker thread — to obtain
 /// the bytes to store (e.g. by reading a file). Boxed so the trait stays
@@ -567,6 +578,62 @@ pub trait Repository: Send + Sync {
     /// cheaper `COUNT(*)`.
     fn count_commits_for_branch(&self, branch_name: &str) -> Result<usize> {
         Ok(self.get_commits_for_branch(branch_name)?.len())
+    }
+
+    /// [`Self::get_commit`] with `files` left empty. For display: such a
+    /// commit can't be verified or stored again.
+    fn get_commit_without_files(&self, hash: &Hash) -> Result<Option<Commit>> {
+        Ok(self.get_commit(hash)?.map(|commit| Commit {
+            files: Vec::new(),
+            ..commit
+        }))
+    }
+
+    /// How many files [`Self::get_commit`] would list.
+    fn count_commit_files(&self, hash: &Hash) -> Result<usize> {
+        Ok(self
+            .get_commit(hash)?
+            .map_or(0, |commit| commit.files.len()))
+    }
+
+    /// Whether a file [`Self::get_commit`] would list is, or was renamed from,
+    /// one of `paths` or something under it.
+    fn commit_lists_path(&self, hash: &Hash, paths: &[String]) -> Result<bool> {
+        let at = |file: &str| {
+            paths.iter().any(|path| {
+                file.strip_prefix(path.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            })
+        };
+        Ok(self.get_commit(hash)?.is_some_and(|commit| {
+            commit
+                .files
+                .iter()
+                .any(|file| at(&file.path) || file.old_path.as_deref().is_some_and(at))
+        }))
+    }
+
+    /// [`Self::get_commit`] without the list of changed files, which is as
+    /// long as the tree for a commit that adds everything.
+    fn get_commit_links(&self, hash: &Hash) -> Result<Option<CommitLinks>> {
+        Ok(self.get_commit(hash)?.map(|commit| CommitLinks {
+            branch_name: commit.branch_name,
+            parent_hash: commit.parent_hash,
+            merge_parent_hash: commit.merge_parent_hash,
+            manifest_hash: commit.manifest_hash,
+        }))
+    }
+
+    /// [`Self::get_commits_for_branch`], as links: every commit made on the
+    /// branch, oldest first.
+    fn get_commit_links_for_branch(&self, branch_name: &str) -> Result<Vec<(Hash, CommitLinks)>> {
+        let mut links = Vec::new();
+        for commit in self.get_commits_for_branch(branch_name)? {
+            if let Some(link) = self.get_commit_links(&commit.hash)? {
+                links.push((commit.hash, link));
+            }
+        }
+        Ok(links)
     }
 
     // Metadata operations

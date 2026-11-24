@@ -71,7 +71,7 @@ pub fn run_reporting(
     // Resolve the source commit
     let (commit_hash, commit) = if let Some(src) = source {
         let hash = Hash::from_hex(src).map_err(|_| OakError::CommitNotFound(src.to_string()))?;
-        let have_tree = match repo.get_commit(&hash)? {
+        let have_tree = match repo.get_commit_links(&hash)? {
             Some(c) => repo.has_tree(&c.manifest_hash)?,
             None => false,
         };
@@ -79,7 +79,7 @@ pub fn run_reporting(
             fetch_source_commit(&ctx, &hash)?;
         }
         let c = repo
-            .get_commit(&hash)?
+            .get_commit_links(&hash)?
             .ok_or_else(|| OakError::CommitNotFound(src.to_string()))?;
         (hash, c)
     } else {
@@ -100,7 +100,7 @@ pub fn run_reporting(
         };
 
         let c = repo
-            .get_commit(&head)?
+            .get_commit_links(&head)?
             .ok_or_else(|| OakError::CommitNotFound(head.to_string()))?;
         (head, c)
     };

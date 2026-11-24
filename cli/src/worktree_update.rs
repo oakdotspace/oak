@@ -673,7 +673,7 @@ fn tracked_at_head(repo: &dyn Repository, path: &str) -> Result<bool> {
     let Some(head) = repo.get_head()? else {
         return Ok(false);
     };
-    let Some(commit) = repo.get_commit(&head)? else {
+    let Some(commit) = repo.get_commit_links(&head)? else {
         return Ok(false);
     };
     Ok(repo

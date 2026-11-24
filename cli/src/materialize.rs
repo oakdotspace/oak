@@ -876,7 +876,7 @@ impl<'a> ReplaceablePaths<'a> {
         let Some(head) = self.repo.get_head()? else {
             return Ok(None);
         };
-        let Some(commit) = self.repo.get_commit(&head)? else {
+        let Some(commit) = self.repo.get_commit_links(&head)? else {
             return Ok(None);
         };
         Ok(self
@@ -941,7 +941,7 @@ impl<'a> ReplaceablePaths<'a> {
         let prefix = format!("{dir}/");
         let mut paths = HashSet::new();
         if let Some(head) = self.repo.get_head()? {
-            if let Some(commit) = self.repo.get_commit(&head)? {
+            if let Some(commit) = self.repo.get_commit_links(&head)? {
                 if let Some(subtree) = self.repo.subtree_at_path(&commit.manifest_hash, dir)? {
                     let mut fetch = |h: &oak_core::Hash| {
                         self.repo

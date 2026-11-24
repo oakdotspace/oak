@@ -2287,7 +2287,7 @@ pub(crate) fn clean_worktree_root(repo: &dyn Repository) -> Result<Option<Hash>>
     let Some(head) = clean_check_head(repo, branch_name.as_deref())? else {
         return Ok(Some(oak_core::Tree::empty_hash()));
     };
-    let Some(commit) = repo.get_commit(&head)? else {
+    let Some(commit) = repo.get_commit_links(&head)? else {
         return Ok(None);
     };
     Ok(repo
@@ -2309,7 +2309,7 @@ fn stored_head_entries(repo: &dyn Repository, head: Option<&Hash>) -> Result<Opt
         return Ok(None);
     }
     let Some(head) = head else { return Ok(None) };
-    let Some(commit) = repo.get_commit(head)? else {
+    let Some(commit) = repo.get_commit_links(head)? else {
         return Ok(None);
     };
     repo.get_manifest(&commit.manifest_hash)
@@ -2333,7 +2333,7 @@ fn scan_matches_head_by_tree(
         return Ok(false);
     }
     let head_root = match head {
-        Some(head) => match repo.get_commit(head)? {
+        Some(head) => match repo.get_commit_links(head)? {
             Some(commit) => commit.manifest_hash,
             None => return Ok(false),
         },
@@ -2781,7 +2781,7 @@ pub(crate) fn manifest_for_head_or_empty(
     let Some(head_hash) = head else {
         return Ok(Manifest::empty());
     };
-    let Some(head_commit) = repo.get_commit(head_hash)? else {
+    let Some(head_commit) = repo.get_commit_links(head_hash)? else {
         return Err(OakError::IncompleteCommitData {
             context: format!("effective HEAD for branch '{branch_name}'"),
             missing: head_hash.short().to_string(),
@@ -2791,10 +2791,10 @@ pub(crate) fn manifest_for_head_or_empty(
         repo.get_metadata(MetadataKey::SparsePaths)?.as_deref(),
     );
     match cone {
-        Some(cone) => scoped_head_manifest(repo, &head_commit, branch_name, &cone),
-        None => super::merge::manifest_for_commit_or_unavailable_in_cone(
+        Some(cone) => scoped_head_manifest(repo, &head_commit.manifest_hash, branch_name, &cone),
+        None => super::merge::manifest_for_root_or_unavailable(
             repo,
-            &head_commit,
+            &head_commit.manifest_hash,
             branch_name,
             "HEAD",
             None,
@@ -2815,11 +2815,11 @@ pub(crate) fn manifest_for_head_or_empty(
 /// [`edit_tree`]: oak_core::edit_tree
 fn scoped_head_manifest(
     repo: &dyn Repository,
-    commit: &oak_core::Commit,
+    root: &Hash,
     branch_name: &str,
     cone: &oak_core::SparseCone,
 ) -> Result<Manifest> {
-    let root = commit.manifest_hash.clone();
+    let root = root.clone();
     if !repo.has_tree(&root)? {
         return Err(super::merge::incomplete_manifest_error(
             branch_name,
