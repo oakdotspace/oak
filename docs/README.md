@@ -30,7 +30,7 @@ Each page is a Markdown file in the `docs/` folder of the [oak/oak](https://oak.
 
 ## Platforms
 
-The CLI ships for macOS (Apple Silicon and Intel), Linux x86_64 and Windows x86_64. A Linux ARM64 binary is published too, but the installer doesn't pick it yet; see [install](install.md).
+The CLI ships for macOS (Apple Silicon and Intel) and Linux x86_64. A Linux ARM64 binary is published too, but the installer doesn't pick it yet; see [install](install.md).
 
 ## Getting your data out
 

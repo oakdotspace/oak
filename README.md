@@ -11,12 +11,6 @@ Install the CLI:
 curl -fsSL oak.space/install | sh
 ```
 
-On Windows, in PowerShell:
-
-```powershell
-irm https://oak.space/install.ps1 | iex
-```
-
 Or download a binary:
 
 | Platform | Download |
@@ -25,10 +19,9 @@ Or download a binary:
 | macOS, Intel | [oak-darwin-x86_64](https://oak.space/api/releases/latest/darwin-x86_64) |
 | Linux x86_64 | [oak-linux-x86_64](https://oak.space/api/releases/latest/linux-x86_64) |
 | Linux ARM64 | [oak-linux-arm64](https://oak.space/api/releases/latest/linux-arm64) |
-| Windows x86_64 | [oak-windows-x86_64.exe](https://oak.space/api/releases/latest/windows-x86_64) |
 
 The install script covers macOS and Linux x86_64. On Linux ARM64, use the
-download above. Rename the file to `oak` (`oak.exe` on Windows), make it
+download above. Rename the file to `oak`, make it
 executable and put it on your `PATH`. `oak upgrade` keeps it current.
 
 ## Quick start

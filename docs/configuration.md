@@ -105,5 +105,5 @@ If `XDG_CONFIG_HOME` is set to an absolute path, Oak uses `$XDG_CONFIG_HOME/oak`
 
 | Variable | Effect |
 |---|---|
-| `INSTALL_DIR` | Where `install.sh` / `install.ps1` put the binary. |
+| `INSTALL_DIR` | Where the installer puts the binary. |
 | `OAK_NO_LOGIN` | Skip the installer's login prompt. |

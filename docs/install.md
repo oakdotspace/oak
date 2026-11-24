@@ -1,6 +1,6 @@
 # Install and sign in
 
-Install the CLI on macOS, Linux or Windows, sign in, and keep it up to date.
+Install the CLI on macOS or Linux, sign in, and keep it up to date.
 
 ## Install the CLI
 
@@ -10,18 +10,14 @@ On **macOS** (Apple Silicon or Intel) and **Linux x86_64**:
 curl -fsSL https://oak.space/install | sh
 ```
 
-On **Windows x86_64**, from PowerShell:
-
-```powershell
-irm https://oak.space/install.ps1 | iex
-```
-
-The installer picks the native binary for your machine, verifies its minisign signature, and puts it at `~/.local/bin/oak` (`%USERPROFILE%\.local\bin\oak.exe` on Windows). If that directory isn't on your `PATH`, the installer prints the line to add.
+The installer picks the native binary for your machine, verifies its minisign signature, and puts it at `~/.local/bin/oak`. If that directory isn't on your `PATH`, the installer prints the line to add.
 
 | Installer variable | Effect |
 |---|---|
 | `INSTALL_DIR` | Install somewhere else, such as `/usr/local/bin`. |
 | `OAK_NO_LOGIN=1` | Skip the "Log in now?" prompt at the end. It's skipped anyway when there's no terminal. |
+
+There is no Windows build at the moment. Older Windows binaries aren't updated.
 
 > **Linux ARM64:** a binary is published, but the installer doesn't select it yet. Download it from <https://oak.space/api/releases/latest/linux-arm64>, rename it to `oak`, make it executable, and put it on your `PATH`.
 

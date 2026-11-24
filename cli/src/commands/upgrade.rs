@@ -112,7 +112,10 @@ pub(crate) fn detect_platform() -> Result<&'static str> {
         ("macos", "x86_64") => Ok("darwin-x86_64"),
         ("linux", "aarch64") => Ok("linux-arm64"),
         ("linux", "x86_64") => Ok("linux-x86_64"),
-        ("windows", "x86_64") => Ok("windows-x86_64"),
+        ("windows", _) => Err(OakError::Server(
+            "There is no Windows build of Oak at the moment, so this one can't be upgraded."
+                .to_string(),
+        )),
         _ => Err(OakError::Server(format!(
             "Unsupported platform: {os}-{arch}"
         ))),
