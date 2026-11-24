@@ -89,8 +89,6 @@ Branch descriptions are set by pushing (`oak desc` then `oak push`); there's no 
 | `GET` | `/{owner}/{name}/tree/{commit}/{path}` | A subdirectory listing. |
 | `GET` | `/{owner}/{name}/raw/{commit}/{path}` | A file's bytes at a commit. |
 
-Outside the JSON API, `GET https://oak.space/{owner}/{name}/download` returns a zip of `main`.
-
 ## Docs
 
 A repository's docs folder (Settings → General → Docs folder) is served as its Docs tab and here. Pages you can't read under [path rules](path-permissions.md) are left out.

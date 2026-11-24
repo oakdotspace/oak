@@ -68,7 +68,7 @@ Organization owners and admins can merge past missing approvals, as the reposito
 For someone who can read the repository, a path no rule restricts is readable, and rules take access away. To someone without access to a path:
 
 - **Clones are partial.** `oak clone`, `oak pull` and `oak log --remote` leave out the directories you can't read, not even naming them (see below).
-- **The web pages, zip downloads and [Pages](pages.md) sites** leave them out.
+- **The web pages and [Pages](pages.md) sites** leave them out.
 - **Writes are refused.** A push, upload or revert that changes a path you may not write is rejected. Merging `main` into your branch is fine; carrying restricted files along unchanged isn't a write.
 - **Branches are hidden.** A branch that changes a directory you can't read is hidden from you, since its description could say what's there.
 - If the same content is also at a path you can read, you can read it there.
@@ -91,7 +91,7 @@ Older CLIs get a 403 with `"code": "view_required"` that asks them to upgrade or
 
 `@public` works the other way, for people with no access to the repository: for them a path is hidden unless a rule grants it to `@public`. That's how a private repository can hold an open-source directory. Forgetting a rule publishes too little, never too much.
 
-Outsiders can read a published directory on the web (the file tree, the files, the zip download) and on its Docs tab if it is the docs folder. Branches, commits and diffs stay private. A private repository with public paths isn't listed anywhere; people reach it by link.
+Outsiders can read a published directory on the web (the file tree and the files) and on its Docs tab if it is the docs folder. Branches, commits and diffs stay private. A private repository with public paths isn't listed anywhere; people reach it by link.
 
 ## API
 
