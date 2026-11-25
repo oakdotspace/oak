@@ -42,7 +42,7 @@ Repositories and files:
 
 Branches and history:
 
-- `oak_branch_list`: open branches with their descriptions
+- `oak_branch_list`: open branches (or closed ones, merged ones included, with `status`) and the start of their descriptions, a page at a time
 - `oak_branch_show`: one branch with its full description
 - `oak_diff`: what a branch changes, with patches: the same changes its page shows
 - `oak_merge_preview`: whether a branch would merge cleanly now, and which files would conflict
@@ -64,7 +64,7 @@ Access:
 
 Pages:
 
-- `oak_page_list`: [Pages](pages.md) sites of a repository or an organization
+- `oak_page_list`: [Pages](pages.md) sites of a repository, an organization or a user
 - `oak_page_show`: one site with its recent deployments and each custom domain's DNS status
 
 ### Changes
