@@ -3,6 +3,12 @@
 //! This is deliberately not a replay journal. Records preserve what a client
 //! attempted and what acknowledgement it observed so a later process can make
 //! a read-only comparison without resending the mutation.
+//!
+//! Records are local evidence, not idempotency keys, attestations or proof of
+//! who caused a state. Even `current_state_satisfied` proves only what the
+//! server holds now. The absence of a record, or of the pushed-head cache, is
+//! not evidence that a request was rejected. Nothing replays a mutation from
+//! a record, and only the user retires one whose outcome stays unknown.
 
 use std::fs;
 use std::io::ErrorKind;

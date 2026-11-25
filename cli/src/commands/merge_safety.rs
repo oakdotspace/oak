@@ -26,8 +26,7 @@
 //! A predicted result that drops or reverts such a path is a merge invariant
 //! violation — the fb-105 / fb-7d2bbb failure shape, where a "clean" preview
 //! produced a merged tree deleting current-main-only files the branch never
-//! touched. Detection lives here (CLI preview surfaces); server-side
-//! enforcement at squash-merge time is specified in `notes/merge-safety.md`.
+//! touched. Detection lives here (CLI preview surfaces).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 

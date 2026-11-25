@@ -71,7 +71,7 @@ branch and validation result.
 - The docs are `docs/`, one Markdown page per file, served at
   https://oak.space/oak/oak/docs and printed by `oak docs PAGE`. A command
   or flag change updates `docs/cli.md` too. Pages link each other with
-  relative links (`marks.md`). Release and design notes are in `notes/`.
+  relative links (`marks.md`).
 - Build with `cargo build -p oakvcs-cli`; the package is `oakvcs-cli`, not
   `oak-cli`. `cargo xtask ci` runs the checks (fmt, clippy, nextest).
   Repo tasks live in `cli/xtask`; there is no Makefile at the root.

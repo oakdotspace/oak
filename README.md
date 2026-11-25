@@ -115,7 +115,6 @@ These are goals, not where Oak is today.
 | [`cli/`](cli/) | The `oak` command-line client, published as [`oakvcs-cli`](https://crates.io/crates/oakvcs-cli) |
 | [`core/`](core/) | The VCS library the CLI builds on, published as [`oakvcs-core`](https://crates.io/crates/oakvcs-core) |
 | [`docs/`](docs/) | The docs, one page per file |
-| [`notes/`](notes/) | Release notes (`release-X.Y.Z.md`) and design notes |
 
 Build from source with Cargo:
 

@@ -165,7 +165,7 @@ alone: a clean, certified merge prediction that recommends
 merging, from a clean worktree. Run the project's tests yourself before you
 merge.
 
-Both carry a four-tree `merge_safety` verdict (see `notes/merge-safety.md`):
+Both carry a four-tree `merge_safety` verdict:
 `invariant_violations` lists paths whose target-side state the predicted
 merge would destroy — a violation makes the dry-run exit 5 and review
 recommend `do_not_merge`. That list is complete (no cap, no filtering), so

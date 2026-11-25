@@ -3,8 +3,18 @@
 //! A worktree is an ordinary, independent checkout made from one you already
 //! have. Its `.oak/oak.db` is a copy of the source's, reflinked where the
 //! file system can (APFS, btrfs, XFS), so making one is instant and costs
-//! almost no disk. The ordinary branch creation then runs inside it. See
-//! `notes/worktrees-design.md`.
+//! almost no disk. The ordinary branch creation then runs inside it.
+//!
+//! Two alternatives were considered and rejected:
+//!
+//! - **One object store shared between checkouts**, as git does. That means
+//!   splitting per-checkout state out of `oak.db` and teaching every command
+//!   which half it reads. A reflinked copy saves almost as much disk, and a
+//!   worktree can never corrupt its source.
+//! - **One build folder shared by all worktrees** (`CARGO_TARGET_DIR`).
+//!   Parallel builds queue on cargo's lock and evict each other's artifacts
+//!   as branches diverge. A reflinked copy per worktree costs disk only for
+//!   what each one rebuilds.
 //!
 //! Checkouts are recorded in `~/.config/oak/worktrees.json`. That registry
 //! is what lets `add --branch` and `oak switch` refuse a branch another
