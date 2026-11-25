@@ -8,7 +8,3 @@
 //! process, so process-global state set by one file is visible to the others.
 //!
 //! Add a new test file by dropping it in this directory and listing it below.
-
-mod change_capture_lookup;
-mod change_set;
-mod pinned_inspection_snapshot;

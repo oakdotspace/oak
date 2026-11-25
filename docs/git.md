@@ -155,4 +155,3 @@ oak export ../web-as-git --branch main --git-branch main
 | `-b, --branch` | The Oak branch to export (default: current). |
 | `--git-branch` | Name of the branch in the Git repo (default: same as the Oak branch). |
 | `-f, --force` | Write into a destination that isn't empty. In an existing Git repo this overwrites the branch and leaves the working tree alone. |
-| `--tree-only --at <commit>` | Write just one commit's files, without history or Git. |

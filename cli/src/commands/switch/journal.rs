@@ -629,7 +629,7 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("interrupted switch"));
-        assert!(crate::commands::status::run_json(dir.path(), false, false).is_err());
+        assert!(crate::commands::status::run_json(dir.path(), false).is_err());
         assert!(switch::run(dir.path(), Some("elsewhere"), false).is_err());
         fs::write(dir.path().join("new-untracked"), "keep me").unwrap();
         switch::run(dir.path(), Some("target"), false).unwrap();

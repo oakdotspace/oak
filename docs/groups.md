@@ -62,7 +62,3 @@ oak group agent remove web deploy-bot
 ```
 
 Adding an agent takes a maintainer of the group, or an owner or admin. A repository's Settings → Access can also make an agent that works only in that repository, whatever its groups reach. A person can also give an agent a [key that works as some of their groups](api-keys.md) without making an organization agent.
-
-## Working as a group
-
-`oak group switch web` makes your checkout work as `web`: you see and change what the group can, until `oak group switch --clear`. It uses a 30-day key granted to the group, for that checkout only. With no name it says which group the checkout works as, and `oak groups` marks it with `*`. It's a way to check what a group's people and agents get.

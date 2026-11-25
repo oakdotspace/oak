@@ -42,8 +42,7 @@ This repo uses Oak (the `oak` CLI), not git. Never run git commands here.
   `oak conflict status`, edit the listed files, `oak pull --continue`.
 - Don't run `oak merge` unless you were asked to land the branch.
 - Prefer --json output. Commands that open a UI or prompt (bare `oak diff`,
-  `oak switch` with no name, `oak clone` with no repo, `oak split` without --plan)
-  need a terminal; use `oak diff --print`/`--stat`/`--json` and pass names.
+  `oak switch` with no name, `oak clone` with no repo) need a terminal; use `oak diff --print`/`--stat`/`--json` and pass names.
 - `oak reset` / `oak restore` ask for confirmation; pass -f only after
   `oak status` shows what you'd discard.
 - First push of a brand-new repo: `oak push --repo <org>/<name>`. Never guess the

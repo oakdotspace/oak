@@ -102,7 +102,6 @@ pub(crate) fn help_groups() -> Vec<HelpGroup> {
                 ("restore", "Restore files from HEAD or a commit"),
                 ("reset", "Discard uncommitted changes"),
                 ("conflict", "Inspect or resolve in-progress conflicts"),
-                ("change", "Capture uncommitted changes without committing"),
             ],
         ),
         (

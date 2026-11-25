@@ -401,7 +401,6 @@ pub mod branch;
 pub mod branch_close;
 pub mod branch_target;
 pub mod branch_wait;
-pub mod change;
 pub mod clone_seed;
 pub mod commit;
 pub mod completions;
@@ -443,7 +442,6 @@ pub mod merge_tree;
 pub mod open;
 pub mod pull;
 pub mod push;
-pub mod refs;
 pub mod remote_read;
 pub mod repo;
 // Full-screen repository picker for bare `oak clone`.
@@ -464,7 +462,6 @@ pub mod start;
 pub mod status;
 pub mod switch;
 pub mod sync;
-pub mod tree;
 pub mod triage;
 // Terminal guard and help overlay shared by the full-screen views.
 pub mod tui;

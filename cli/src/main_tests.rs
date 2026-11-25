@@ -627,8 +627,8 @@ fn plain_doctor_still_requires_repo() {
     };
     assert!(error.to_string().contains("--repo"), "{error}");
     // A subcommand doesn't, and doesn't take the remote check's flags.
-    assert!(Cli::try_parse_from(["oak", "doctor", "refs", "--json"]).is_ok());
-    assert!(Cli::try_parse_from(["oak", "doctor", "--repo", "a/b", "refs"]).is_err());
+    assert!(Cli::try_parse_from(["oak", "doctor", "compact"]).is_ok());
+    assert!(Cli::try_parse_from(["oak", "doctor", "--repo", "a/b", "compact"]).is_err());
 }
 
 #[test]
@@ -716,9 +716,12 @@ fn removed_commands_name_their_replacement() {
         (&["checkout", "abcd"][..], "oak switch --detach"),
         (&["rev-parse", "HEAD"], "oak hash"),
         (&["info", "--json"], "oak status --json"),
-        (&["archive"], "oak export --tree-only"),
-        (&["refs", "inspect"], "oak doctor refs"),
-        (&["tree", "inspect", "--at", "HEAD"], "oak doctor tree"),
+        (&["archive"], "oak export"),
+        (&["change", "capture", "--json"], "oak commit"),
+        (&["refs", "inspect"], "removed"),
+        (&["tree", "inspect", "--at", "HEAD"], "removed"),
+        (&["doctor", "refs", "--json"], "oak branch list"),
+        (&["doctor", "tree", "--at", "HEAD"], "oak doctor file"),
         (&["file", "inspect"], "oak doctor file"),
         (&["blob", "info", "abc"], "oak doctor blob"),
         (&["maintenance", "compact"], "oak doctor compact"),
@@ -726,7 +729,10 @@ fn removed_commands_name_their_replacement() {
         (&["branch", "--json", "close"], "oak close"),
         (&["--timings", "ci"], "oak mark"),
         (&["mount", "acme/web", "dir"], "oak worktree add"),
+        (&["group", "switch", "web"], "clone the repo again"),
+        (&["team", "switch", "--clear"], "clone the repo again"),
         (&["root", "list"], "removed"),
+        (&["histedit"], "oak split --plan"),
         (&["watch"], "oak commit"),
         (&["report", "main", "--name", "web"], "oak mark log"),
         (&["mark", "report", "web"], "oak mark log"),
@@ -739,7 +745,7 @@ fn removed_commands_name_their_replacement() {
     }
     for args in [
         &["branch", "list"][..],
-        &["doctor", "refs"],
+        &["doctor", "compact"],
         &["close"],
         &["hash"],
         &["switch", "--detach", "abcd"],

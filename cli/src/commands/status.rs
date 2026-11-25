@@ -93,15 +93,7 @@ pub fn run(path: &Path, reconcile: bool) -> Result<()> {
 }
 
 /// Show status as one JSON document on stdout.
-pub fn run_json(path: &Path, compact: bool, fingerprint: bool) -> Result<()> {
-    // Computed first and appended to the one status document; see
-    // `commands::change::fingerprint` (read-only, no remote required).
-    let _appendix = if fingerprint {
-        let value = super::change::fingerprint(path, &[])?;
-        Some(output::JsonAppendix::install("fingerprint", &value)?)
-    } else {
-        None
-    };
+pub fn run_json(path: &Path, compact: bool) -> Result<()> {
     let ctx = crate::resolve::resolve(path)?;
     let repo = ctx.open()?;
     status_json(repo.as_ref(), &ctx, compact)

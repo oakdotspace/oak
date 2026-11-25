@@ -102,10 +102,7 @@ fn emitted_documents_are_swept_for_unrunnable_commands() {
 
 /// Complete command literals in the CLI source that are deliberately not
 /// runnable as written, with the reason. Keep this short.
-const NON_COMMAND_LITERALS: &[(&str, &str)] = &[(
-    "oak doctor tree --json",
-    "prefix: `larger_budget_command` appends the pinned commit and budgets",
-)];
+const NON_COMMAND_LITERALS: &[(&str, &str)] = &[];
 
 /// A source-level sweep: every string literal that is, in full, an `oak ...`
 /// command line with no format placeholders (the shape of an entry in a

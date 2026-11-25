@@ -1,4 +1,3 @@
-pub mod change_set;
 pub mod chunking;
 pub mod crypt;
 pub mod diff;
@@ -32,10 +31,6 @@ pub mod sqlite;
 #[cfg(feature = "local-repo")]
 pub mod traits;
 
-pub use change_set::{
-    CanonicalChangeSetV1, CanonicalPathChangeV1, ChangeScopeV1, ChangeStateV1,
-    CHANGE_SET_OBJECT_FORMAT_V1,
-};
 pub use chunking::{
     blob_chunk_mapping, chunk_content, reassemble_chunks, stream_chunk_content, BlobChunkMapping,
     ChunkInfo,
@@ -76,8 +71,7 @@ pub use view::{
 // repository implementation. Gated behind the default `local-repo` feature.
 #[cfg(feature = "local-repo")]
 pub use sqlite::{
-    BulkImporter, ChangeCaptureProvenance, CompactStats, EncodedBlob, PreparedBlob,
-    SqliteRepository, StoredBlobReader, StoredChangeCapture,
+    BulkImporter, CompactStats, EncodedBlob, PreparedBlob, SqliteRepository, StoredBlobReader,
 };
 #[cfg(feature = "local-repo")]
 pub use traits::{BlobSource, CommitLinks, Repository, StatCacheEntry};

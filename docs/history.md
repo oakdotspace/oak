@@ -55,31 +55,18 @@ oak status --json              # repo, branch, parent, remote, and linked-repo d
 oak open                       # open this repo on oak.space (--print to just print the URL)
 ```
 
-## Inspect files and trees at a commit
+## Inspect a file at a commit
 
-These read committed content without changing your working tree.
+This reads committed content without changing your working tree.
 
 ```bash
 oak doctor file src/main.rs --at <full-hash>           # one file at a commit
 oak doctor file src/main.rs --at HEAD --output /tmp/main.rs
 oak doctor file src/main.rs --at <full-hash> --remote  # from the server, no clone needed
-
-oak doctor tree --at HEAD --max-files 500 --json       # a commit's whole tree, bounded
-oak doctor refs --json                                 # every local branch and its head
 ```
 
-`oak doctor file` caps output at 16 MiB by default (`--max-bytes` to change it). All three take `--json`.
+`oak doctor file` caps output at 16 MiB by default (`--max-bytes` to change it). It takes `--json`.
 
 ## Browse files at any commit
 
 `oak switch -d <hash>` puts your working tree at an old commit. On oak.space, a commit's page has **Browse files at this commit**, and the API serves trees and files by commit (`GET /api/{owner}/{name}/tree/{commit}` and `/raw/{commit}/{path}`; see [api](api.md)).
-
-## Save uncommitted work without committing
-
-```bash
-oak change capture --json                    # snapshot uncommitted changes as immutable objects
-oak change capture src/ --json               # …or only part of them
-oak change export <capture-id> --output work.zip
-```
-
-`oak change capture` stores your uncommitted changes without touching the working tree or any branch, and prints a capture id. `oak change export` writes a capture out as a zip of a manifest and the changed files.

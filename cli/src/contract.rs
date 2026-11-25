@@ -64,8 +64,6 @@ pub enum NextCommand {
     PullAbort,
     /// `oak fetch`
     Fetch,
-    /// `oak change capture --json`
-    ChangeCaptureJson,
     /// `oak switch -c <name>` (placeholder: the caller supplies the name).
     SwitchCreatePlaceholder,
     /// `oak push --repo <org>/<repo>` (placeholder).
@@ -117,7 +115,6 @@ oak_core::closed_vocabulary! {
         PullContinue => "pull_continue",
         PullAbort => "pull_abort",
         Fetch => "fetch",
-        ChangeCaptureJson => "change_capture_json",
         SwitchCreatePlaceholder => "switch_create_placeholder",
         PushRepoPlaceholder => "push_repo_placeholder",
         PushToRemote => "push_to_remote",
@@ -150,7 +147,6 @@ impl NextCommand {
             NextCommand::PullContinue => NextCommandKind::PullContinue,
             NextCommand::PullAbort => NextCommandKind::PullAbort,
             NextCommand::Fetch => NextCommandKind::Fetch,
-            NextCommand::ChangeCaptureJson => NextCommandKind::ChangeCaptureJson,
             NextCommand::SwitchCreatePlaceholder => NextCommandKind::SwitchCreatePlaceholder,
             NextCommand::PushRepoPlaceholder => NextCommandKind::PushRepoPlaceholder,
             NextCommand::PushToRemote { .. } => NextCommandKind::PushToRemote,
@@ -186,7 +182,6 @@ impl NextCommand {
             NextCommand::PullContinue,
             NextCommand::PullAbort,
             NextCommand::Fetch,
-            NextCommand::ChangeCaptureJson,
             NextCommand::SwitchCreatePlaceholder,
             NextCommand::PushRepoPlaceholder,
             NextCommand::PushToRemote { remote: awkward() },
@@ -221,7 +216,6 @@ impl NextCommand {
             NextCommand::PullContinue => "oak pull --continue".to_string(),
             NextCommand::PullAbort => "oak pull --abort".to_string(),
             NextCommand::Fetch => "oak fetch".to_string(),
-            NextCommand::ChangeCaptureJson => "oak change capture --json".to_string(),
             NextCommand::SwitchCreatePlaceholder => "oak switch -c <name>".to_string(),
             NextCommand::PushRepoPlaceholder => {
                 crate::commands::push::PUSH_REPO_PLACEHOLDER_COMMAND.to_string()
@@ -444,9 +438,7 @@ pub fn classify_in(err: &OakError, context: &AdviceContext) -> ErrorContract {
             contract(Code::InvalidArgument, Exit::Usage).next([Next::SwitchCreatePlaceholder])
         }
         OakError::InvalidHash(_) => contract(Code::InvalidHash, Exit::Failure),
-        OakError::Unsupported { .. } | OakError::UnsupportedChangeCaptureFormat(_) => {
-            contract(Code::Unsupported, Exit::Failure)
-        }
+        OakError::Unsupported { .. } => contract(Code::Unsupported, Exit::Failure),
         OakError::Config(_) => {
             contract(Code::ConfigurationError, Exit::Failure).next([Next::StatusJson])
         }
@@ -550,27 +542,10 @@ pub fn classify_in(err: &OakError, context: &AdviceContext) -> ErrorContract {
             contract(Code::LeavesEncryptedPath, Exit::WorktreeBlocked).next([Next::StatusJson])
         }
         OakError::EncryptedPath(_) => contract(Code::EncryptedPath, Exit::Failure),
-
-        // ---- change capture ------------------------------------------------
         OakError::WorktreeCaptureRaced { .. } => {
             contract(Code::WorktreeCaptureRaced, Exit::Failure)
                 .retryable(true)
-                .next([Next::ChangeCaptureJson])
-        }
-        OakError::CapturedBlobIntegrity { .. } => {
-            contract(Code::CapturedBlobIntegrity, Exit::Failure)
-        }
-        OakError::CapturedTreeIntegrity { .. } => {
-            contract(Code::CapturedTreeIntegrity, Exit::Failure)
-        }
-        OakError::ChangeCaptureNotFound { .. } => {
-            contract(Code::ChangeCaptureNotFound, Exit::Failure).next([Next::ChangeCaptureJson])
-        }
-        OakError::ChangeCaptureIntegrity { .. } => {
-            contract(Code::ChangeCaptureIntegrity, Exit::Failure)
-        }
-        OakError::ChangeCaptureScopeExcluded { .. } => {
-            contract(Code::CaptureScopeExcluded, Exit::Failure)
+                .next([Next::StatusJson])
         }
 
         // ---- history, merges, conflicts -------------------------------------
@@ -820,28 +795,6 @@ pub fn sample_errors() -> Vec<OakError> {
         OakError::ManifestNotFound(s("abc")),
         OakError::UncommittedChanges,
         OakError::WorktreeCaptureRaced { detail: s("a.txt") },
-        OakError::UnsupportedChangeCaptureFormat(s("sha1")),
-        OakError::ChangeCaptureScopeExcluded {
-            path: s("a"),
-            reason: s("ignored"),
-            remedy: s("unignore it"),
-        },
-        OakError::CapturedBlobIntegrity {
-            path: s("a"),
-            hash: s("abc"),
-            detail: s("mismatch"),
-        },
-        OakError::CapturedTreeIntegrity {
-            hash: s("abc"),
-            detail: s("mismatch"),
-        },
-        OakError::ChangeCaptureNotFound {
-            capture_id: s("c1"),
-        },
-        OakError::ChangeCaptureIntegrity {
-            capture_id: s("c1"),
-            detail: s("mismatch"),
-        },
         OakError::DirtyWorkingTree(s("dirty")),
         OakError::ConflictDetected,
         OakError::LocalCommitsNotInRemoteHistory,
@@ -1134,18 +1087,12 @@ mod tests {
                 OakErrorKind::EncryptedPathLocked => ("encrypted_path_locked", 4),
                 OakErrorKind::LeavesEncryptedPath => ("leaves_encrypted_path", 4),
                 OakErrorKind::EncryptedPath => ("encrypted_path", 1),
+                OakErrorKind::WorktreeCaptureRaced => ("worktree_capture_raced", 1),
                 OakErrorKind::IncompleteAncestry => ("incomplete_ancestry", 5),
                 OakErrorKind::IncompleteManifestData => ("incomplete_manifest_data", 5),
                 OakErrorKind::IncompleteCommitData => ("incomplete_commit_data", 5),
                 OakErrorKind::IncompleteBlobData => ("incomplete_blob_data", 5),
                 OakErrorKind::NoVerifiedCommonAncestor => ("no_verified_common_ancestor", 5),
-                OakErrorKind::WorktreeCaptureRaced => ("worktree_capture_raced", 1),
-                OakErrorKind::UnsupportedChangeCaptureFormat => ("unsupported", 1),
-                OakErrorKind::CapturedBlobIntegrity => ("captured_blob_integrity", 1),
-                OakErrorKind::CapturedTreeIntegrity => ("captured_tree_integrity", 1),
-                OakErrorKind::ChangeCaptureNotFound => ("change_capture_not_found", 1),
-                OakErrorKind::ChangeCaptureIntegrity => ("change_capture_integrity", 1),
-                OakErrorKind::ChangeCaptureScopeExcluded => ("capture_scope_excluded", 1),
                 OakErrorKind::IntegrityInconclusive => ("integrity_inconclusive", 8),
                 OakErrorKind::CloneAdmissionTokenTooLarge => ("clone_admission_token_too_large", 6),
                 OakErrorKind::PublicationUnconfirmed => ("publication_unconfirmed", 6),

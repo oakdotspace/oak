@@ -5,10 +5,10 @@
 ## Contents
 
 - [Create or get a repo](#create-or-get-a-repo): init, clone
-- [Working tree](#working-tree): status, diff, commit, restore, reset, conflict, change capture/export
+- [Working tree](#working-tree): status, diff, commit, restore, reset, conflict
 - [Branches & tasks](#branches--tasks): branch, start, switch, desc, finish, close, split
 - [Review & merge](#review--merge): merge
-- [History & inspection](#history--inspection): log, blame, hash, agent state, doctor file/tree/refs
+- [History & inspection](#history--inspection): log, blame, hash, agent state, doctor file
 - [Sparse checkouts](#sparse-checkouts): sparse, restricted content
 - [Sync with the server](#sync-with-the-server): push, pull, fetch
 - [Account & repos](#account--repos): key, login/logout/whoami, auth status, repo list, repo visibility
@@ -123,18 +123,11 @@ chars) select endpoints; remaining args (or after `--`) filter paths.
 - `--check [--json]` — trailing whitespace, space before tab, new blank
   lines at EOF, and leftover conflict markers on added lines, as
   `path:line: problem` or `{path,line,kind}` rows; exit 1 when found
-- `--json --fingerprint` — appends `fingerprint` {change_id, base_commit,
-  base_tree, result_tree, changed_file_count}; `change_id` equals the id
-  `oak change capture` would record for the same tree/paths. Read-only, no
-  linked remote needed. Also on `oak status --json --fingerprint`
-- `--verify-fingerprint ID [-- PATHS]` — exit 0 when the working tree still
-  has that change_id, 1 when it does not
 - Printed patches name `/dev/null` (plus `new file mode` / `deleted file
   mode`) for added/deleted files, so non-empty adds/deletes and edits
   round-trip through `git apply`. The header is `diff --oak`, not
   `diff --git`, so `git apply` ignores the mode lines: mode changes,
-  empty-file creates/deletes, and renames do not carry over — use
-  `oak change export` for those
+  empty-file creates/deletes, and renames do not carry over
 
 Current-branch JSON uses `kind: current_branch_diff`, `diff_mode: contribution`,
 and local fork/head lineage evidence. Missing ancestry remains an error, never
@@ -181,73 +174,6 @@ Inspect or mechanically resolve an in-progress merge/pull conflict:
 `status [--json]` summarizes it, `show --json` gives per-path facts, and
 `take PATH --ours|--theirs [--json]` resolves one file by taking a side. See
 [conflicts-and-recovery.md](conflicts-and-recovery.md).
-
-### Immutable working-tree change capture
-
-#### oak change capture --json [PATHS...]
-
-Capture the working tree's selected changes as immutable blobs and a derived
-tree in the native local SQLite repository without creating a commit, advancing
-HEAD or another ref, changing working-tree files, contacting the network, or
-using/updating the stat cache. With no paths the scope is full; path arguments
-use exact-or-descendant matching and are resolved lexically, so selecting a
-symlink selects the link rather than its target. On POSIX, literal backslashes
-in physical paths or path arguments are rejected before file bodies are stored,
-because Oak's canonical path format cannot round-trip those filename bytes.
-Windows path separators remain supported.
-
-Base paths outside the sparse cone are preserved. Restricted and declared
-known-loss base paths whose marked blobs are missing locally are also preserved,
-even when replacement paths are present in the working tree. Whole-tree capture
-reports these exclusions in JSON `warnings` and effective-scope counts, and in
-human warnings; present excluded bytes are explicitly reported as not captured.
-An explicit path scope containing a present unavailable base path fails with
-`capture_scope_excluded` before storing any selected bytes. Restriction remedies
-require access from an org admin; known-loss exclusions concern recorded missing
-content. Capture never grants access, clears either marker, or recovers content.
-
-The versioned receipt binds repository authority (stored origin, owner, name),
-the current branch's effective base commit/tree, requested scope, and a portable
-`CanonicalChangeSetV1` identity. That identity is BLAKE3 over domain-separated,
-length-framed fields: verified derived base/result trees and canonical ordered
-path before/after blob+mode states. It never hashes JSON, rendered hunks,
-timestamps, repository names, or commit/ref names.
-
-Receipt path and change samples are capped at 64 items. Their full counts,
-omitted counts, and completeness flags make truncation explicit; the identity
-still covers the complete canonical scope and change set. The receipt reports
-requested scope separately from the effective intersection with the sparse cone
-and unavailable-base exclusions. Stored origins are normalized and omit URL
-userinfo, query, and fragment data.
-
-Capture reads back and verifies every selected new blob row and each canonical
-node identity in the stored result-tree closure, including legacy tree rows.
-It does not hydrate or byte-verify unchanged
-inherited blobs, so the receipt says that inherited missing objects may remain.
-Selected regular-file bodies are currently read whole; backend scheduling
-limits aggregate in-flight work, but capture does not claim a strict per-file
-memory bound.
-
-Oak's workdir lock excludes cooperative Oak writers during capture. Ordinary
-filesystem writers do not honor that lock, so capture is explicitly non-atomic:
-per-file before/after metadata plus a second inventory detect observed races and
-return `worktree_capture_raced`, but success is not a claim that the filesystem
-provided an atomic point-in-time snapshot. Missing base commit/tree objects are
-reported as typed incomplete-local-data errors before working bytes are stored.
-Only the current v1 Oak object format is supported in this initial slice.
-
-#### oak change export CAPTURE_ID --output FILE [--json]
-
-Export one durable local capture occurrence as a self-contained ZIP64 archive.
-The archive contains the complete canonical change descriptor plus deduplicated
-logical bytes for every referenced before/after blob. Export opens the SQLite
-repository read-only, never scans the current worktree, contacts no remote, and
-does not hydrate missing content. It creates a private temporary file in the
-output's existing parent and atomically publishes without replacing an existing
-file, symlink, or directory. Missing, restricted, known-lost, or corrupt local
-content fails before publication. Repositories predating durable capture tables
-must be opened with a compatible current Oak binary and recaptured; export does
-not migrate or backfill them.
 
 ## Branches & tasks
 
@@ -410,10 +336,9 @@ Close a branch.
   refusals/rejections/lost races, 6 when any outcome or fence re-check is
   unconfirmed.
 
-### oak split [--from BRANCH] [--plan FILE|-] [--dry-run] [--json]
-Reorder/drop/split a branch's commits (git rebase -i + histedit split).
-Interactive editor by default; `--plan` drives it headless, and `--plan …
---json` prints one receipt (`kind: split`, `written`, `branches` with each
+### oak split --plan FILE|- [--from BRANCH] [--dry-run] [--json]
+Reorder/drop/split a branch's commits (git rebase -i plus a
+split step) as `--plan` says. `--json` prints one receipt (`kind: split`, `written`, `branches` with each
 `name` and new `head`). Plan directives,
 one per line (`#` comments); every commit appears exactly once:
 
@@ -526,28 +451,6 @@ with a no-clobber rename only after hash verification; `..` is resolved
 lexically against the current directory, and an existing path or a path inside
 `.oak` is refused, and nothing is created when the
 file does not verify. The JSON `output` object reports `written` and `bytes`.
-
-#### oak doctor tree --at HEAD|FULL_HASH --json [--max-files N] [--max-bytes B]
-
-List one pinned commit's complete path set from the local SQLite snapshot:
-per file `path`, `mode`, `blob`, logical `size`, `sha256` and `status`. Every
-tree is canonical-hash-verified and every listed file's bytes are verified
-against the blob hash. Budgets (default 100000 files / 1 GiB of logical bytes)
-stop the listing at an explicit point: `truncated: true` plus
-`truncation.limit` and `truncation.next_path`, and a larger-budget command in
-`recommended_next_commands`. `complete: true` (exit 0) only when every path was
-listed and verified; missing objects stay listed with their own status.
-
-#### oak doctor refs [--json] [--max-branches N]
-
-Every local ref from ONE pinned SQLite read transaction: `current_branch`,
-`attached`, legacy `metadata.head`, every branch's own head, parent
-inheritance (`effective_head`, `inherited_from`) and the effective HEAD with
-its `source` (`current_branch_head`, `parent_inheritance`,
-`detached_legacy_head`, `absent`). `disagreements[]` flags e.g.
-`legacy_head_differs`, `head_commit_missing`, `parent_cycle`,
-`dangling_parent`, `current_branch_unknown`. Exit 0 only when `consistent`.
-Read-only; no network.
 
 #### oak doctor file --remote --at BRANCH|FULL_HASH PATH [--json] [--max-bytes N]
 
@@ -692,7 +595,7 @@ write everything, and run `members`. Groups nest: a member of a sub-group counts
 group above it, and a group's maintainers run it and every group below it.
 
 ```bash
-oak groups [--org ORG] --json             # the groups you're in (* = this checkout works as it)
+oak groups [--org ORG] --json             # the groups you're in
 oak group list --json                     # the org's groups (--org ORG outside a checkout)
 oak group show web --json                 # members, maintainers, repos, parent chain (`ancestors`)
 oak group create design --parent eng      # a sub-group (a maintainer of eng may)
@@ -706,8 +609,6 @@ oak group revoke web mono                 # `revoke public REPO` makes it privat
 oak group agent list --json               # the org's agents and their groups
 oak group agent add web deploy-bot        # the agent reaches what web reaches (maintainers of web may)
 oak group agent remove web deploy-bot
-oak group switch web                      # this checkout works as @group/web (see below)
-oak group switch --clear                  # back to your own access
 ```
 
 An org's **agents** (its own non-human accounts, created under the org's
@@ -715,14 +616,8 @@ Settings → Agents) reach what the groups they're on reach, never their creator
 access. A new agent is on no group, so it reaches only public repos until
 `oak group agent add` puts it on one. Built-in groups don't take agents.
 
-`oak group switch NAME` makes a 30-day key whose grant is that group and
-uses it for this checkout only (the old key is kept in `.oak/` and put back
-by `--clear`). You then see and change exactly what the group can; merging
-still takes your own credentials. It refuses in a checkout of
-the whole repo when the group can't read all of it: switch in a
-`--path` clone instead. `oak team` is the old name of `oak group` and
-still works; JSON from `oak group` is `schema_version` 2 (`group`/`groups`
-keys).
+`oak team` is the old name of `oak group` and still works; JSON from
+`oak group` is `schema_version` 2 (`group`/`groups` keys).
 
 A repo's **path rules** live on the server as ownership boundaries: a
 directory or a single file, the group that owns it, and who
@@ -1056,20 +951,6 @@ signing config. `-f` writes into a non-empty DEST; in an existing git repo it
 overwrites that branch and leaves the working tree alone. The documented
 escape hatch off Oak.
 
-### oak export --tree-only --at HEAD|FULL_HASH DEST [--json] [--max-files N] [--max-bytes B]
-Materialize exactly one pinned tree — no history replay, no git, no `.oak`.
-DEST must be absent or an empty directory. Files are hash-verified and written
-to a private staging directory beside DEST (symlinks last; case/Unicode path
-collisions abort), which is renamed into place only when the whole tree
-verified within budget; otherwise nothing is published and the command exits 1
-(`materialized: false`, with the status/truncation that stopped it). Files are
-streamed (memory stays flat regardless of file size), and durability comes from
-one barrier before the rename (`durability: "synced_before_publish"` on Linux
-and macOS, `not_synced` elsewhere) rather than a flush per file. A staging
-directory `.<DEST>.oak-export-<pid>-XXXX` left by an interrupted export is
-removed by the next export to the same DEST once its process is gone
-(`stale_staging_removed`).
-
 ### oak environment [--json]  (alias: oak env)
 Every environment variable Oak itself reads plus the known dependency-honored
 ones (`read_by: "dependency"`: `HTTP(S)_PROXY`, `ALL_PROXY`, `NO_PROXY` and
@@ -1103,6 +984,6 @@ saying so and exit non-zero. Marks replaced them ([Marks](#marks)).
 
 Removed duplicates print the replacement and exit 2: `oak checkout` (use
 `oak switch -d`), `oak rev-parse` (`oak hash`), `oak info` (`oak status
---json`), `oak archive` (`oak export --tree-only`), `oak branch close`
-(`oak close`). `oak file|tree|refs inspect`, `oak blob info` and
-`oak maintenance compact` moved under `oak doctor`.
+--json`), `oak archive` (`oak export`), `oak branch close` (`oak close`).
+`oak file inspect`, `oak blob info` and `oak maintenance compact` moved under
+`oak doctor`.

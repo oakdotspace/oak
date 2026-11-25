@@ -155,18 +155,6 @@ pub(crate) fn agent(cwd: &Path, rt: &Runtime, args: AgentArgs) -> oak_core::Resu
     }
 }
 
-pub(crate) fn change(cwd: &Path, args: ChangeArgs) -> oak_core::Result<()> {
-    let ChangeArgs { action } = args;
-    match action {
-        ChangeCommands::Capture { paths, json } => commands::change::capture(cwd, &paths, json),
-        ChangeCommands::Export {
-            capture_id,
-            output,
-            json,
-        } => commands::change::export(cwd, &capture_id, &output, json),
-    }
-}
-
 pub(crate) fn doctor(cwd: &Path, rt: &Runtime, args: DoctorArgs) -> oak_core::Result<()> {
     match args {
         DoctorArgs {
@@ -198,8 +186,8 @@ pub(crate) fn environment(args: EnvironmentArgs) -> oak_core::Result<()> {
     commands::environment::run(json)
 }
 
-/// `oak doctor refs|tree|file|blob|compact`. A refs/tree/file check that
-/// finds a problem prints its report and exits 1.
+/// `oak doctor file|blob|compact`. A file check that finds a problem prints
+/// its report and exits 1.
 pub(crate) fn run_doctor_subcommand(
     cwd: &std::path::Path,
     rt: &tokio::runtime::Runtime,
@@ -241,23 +229,6 @@ pub(crate) fn run_doctor_subcommand(
                 commands::file::inspect(cwd, &at, &path, max_bytes, output_file.as_deref(), json)
             }
         }
-        DoctorCommands::Refs { max_branches, json } => {
-            commands::refs::inspect(cwd, max_branches, json)
-        }
-        DoctorCommands::Tree {
-            at,
-            max_files,
-            max_bytes,
-            json,
-        } => commands::tree::inspect(
-            cwd,
-            &at,
-            oak_core::sqlite::tree_inspect::TreeInspectionLimits {
-                max_files,
-                max_bytes,
-            },
-            json,
-        ),
     };
     if !verdict? {
         output::set_exit_status(1);

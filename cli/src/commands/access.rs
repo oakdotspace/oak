@@ -131,17 +131,6 @@ impl RepoTarget {
         })
     }
 
-    /// `owner/repo` on `remote`, asking with `token` instead of the stored
-    /// credentials (`oak group switch` checks a group's key with it).
-    pub fn for_spec_with_token(remote: &str, owner: &str, repo: &str, token: &str) -> Self {
-        Self {
-            remote: remote.trim_end_matches('/').to_string(),
-            owner: owner.to_string(),
-            repo: repo.to_string(),
-            token: Some(token.to_string()),
-        }
-    }
-
     /// The repo of an `owner/name` endpoint path, with an explicit token.
     pub fn for_endpoint(remote: &str, endpoint: &str, token: Option<&str>) -> Option<Self> {
         let (owner, rest) = endpoint.split_once('/')?;

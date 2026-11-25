@@ -1,6 +1,6 @@
 //! `oak split` — split a branch's commits into independent branches.
 //!
-//! This is Oak's answer to `git rebase -i` / `sl histedit`, plus a split step.
+//! This is Oak's answer to `git rebase -i`, plus a split step.
 //! You take the commits a branch has accumulated on top of `main` and:
 //!
 //!   * **split** the sequence into several branches,
@@ -15,12 +15,8 @@
 //! split reports the conflicting paths and changes nothing rather than
 //! producing a branch that can't stand on its own.
 //!
-//! Two front ends share one engine:
-//!
-//!   * **Interactive** (`oak split`) — a TUI to reorder / drop / split.
-//!   * **Scriptable** (`oak split --plan <file|->`) — a `rebase -i`-style
-//!     todo list, so a coding agent can drive it without a terminal.
-//!     `--dry-run` prints the resulting structure without writing anything.
+//! The edit is a `rebase -i`-style todo list, `oak split --plan <file|->`.
+//! `--dry-run` prints the resulting structure without writing anything.
 
 use std::io::Read;
 use std::path::Path;
@@ -522,6 +518,12 @@ pub fn run_reporting(
     plan_path: Option<&str>,
     dry_run: bool,
 ) -> Result<SplitOutcome> {
+    let Some(plan_path) = plan_path else {
+        return Err(OakError::InvalidArgument(
+            "oak split needs a plan: pass `--plan <file|->` (`oak split --help` has the format, `oak log --oneline` lists the branch's commits)".to_string(),
+        ));
+    };
+
     let ctx = crate::resolve::resolve(path)?;
     let root = ctx.work_tree.clone();
     let repo = ctx.open()?;
@@ -559,37 +561,14 @@ pub fn run_reporting(
     let history = load_history(repo_ref, &branch)?;
 
     let plan_text = match plan_path {
-        Some("-") => {
+        "-" => {
             let mut s = String::new();
             std::io::stdin()
                 .read_to_string(&mut s)
                 .map_err(OakError::Io)?;
             s
         }
-        Some(p) => std::fs::read_to_string(p).map_err(OakError::Io)?,
-        None => {
-            // The interactive plan editor draws through crossterm straight to
-            // stdout, bypassing the broken-pipe-safe output funnel. This hard
-            // gate keeps that bypass provably unreachable when stdout is not
-            // a terminal (`oak split | head` must never enter raw mode or
-            // write escape sequences into a pipe).
-            if !std::io::IsTerminal::is_terminal(&std::io::stdout()) {
-                return Err(OakError::InvalidArgument(
-                    "oak split's interactive editor needs a terminal; use `oak split --plan <file|->` when stdout is not a TTY".to_string(),
-                ));
-            }
-            match tui::edit_plan(&branch, &history)? {
-                Some(text) => text,
-                None => {
-                    output::info("Split cancelled — nothing changed.");
-                    return Ok(SplitOutcome {
-                        branch,
-                        written: false,
-                        branches: Vec::new(),
-                    });
-                }
-            }
-        }
+        p => std::fs::read_to_string(p).map_err(OakError::Io)?,
     };
 
     let plan = parse_plan(&plan_text, &history)?;
@@ -605,8 +584,8 @@ pub fn run_reporting(
     }
 
     let lock = crate::workdir_lock::WorkdirLock::acquire(&ctx.oak_dir)?;
-    // The plan editor runs between the dirty check and the lock. If another
-    // Oak writer moved the branch meanwhile, the tree may no longer hold the
+    // The plan is read (perhaps from stdin) between the dirty check and the
+    // lock. If another Oak writer moved the branch meanwhile, the tree may no longer hold the
     // snapshot the check proved, so rewrite it whole, as before.
     let worktree = match worktree {
         Some(holds) if WorktreeHolds::after_clean_guard(repo_ref)? != holds => {
@@ -646,234 +625,6 @@ pub fn run_reporting(
             .map(|(name, tip)| (name.clone(), tip.to_string()))
             .collect(),
     })
-}
-
-// ---------------------------------------------------------------------------
-// Interactive TUI
-// ---------------------------------------------------------------------------
-
-mod tui {
-    use std::io;
-
-    use crossterm::event::{self, Event, KeyCode, KeyEventKind};
-    use oak_core::Result;
-    use ratatui::{
-        prelude::*,
-        widgets::{Block, Borders, List, ListItem, ListState, Paragraph},
-    };
-
-    use super::{summarize, BranchHistory};
-
-    /// One row in the editor: a commit (with its dropped state) or a split
-    /// boundary that opens a new branch.
-    enum Row {
-        Commit { idx: usize, dropped: bool },
-        Split { name: String },
-    }
-
-    struct Editor {
-        source: String,
-        history_len: usize,
-        rows: Vec<Row>,
-        cursor: usize,
-        confirmed: bool,
-        cancelled: bool,
-    }
-
-    impl Editor {
-        fn new(source: &str, history: &BranchHistory) -> Self {
-            let rows = (0..history.commits.len())
-                .map(|idx| Row::Commit {
-                    idx,
-                    dropped: false,
-                })
-                .collect();
-            Editor {
-                source: source.to_string(),
-                history_len: history.commits.len(),
-                rows,
-                cursor: 0,
-                confirmed: false,
-                cancelled: false,
-            }
-        }
-
-        fn move_cursor(&mut self, delta: isize) {
-            if self.rows.is_empty() {
-                return;
-            }
-            let max = self.rows.len() as isize - 1;
-            let next = (self.cursor as isize + delta).clamp(0, max);
-            self.cursor = next as usize;
-        }
-
-        /// Move the row under the cursor up or down by one.
-        fn shift_row(&mut self, delta: isize) {
-            let from = self.cursor as isize;
-            let to = from + delta;
-            if to < 0 || to >= self.rows.len() as isize {
-                return;
-            }
-            self.rows.swap(from as usize, to as usize);
-            self.cursor = to as usize;
-        }
-
-        fn toggle_drop(&mut self) {
-            if let Some(Row::Commit { dropped, .. }) = self.rows.get_mut(self.cursor) {
-                *dropped = !*dropped;
-            }
-        }
-
-        /// Count existing split rows, to auto-name the next one.
-        fn split_count(&self) -> usize {
-            self.rows
-                .iter()
-                .filter(|r| matches!(r, Row::Split { .. }))
-                .count()
-        }
-
-        /// Insert (or remove) a split boundary above the cursor.
-        fn toggle_split(&mut self) {
-            if matches!(self.rows.get(self.cursor), Some(Row::Split { .. })) {
-                self.rows.remove(self.cursor);
-                if self.cursor >= self.rows.len() && self.cursor > 0 {
-                    self.cursor -= 1;
-                }
-                return;
-            }
-            let name = format!("{}-part{}", self.source, self.split_count() + 2);
-            self.rows.insert(self.cursor, Row::Split { name });
-        }
-
-        /// Emit the plan text the engine parses.
-        fn to_plan(&self, history: &BranchHistory) -> String {
-            let mut out = String::new();
-            for row in &self.rows {
-                match row {
-                    Row::Commit { idx, dropped } => {
-                        let c = &history.commits[*idx];
-                        let kw = if *dropped { "drop" } else { "pick" };
-                        out.push_str(&format!("{kw} {}\n", c.hash.short()));
-                    }
-                    Row::Split { name } => {
-                        out.push_str(&format!("split {name}\n"));
-                    }
-                }
-            }
-            out
-        }
-    }
-
-    /// Run the editor. Returns `Some(plan_text)` on confirm, `None` on cancel.
-    pub fn edit_plan(source: &str, history: &BranchHistory) -> Result<Option<String>> {
-        let _guard = crate::commands::tui::TerminalGuard::enter()?;
-        let backend = CrosstermBackend::new(io::stdout());
-        let mut terminal = Terminal::new(backend)?;
-        let mut ed = Editor::new(source, history);
-
-        while !ed.confirmed && !ed.cancelled {
-            terminal.draw(|f| draw(f, &ed, history))?;
-            if event::poll(std::time::Duration::from_millis(150))? {
-                if let Event::Key(key) = event::read()? {
-                    if key.kind != KeyEventKind::Press {
-                        continue;
-                    }
-                    match key.code {
-                        KeyCode::Char('q') | KeyCode::Esc => ed.cancelled = true,
-                        KeyCode::Enter => ed.confirmed = true,
-                        KeyCode::Up | KeyCode::Char('k') => ed.move_cursor(-1),
-                        KeyCode::Down | KeyCode::Char('j') => ed.move_cursor(1),
-                        KeyCode::Char('K') => ed.shift_row(-1),
-                        KeyCode::Char('J') => ed.shift_row(1),
-                        KeyCode::Char('x') | KeyCode::Char(' ') => ed.toggle_drop(),
-                        KeyCode::Char('s') => ed.toggle_split(),
-                        _ => {}
-                    }
-                }
-            }
-        }
-
-        if ed.confirmed {
-            Ok(Some(ed.to_plan(history)))
-        } else {
-            Ok(None)
-        }
-    }
-
-    fn draw(f: &mut Frame, ed: &Editor, history: &BranchHistory) {
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(2),
-                Constraint::Min(1),
-                Constraint::Length(2),
-            ])
-            .split(f.area());
-
-        let header = Paragraph::new(format!(
-            "split {}  —  {} commit(s) on base {}",
-            ed.source,
-            ed.history_len,
-            history
-                .base_commit
-                .as_ref()
-                .map(|h| h.short())
-                .unwrap_or("<root>"),
-        ))
-        .style(Style::default().add_modifier(Modifier::BOLD));
-        f.render_widget(header, chunks[0]);
-
-        let mut seg = 0usize;
-        let items: Vec<ListItem> = ed
-            .rows
-            .iter()
-            .map(|row| match row {
-                Row::Split { name } => {
-                    seg += 1;
-                    ListItem::new(Line::from(vec![Span::styled(
-                        format!("── split → new branch off main: {name}"),
-                        Style::default()
-                            .fg(Color::Magenta)
-                            .add_modifier(Modifier::BOLD),
-                    )]))
-                }
-                Row::Commit { idx, dropped } => {
-                    let c = &history.commits[*idx];
-                    let label = format!("{} {}", c.hash.short(), summarize(c));
-                    let (kw, style) = if *dropped {
-                        (
-                            "drop",
-                            Style::default()
-                                .fg(Color::DarkGray)
-                                .add_modifier(Modifier::CROSSED_OUT),
-                        )
-                    } else {
-                        ("pick", Style::default())
-                    };
-                    ListItem::new(Line::from(vec![
-                        Span::styled(format!("  [{seg}] "), Style::default().fg(Color::DarkGray)),
-                        Span::styled(format!("{kw} "), Style::default().fg(Color::Green)),
-                        Span::styled(label, style),
-                    ]))
-                }
-            })
-            .collect();
-
-        let mut state = ListState::default();
-        if !ed.rows.is_empty() {
-            state.select(Some(ed.cursor));
-        }
-        let list = List::new(items)
-            .block(Block::default().borders(Borders::ALL).title(" commits "))
-            .highlight_style(Style::default().add_modifier(Modifier::REVERSED));
-        f.render_stateful_widget(list, chunks[1], &mut state);
-
-        let help = Paragraph::new(
-            "↑/↓ move  ·  J/K reorder  ·  x drop  ·  s split here  ·  Enter apply  ·  q cancel",
-        )
-        .style(Style::default().fg(Color::DarkGray));
-        f.render_widget(help, chunks[2]);
-    }
 }
 
 // ---------------------------------------------------------------------------

@@ -1,5 +1,5 @@
 //! Terminal plumbing shared by Oak's full-screen views (`oak log`, `oak diff`,
-//! `oak split`'s plan editor and the `oak clone` picker).
+//! the `oak clone` picker).
 //!
 //! A full-screen view changes three pieces of terminal state: raw mode, the
 //! alternate screen, and cursor visibility (ratatui hides the cursor on every

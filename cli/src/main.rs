@@ -229,12 +229,14 @@ fn removed_command_message(args: &[String]) -> Option<String> {
                 .to_string()
         }
         "archive" => {
-            "`oak archive` was removed. Use `oak export --tree-only --at <commit> <dir>`"
-                .to_string()
+            "`oak archive` was removed. Use `oak export <dir>`".to_string()
         }
-        "refs" | "tree" | "file" => {
-            format!("`oak {command} inspect` moved. Use `oak doctor {command}`")
+        "change" => "`oak change` was removed. Save uncommitted work with `oak commit`".to_string(),
+        "refs" | "tree" => format!("`oak {command}` was removed"),
+        "doctor" if matches!(words.next().map(String::as_str), Some("refs" | "tree")) => {
+            "`oak doctor refs` and `oak doctor tree` were removed. Use `oak branch list` and `oak doctor file`".to_string()
         }
+        "file" => "`oak file inspect` moved. Use `oak doctor file`".to_string(),
         "blob" => "`oak blob info` moved. Use `oak doctor blob`".to_string(),
         "maintenance" => {
             "`oak maintenance compact` moved. Use `oak doctor compact`".to_string()
@@ -242,9 +244,13 @@ fn removed_command_message(args: &[String]) -> Option<String> {
         "branch" if words.next().map(String::as_str) == Some("close") => {
             "`oak branch close` was removed. Use `oak close`".to_string()
         }
+        "group" | "team" if words.next().map(String::as_str) == Some("switch") => {
+            "`oak group switch` was removed. To leave a group this checkout was switched to, clone the repo again".to_string()
+        }
         "mount" => "`oak mount` was removed. For a parallel task, use `oak worktree add DIR` or `oak start \"summary\"`".to_string(),
         "grep" => "`oak grep --remote` was removed. Search a clone instead: `oak clone ORG/REPO --shallow DIR`, then grep there".to_string(),
         "mcp" => "`oak mcp` was removed. Agents with a shell use the CLI and `oak skill install`; others connect to https://oak.space/mcp".to_string(),
+        "histedit" => "`oak histedit` was removed. Use `oak split --plan FILE`".to_string(),
         "watch" => "`oak watch` was removed. Commit with `oak commit` and publish with `oak push`".to_string(),
         "report" => "`oak report` moved: what was done with a mark is its log. Use `oak mark log MARK [COMMIT]`".to_string(),
         "mark" if words.next().map(String::as_str) == Some("report") => {
@@ -542,15 +548,10 @@ fn main() {
         Commands::Upgrade(_)
             | Commands::Completions(_)
             | Commands::Doctor(DoctorArgs {
-                action: Some(
-                    DoctorCommands::File { .. }
-                        | DoctorCommands::Refs { .. }
-                        | DoctorCommands::Tree { .. }
-                ),
+                action: Some(DoctorCommands::File { .. }),
                 ..
             })
             | Commands::Environment(_)
-            | Commands::Change(_)
     );
     let structured_output = json_mode || command_emits_machine_rows(&cli.command);
     let skip_version_notice = skip_version_notice || structured_output;
@@ -607,7 +608,6 @@ fn main() {
         Commands::Clone(args) => run::setup::clone(&cwd, &rt, args),
         Commands::Doctor(args) => run::inspect::doctor(&cwd, &rt, args),
         Commands::Environment(args) => run::inspect::environment(args),
-        Commands::Change(args) => run::inspect::change(&cwd, args),
         Commands::Page(args) => run::hosting::page(&cwd, &rt, args),
         Commands::Sparse(args) => run::work::sparse(&cwd, &rt, json_mode, args),
         Commands::Mark(args) => run::hosting::mark(&cwd, &rt, args),

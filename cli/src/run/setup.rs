@@ -400,41 +400,22 @@ pub(crate) fn import(cwd: &Path, rt: &Runtime, args: ImportArgs) -> oak_core::Re
 }
 
 pub(crate) fn export(cwd: &Path, args: ExportArgs) -> oak_core::Result<()> {
-    match args {
-        ExportArgs {
-            dest,
-            tree_only: true,
-            at,
-            max_files,
-            max_bytes,
-            json,
-            ..
-        } => commands::tree::export(
-            cwd,
-            at.as_deref().unwrap_or("HEAD"),
-            &dest,
-            oak_core::sqlite::tree_inspect::TreeInspectionLimits {
-                max_files,
-                max_bytes,
-            },
-            json,
-        ),
-        ExportArgs {
-            dest,
-            branch,
-            git_branch,
-            force,
-            decrypt,
-            ..
-        } => commands::export::run(
-            cwd,
-            &dest,
-            branch.as_deref(),
-            git_branch.as_deref(),
-            force,
-            &decrypt,
-        ),
-    }
+    let ExportArgs {
+        dest,
+        branch,
+        git_branch,
+        force,
+        decrypt,
+    } = args;
+
+    commands::export::run(
+        cwd,
+        &dest,
+        branch.as_deref(),
+        git_branch.as_deref(),
+        force,
+        &decrypt,
+    )
 }
 
 pub(crate) fn upgrade(rt: &Runtime, args: UpgradeArgs) -> oak_core::Result<()> {

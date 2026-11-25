@@ -99,34 +99,8 @@ pub enum OakError {
     #[error("Working directory has uncommitted changes")]
     UncommittedChanges,
 
-    #[error("Working tree changed while capture was in progress: {detail}. Retry the capture.")]
+    #[error("Working tree changed while it was being read: {detail}. Retry the command.")]
     WorktreeCaptureRaced { detail: String },
-
-    #[error("Change capture does not support repository hash format {0:?}")]
-    UnsupportedChangeCaptureFormat(String),
-
-    #[error("Change capture excluded requested path {path:?}: {reason}. {remedy}")]
-    ChangeCaptureScopeExcluded {
-        path: String,
-        reason: String,
-        remedy: String,
-    },
-
-    #[error("Captured blob integrity check failed for {path:?} ({hash}): {detail}")]
-    CapturedBlobIntegrity {
-        path: String,
-        hash: String,
-        detail: String,
-    },
-
-    #[error("Captured tree integrity check failed for {hash}: {detail}")]
-    CapturedTreeIntegrity { hash: String, detail: String },
-
-    #[error("Change capture {capture_id:?} was not found. Rerun `oak change capture --json` to create a durable local lookup record.")]
-    ChangeCaptureNotFound { capture_id: String },
-
-    #[error("Change capture {capture_id:?} failed durable lookup validation: {detail}")]
-    ChangeCaptureIntegrity { capture_id: String, detail: String },
 
     #[error("{0}")]
     DirtyWorkingTree(String),
@@ -543,13 +517,7 @@ closed_vocabulary! {
         LeavesEncryptedPath => "leaves_encrypted_path",
         EncryptedPath => "encrypted_path",
         LocalChangesWouldBeOverwritten => "local_changes_would_be_overwritten",
-        // Change capture.
         WorktreeCaptureRaced => "worktree_capture_raced",
-        CapturedBlobIntegrity => "captured_blob_integrity",
-        CapturedTreeIntegrity => "captured_tree_integrity",
-        ChangeCaptureNotFound => "change_capture_not_found",
-        ChangeCaptureIntegrity => "change_capture_integrity",
-        CaptureScopeExcluded => "capture_scope_excluded",
         // History, merges and conflicts.
         ConflictDetected => "conflict_detected",
         MergeInProgress => "merge_in_progress",
@@ -756,12 +724,6 @@ closed_vocabulary! {
         ManifestNotFound => "ManifestNotFound",
         UncommittedChanges => "UncommittedChanges",
         WorktreeCaptureRaced => "WorktreeCaptureRaced",
-        UnsupportedChangeCaptureFormat => "UnsupportedChangeCaptureFormat",
-        ChangeCaptureScopeExcluded => "ChangeCaptureScopeExcluded",
-        CapturedBlobIntegrity => "CapturedBlobIntegrity",
-        CapturedTreeIntegrity => "CapturedTreeIntegrity",
-        ChangeCaptureNotFound => "ChangeCaptureNotFound",
-        ChangeCaptureIntegrity => "ChangeCaptureIntegrity",
         DirtyWorkingTree => "DirtyWorkingTree",
         ConflictDetected => "ConflictDetected",
         LocalCommitsNotInRemoteHistory => "LocalCommitsNotInRemoteHistory",
@@ -849,14 +811,6 @@ impl OakError {
             OakError::ManifestNotFound(_) => OakErrorKind::ManifestNotFound,
             OakError::UncommittedChanges => OakErrorKind::UncommittedChanges,
             OakError::WorktreeCaptureRaced { .. } => OakErrorKind::WorktreeCaptureRaced,
-            OakError::UnsupportedChangeCaptureFormat(_) => {
-                OakErrorKind::UnsupportedChangeCaptureFormat
-            }
-            OakError::ChangeCaptureScopeExcluded { .. } => OakErrorKind::ChangeCaptureScopeExcluded,
-            OakError::CapturedBlobIntegrity { .. } => OakErrorKind::CapturedBlobIntegrity,
-            OakError::CapturedTreeIntegrity { .. } => OakErrorKind::CapturedTreeIntegrity,
-            OakError::ChangeCaptureNotFound { .. } => OakErrorKind::ChangeCaptureNotFound,
-            OakError::ChangeCaptureIntegrity { .. } => OakErrorKind::ChangeCaptureIntegrity,
             OakError::DirtyWorkingTree(_) => OakErrorKind::DirtyWorkingTree,
             OakError::ConflictDetected => OakErrorKind::ConflictDetected,
             OakError::LocalCommitsNotInRemoteHistory => {

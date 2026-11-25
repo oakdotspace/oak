@@ -16,14 +16,10 @@
 //! reach what `web` reaches, never its creator's access. `oak group agent list`
 //! lists the org's agents and their groups.
 //!
-//! `oak groups` lists the groups you're in. `oak group switch NAME` makes the
-//! current checkout work as that group, so you see and change exactly what it
-//! may: it makes a short-lived key whose grant is that group, and uses it for
-//! this checkout only. `oak group switch --clear` goes back to your own access.
+//! `oak groups` lists the groups you're in.
 //!
 //! `oak team` is the old name and still works.
 
-use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use oak_core::{OakError, Result};
@@ -37,10 +33,6 @@ use crate::output;
 /// groups carry `kind` and `repos`).
 pub const SCHEMA_VERSION: u32 = 2;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
-/// How long a `switch` key works before it has to be renewed.
-const SWITCH_KEY_SECONDS: i64 = 30 * 24 * 60 * 60;
-/// The sidecar in a checkout's `.oak/` that records a switch.
-const SWITCH_FILE: &str = "group-view.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RepoRole {
@@ -106,9 +98,6 @@ pub struct Membership {
     pub description: String,
     #[serde(default)]
     pub maintainer: bool,
-    /// This checkout is switched to this group (`oak group switch`).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub active: bool,
 }
 
 /// What `oak group` does. Mirrors the clap subcommands in `cli_args.rs`.
@@ -832,16 +821,12 @@ struct MineJson<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     org: Option<&'a str>,
     groups: &'a [Membership],
-    /// The group this checkout is switched to, if any.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    active: Option<&'a SwitchState>,
 }
 
-/// `oak groups`: the groups you're in, across your orgs, or in `org`. The one
-/// a checkout at `cwd` is switched to is marked.
-pub async fn mine(remote: String, org: Option<&str>, cwd: &Path, json_output: bool) -> Result<()> {
+/// `oak groups`: the groups you're in, across your orgs, or in `org`.
+pub async fn mine(remote: String, org: Option<&str>, json_output: bool) -> Result<()> {
     let remote = remote.trim_end_matches('/').to_string();
-    // Always ask as yourself, not as a group this checkout switched to.
+    // Your stored login first: a key's groups are not the ones you're in.
     let token = super::credentials::get_token_for_server(&remote)
         .or_else(|| super::credentials::effective_token(&remote));
     let client = crate::http::api_client();
@@ -857,18 +842,11 @@ pub async fn mine(remote: String, org: Option<&str>, cwd: &Path, json_output: bo
     if let Some(org) = org {
         groups.retain(|g| g.org.eq_ignore_ascii_case(org));
     }
-    let active = switch_state(cwd).ok().flatten();
-    for g in &mut groups {
-        g.active = active
-            .as_ref()
-            .is_some_and(|a| a.org.eq_ignore_ascii_case(&g.org) && a.group == g.slug);
-    }
     if json_output {
         return output::print_json(&MineJson {
             schema_version: SCHEMA_VERSION,
             org,
             groups: &groups,
-            active: active.as_ref(),
         });
     }
     if groups.is_empty() {
@@ -893,8 +871,7 @@ pub async fn mine(remote: String, org: Option<&str>, cwd: &Path, json_output: bo
             notes.push("maintainer".to_string());
         }
         output::print_line(&format!(
-            "{indent}{} @group/{}{}",
-            if g.active { "*" } else { " " },
+            "{indent}  @group/{}{}",
             g.slug,
             if notes.is_empty() {
                 String::new()
@@ -903,261 +880,7 @@ pub async fn mine(remote: String, org: Option<&str>, cwd: &Path, json_output: bo
             }
         ));
     }
-    if let Some(a) = &active {
-        output::print_line(&format!(
-            "\nThis checkout works as @group/{} ({}). `oak group switch --clear` goes back to your own access.",
-            a.group, a.org
-        ));
-    }
     Ok(())
-}
-
-// -- oak group switch ---------------------------------------------------------
-
-/// What a switch left in `.oak/group-view.json`, so `--clear` can undo it.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SwitchState {
-    pub org: String,
-    pub group: String,
-    pub remote: String,
-    /// The key made for the switch, to revoke on `--clear`.
-    pub key_id: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<String>,
-    /// The checkout's own key before the switch, put back on `--clear`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub previous_key: Option<String>,
-}
-
-fn switch_path(oak_dir: &Path) -> PathBuf {
-    oak_dir.join(SWITCH_FILE)
-}
-
-fn switch_state(cwd: &Path) -> Result<Option<SwitchState>> {
-    let context = crate::resolve::resolve(cwd)?;
-    read_switch(&context.oak_dir)
-}
-
-fn read_switch(oak_dir: &Path) -> Result<Option<SwitchState>> {
-    match std::fs::read(switch_path(oak_dir)) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(OakError::Io(e)),
-    }
-}
-
-#[derive(Serialize)]
-struct SwitchJson<'a> {
-    schema_version: u32,
-    /// `switched`, `cleared`, `unchanged` or `current`.
-    outcome: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    active: Option<&'a SwitchState>,
-}
-
-/// `oak group switch [NAME] [--clear]` in the checkout at `cwd`.
-pub async fn switch(
-    cwd: &Path,
-    slug: Option<String>,
-    clear: bool,
-    json_output: bool,
-) -> Result<()> {
-    use oak_core::{MetadataKey, Repository, SqliteRepository};
-
-    let context = crate::resolve::resolve(cwd)?;
-    let oak_dir = context.oak_dir.clone();
-    let current = read_switch(&oak_dir)?;
-    let workspace = super::branch::RemoteWorkspace::open(cwd)?;
-    let remote = workspace
-        .remote
-        .remote_url
-        .trim_end_matches('/')
-        .to_string();
-    let org = workspace.remote.owner.clone();
-    let repo_name = workspace.remote.repo_name.clone();
-    let repo: &SqliteRepository = &workspace.repo;
-    // Everything here is done as you, never as the group being left.
-    let account = super::credentials::get_token_for_server(&remote).ok_or_else(|| {
-        OakError::AuthRequired {
-            remote: remote.clone(),
-            status: 401,
-        }
-    })?;
-    let client = crate::http::api_client();
-
-    let restore = |state: &SwitchState| -> Result<()> {
-        match &state.previous_key {
-            Some(key) => super::credentials::store_repository_key(repo, &remote, key),
-            None => {
-                repo.delete_metadata(MetadataKey::ApiKey)?;
-                repo.delete_metadata(MetadataKey::ApiKeyOrigin)
-            }
-        }
-    };
-    let revoke = |key_id: i64| {
-        let client = client.clone();
-        let url = format!("{remote}/api/api-keys/{key_id}");
-        let account = account.clone();
-        async move {
-            // Best effort: an expired or deleted key is already gone.
-            let _ = send_with(client.delete(url), Some(&account)).send().await;
-        }
-    };
-
-    if clear || slug.as_deref() == Some("-") {
-        let Some(state) = current else {
-            if json_output {
-                return output::print_json(&SwitchJson {
-                    schema_version: SCHEMA_VERSION,
-                    outcome: "unchanged",
-                    active: None,
-                });
-            }
-            output::print_line("This checkout already works with your own access.");
-            return Ok(());
-        };
-        restore(&state)?;
-        revoke(state.key_id).await;
-        let _ = std::fs::remove_file(switch_path(&oak_dir));
-        if json_output {
-            return output::print_json(&SwitchJson {
-                schema_version: SCHEMA_VERSION,
-                outcome: "cleared",
-                active: None,
-            });
-        }
-        output::success(&format!(
-            "Back to your own access (was @group/{})",
-            state.group
-        ));
-        return Ok(());
-    }
-
-    let Some(slug) = slug else {
-        if json_output {
-            return output::print_json(&SwitchJson {
-                schema_version: SCHEMA_VERSION,
-                outcome: "current",
-                active: current.as_ref(),
-            });
-        }
-        match &current {
-            Some(state) => output::print_line(&format!(
-                "This checkout works as @group/{} ({}).",
-                state.group, state.org
-            )),
-            None => output::print_line("This checkout works with your own access."),
-        }
-        return Ok(());
-    };
-    let slug = validate_slug(&slug, "group name")?;
-    if current.as_ref().is_some_and(|c| c.group == slug) {
-        if json_output {
-            return output::print_json(&SwitchJson {
-                schema_version: SCHEMA_VERSION,
-                outcome: "unchanged",
-                active: current.as_ref(),
-            });
-        }
-        output::print_line(&format!("This checkout already works as @group/{slug}."));
-        return Ok(());
-    }
-
-    // A key for this checkout whose grant is the group. The server checks
-    // that you're in it (or run the org) and keeps checking on every request.
-    let host = remote
-        .split("://")
-        .nth(1)
-        .unwrap_or(&remote)
-        .trim_end_matches('/');
-    let name = format!("oak group switch {slug} ({org}/{repo_name} on {host})");
-    let created = call_with(
-        &remote,
-        &org,
-        Some(&account),
-        client.post(format!("{remote}/api/api-keys")).json(&json!({
-            "name": name,
-            "org": org,
-            "groups": [slug],
-            "expires_in": SWITCH_KEY_SECONDS,
-        })),
-    )
-    .await
-    .map_err(|e| match e {
-        OakError::InvalidArgument(m) => {
-            OakError::InvalidArgument(format!("can't switch to @group/{slug}: {m}"))
-        }
-        e => e,
-    })?;
-    let key = created["key"]
-        .as_str()
-        .ok_or_else(|| OakError::Server("invalid key response".into()))?
-        .to_string();
-    let key_id = created["id"]
-        .as_i64()
-        .ok_or_else(|| OakError::Server("invalid key response".into()))?;
-
-    // A checkout of the whole repo can't work as a group that can't read all
-    // of it: pulls would be refused. Check before changing anything.
-    let target = super::access::RepoTarget::for_spec_with_token(&remote, &org, &repo_name, &key);
-    let checkout_is_view = repo
-        .get_metadata(MetadataKey::ViewSpec)
-        .ok()
-        .flatten()
-        .is_some();
-    if let Some(hidden) = super::access::clone_rules(&target).await?.map(|r| r.hidden) {
-        if hidden > 0 && !checkout_is_view {
-            revoke(key_id).await;
-            return Err(OakError::InvalidArgument(format!(
-                "@group/{slug} can't read {hidden} folder(s) of {org}/{repo_name}, and this \
-                 checkout holds all of it. Switch in a checkout of the folders the group can \
-                 read: `oak clone {org}/{repo_name} --path <folder>`, then `oak group switch \
-                 {slug}` there."
-            )));
-        }
-    }
-
-    // Keep the checkout's own key (not a previous switch's) to put back.
-    let previous_key = match &current {
-        Some(state) => {
-            revoke(state.key_id).await;
-            state.previous_key.clone()
-        }
-        None => super::credentials::repository_credential(repo).and_then(|c| c.token_for(&remote)),
-    };
-    super::credentials::store_repository_key(repo, &remote, &key)?;
-    let state = SwitchState {
-        org: org.clone(),
-        group: slug.clone(),
-        remote: remote.clone(),
-        key_id,
-        expires_at: created["expires_at"].as_str().map(str::to_string),
-        previous_key,
-    };
-    let bytes = serde_json::to_vec_pretty(&state)
-        .map_err(|e| OakError::Server(format!("serializing switch state: {e}")))?;
-    write_private(&switch_path(&oak_dir), &bytes)?;
-    if json_output {
-        return output::print_json(&SwitchJson {
-            schema_version: SCHEMA_VERSION,
-            outcome: "switched",
-            active: Some(&state),
-        });
-    }
-    output::success(&format!(
-        "This checkout now works as @group/{slug}: you see and change what the group can"
-    ));
-    output::print_line(
-        "Merging still takes your own access. `oak group switch --clear` goes back.",
-    );
-    Ok(())
-}
-
-/// Write a file only its owner can read (it holds a key).
-/// Created 0600 and renamed into place, so it is never readable by others or
-/// left half-written.
-fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    crate::atomic_file::write_atomic_private(path, bytes)
 }
 
 #[cfg(test)]

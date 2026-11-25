@@ -764,9 +764,8 @@ thread_local! {
 }
 
 /// Scoped request that the next [`print_json`] document on this thread carry
-/// one additional top-level field (`--fingerprint` on `oak diff --json` /
-/// `oak status --json`). Consumed by the first document printed; dropped
-/// unused if none is. The key must not already exist in that document.
+/// one additional top-level field (a failing document's `error`). Consumed by
+/// the first document printed; dropped unused if none is. The key must not already exist in that document.
 #[must_use = "the appendix is removed when the guard drops"]
 pub struct JsonAppendix(());
 

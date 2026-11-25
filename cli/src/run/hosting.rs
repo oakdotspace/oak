@@ -379,89 +379,73 @@ pub(crate) fn groups(cwd: &Path, rt: &Runtime, args: GroupsArgs) -> oak_core::Re
             .map(|t| t.remote)
             .or_else(|_| remote_arg_or_env_or_default(None))?,
     };
-    rt.block_on(commands::group::mine(remote, org.as_deref(), cwd, json))
+    rt.block_on(commands::group::mine(remote, org.as_deref(), json))
 }
 
 pub(crate) fn group(cwd: &Path, rt: &Runtime, args: GroupArgs) -> oak_core::Result<()> {
-    match args {
-        GroupArgs {
-            action: GroupCommands::Switch { slug, clear },
-            json,
-            ..
-        } => rt.block_on(commands::group::switch(cwd, slug, clear, json)),
-        GroupArgs {
-            action,
-            org,
-            remote,
-            json,
-        } => (|| {
-            use commands::group::GroupAction;
-            let (org, remote) = match org {
-                Some(org) => (org, remote_arg_or_env_or_default(remote.as_deref())?),
-                None => {
-                    let target =
-                        commands::access::RepoTarget::resolve(cwd, None, None).map_err(|_| {
-                            oak_core::OakError::InvalidArgument(
-                                "name the org with --org ORG (or run this in a checkout)"
-                                    .to_string(),
-                            )
-                        })?;
-                    let remote = match remote.as_deref() {
-                        Some(_) => remote_arg_or_env_or_default(remote.as_deref())?,
-                        None => target.remote.clone(),
-                    };
-                    (target.owner, remote)
-                }
+    let GroupArgs {
+        action,
+        org,
+        remote,
+        json,
+    } = args;
+
+    use commands::group::GroupAction;
+    let (org, remote) = match org {
+        Some(org) => (org, remote_arg_or_env_or_default(remote.as_deref())?),
+        None => {
+            let target = commands::access::RepoTarget::resolve(cwd, None, None).map_err(|_| {
+                oak_core::OakError::InvalidArgument(
+                    "name the org with --org ORG (or run this in a checkout)".to_string(),
+                )
+            })?;
+            let remote = match remote.as_deref() {
+                Some(_) => remote_arg_or_env_or_default(remote.as_deref())?,
+                None => target.remote.clone(),
             };
-            let action = match action {
-                GroupCommands::List => GroupAction::List,
-                GroupCommands::Show { slug } => GroupAction::Show { slug },
-                GroupCommands::Create {
-                    slug,
-                    parent,
-                    description,
-                } => GroupAction::Create {
-                    slug,
-                    parent,
-                    description,
-                },
-                GroupCommands::Add {
-                    slug,
-                    username,
-                    maintainer,
-                } => GroupAction::Add {
-                    slug,
-                    username,
-                    maintainer,
-                },
-                GroupCommands::Remove { slug, username } => GroupAction::Remove { slug, username },
-                GroupCommands::Invite {
-                    slug,
-                    username,
-                    maintainer,
-                } => GroupAction::Invite {
-                    slug,
-                    username,
-                    maintainer,
-                },
-                GroupCommands::Grant { slug, repo, role } => {
-                    GroupAction::Grant { slug, repo, role }
-                }
-                GroupCommands::Revoke { slug, repo } => GroupAction::Revoke { slug, repo },
-                GroupCommands::Agent { action } => match action {
-                    GroupAgentCommands::List => GroupAction::AgentList,
-                    GroupAgentCommands::Add { slug, agent } => {
-                        GroupAction::AgentAdd { slug, agent }
-                    }
-                    GroupAgentCommands::Remove { slug, agent } => {
-                        GroupAction::AgentRemove { slug, agent }
-                    }
-                },
-                GroupCommands::Switch { .. } => unreachable!("handled above"),
-            };
-            rt.block_on(commands::group::run(remote, &org, action, json))
-        })(),
-    }
+            (target.owner, remote)
+        }
+    };
+    let action = match action {
+        GroupCommands::List => GroupAction::List,
+        GroupCommands::Show { slug } => GroupAction::Show { slug },
+        GroupCommands::Create {
+            slug,
+            parent,
+            description,
+        } => GroupAction::Create {
+            slug,
+            parent,
+            description,
+        },
+        GroupCommands::Add {
+            slug,
+            username,
+            maintainer,
+        } => GroupAction::Add {
+            slug,
+            username,
+            maintainer,
+        },
+        GroupCommands::Remove { slug, username } => GroupAction::Remove { slug, username },
+        GroupCommands::Invite {
+            slug,
+            username,
+            maintainer,
+        } => GroupAction::Invite {
+            slug,
+            username,
+            maintainer,
+        },
+        GroupCommands::Grant { slug, repo, role } => GroupAction::Grant { slug, repo, role },
+        GroupCommands::Revoke { slug, repo } => GroupAction::Revoke { slug, repo },
+        GroupCommands::Agent { action } => match action {
+            GroupAgentCommands::List => GroupAction::AgentList,
+            GroupAgentCommands::Add { slug, agent } => GroupAction::AgentAdd { slug, agent },
+            GroupAgentCommands::Remove { slug, agent } => GroupAction::AgentRemove { slug, agent },
+        },
+    };
+    rt.block_on(commands::group::run(remote, &org, action, json))
 }
 
 pub(crate) fn retention(cwd: &Path, rt: &Runtime, args: RetentionArgs) -> oak_core::Result<()> {

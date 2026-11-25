@@ -188,6 +188,7 @@ const EXEMPT: &[&str] = &[
     "branch rename",
     "completions",
     "doctor compact",
+    "export",
     "hash",
     "login",
     "logout",

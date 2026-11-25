@@ -145,7 +145,7 @@ impl IgnorePatterns {
     }
 
     /// Check if a file path or any of its ancestor directories should be ignored.
-    /// Useful for filtering a flat list of file paths (e.g. from a web upload)
+    /// Useful for filtering a flat list of file paths (e.g. from a folder import)
     /// where we can't rely on a directory walker to skip ignored directories.
     pub fn is_path_or_ancestors_ignored(&self, path_str: &str) -> bool {
         let path = Path::new(path_str);

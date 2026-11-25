@@ -1,7 +1,5 @@
 use rusqlite::{params, Connection, OptionalExtension};
 pub mod file_inspect;
-pub mod refs_inspect;
-pub mod tree_inspect;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,9 +7,8 @@ use std::sync::Mutex;
 
 use crate::hash::hash_bytes;
 use crate::{
-    Blob, Branch, BranchStatus, CanonicalChangeSetV1, ChangeScopeV1, ChangeType, ChunkInfo,
-    CloseReason, Commit, FileChange, FileMode, Hash, Manifest, ManifestEntry, MetadataKey,
-    OakError, Result, Tree, TreeEntry, TreeEntryKind, CHANGE_SET_OBJECT_FORMAT_V1,
+    Blob, Branch, BranchStatus, ChangeType, ChunkInfo, CloseReason, Commit, FileChange, FileMode,
+    Hash, Manifest, ManifestEntry, MetadataKey, OakError, Result, Tree, TreeEntry, TreeEntryKind,
 };
 
 use crate::traits::{BlobSource, CommitLinks, Repository, StatCacheEntry};
@@ -61,45 +58,6 @@ fn advance_description_generation(conn: &Connection) -> Result<i64> {
             "could not advance branch description generation: {error}"
         ))
     })
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChangeCaptureProvenance {
-    pub owner: String,
-    pub name: String,
-    pub origin: Option<String>,
-    pub source_branch: String,
-    pub base_commit: Option<Hash>,
-    pub captured_at: chrono::DateTime<chrono::Utc>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StoredChangeCapture {
-    pub capture_id: String,
-    pub change_set: CanonicalChangeSetV1,
-    pub provenance: ChangeCaptureProvenance,
-}
-
-struct ChangeCaptureRow {
-    change_id: String,
-    format_version: i64,
-    owner: String,
-    name: String,
-    origin: Option<String>,
-    source_branch: String,
-    base_commit: Option<String>,
-    captured_at: String,
-}
-
-struct ChangeSetRow {
-    schema_version: i64,
-    object_format: String,
-    base_tree: String,
-    result_tree: String,
-    scope_kind: String,
-    scope_paths_json: String,
-    descriptor_json: String,
-    created_at: String,
 }
 
 const MIGRATION_BASELINE: &str = include_str!("migrations/sqlite/0000_baseline.sql");
@@ -304,6 +262,11 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: "0018_drop_tags_commit_fk",
         sql: include_str!("migrations/sqlite/0018_drop_tags_commit_fk.sql"),
+        required: true,
+    },
+    Migration {
+        version: "0019_drop_change_captures",
+        sql: include_str!("migrations/sqlite/0019_drop_change_captures.sql"),
         required: true,
     },
 ];
@@ -914,194 +877,6 @@ fn harden_db_file_permissions(db_path: &Path) {
     }
 }
 
-fn capture_integrity(capture_id: &str, detail: &str) -> OakError {
-    OakError::ChangeCaptureIntegrity {
-        capture_id: capture_id.to_string(),
-        detail: detail.to_string(),
-    }
-}
-
-fn validate_capture_id(capture_id: &str) -> Result<()> {
-    let suffix = capture_id
-        .strip_prefix("capture-")
-        .ok_or_else(|| capture_integrity(capture_id, "invalid capture occurrence identifier"))?;
-    if suffix.len() != 32
-        || !suffix
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        return Err(capture_integrity(
-            capture_id,
-            "invalid capture occurrence identifier",
-        ));
-    }
-    Ok(())
-}
-
-fn parse_native_hash(capture_id: &str, value: &str, label: &str) -> Result<Hash> {
-    if value.len() != 64
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        return Err(capture_integrity(
-            capture_id,
-            &format!("invalid {label} identity"),
-        ));
-    }
-    Hash::from_hex(value)
-        .map_err(|_| capture_integrity(capture_id, &format!("invalid {label} identity")))
-}
-
-fn validate_capture_segment(capture_id: &str, value: &str, label: &str) -> Result<()> {
-    if value.is_empty()
-        || value.len() > 255
-        || value.trim() != value
-        || value == "."
-        || value == ".."
-        || value
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || c == '/' || c == '\\')
-    {
-        return Err(capture_integrity(
-            capture_id,
-            &format!("invalid stored {label}"),
-        ));
-    }
-    Ok(())
-}
-
-fn validate_capture_branch(capture_id: &str, branch: &str) -> Result<()> {
-    if branch.is_empty()
-        || branch.trim() != branch
-        || branch
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || c == '/' || c == '\\')
-    {
-        return Err(capture_integrity(
-            capture_id,
-            "invalid stored source branch",
-        ));
-    }
-    Ok(())
-}
-
-fn validate_capture_origin(capture_id: &str, origin: &str) -> Result<()> {
-    if origin.len() > 2_048
-        || origin.chars().any(|c| c.is_whitespace() || c.is_control())
-        || origin.contains(['?', '#'])
-    {
-        return Err(capture_integrity(
-            capture_id,
-            "invalid stored repository origin",
-        ));
-    }
-    let authority_and_path = origin
-        .strip_prefix("https://")
-        .or_else(|| origin.strip_prefix("http://"))
-        .ok_or_else(|| capture_integrity(capture_id, "invalid stored repository origin"))?;
-    let authority = authority_and_path.split('/').next().unwrap_or_default();
-    if authority.is_empty() || authority.contains('@') {
-        return Err(capture_integrity(
-            capture_id,
-            "invalid stored repository origin",
-        ));
-    }
-    Ok(())
-}
-
-fn validate_capture_provenance(
-    capture_id: &str,
-    owner: &str,
-    name: &str,
-    origin: Option<&str>,
-    source_branch: &str,
-    base_commit: Option<&Hash>,
-) -> Result<()> {
-    validate_capture_segment(capture_id, owner, "repository owner")?;
-    validate_capture_segment(capture_id, name, "repository name")?;
-    validate_capture_branch(capture_id, source_branch)?;
-    if let Some(origin) = origin {
-        validate_capture_origin(capture_id, origin)?;
-    }
-    if let Some(base_commit) = base_commit {
-        parse_native_hash(capture_id, base_commit.as_str(), "base commit")?;
-    }
-    Ok(())
-}
-
-fn effective_head_in_connection(conn: &Connection, branch: &str) -> Result<Option<Hash>> {
-    let mut seen = HashSet::new();
-    let mut current = branch.to_string();
-    loop {
-        if !seen.insert(current.clone()) {
-            return Ok(None);
-        }
-        let head: Option<String> = conn
-            .query_row(
-                "SELECT head_hash FROM branch_heads WHERE branch_name = ?1",
-                [current.as_str()],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|error| OakError::Database(error.to_string()))?;
-        if let Some(head) = head {
-            return Ok(Some(Hash(head)));
-        }
-        let parent: Option<Option<String>> = conn
-            .query_row(
-                "SELECT parent_branch FROM branches WHERE name = ?1",
-                [current.as_str()],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|error| OakError::Database(error.to_string()))?;
-        match crate::flat_parent(parent.flatten()) {
-            Some(parent) => current = parent,
-            None => return Ok(None),
-        }
-    }
-}
-
-fn validate_capture_base_in_connection(
-    conn: &Connection,
-    capture_id: &str,
-    base_commit: Option<&Hash>,
-    base_tree: &Hash,
-) -> Result<()> {
-    let Some(base_commit) = base_commit else {
-        if base_tree != &Tree::empty_hash() {
-            return Err(capture_integrity(
-                capture_id,
-                "a headless capture must use the canonical empty base tree",
-            ));
-        }
-        return Ok(());
-    };
-    let manifest_hash: Option<String> = conn
-        .query_row(
-            "SELECT manifest_hash FROM commits WHERE hash = ?1",
-            [base_commit.as_str()],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|error| OakError::Database(error.to_string()))?;
-    let Some(manifest_hash) = manifest_hash else {
-        return Err(capture_integrity(
-            capture_id,
-            "the recorded base commit is unavailable",
-        ));
-    };
-    let manifest_hash = parse_native_hash(capture_id, &manifest_hash, "base commit tree")?;
-    if &manifest_hash != base_tree {
-        return Err(capture_integrity(
-            capture_id,
-            "the descriptor base tree does not match the recorded base commit",
-        ));
-    }
-    Ok(())
-}
-
 /// SQLite can report CANTOPEN when a full filesystem prevents WAL/SHM
 /// creation. Consult free space only after that specific failure; permissions
 /// and malformed database errors must retain their original diagnosis.
@@ -1504,367 +1279,6 @@ impl SqliteRepository {
             .ok_or_else(|| OakError::Database("repository is not file-backed".to_string()))
     }
 
-    /// Atomically publish a complete canonical descriptor and one immutable
-    /// local capture occurrence after rechecking the branch snapshot inside
-    /// the write transaction. Identical portable changes share one descriptor;
-    /// provenance rows are never replaced or deduplicated.
-    #[allow(clippy::too_many_arguments)]
-    pub fn store_change_capture(
-        &self,
-        capture_id: &str,
-        change_set: &CanonicalChangeSetV1,
-        owner: &str,
-        name: &str,
-        origin: Option<&str>,
-        source_branch: &str,
-        base_commit: Option<&Hash>,
-    ) -> Result<()> {
-        validate_capture_id(capture_id)?;
-        validate_capture_provenance(capture_id, owner, name, origin, source_branch, base_commit)?;
-        let (scope_kind, scope_paths_json, descriptor_json) =
-            self.validate_change_set_objects(capture_id, change_set)?;
-        let now = chrono::Utc::now().to_rfc3339();
-
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|error| OakError::Database(error.to_string()))?;
-
-        let current_branch: Option<String> = tx
-            .query_row(
-                "SELECT value FROM metadata WHERE key = ?1",
-                [MetadataKey::CurrentBranch.as_str()],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|error| OakError::Database(error.to_string()))?;
-        let current_head = effective_head_in_connection(&tx, source_branch)?;
-        if current_branch.as_deref() != Some(source_branch) || current_head.as_ref() != base_commit
-        {
-            return Err(OakError::WorktreeCaptureRaced {
-                detail: "the current branch or effective HEAD changed before durable capture publication"
-                    .to_string(),
-            });
-        }
-        validate_capture_base_in_connection(&tx, capture_id, base_commit, change_set.base_tree())?;
-
-        tx.execute(
-            "INSERT OR IGNORE INTO change_sets
-             (change_id, schema_version, object_format, base_tree_hash, result_tree_hash,
-              scope_kind, scope_paths_json, descriptor_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
-                change_set.id().as_str(),
-                i64::from(change_set.schema_version()),
-                change_set.object_format(),
-                change_set.base_tree().as_str(),
-                change_set.result_tree().as_str(),
-                scope_kind,
-                scope_paths_json,
-                descriptor_json,
-                now,
-            ],
-        )
-        .map_err(|error| OakError::Database(error.to_string()))?;
-
-        let stored: (i64, String, String, String, String, String, String) = tx
-            .query_row(
-                "SELECT schema_version, object_format, base_tree_hash, result_tree_hash,
-                        scope_kind, scope_paths_json, descriptor_json
-                 FROM change_sets WHERE change_id = ?1",
-                [change_set.id().as_str()],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                        row.get(6)?,
-                    ))
-                },
-            )
-            .map_err(|_| capture_integrity(capture_id, "stored descriptor row is unreadable"))?;
-        if stored
-            != (
-                i64::from(change_set.schema_version()),
-                change_set.object_format().to_string(),
-                change_set.base_tree().to_string(),
-                change_set.result_tree().to_string(),
-                scope_kind.to_string(),
-                scope_paths_json.clone(),
-                descriptor_json.clone(),
-            )
-        {
-            return Err(capture_integrity(
-                capture_id,
-                "change ID already names a different or corrupt descriptor",
-            ));
-        }
-
-        tx.execute(
-            "INSERT INTO change_captures
-             (capture_id, change_id, format_version, repo_owner, repo_name, origin,
-              source_branch, base_commit_hash, captured_at)
-             VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                capture_id,
-                change_set.id().as_str(),
-                owner,
-                name,
-                origin,
-                source_branch,
-                base_commit.map(Hash::as_str),
-                now,
-            ],
-        )
-        .map_err(|_| {
-            capture_integrity(
-                capture_id,
-                "capture occurrence ID already exists or provenance could not be stored",
-            )
-        })?;
-        tx.commit()
-            .map_err(|error| OakError::Database(error.to_string()))?;
-        Ok(())
-    }
-
-    /// Resolve one durable capture occurrence and rederive its complete
-    /// canonical descriptor from the immutable base/result tree objects.
-    /// Working-tree bytes are never rescanned and inherited blobs are not
-    /// hydrated by this lookup.
-    pub fn get_change_capture(&self, capture_id: &str) -> Result<StoredChangeCapture> {
-        if validate_capture_id(capture_id).is_err() {
-            return Err(OakError::ChangeCaptureNotFound {
-                capture_id: capture_id.to_string(),
-            });
-        }
-        let conn = self.conn.lock().unwrap();
-        let occurrence: Option<ChangeCaptureRow> = conn
-            .query_row(
-                "SELECT change_id, format_version, repo_owner, repo_name, origin,
-                        source_branch, base_commit_hash, captured_at
-                 FROM change_captures WHERE capture_id = ?1",
-                [capture_id],
-                |row| {
-                    Ok(ChangeCaptureRow {
-                        change_id: row.get(0)?,
-                        format_version: row.get(1)?,
-                        owner: row.get(2)?,
-                        name: row.get(3)?,
-                        origin: row.get(4)?,
-                        source_branch: row.get(5)?,
-                        base_commit: row.get(6)?,
-                        captured_at: row.get(7)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(|_| capture_integrity(capture_id, "capture occurrence row is unreadable"))?;
-        let Some(ChangeCaptureRow {
-            change_id,
-            format_version,
-            owner,
-            name,
-            origin,
-            source_branch,
-            base_commit,
-            captured_at,
-        }) = occurrence
-        else {
-            return Err(OakError::ChangeCaptureNotFound {
-                capture_id: capture_id.to_string(),
-            });
-        };
-        if format_version != 1 {
-            return Err(capture_integrity(
-                capture_id,
-                "unsupported capture occurrence format",
-            ));
-        }
-        let base_commit = base_commit
-            .as_deref()
-            .map(|value| parse_native_hash(capture_id, value, "base commit"))
-            .transpose()?;
-        validate_capture_provenance(
-            capture_id,
-            &owner,
-            &name,
-            origin.as_deref(),
-            &source_branch,
-            base_commit.as_ref(),
-        )?;
-        let captured_at = chrono::DateTime::parse_from_rfc3339(&captured_at)
-            .map_err(|_| capture_integrity(capture_id, "invalid capture timestamp"))?
-            .with_timezone(&chrono::Utc);
-
-        let descriptor: Option<ChangeSetRow> = conn
-            .query_row(
-                "SELECT schema_version, object_format, base_tree_hash, result_tree_hash,
-                        scope_kind, scope_paths_json, descriptor_json, created_at
-                 FROM change_sets WHERE change_id = ?1",
-                [change_id.as_str()],
-                |row| {
-                    Ok(ChangeSetRow {
-                        schema_version: row.get(0)?,
-                        object_format: row.get(1)?,
-                        base_tree: row.get(2)?,
-                        result_tree: row.get(3)?,
-                        scope_kind: row.get(4)?,
-                        scope_paths_json: row.get(5)?,
-                        descriptor_json: row.get(6)?,
-                        created_at: row.get(7)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(|_| capture_integrity(capture_id, "stored descriptor row is unreadable"))?;
-        drop(conn);
-        let Some(ChangeSetRow {
-            schema_version,
-            object_format,
-            base_tree,
-            result_tree,
-            scope_kind,
-            scope_paths_json,
-            descriptor_json,
-            created_at: descriptor_created_at,
-        }) = descriptor
-        else {
-            return Err(capture_integrity(
-                capture_id,
-                "capture occurrence references a missing descriptor",
-            ));
-        };
-        if schema_version != 1 || object_format != CHANGE_SET_OBJECT_FORMAT_V1 {
-            return Err(capture_integrity(
-                capture_id,
-                "unsupported or corrupt change descriptor format",
-            ));
-        }
-        chrono::DateTime::parse_from_rfc3339(&descriptor_created_at)
-            .map_err(|_| capture_integrity(capture_id, "invalid descriptor timestamp"))?;
-        let base_tree = parse_native_hash(capture_id, &base_tree, "base tree")?;
-        let result_tree = parse_native_hash(capture_id, &result_tree, "result tree")?;
-        let stored_change_id = parse_native_hash(capture_id, &change_id, "change ID")?;
-        let paths: Vec<String> = serde_json::from_str(&scope_paths_json)
-            .map_err(|_| capture_integrity(capture_id, "invalid descriptor scope"))?;
-        let scope = match scope_kind.as_str() {
-            "full" if scope_paths_json == "[]" => ChangeScopeV1::Full,
-            "paths" => ChangeScopeV1::Paths { paths },
-            _ => return Err(capture_integrity(capture_id, "invalid descriptor scope")),
-        };
-        let base_manifest = self
-            .get_manifest(&base_tree)
-            .map_err(|_| capture_integrity(capture_id, "base tree could not be validated"))?
-            .ok_or_else(|| capture_integrity(capture_id, "base tree is missing"))?;
-        let result_manifest = self
-            .get_manifest(&result_tree)
-            .map_err(|_| capture_integrity(capture_id, "result tree could not be validated"))?
-            .ok_or_else(|| capture_integrity(capture_id, "result tree is missing"))?;
-        let change_set =
-            CanonicalChangeSetV1::from_manifests(&base_manifest, &result_manifest, scope)
-                .map_err(|_| capture_integrity(capture_id, "descriptor could not be rederived"))?;
-        let canonical_json = serde_json::to_string(&change_set)
-            .map_err(|_| capture_integrity(capture_id, "descriptor could not be encoded"))?;
-        let canonical_scope_json = match change_set.scope() {
-            ChangeScopeV1::Full => "[]".to_string(),
-            ChangeScopeV1::Paths { paths } => serde_json::to_string(paths).map_err(|_| {
-                capture_integrity(capture_id, "descriptor scope could not be encoded")
-            })?,
-        };
-        let expected_scope_kind = match change_set.scope() {
-            ChangeScopeV1::Full => "full",
-            ChangeScopeV1::Paths { .. } => "paths",
-        };
-        if change_set.id() != &stored_change_id
-            || change_set.base_tree() != &base_tree
-            || change_set.result_tree() != &result_tree
-            || scope_kind != expected_scope_kind
-            || scope_paths_json != canonical_scope_json
-            || descriptor_json != canonical_json
-        {
-            return Err(capture_integrity(
-                capture_id,
-                "stored descriptor does not match its canonical tree-derived identity",
-            ));
-        }
-        match base_commit.as_ref() {
-            Some(base_commit) => {
-                let commit = self
-                    .get_commit(base_commit)
-                    .map_err(|_| {
-                        capture_integrity(capture_id, "the recorded base commit is unavailable")
-                    })?
-                    .ok_or_else(|| {
-                        capture_integrity(capture_id, "the recorded base commit is unavailable")
-                    })?;
-                if commit.manifest_hash != base_tree {
-                    return Err(capture_integrity(
-                        capture_id,
-                        "the descriptor base tree does not match the recorded base commit",
-                    ));
-                }
-            }
-            None if base_tree != Tree::empty_hash() => {
-                return Err(capture_integrity(
-                    capture_id,
-                    "a headless capture must use the canonical empty base tree",
-                ));
-            }
-            None => {}
-        }
-        Ok(StoredChangeCapture {
-            capture_id: capture_id.to_string(),
-            change_set,
-            provenance: ChangeCaptureProvenance {
-                owner,
-                name,
-                origin,
-                source_branch,
-                base_commit,
-                captured_at,
-            },
-        })
-    }
-
-    fn validate_change_set_objects(
-        &self,
-        capture_id: &str,
-        change_set: &CanonicalChangeSetV1,
-    ) -> Result<(&'static str, String, String)> {
-        let base = self
-            .get_manifest(change_set.base_tree())
-            .map_err(|_| capture_integrity(capture_id, "base tree could not be validated"))?
-            .ok_or_else(|| capture_integrity(capture_id, "base tree is missing"))?;
-        let result = self
-            .get_manifest(change_set.result_tree())
-            .map_err(|_| capture_integrity(capture_id, "result tree could not be validated"))?
-            .ok_or_else(|| capture_integrity(capture_id, "result tree is missing"))?;
-        let rederived =
-            CanonicalChangeSetV1::from_manifests(&base, &result, change_set.scope().clone())
-                .map_err(|_| capture_integrity(capture_id, "descriptor could not be rederived"))?;
-        if &rederived != change_set {
-            return Err(capture_integrity(
-                capture_id,
-                "descriptor does not match its canonical tree-derived identity",
-            ));
-        }
-        let (scope_kind, scope_paths_json) = match change_set.scope() {
-            ChangeScopeV1::Full => ("full", "[]".to_string()),
-            ChangeScopeV1::Paths { paths } => (
-                "paths",
-                serde_json::to_string(paths).map_err(|_| {
-                    capture_integrity(capture_id, "descriptor scope could not be encoded")
-                })?,
-            ),
-        };
-        let descriptor_json = serde_json::to_string(change_set)
-            .map_err(|_| capture_integrity(capture_id, "descriptor could not be encoded"))?;
-        Ok((scope_kind, scope_paths_json, descriptor_json))
-    }
-
     ///
     /// The server's PostgreSQL schema is more permissive than the client's
     /// SQLite schema: `parent_branch` and `parent_hash` are unenforced on the
@@ -2068,14 +1482,6 @@ impl SqliteRepository {
         if let Ok(conn) = self.conn.lock() {
             let _ = conn.execute_batch("ROLLBACK;");
         }
-    }
-
-    /// Remove a metadata row entirely (rather than storing an empty value).
-    pub fn delete_metadata(&self, key: MetadataKey) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM metadata WHERE key = ?1", params![key.as_str()])
-            .map_err(|e| OakError::Database(e.to_string()))?;
-        Ok(())
     }
 
     /// Create an in-memory repository (for testing)
@@ -5567,6 +4973,35 @@ mod tests {
         repo.set_current_branch("main").unwrap();
         let name = repo.get_current_branch_name().unwrap().unwrap();
         assert_eq!(name, "main");
+    }
+
+    /// A repo that stored change captures opens, loses both tables, and keeps
+    /// everything else.
+    #[test]
+    fn change_capture_tables_are_dropped_from_existing_repos() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("oak.db");
+        drop(SqliteRepository::open(&path).unwrap());
+
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(include_str!("migrations/sqlite/0014_change_captures.sql"))
+            .unwrap();
+        conn.execute_batch(
+            "INSERT INTO change_sets VALUES ('c', 1, 'oak_v1_blake3', 'b', 'r', 'full', '[]',
+                 '{}', '2026-11-01T00:00:00+00:00');
+             INSERT INTO change_captures VALUES ('capture-1', 'c', 1, 'acme', 'web', NULL,
+                 'main', NULL, '2026-11-01T00:00:00+00:00');
+             INSERT INTO branches (name, parent_branch) VALUES ('kept', NULL);
+             DELETE FROM schema_migrations WHERE version = '0019_drop_change_captures';",
+        )
+        .unwrap();
+        drop(conn);
+
+        let repo = SqliteRepository::open(&path).unwrap();
+        assert!(repo.get_branch("kept").unwrap().is_some());
+        let conn = repo.conn.lock().unwrap();
+        assert!(!table_exists(&conn, "change_captures").unwrap());
+        assert!(!table_exists(&conn, "change_sets").unwrap());
     }
 
     /// A repo created before the foreign key was dropped keeps its tags, with

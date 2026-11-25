@@ -47,7 +47,6 @@ pub(crate) fn status(cwd: &Path, args: StatusArgs) -> oak_core::Result<()> {
         porcelain,
         short,
         reconcile,
-        fingerprint,
     } = args;
 
     if json && reconcile {
@@ -56,9 +55,9 @@ pub(crate) fn status(cwd: &Path, args: StatusArgs) -> oak_core::Result<()> {
         output::route_narration_to_stderr();
         oak_cli::resolve::resolve(cwd)
             .and_then(|_| commands::status::run(cwd, true))
-            .and_then(|()| commands::status::run_json(cwd, compact, fingerprint))
+            .and_then(|()| commands::status::run_json(cwd, compact))
     } else if json {
-        commands::status::run_json(cwd, compact, fingerprint)
+        commands::status::run_json(cwd, compact)
     } else if porcelain || short {
         commands::status::run_porcelain(cwd)
     } else {
@@ -85,8 +84,6 @@ pub(crate) fn diff(cwd: &Path, rt: &Runtime, args: DiffArgs) -> oak_core::Result
         word_diff,
         text,
         check,
-        fingerprint,
-        verify_fingerprint,
         line_numbers,
         remote,
     } = args;
@@ -149,15 +146,12 @@ pub(crate) fn diff(cwd: &Path, rt: &Runtime, args: DiffArgs) -> oak_core::Result
             word_diff,
             force_text: text,
             check,
-            fingerprint,
-            verify_fingerprint,
             line_numbers,
         };
         // `--exit-code`: report "differences exist" as exit 1 without
         // making callers parse any output, matching git's convention.
-        // `--check` / `--verify-fingerprint` repurpose the flag as
-        // "problems found" / "fingerprint mismatch" (also exit 1).
-        let checked_exit = exit_code || request.check || request.verify_fingerprint.is_some();
+        // `--check` repurposes the flag as "problems found" (also exit 1).
+        let checked_exit = exit_code || request.check;
         match commands::diff::dispatch(cwd, request) {
             // Checked exit: report any recorded stdout loss first.
             Ok(true) if checked_exit => {

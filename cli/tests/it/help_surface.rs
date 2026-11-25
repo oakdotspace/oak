@@ -26,15 +26,7 @@ fn handwritten_top_level_help_fits_in_80_columns() {
             "line over 80 columns: {line:?}\n{help}"
         );
     }
-    for command in [
-        "clone",
-        "doctor",
-        "retention",
-        "change",
-        "mark",
-        "desc",
-        "finish",
-    ] {
+    for command in ["clone", "doctor", "retention", "mark", "desc", "finish"] {
         assert!(
             help.lines().any(|l| l.trim_start().starts_with(command)),
             "missing {command:?} in:\n{help}"
@@ -64,7 +56,6 @@ fn integrity_workflow_flags_are_in_command_help() {
             &["doctor", "blob", "--help"],
             &["--repo <ORG/REPO>", "--depth"],
         ),
-        (&["change", "export", "--help"], &["--output <FILE>"]),
         (&["doctor", "file", "--help"], &["--at <", "--json"]),
     ] {
         let help = help_for(args);
@@ -247,9 +238,10 @@ fn removed_and_moved_commands_name_their_replacement() {
         (&["checkout", "abcd1234"][..], "oak switch --detach"),
         (&["rev-parse", "--short", "HEAD"], "oak hash"),
         (&["info"], "oak status --json"),
-        (&["archive", "-o", "x.zip"], "oak export --tree-only"),
-        (&["refs", "inspect"], "oak doctor refs"),
-        (&["tree", "inspect", "--at", "HEAD"], "oak doctor tree"),
+        (&["archive", "-o", "x.zip"], "oak export"),
+        (&["refs", "inspect"], "removed"),
+        (&["doctor", "refs"], "oak branch list"),
+        (&["doctor", "tree", "--at", "HEAD"], "oak doctor file"),
         (&["file", "inspect", "--at", "HEAD", "a"], "oak doctor file"),
         (&["blob", "info", "abc", "--repo", "a/b"], "oak doctor blob"),
         (&["maintenance", "compact"], "oak doctor compact"),
@@ -268,7 +260,7 @@ fn removed_and_moved_commands_name_their_replacement() {
     assert!(doc["error"]["message"]
         .as_str()
         .unwrap()
-        .contains("oak doctor refs"));
+        .contains("oak refs"));
 
     let help = help_for(&[]);
     let completions = help_for(&["completions", "bash"]);
@@ -295,7 +287,7 @@ fn removed_and_moved_commands_name_their_replacement() {
         );
     }
     assert!(!completions.contains("oak__subcmd__branch,close)"));
-    for moved in ["refs", "tree", "file", "blob", "compact"] {
+    for moved in ["file", "blob", "compact"] {
         assert!(
             completions.contains(&format!("oak__subcmd__doctor,{moved})")),
             "doctor {moved} missing from completions"
@@ -308,15 +300,7 @@ fn removed_and_moved_commands_name_their_replacement() {
 #[test]
 fn doctor_keeps_its_flags_and_gains_subcommands() {
     let help = help_for(&["doctor", "--help"]);
-    for expected in [
-        "--repo <ORG/REPO>",
-        "--verify",
-        "refs",
-        "tree",
-        "file",
-        "blob",
-        "compact",
-    ] {
+    for expected in ["--repo <ORG/REPO>", "--verify", "file", "blob", "compact"] {
         assert!(help.contains(expected), "{expected} missing:\n{help}");
     }
     let temp = tempfile::TempDir::new().unwrap();

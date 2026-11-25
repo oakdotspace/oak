@@ -322,10 +322,6 @@ pub struct DiffRequest {
     /// `--check`: report whitespace errors and conflict markers on added
     /// lines instead of the diff; `dispatch` returns whether any were found.
     pub check: bool,
-    /// `--fingerprint`: append the working-tree fingerprint to `--json`.
-    pub fingerprint: bool,
-    /// `--verify-fingerprint ID`: `dispatch` returns whether it mismatched.
-    pub verify_fingerprint: Option<String>,
     /// `--line-numbers` (fb-334) for `--print`; `--hunks` JSON reads it from
     /// `json_options`.
     pub line_numbers: bool,
@@ -351,16 +347,6 @@ pub fn dispatch(path: &Path, request: DiffRequest) -> Result<bool> {
         .map(super::review::DiffMode::parse)
         .transpose()?;
 
-    if (request.fingerprint || request.verify_fingerprint.is_some()) && !endpoints.is_empty() {
-        return Err(OakError::InvalidArgument(
-            "--fingerprint/--verify-fingerprint describe uncommitted working-tree changes; they do not take revision endpoints (use `-- <path>` for a path that looks like a revision)".to_string(),
-        ));
-    }
-    if let Some(expected) = request.verify_fingerprint.as_deref() {
-        drop(repo);
-        return verify_fingerprint(path, &paths, expected, request.json);
-    }
-
     if endpoints.is_empty() {
         if request.against.is_some() || mode.is_some() {
             return Err(OakError::InvalidArgument(
@@ -373,13 +359,6 @@ pub fn dispatch(path: &Path, request: DiffRequest) -> Result<bool> {
             if request.branch {
                 return super::review::current_branch_diff_json(path, &paths, request.json_options);
             }
-            // Computed before the diff and appended to its one document.
-            let _appendix = if request.fingerprint {
-                let value = super::change::fingerprint(path, &paths)?;
-                Some(output::JsonAppendix::install("fingerprint", &value)?)
-            } else {
-                None
-            };
             return super::review::worktree_diff_json(path, &paths, request.json_options);
         }
         let filters = resolve_filters(path, &work_tree, &paths)?;
@@ -440,71 +419,6 @@ pub fn dispatch(path: &Path, request: DiffRequest) -> Result<bool> {
         false,
         render_options(&request),
     )
-}
-
-// ---------------------------------------------------------------------------
-// --verify-fingerprint
-// ---------------------------------------------------------------------------
-
-#[derive(serde::Serialize)]
-struct FingerprintVerificationJson {
-    schema_version: u8,
-    kind: &'static str,
-    matches: bool,
-    expected_change_id: String,
-    fingerprint: super::change::WorkingTreeFingerprint,
-}
-
-/// Recompute the working-tree fingerprint and compare its `change_id` with
-/// `expected`. Returns `true` on mismatch (the caller exits 1). The id binds
-/// the base tree and the result tree, so equal ids mean the same base and
-/// the same changes; nothing is written either way.
-fn verify_fingerprint(
-    cwd: &Path,
-    paths: &[std::path::PathBuf],
-    expected: &str,
-    json: bool,
-) -> Result<bool> {
-    let expected = expected.trim();
-    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(OakError::InvalidArgument(format!(
-            "--verify-fingerprint expects a full 64-hex change_id (from `oak diff --json --fingerprint` or `oak change capture --json`), got {expected:?}"
-        )));
-    }
-    let expected = expected.to_ascii_lowercase();
-    let fingerprint = super::change::fingerprint(cwd, paths)?;
-    let matches = fingerprint.change_id.as_str() == expected;
-    if json {
-        output::print_json(&FingerprintVerificationJson {
-            schema_version: 1,
-            kind: "working_tree_fingerprint_verification",
-            matches,
-            expected_change_id: expected,
-            fingerprint,
-        })?;
-    } else if matches {
-        output::success(&format!(
-            "Fingerprint matches {} ({} changed file(s) on base {})",
-            fingerprint.change_id,
-            fingerprint.changed_file_count,
-            fingerprint
-                .base_commit
-                .as_ref()
-                .map_or("<no commit>", |h| h.short())
-        ));
-    } else {
-        output::error(&format!(
-            "Fingerprint mismatch: expected {expected}, but the working tree is {} ({} changed file(s) on base {}, tree {})",
-            fingerprint.change_id,
-            fingerprint.changed_file_count,
-            fingerprint
-                .base_commit
-                .as_ref()
-                .map_or("<no commit>", |h| h.short()),
-            fingerprint.base_tree.short()
-        ));
-    }
-    Ok(!matches)
 }
 
 // ---------------------------------------------------------------------------

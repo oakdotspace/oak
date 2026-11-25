@@ -70,7 +70,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # Archive
-zip = { version = "9.1", default-features = false, features = ["deflate"] }
 
 # Data parallelism (parallel working-dir hashing in the CLI scan)
 rayon = "1.12"

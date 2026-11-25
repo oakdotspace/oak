@@ -16,8 +16,6 @@ branch show	json
 branch triage	json	
 branch wait	json	
 cat	json	
-change capture	json	
-change export	json	
 clone	json	
 close	json	
 commit	json	
@@ -47,10 +45,8 @@ doctor	json
 doctor blob	json	
 doctor compact	exempt	manual storage maintenance with human progress output
 doctor file	json	
-doctor refs	json	
-doctor tree	json	
 environment	json	
-export	json	
+export	exempt	writes a git repository with human progress output
 feedback	json	
 fetch	json	
 finish	json	
@@ -65,7 +61,6 @@ group list	json
 group remove	json	
 group revoke	json	
 group show	json	
-group switch	json	
 groups	json	
 hash	exempt	prints one bare commit hash, already machine-readable
 import	json	

@@ -213,8 +213,8 @@ pub(super) enum Commands {
     /// the proof ran out of budget (inconclusive — narrow it with --depth).
     /// `--json` adds `outcome`: `verified`, `failed`, or `inconclusive`.
     ///
-    /// The subcommands are narrower diagnostics: `refs`, `tree` and `file`
-    /// check the local checkout, `blob` inspects one blob on the remote, and
+    /// The subcommands are narrower diagnostics: `file` reads one
+    /// file at a commit, `blob` inspects one blob on the remote, and
     /// `compact` rewrites an old local database in the current format.
     #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
     Doctor(DoctorArgs),
@@ -226,9 +226,6 @@ pub(super) enum Commands {
     /// (secrets as presence only), and background network behaviour
     #[command(alias = "env")]
     Environment(EnvironmentArgs),
-
-    /// Capture uncommitted changes without committing
-    Change(ChangeArgs),
 
     /// Manage Oak Pages sites (https://NAME.oak.page/)
     ///
@@ -302,8 +299,7 @@ pub(super) enum Commands {
 
     /// List the groups you're in
     ///
-    /// The groups you're in, across your orgs (or in --org). The one this
-    /// checkout works as (`oak group switch`) is marked with `*`.
+    /// The groups you're in, across your orgs (or in --org).
     Groups(GroupsArgs),
 
     /// Manage an org's groups and their repo access
@@ -345,8 +341,7 @@ pub(super) enum Commands {
 
     /// Export history into a git repository
     ///
-    /// Write a branch's history into a new git repository and check it out
-    /// (or, with --tree-only --at HASH, materialize one verified tree).
+    /// Write a branch's history into a new git repository and check it out.
     ///
     /// Every commit keeps its author, message and timestamp, and merges within
     /// the branch keep both parents, so a history imported from git exports
@@ -410,9 +405,8 @@ pub(super) enum Commands {
     ///
     /// Commits can also be reordered or dropped.
     ///
-    /// Like `git rebase -i` / `sl histedit`, plus a split step. Opens an
-    /// interactive editor by default; pass `--plan` to drive it from a
-    /// todo-list file (or `-` for stdin) so an agent can run it headless.
+    /// Like `git rebase -i`, plus a split step, driven by a todo list in a
+    /// file (or `-` for stdin).
     ///
     /// A plan is one directive per line (`#` starts a comment). Every commit
     /// on the branch must appear exactly once as `pick` or `drop`:
@@ -435,7 +429,7 @@ pub(super) enum Commands {
     ///   pick 778899
     ///   pick aabbcc
     ///   EOF
-    #[command(alias = "histedit", verbatim_doc_comment)]
+    #[command(verbatim_doc_comment)]
     Split(SplitArgs),
 
     /// Manage the bundled agent skill
@@ -723,12 +717,6 @@ pub(super) struct StatusArgs {
     /// Apply pending remote-merge branch reconciliation before printing
     #[arg(long, conflicts_with_all = ["porcelain", "short"])]
     pub(super) reconcile: bool,
-
-    /// Add a `fingerprint` object to the --json document — the same
-    /// read-only working-tree identity as `oak diff --json
-    /// --fingerprint` (the id `oak change capture` would record)
-    #[arg(long, requires = "json")]
-    pub(super) fingerprint: bool,
 }
 
 #[derive(Args)]
@@ -889,12 +877,6 @@ pub(super) struct DoctorArgs {
 pub(super) struct EnvironmentArgs {
     #[arg(long)]
     pub(super) json: bool,
-}
-
-#[derive(Args)]
-pub(super) struct ChangeArgs {
-    #[command(subcommand)]
-    pub(super) action: ChangeCommands,
 }
 
 #[derive(Args)]
@@ -1215,39 +1197,13 @@ pub(super) struct ExportArgs {
 
     /// Write into a destination that isn't empty. In an existing git
     /// repository this overwrites the branch and leaves its files alone.
-    #[arg(short, long, conflicts_with = "tree_only")]
+    #[arg(short, long)]
     pub(super) force: bool,
 
     /// Write this encrypted path as plaintext (encrypted paths are left
     /// out otherwise). Needs its key here. Repeatable
-    #[arg(long, value_name = "PATH", conflicts_with = "tree_only")]
+    #[arg(long, value_name = "PATH")]
     pub(super) decrypt: Vec<String>,
-
-    /// Materialize exactly one pinned tree (no history replay, no git):
-    /// every file is hash-verified before the staged directory is renamed
-    /// into DEST. DEST must be absent or an empty directory. Requires --at.
-    #[arg(long, requires = "at", conflicts_with_all = ["branch", "git_branch"])]
-    pub(super) tree_only: bool,
-
-    /// Commit to materialize with --tree-only: HEAD or a full 64-character hash
-    #[arg(long, requires = "tree_only")]
-    pub(super) at: Option<String>,
-
-    /// --tree-only: maximum files before refusing (nothing is written)
-    #[arg(long, requires = "tree_only",
-          default_value_t = oak_core::sqlite::tree_inspect::DEFAULT_TREE_MAX_FILES,
-          value_parser = clap::value_parser!(u64).range(1..=10_000_000))]
-    pub(super) max_files: u64,
-
-    /// --tree-only: maximum total logical bytes before refusing
-    #[arg(long, requires = "tree_only",
-          default_value_t = oak_core::sqlite::tree_inspect::DEFAULT_TREE_MAX_BYTES,
-          value_parser = clap::value_parser!(u64).range(0..=1_099_511_627_776))]
-    pub(super) max_bytes: u64,
-
-    /// --tree-only: emit one machine-readable export receipt
-    #[arg(long, requires = "tree_only")]
-    pub(super) json: bool,
 }
 
 #[derive(Args)]
@@ -1392,7 +1348,7 @@ pub(super) struct SplitArgs {
     /// Edit this branch instead of the current one.
     #[arg(long, value_name = "BRANCH")]
     pub(super) from: Option<String>,
-    /// Apply a todo-list plan non-interactively (file path, or `-` for stdin).
+    /// The todo-list plan to apply (file path, or `-` for stdin). Required.
     #[arg(long, value_name = "FILE")]
     pub(super) plan: Option<String>,
     /// Print the resulting branch/commit structure without writing anything.
@@ -1443,41 +1399,6 @@ pub(super) enum DoctorCommands {
         output: Option<PathBuf>,
     },
 
-    /// Check local refs for disagreements (read-only)
-    ///
-    /// Read current branch, branch heads, parent inheritance, legacy HEAD and
-    /// the effective HEAD from ONE pinned local SQLite snapshot, and flag any
-    /// disagreement between them. Read-only; no network.
-    Refs {
-        /// List at most this many branches (sorted by name)
-        #[arg(long, default_value_t = oak_core::sqlite::refs_inspect::DEFAULT_REFS_MAX_BRANCHES,
-              value_parser = clap::value_parser!(u64).range(1..=100_000))]
-        max_branches: u64,
-        #[arg(long)]
-        json: bool,
-    },
-
-    /// List a commit's paths, sizes, and hashes
-    ///
-    /// Verify and list one pinned commit's complete path set: modes, logical
-    /// sizes, BLAKE3 blob ids and SHA-256 of verified bytes. Bounded; a budget
-    /// stop is reported as explicit truncation. Local only.
-    Tree {
-        /// HEAD or a full 64-character commit hash (resolved once)
-        #[arg(long)]
-        at: String,
-        /// Maximum files to list before truncating
-        #[arg(long, default_value_t = oak_core::sqlite::tree_inspect::DEFAULT_TREE_MAX_FILES,
-              value_parser = clap::value_parser!(u64).range(1..=10_000_000))]
-        max_files: u64,
-        /// Maximum total logical bytes to verify before truncating
-        #[arg(long, default_value_t = oak_core::sqlite::tree_inspect::DEFAULT_TREE_MAX_BYTES,
-              value_parser = clap::value_parser!(u64).range(0..=1_099_511_627_776))]
-        max_bytes: u64,
-        #[arg(long)]
-        json: bool,
-    },
-
     /// Inspect one blob's metadata, chunks, and paths
     ///
     /// Prove one blob's metadata, mapping, chunks, objects, and affected paths
@@ -1516,32 +1437,6 @@ pub(super) enum DoctorCommands {
     /// Compact the local database: convert to the compact tree/blob storage
     /// format, drop the legacy tree_entries table, and VACUUM to reclaim space.
     Compact,
-}
-
-#[derive(Subcommand)]
-pub(super) enum ChangeCommands {
-    /// Store working-tree changes without committing
-    ///
-    /// Capture working-tree changes as durable blobs and a tree without
-    /// changing refs
-    Capture {
-        /// Limit the captured result to these repository-relative files or directories
-        paths: Vec<PathBuf>,
-        /// Emit the versioned capture receipt as JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Export one capture as a self-contained archive
-    Export {
-        /// Durable local capture occurrence identifier
-        capture_id: String,
-        /// New archive file to create without replacing an existing path
-        #[arg(long, value_name = "FILE")]
-        output: PathBuf,
-        /// Emit the versioned export receipt as JSON
-        #[arg(long)]
-        json: bool,
-    },
 }
 
 #[derive(Subcommand)]
@@ -2045,26 +1940,9 @@ pub(super) struct DiffArgs {
     /// {path, line, kind}. Exits 1 when problems are found, 0 when clean
     #[arg(
         long,
-        conflicts_with_all = ["name_only", "stat", "hunks", "word_diff", "fingerprint", "verify_fingerprint", "exit_code"]
+        conflicts_with_all = ["name_only", "stat", "hunks", "word_diff", "exit_code"]
     )]
     pub(super) check: bool,
-
-    /// Add a `fingerprint` object to the working-tree --json document:
-    /// {change_id, base_commit, base_tree, result_tree,
-    /// changed_file_count}. `change_id` is the id `oak change capture`
-    /// would record for the same tree and paths; computing it writes
-    /// nothing and needs no linked remote
-    #[arg(long, requires = "json", conflicts_with = "branch")]
-    pub(super) fingerprint: bool,
-
-    /// Recompute the working-tree fingerprint (optionally scoped to
-    /// paths) and exit 1 unless its change_id equals ID. Writes nothing
-    #[arg(
-        long,
-        value_name = "ID",
-        conflicts_with_all = ["branch", "name_only", "stat", "print", "hunks", "fingerprint"]
-    )]
-    pub(super) verify_fingerprint: Option<String>,
 
     /// Number hunk lines. With --json --hunks, each file with a
     /// patch also gets structured `hunks`:
@@ -2083,7 +1961,7 @@ pub(super) struct DiffArgs {
     /// Requires --json or --print
     #[arg(
         long,
-        conflicts_with_all = ["branch", "against", "mode", "check", "fingerprint", "verify_fingerprint", "stat", "name_only", "word_diff"]
+        conflicts_with_all = ["branch", "against", "mode", "check", "stat", "name_only", "word_diff"]
     )]
     pub(super) remote: bool,
 }
@@ -3388,18 +3266,6 @@ pub(super) enum GroupCommands {
     Agent {
         #[command(subcommand)]
         action: GroupAgentCommands,
-    },
-    /// Work as a group in this checkout
-    ///
-    /// Make this checkout work as a group: you see and change exactly what the
-    /// group can, until `--clear`. With no name, says which it is. Uses a
-    /// 30-day key whose grant is the group, for this checkout only.
-    Switch {
-        /// Group name. `-` is the same as --clear.
-        slug: Option<String>,
-        /// Go back to your own access.
-        #[arg(long, conflicts_with = "slug")]
-        clear: bool,
     },
 }
 

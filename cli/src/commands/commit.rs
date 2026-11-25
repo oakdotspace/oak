@@ -74,7 +74,7 @@ pub fn scan_working_dir_no_cache(
     .entries)
 }
 
-/// Capture selected logical working-tree bytes durably without consulting or
+/// Store selected logical working-tree bytes (what a switch replaces) without consulting or
 /// modifying the stat cache. Selection happens from the metadata-only
 /// inventory before any file body is read. Stability checks reject a selected
 /// file or inventory that changes while it is read; external writers are not
@@ -94,28 +94,6 @@ pub(crate) fn scan_working_dir_for_capture(
         repo,
         ignore,
         ScanPolicy::capture(),
-        None,
-        Some(selected),
-    )?
-    .entries)
-}
-
-/// The capture scan without persistence: identical walk, selection, and
-/// stability checks, but every file is hashed in memory and its bytes are
-/// dropped immediately. Nothing is written — no blobs, no stat-cache rows.
-/// Backs `--fingerprint`, whose id must equal a capture's for the same tree.
-pub(crate) fn scan_working_dir_for_fingerprint(
-    root: &Path,
-    repo: &dyn Repository,
-    ignore: &IgnorePatterns,
-    selected: &dyn Fn(&str) -> bool,
-) -> Result<Vec<ManifestEntry>> {
-    Ok(scan_working_dir_inner(
-        root,
-        root,
-        repo,
-        ignore,
-        ScanPolicy::fingerprint(),
         None,
         Some(selected),
     )?
@@ -144,12 +122,11 @@ fn scan_working_dir_for_capture_after_inventory(
 #[derive(Clone, Copy)]
 struct ScanPolicy {
     use_cache: bool,
+    /// Store the blobs of cache misses. A scan that doesn't keeps their bytes
+    /// (status needs them for rename scoring).
     store_misses: bool,
     update_cache: bool,
     verify_stable: bool,
-    /// Keep the bytes of unstored misses (status needs them for rename
-    /// scoring). A whole-tree fingerprint must not hold the tree in memory.
-    retain_unstored: bool,
 }
 
 impl ScanPolicy {
@@ -159,7 +136,6 @@ impl ScanPolicy {
             store_misses: true,
             update_cache: true,
             verify_stable: false,
-            retain_unstored: false,
         }
     }
 
@@ -169,7 +145,6 @@ impl ScanPolicy {
             store_misses: true,
             update_cache: true,
             verify_stable: false,
-            retain_unstored: false,
         }
     }
 
@@ -179,17 +154,6 @@ impl ScanPolicy {
             store_misses: false,
             update_cache: true,
             verify_stable: false,
-            retain_unstored: true,
-        }
-    }
-
-    const fn fingerprint() -> Self {
-        Self {
-            use_cache: false,
-            store_misses: false,
-            update_cache: false,
-            verify_stable: true,
-            retain_unstored: false,
         }
     }
 
@@ -199,7 +163,6 @@ impl ScanPolicy {
             store_misses: true,
             update_cache: false,
             verify_stable: true,
-            retain_unstored: false,
         }
     }
 }
@@ -614,11 +577,11 @@ fn scan_working_dir_inner(
         repo,
         misses.iter().map(|f| f.rel_path.as_str()),
         &mut sources,
-        policy.retain_unstored.then_some(&mut ephemeral_blobs),
+        (!policy.store_misses).then_some(&mut ephemeral_blobs),
     )?;
     let hashes: Vec<Hash> = if policy.store_misses {
         repo.put_blob_sources(sources)?
-    } else if policy.retain_unstored {
+    } else {
         sources
             .into_par_iter()
             .map(|source| -> Result<(Hash, Vec<u8>)> {
@@ -633,12 +596,6 @@ fn scan_working_dir_inner(
                 hash
             })
             .collect()
-    } else {
-        // Hash-and-drop: each file's bytes live only while it is hashed.
-        sources
-            .into_par_iter()
-            .map(|source| -> Result<Hash> { Ok(repo.hash_blob_content(&(source.read)()?)) })
-            .collect::<Result<Vec<_>>>()?
     };
     let mut upserts = Vec::new();
     for (f, blob_hash) in misses.into_iter().zip(hashes) {
@@ -764,19 +721,19 @@ fn scan_relative_path(path: &Path, strict: bool) -> Result<String> {
     Ok(path.to_string_lossy().replace('\\', "/"))
 }
 
-/// Convert a physical or user-supplied capture path without silently changing
+/// Convert a physical path without silently changing
 /// its identity. On Unix a backslash is a filename byte, not a separator;
 /// Oak's tree format cannot round-trip it as a distinct physical path.
-pub(crate) fn capture_path_string(path: &Path) -> Result<String> {
+fn capture_path_string(path: &Path) -> Result<String> {
     let path = path.to_str().ok_or_else(|| {
         OakError::InvalidPath(
-            "change capture cannot represent a non-UTF-8 working-tree path".to_string(),
+            "Oak cannot represent a non-UTF-8 path in the working tree".to_string(),
         )
     })?;
     #[cfg(unix)]
     if path.contains('\\') {
         return Err(OakError::InvalidPath(format!(
-            "change capture cannot represent the literal backslash in path {path:?}; rename the path before capturing it"
+            "Oak cannot represent the literal backslash in path {path:?}; rename the path"
         )));
     }
     Ok(path.replace('\\', "/"))

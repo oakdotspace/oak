@@ -115,8 +115,7 @@ still appear there.)
 - So for the commands above and every envelope, a non-zero exit has
   `error.code`. Two kinds of document are deliberately different:
   - commands that answer through the exit code (`oak diff --exit-code`,
-    `--check`, `--verify-fingerprint`,
-    `oak doctor file|refs|tree`, `oak close --remote`
+    `--check`, `oak doctor file`, `oak close --remote`
     with several branches): the document has no `error`; the code is the
     answer;
   - `oak doctor --json` exit 6/8: the report's `outcome` is the answer.
@@ -180,7 +179,6 @@ These are interactive without flags and will hang or fail unattended:
 | `oak diff` (browser UI) | `oak diff --print` / `--stat` / `--name-only` / `--json` |
 | `oak switch` (picker) | `oak switch NAME` / `oak switch -c [NAME]` (`--json` for a receipt) |
 | `oak clone` (picker) | `oak clone ORG/REPO` (`--json` for one acquisition receipt) |
-| `oak split` (editor) | `oak split --plan FILE` (or `-` for stdin) |
 | `oak reset` / `oak restore` (confirm) | add `-f` (`-f --json` for a receipt) |
 | first `oak push` of a new repo (org picker) | `oak push --repo ORG/REPO` |
 
@@ -190,9 +188,6 @@ These are interactive without flags and will hang or fail unattended:
   `git diff --exit-code`); predicted conflicts count as differences.
 - `oak diff --check` — exit 1 when added lines carry whitespace errors or
   leftover conflict markers, 0 when clean.
-- `oak diff --verify-fingerprint ID` — exit 0 when the working tree's
-  change_id (from `oak diff --json --fingerprint` or `oak change capture`)
-  still equals ID, 1 when it changed.
 - Global exit codes: 0 success; 1 generic; 2 usage; 3 locked; 4 dirty tree;
   5 conflicts; 6 network/server/auth; 7 merge prediction uncertified
   (`merge_prediction_uncertified`, embedded in the dry-run document);

@@ -175,7 +175,7 @@ oak restore -s <hash> <path>   # pull one file out of an old commit
 
 ## Untangling a branch: oak split
 
-When one branch accumulated unrelated work, split it headlessly:
+When one branch accumulated unrelated work, split it:
 
 ```bash
 oak split --dry-run --plan - <<'EOF'

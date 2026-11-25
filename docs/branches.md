@@ -76,16 +76,23 @@ Merging closes a branch. Closing keeps everything, and a closed branch can be re
 
 ## Reshape a branch with oak split
 
-`oak split` is like `git rebase -i`. It opens a list of the branch's commits where you can reorder them, drop some, or send groups of them to new branches of their own, for when one branch did two unrelated things.
+`oak split` is like `git rebase -i`. A plan file lists the branch's commits, and can reorder them, drop some, or send groups of them to new branches of their own, for when one branch did two unrelated things.
 
 ```bash
-oak split                         # interactive, on the current branch
-oak split --from big-branch       # on another branch
-oak split --plan plan.txt         # apply a plan non-interactively (or --plan - for stdin)
-oak split --dry-run               # print the resulting structure without writing
+oak log --oneline                             # the commits to plan with
+oak split --plan plan.txt                     # on the current branch (--plan - for stdin)
+oak split --plan plan.txt --from big-branch   # on another branch
+oak split --plan plan.txt --dry-run           # print the resulting structure without writing
 ```
 
-`oak histedit` is an alias.
+Every commit on the branch appears once. Picks before the first `split` stay on the branch; the ones after it go to the branch it names:
+
+```text
+pick a1b2c3
+drop d4e5f6
+split my-feature-docs
+pick 778899
+```
 
 ## Branch names
 

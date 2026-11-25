@@ -2584,12 +2584,9 @@ fn json_error_envelope_into_closed_pipe_stays_quiet() {
     );
 }
 
-/// `oak split` without `--plan` is an interactive crossterm TUI that writes
-/// stdout directly, bypassing the output funnel — it must refuse to start
-/// when stdout is not a terminal instead of writing escape sequences (or
-/// panicking) into a pipe.
+/// `oak split` has no editor: without `--plan` it is a usage error naming it.
 #[test]
-fn split_refuses_non_tty_stdout_before_any_crossterm_write() {
+fn split_without_a_plan_names_the_flag() {
     let temp = tempfile::TempDir::new().unwrap();
     let dir = temp.path();
     assert!(oak(dir, &["init", "."]).status.success());
@@ -2604,10 +2601,10 @@ fn split_refuses_non_tty_stdout_before_any_crossterm_write() {
         stdout(&out),
         stderr(&out)
     );
-    assert_eq!(stdout(&out), "", "no TUI bytes may reach a piped stdout");
+    assert_eq!(stdout(&out), "");
     assert!(
         stderr(&out).contains("--plan"),
-        "the refusal must name the non-interactive alternative:\n{}",
+        "the refusal must name the flag:\n{}",
         stderr(&out)
     );
 }

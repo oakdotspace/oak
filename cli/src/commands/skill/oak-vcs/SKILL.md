@@ -156,7 +156,7 @@ Details: [references/commands.md](references/commands.md#groups-and-path-rules).
   [references/json-and-automation.md](references/json-and-automation.md).
 - Always pass the non-interactive form. Bare `oak diff` opens a browser UI in
   a terminal (use `--print`, `--stat` or `--json`); `oak switch` needs a name,
-  `oak clone` a repo, `oak split` a `--plan`.
+  `oak clone` a repo.
 - `oak reset` and `oak restore` ask for confirmation. Pass `-f` only after
   `oak status` shows what you'd discard.
 - Lost? `oak agent state --json --compact` prints the repo's state and the

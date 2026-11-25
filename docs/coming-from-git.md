@@ -35,13 +35,12 @@ Oak has repositories, branches, push, pull and diff, but some of git's defaults 
 | `git branch --show-current` | `oak branch --show-current` | |
 | `git branch -d <b>` | `oak close <b>` | A closed branch can be reopened from its page. |
 | `git merge` / "Squash and merge" | `oak merge` | Server-side squash onto `main`. |
-| `git rebase -i` | `oak split` | Reorder, drop, or split a branch's commits into separate branches. |
+| `git rebase -i` | `oak split --plan FILE` | Reorder, drop, or split a branch's commits into separate branches. |
 | `git restore <path>` | `oak restore <path>` | `-s <commit>` to restore from elsewhere. |
 | `git reset --hard` | `oak reset` | Discards uncommitted changes. |
 | `git log` | `oak log` | `-S` / `-G` pickaxe search work as in Git. |
 | `git blame` | `oak blame` | `-L` works as in Git, for line numbers. |
 | `git rev-parse HEAD` | `oak hash` | |
-| `git archive` | `oak export --tree-only` | Writes one commit's files to a directory. |
 | `.gitignore` | `.oakignore` | Same syntax. Oak reads `.gitignore` when there's no `.oakignore`. |
 | `.git/hooks/pre-commit` | `.oak/hooks/pre-commit` | Local only, like Git. |
 | GitHub Actions | Your own CI, plus [marks](marks.md) | Oak runs no checks. Your tests record what passed by moving a mark, and deploy machines follow one. |

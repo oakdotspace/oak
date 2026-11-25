@@ -119,10 +119,10 @@ Print a shell-completion script. `--install` writes it to the shell's completion
 ### oak status
 
 ```text
-oak status [--json [--compact] [--fingerprint]] [--short | --porcelain] [--reconcile]
+oak status [--json [--compact]] [--short | --porcelain] [--reconcile]
 ```
 
-Show modified, added, and deleted files. `--short` / `--porcelain` print Git-compatible short rows; `--json --compact` is bounded output for agents; `--reconcile` applies any pending reconciliation after a remote merge first. `--json --fingerprint` adds the same read-only working-tree `fingerprint` that `oak diff --fingerprint` reports.
+Show modified, added, and deleted files. `--short` / `--porcelain` print Git-compatible short rows; `--json --compact` is bounded output for agents; `--reconcile` applies any pending reconciliation after a remote merge first.
 
 ### oak diff
 
@@ -147,8 +147,6 @@ Show changes. With no revision: the working tree against your last checkpoint. O
 | `-a, --text` | Treat large text files as text. |
 | `--json` | Machine-readable summary. Add `--hunks` for patch text, `--max-bytes <N>` to cap it, `--changed-files-limit` / `--changed-files-offset` to page. |
 | `--line-numbers` | With `--json --hunks`, each file's `hunks` carry `old_line` / `new_line` per line. With `--print`, hunk lines are prefixed with their line numbers; that output is for reading, not for `apply`. Also on `oak branch diff`. |
-| `--fingerprint` | With the working-tree `--json` document, add a `fingerprint` object (`change_id`, `base_commit`, `base_tree`, `result_tree`, `changed_file_count`). The `change_id` is the id `oak change capture` would record for the same tree and paths. Computing it writes nothing and needs no linked remote. |
-| `--verify-fingerprint <ID>` | Recompute the fingerprint (optionally for just the paths given) and exit 1 unless its `change_id` equals `ID`. Writes nothing. Use it to confirm the tree you are about to commit is the tree you reviewed. |
 | `--remote <OLD> <NEW>` | Diff two exact commits on the server, with `--json` or `--print`. |
 
 ### oak commit
@@ -174,15 +172,6 @@ oak reset [PATH] [-f]
 ```
 
 Discard uncommitted changes: everything, or under `PATH`. Asks first unless `-f` (or `-y`, `--yes`).
-
-### oak change
-
-```text
-oak change capture [PATHS...] [--json]
-oak change export <CAPTURE_ID> --output <FILE> [--json]
-```
-
-Store uncommitted changes as an immutable capture without committing or touching the working tree; export one as a zip. See [History](history.md).
 
 ## Branches
 
@@ -271,10 +260,10 @@ The pin is a check, not a lock. The CLI reads each branch's remote head and refu
 ### oak split
 
 ```text
-oak split [--from BRANCH] [--plan FILE] [--dry-run]
+oak split --plan <FILE> [--from BRANCH] [--dry-run]
 ```
 
-Reorder or drop a branch's commits, or split them into separate branches (`oak histedit` is an alias). `--plan` applies a todo list non-interactively (`-` for stdin).
+Reorder or drop a branch's commits, or split them into separate branches as `--plan` says: a todo list in a file, or `-` for stdin. See [Branches](branches.md).
 
 ### oak finish
 
@@ -465,10 +454,9 @@ oak group revoke GROUP REPO
 oak group agent list
 oak group agent add GROUP AGENT
 oak group agent remove GROUP AGENT
-oak group switch [GROUP] [--clear]
 ```
 
-`oak groups` lists the groups you're in, across your organizations, and marks the one this checkout works as. `oak group` manages your organization's [groups](groups.md): sub-groups, members and maintainers. `invite` also adds the person to the organization when they aren't in it yet. `grant` and `revoke` give a group access to a repo or take it away; `oak group grant public REPO` makes a repo public. `switch` makes this checkout work as a group, seeing and changing exactly what it can, until `switch --clear`. `oak team` is the old name and still works.
+`oak groups` lists the groups you're in, across your organizations. `oak group` manages your organization's [groups](groups.md): sub-groups, members and maintainers. `invite` also adds the person to the organization when they aren't in it yet. `grant` and `revoke` give a group access to a repo or take it away; `oak group grant public REPO` makes a repo public. `oak team` is the old name and still works.
 
 `oak group agent` puts an organization's agents on groups. An agent reaches what its groups reach, never its creator's access. `list` (organization owners and admins) shows each agent and its groups; `add` takes a maintainer of the group or an owner or admin, and the built-in groups (`public`, `members`) don't take agents; `remove` takes an agent off a group. Every `oak group` subcommand takes `--org ORG` (default: this checkout's), `--server URL` and `--json`. `oak group add members USER` adds someone to the organization itself, and `oak group remove members USER` removes them from it and every group.
 
@@ -590,10 +578,9 @@ Publish folders of the current repo as static websites at `https://NAME.oak.page
 
 ```text
 oak export <DEST> [-b BRANCH] [--git-branch NAME] [--decrypt PATH]... [-f]
-oak export <DEST> --tree-only --at <HEAD|HASH> [--max-files N] [--max-bytes N]
 ```
 
-Replay a branch's history into a new Git repo, or write one commit's files. [Encrypted paths](encrypted-paths.md) are left out; `--decrypt PATH` writes one decrypted. See [Export back to Git](git.md).
+Replay a branch's history into a new Git repo. [Encrypted paths](encrypted-paths.md) are left out; `--decrypt PATH` writes one decrypted. See [Export back to Git](git.md).
 
 ### oak import
 
@@ -639,8 +626,6 @@ List every environment variable Oak reads and its effective value (secrets shown
 ```text
 oak doctor --repo ORG/REPO [--verify metadata|existence|bytes] [--depth N] [--max-chunks N] [--max-bytes N] [--json]
 oak doctor file <PATH> --at <HEAD|HASH> [--remote] [--output FILE] [--max-bytes N] [--json]
-oak doctor tree --at <HEAD|HASH> [--max-files N] [--max-bytes N] [--json]
-oak doctor refs [--max-branches N] [--json]
 oak doctor compact
 ```
 
@@ -649,8 +634,6 @@ With `--repo`, check a remote repository's content end to end, from commits down
 The subcommands check one thing each, without changing anything except `compact`:
 
 - `oak doctor file` verifies one file's bytes at a commit. `--remote` reads it from the server without a clone; `--output` also writes the verified bytes to a new file.
-- `oak doctor tree` lists a commit's paths, sizes and hashes, bounded by `--max-files` and `--max-bytes`.
-- `oak doctor refs` reads every local branch head from one snapshot and flags disagreements; `--max-branches` bounds the list.
 - `oak doctor compact` rewrites a local database made by an older CLI in the current storage format and reclaims disk space.
 
 See [History and inspection](history.md). `oak doctor blob` is under Staff and recovery commands.
