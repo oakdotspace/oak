@@ -39,7 +39,7 @@ Encrypted paths aren't sent. Files over 100 MB stop the sync, which names the fi
 
 ### Branches as pull requests
 
-- Every open Oak branch becomes the GitHub branch `oak/<name>` with a pull request. The pull request's title is the first line of the branch's description and its body is the rest. A branch with no changes yet waits.
+- Every open Oak branch becomes the GitHub branch `oak/<name>` with a pull request. The pull request's title is the first line of the branch's description and its body is the rest. A branch with no changes yet waits, and so does one from someone who can't write to the repository.
 - A branch goes as the files at its head: one commit holding its changes against the commit on `main` it is based on. The GitHub branch only moves forward.
 - A pull request merged or closed on GitHub closes its Oak branch. An Oak branch merged or closed in Oak closes its pull request and removes its GitHub branch.
 - Commits pushed to `oak/<name>` on GitHub come back as one commit on the Oak branch, carrying the last one's author. Oak shows the account that connected the repository as the one that pushed it.
