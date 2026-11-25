@@ -134,7 +134,7 @@ fn summarize(c: &Commit) -> String {
     let first = c.files.first().map(|f| f.path.as_str()).unwrap_or("");
     let n = c.files.len();
     if n == 0 {
-        format!("(empty) {}", c.author)
+        "(empty)".to_string()
     } else if n == 1 {
         first.to_string()
     } else {

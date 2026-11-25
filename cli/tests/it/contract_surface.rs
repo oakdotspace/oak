@@ -74,7 +74,7 @@ fn oak(dir: &std::path::Path, args: &[&str]) -> Output {
         .args(args)
         .current_dir(dir)
         .env("HOME", isolated_home())
-        .env("OAK_AUTHOR", "contract")
+        .env("USER", "contract")
         .env("OAK_NO_UPDATE_CHECK", "1")
         .env("NO_COLOR", "1")
         .env_remove("OAK_REMOTE")

@@ -272,7 +272,7 @@ impl View<'_> {
     fn print_text(&self) {
         use output::colors::{CYAN, DIM, RESET, YELLOW};
         let author = |hash: &Option<Hash>| match hash {
-            Some(hash) => self.commit(hash).author.clone(),
+            Some(hash) => super::authorship::local(self.commit(hash)).to_string(),
             None => NOT_COMMITTED.to_string(),
         };
         let hunks = &self.blame.hunks;
@@ -315,11 +315,15 @@ impl View<'_> {
             if let Some(width) = path_width {
                 let _ = write!(head, "{DIM}{:width$}{RESET} ", hunk.source_path);
             }
-            let _ = write!(
-                head,
-                "{DIM}({:author_width$} {date}{RESET}",
-                author(&hunk.commit)
-            );
+            // Commits that aren't on `main` yet name nobody.
+            let _ = match author_width {
+                0 => write!(head, "{DIM}({date}{RESET}"),
+                _ => write!(
+                    head,
+                    "{DIM}({:author_width$} {date}{RESET}",
+                    author(&hunk.commit)
+                ),
+            };
             for line in hunk.start..hunk.start + hunk.len {
                 let _ = write!(out, "{head} {DIM}{:number_width$}){RESET}", line + 1);
                 let text = String::from_utf8_lossy(self.lines[line - self.range.start]);
@@ -449,7 +453,7 @@ impl View<'_> {
                 .into_iter()
                 .map(|commit| CommitJson {
                     hash: commit.hash.as_str(),
-                    author: &commit.author,
+                    author: super::authorship::local(commit),
                     timestamp: commit.timestamp.to_rfc3339(),
                     branch: &commit.branch_name,
                     summary: commit

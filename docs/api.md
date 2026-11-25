@@ -86,7 +86,7 @@ When the server can't read its storage it answers with a 5xx, never with an empt
 
 | Method | Path | Description |
 |---|---|---|
-| `POST` | `/{owner}/{name}/commits/info` | Commits for a list of hashes, with their trees unless `"metadata_only": true`. `"base": HASH` names a commit you hold the whole tree of; directories that are the same in it are left out. `"first_parent": N` with one hash walks back from it instead (up to 200; `first_parent.next` continues). If some directory is hidden from you, only metadata requests are answered, and commits that changed a hidden directory are left out. |
+| `POST` | `/{owner}/{name}/commits/info` | Commits for a list of hashes, with their trees unless `"metadata_only": true`. `"base": HASH` names a commit you hold the whole tree of; directories that are the same in it are left out. `"first_parent": N` with one hash walks back from it instead (up to 200; `first_parent.next` continues). If some directory is hidden from you, only metadata requests are answered, and commits that changed a hidden directory are left out. `account` is who pushed a commit and `merged_by` who merged it; `author` is part of its hash and only what a client wrote. |
 | `POST` | `/{owner}/{name}/commits/{hash}/revert` | Land a commit that undoes `{hash}` on its branch. `409` if the affected files have changed since. |
 | `GET` | `/{owner}/{name}/tree/{commit}` | The root directory listing at a commit. |
 | `GET` | `/{owner}/{name}/tree/{commit}/{path}` | A subdirectory listing. |

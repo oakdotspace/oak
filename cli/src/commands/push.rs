@@ -118,6 +118,8 @@ fn commit_to_wire(commit: &oak_core::Commit) -> CommitData {
                     .map(|mode| oak_core::protocol::file_mode_to_wire(mode).to_string()),
             })
             .collect(),
+        account: None,
+        merged_by: None,
     }
 }
 
@@ -2924,7 +2926,6 @@ async fn preload_one_batch(
         let started = std::time::Instant::now();
         let mut builder = client
             .post(request_path)
-            .header("x-oak-user", super::commit::get_author())
             .header(reqwest::header::CONTENT_TYPE, content_type);
         if let Some(encoding) = encoding {
             builder = builder.header(reqwest::header::CONTENT_ENCODING, encoding);
@@ -4635,7 +4636,6 @@ pub async fn push_branch_metadata(
     let request = with_auth(
         client
             .post(format!("{remote}/api/{owner}/{repo_name}/push"))
-            .header("x-oak-user", super::commit::get_author())
             .header(reqwest::header::CONTENT_TYPE, "application/json"),
         api_key,
     );
@@ -6005,7 +6005,6 @@ async fn push_async_with_endpoint_outcome(
             let mut request = with_auth(
                 client
                     .post(&request_path)
-                    .header("x-oak-user", super::commit::get_author())
                     .header(reqwest::header::CONTENT_TYPE, content_type),
                 api_key,
             );

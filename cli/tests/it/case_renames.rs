@@ -31,7 +31,7 @@ const NEW: [(&str, &str); 3] = [
 ];
 
 fn init_repo(dir: &Path) -> SqliteRepository {
-    std::env::set_var("OAK_AUTHOR", "tester");
+    std::env::set_var("USER", "tester");
     let oak_dir = dir.join(".oak");
     fs::create_dir_all(&oak_dir).unwrap();
     let repo = SqliteRepository::open(&oak_dir.join("oak.db")).unwrap();
@@ -224,7 +224,7 @@ fn oak(dir: &Path, args: &[&str]) -> String {
     let output = Command::new(env!("CARGO_BIN_EXE_oak"))
         .args(args)
         .current_dir(dir)
-        .env("OAK_AUTHOR", "tester")
+        .env("USER", "tester")
         .env("OAK_NO_UPDATE_CHECK", "1")
         .stdin(Stdio::null())
         .output()
@@ -416,7 +416,7 @@ fn oak_json(dir: &Path, args: &[&str]) -> (i32, serde_json::Value, String) {
     let output = Command::new(env!("CARGO_BIN_EXE_oak"))
         .args(args)
         .current_dir(dir)
-        .env("OAK_AUTHOR", "tester")
+        .env("USER", "tester")
         .env("OAK_NO_UPDATE_CHECK", "1")
         .stdin(Stdio::null())
         .output()

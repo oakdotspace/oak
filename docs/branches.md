@@ -6,7 +6,7 @@ In Oak the branch is the unit of work, not the commit. A branch is one task, oft
 
 - **`main` exists only on the server.** There's no local `main`, and the server refuses pushes to it. It changes only when a branch is [merged](merging.md).
 - **Every other branch starts from `main`.** No branch is built on another open branch. `oak pull` keeps a branch current by merging `main` in. To break a large branch into pieces that land separately, use `oak split`.
-- **You always have a branch.** `oak init` and `oak clone` make one named `<you>-<6 hex characters>`, such as `zdgeier-3f2a8b`, so two clones never collide on push. The name comes from your login, or `OAK_AUTHOR`, `USER` or `USERNAME`.
+- **You always have a branch.** `oak init` and `oak clone` make one named `<you>-<6 hex characters>`, such as `zdgeier-3f2a8b`, so two clones never collide on push. The name comes from your login, or `USER` or `USERNAME`.
 - **Branches are cheap.** Make one per task with `oak start`.
 
 ## Start a task

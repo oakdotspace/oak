@@ -1036,7 +1036,7 @@ impl Checkout {
             .current_dir(self.dir())
             .env("HOME", self.dir().join(".home"))
             .env("OAK_NO_UPDATE_CHECK", "1")
-            .env("OAK_AUTHOR", "tester")
+            .env("USER", "tester")
             .env("OAK_PROGRESS", "never")
             .env("NO_COLOR", "1")
             .env_remove("OAK_API_KEY")

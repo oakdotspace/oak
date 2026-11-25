@@ -13,7 +13,7 @@ use oak_core::OakError;
 use oak_core::{Repository, SqliteRepository};
 use tempfile::TempDir;
 
-/// Pin the author component so assertions don't depend on `OAK_AUTHOR`/`USER`.
+/// Pin the author component so assertions don't depend on the user.
 /// Production `oak init` creates a personal branch named `<author>-<rand6hex>`,
 /// so the resulting branch is `tester-<rand6hex>` (not just `tester`) — tests
 /// query the repo for the actual name rather than assuming it.
@@ -23,7 +23,7 @@ fn init_repo(dir: &Path) {
     // Tests run in parallel and env vars are process-wide; setting this
     // every call is a no-op after the first and stays consistent across the
     // whole run.
-    unsafe { std::env::set_var("OAK_AUTHOR", TEST_AUTHOR) };
+    unsafe { std::env::set_var("USER", TEST_AUTHOR) };
     // Non-interactive: don't fire the optional setup prompts when a developer
     // runs the suite from a terminal (stdin would otherwise be a TTY).
     oak_cli::commands::init::run(dir, false).unwrap();

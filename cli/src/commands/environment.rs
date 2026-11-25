@@ -73,10 +73,10 @@ pub(crate) const REGISTRY: &[EnvVar] = &[
     },
     EnvVar {
         read_by: "oak",
-        name: "OAK_AUTHOR",
+        name: "OAK_BRIDGE_GIT_AUTHOR",
         category: "identity",
         policy: ValuePolicy::Shown,
-        description: "Commit author override (default: logged-in username, then the OS user).",
+        description: "Set by `oak bridge` for the commits it makes from git's: the git author, kept in the commit. Nothing shows it in place of the account that pushed.",
     },
     EnvVar {
         read_by: "oak",
@@ -279,14 +279,14 @@ pub(crate) const REGISTRY: &[EnvVar] = &[
         name: "USER",
         category: "identity",
         policy: ValuePolicy::Shown,
-        description: "OS user used as a last-resort author name.",
+        description: "OS user; generated branch names start with it when nobody is logged in.",
     },
     EnvVar {
         read_by: "oak",
         name: "USERNAME",
         category: "identity",
         policy: ValuePolicy::Shown,
-        description: "OS user (Windows) used as a last-resort author name.",
+        description: "OS user (Windows); generated branch names start with it when nobody is logged in.",
     },
     EnvVar {
         read_by: "dependency",

@@ -12,7 +12,7 @@ use oak_core::{MetadataKey, Repository, SqliteRepository};
 use tempfile::TempDir;
 
 fn init_repo(dir: &Path) {
-    unsafe { std::env::set_var("OAK_AUTHOR", "tester") };
+    unsafe { std::env::set_var("USER", "tester") };
     oak_cli::commands::init::run(dir, false).unwrap();
 }
 

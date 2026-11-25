@@ -21,7 +21,7 @@ fn oak(dir: &Path, args: &[&str]) -> Output {
         .args(args)
         .current_dir(dir)
         .env("OAK_NO_UPDATE_CHECK", "1")
-        .env("OAK_AUTHOR", "tester")
+        .env("USER", "tester")
         .env("HOME", dir.join(".home"))
         .env_remove("OAK_API_KEY")
         .env_remove("OAK_REMOTE")

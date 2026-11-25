@@ -19,11 +19,6 @@ use super::push;
 use crate::dir_listing::{self, EntryKind, FileStat};
 use crate::output;
 
-/// Get the author name from environment, Oak login identity, or OS fallback.
-pub fn get_author() -> String {
-    super::credentials::preferred_author_name("unknown")
-}
-
 /// Scan the working directory and create manifest entries.
 ///
 /// Each file's content is hashed and stored via `repo.put_blob`, so the resulting
@@ -1367,7 +1362,7 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
             None,
             built.root_hash,
             &built.trees,
-            get_author(),
+            super::authorship::new_commit_author(),
             None,
             chrono::Utc::now(),
             files,
@@ -1377,7 +1372,7 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
             parent_hash.clone(),
             None,
             entries,
-            get_author(),
+            super::authorship::new_commit_author(),
             None,
             chrono::Utc::now(),
             files,

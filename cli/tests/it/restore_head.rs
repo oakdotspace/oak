@@ -7,7 +7,7 @@ fn oak(root: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_oak"))
         .args(args)
         .current_dir(root)
-        .env("OAK_AUTHOR", "restore-head-test")
+        .env("USER", "restore-head-test")
         .env("OAK_NO_UPDATE_CHECK", "1")
         .stdin(Stdio::null())
         .output()

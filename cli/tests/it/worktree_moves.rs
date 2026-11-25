@@ -29,7 +29,7 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn init_repo(dir: &Path) -> SqliteRepository {
-    std::env::set_var("OAK_AUTHOR", "tester");
+    std::env::set_var("USER", "tester");
     let oak_dir = dir.join(".oak");
     fs::create_dir_all(&oak_dir).unwrap();
     let repo = SqliteRepository::open(&oak_dir.join("oak.db")).unwrap();

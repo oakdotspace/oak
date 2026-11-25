@@ -32,7 +32,7 @@ impl Fixture {
             .args(args)
             .current_dir(dir)
             .env("HOME", self.home.path())
-            .env("OAK_AUTHOR", "tester")
+            .env("USER", "tester")
             .env("OAK_NO_UPDATE_CHECK", "1")
             // Nothing may be fetched.
             .env("OAK_REMOTE", "http://127.0.0.1:1")
@@ -92,8 +92,7 @@ fn lines_show_commit_author_date_number_and_text() {
     let text = f.ok(&["blame", "src/f.txt"]);
     assert_eq!(column(&text), [&a[..8], &b[..8], &a[..8]], "{text}");
     let line = text.lines().nth(1).unwrap();
-    let shape =
-        regex::Regex::new(r"^[0-9a-f]{8} \(tester \d{4}-\d\d-\d\d \d\d:\d\d 2\) new$").unwrap();
+    let shape = regex::Regex::new(r"^[0-9a-f]{8} \(\d{4}-\d\d-\d\d \d\d:\d\d 2\) new$").unwrap();
     assert!(shape.is_match(line), "{line}");
 
     // Paths are relative to the folder the command runs in.
@@ -185,7 +184,7 @@ fn json_is_one_bounded_document() {
     assert_eq!(json["truncated"], true);
     assert_eq!(json["history_incomplete"], false);
     assert_eq!(json["commits"][0]["hash"], a);
-    assert_eq!(json["commits"][0]["author"], "tester");
+    assert_eq!(json["commits"][0]["author"], "");
     assert_eq!(json["hunks"][0]["line_count"], 2000);
     assert_eq!(json["hunks"][0]["lines"][1999], "line 1999");
     assert_eq!(

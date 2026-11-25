@@ -662,7 +662,11 @@ async fn bring_in(incoming: Incoming<'_>) -> Result<std::result::Result<BroughtI
     } else {
         &["push", "--json"]
     };
-    if let Err(e) = oak_json_env(&checkout, publish, &[("OAK_AUTHOR", author.as_str())]) {
+    if let Err(e) = oak_json_env(
+        &checkout,
+        publish,
+        &[super::authorship::bridge_env(&author)],
+    ) {
         return Ok(Err(format!(
             "git's commits couldn't be published to the Oak branch: {e}"
         )));
@@ -848,7 +852,7 @@ fn adopt_pull_request(pr: GitPullRequest<'_>) -> Result<std::result::Result<Bran
     if let Err(e) = oak_json_env(
         &checkout,
         &["commit", "--push", "--json"],
-        &[("OAK_AUTHOR", author.as_str())],
+        &[super::authorship::bridge_env(&author)],
     ) {
         return Ok(Err(format!(
             "it couldn't be published as an Oak branch: {e}"
@@ -1343,6 +1347,21 @@ pub async fn sync(
         let mut parents = vec![git_base];
         if let Some(tip) = &git_tip {
             parents.push(tip.clone());
+        }
+        // Git gets the account that pushed, not a name written in the commit.
+        let mut head_commit = head_commit.clone();
+        let pushed = super::authorship::fetch(
+            &crate::http::api_client(),
+            &format!(
+                "{}/api/{}/{}",
+                remote.remote_url, remote.owner, remote.repo_name
+            ),
+            remote.token.as_deref(),
+            &[head_commit.hash.to_string()],
+        )
+        .await;
+        if let Some((account, _)) = pushed.get(head_commit.hash.as_str()) {
+            head_commit.author = super::authorship::git_author(account);
         }
         let written = match write_one_commit(
             &repo,

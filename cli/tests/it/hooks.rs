@@ -16,7 +16,7 @@ fn oak(dir: &Path, args: &[&str]) -> Output {
         .args(args)
         .current_dir(dir)
         .env("OAK_NO_UPDATE_CHECK", "1")
-        .env("OAK_AUTHOR", "tester")
+        .env("USER", "tester")
         .stdin(std::process::Stdio::null())
         .output()
         .expect("oak binary should run")

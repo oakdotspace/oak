@@ -156,6 +156,13 @@ pub struct CommitData {
     pub message: Option<String>,
     pub timestamp: String,
     pub files: Vec<FileChangeData>,
+    /// Sent by a server with commit metadata: the account that pushed the
+    /// commit. `author` is part of the hash and only what a client wrote.
+    #[serde(default, skip_serializing)]
+    pub account: Option<String>,
+    /// The account that had the server make it (a merge).
+    #[serde(default, skip_serializing)]
+    pub merged_by: Option<String>,
 }
 
 /// File change data.
@@ -1569,6 +1576,8 @@ mod tests {
                     new_mode: f.new_mode.map(|mode| file_mode_to_wire(mode).to_string()),
                 })
                 .collect(),
+            account: None,
+            merged_by: None,
         }
     }
 

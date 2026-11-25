@@ -428,6 +428,7 @@ pub mod init;
 pub mod integrity;
 // Shared key bindings for the full-screen viewers (`oak log`, `oak diff`).
 pub mod approve;
+pub mod authorship;
 pub mod group;
 pub mod keys;
 pub mod known_loss;

@@ -14,7 +14,7 @@ fn oak(dir: &Path, args: &[&str], stdin: &str) -> Output {
         .args(args)
         .current_dir(dir)
         .env("OAK_NO_UPDATE_CHECK", "1")
-        .env("OAK_AUTHOR", "tester")
+        .env("USER", "tester")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

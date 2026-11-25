@@ -15,7 +15,7 @@ fn oak(home: &Path, cwd: &Path, args: &[&str]) -> Output {
         .env_remove("OAK_REMOTE")
         .env_remove("OAK_REPO")
         .env("OAK_NO_UPDATE_CHECK", "1")
-        .env("OAK_AUTHOR", "tester")
+        .env("USER", "tester")
         .args(args)
         .output()
         .unwrap()

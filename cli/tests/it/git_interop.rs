@@ -42,7 +42,7 @@ impl Sandbox {
             .current_dir(dir)
             .env("HOME", self.home())
             .env("OAK_NO_UPDATE_CHECK", "1")
-            .env("OAK_AUTHOR", "tester")
+            .env("USER", "tester")
             .env("GIT_CONFIG_GLOBAL", self.home().join(".gitconfig"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env_remove("OAK_API_KEY")

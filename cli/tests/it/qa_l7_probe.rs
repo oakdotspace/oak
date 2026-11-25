@@ -21,7 +21,7 @@ fn oak_command(home: &Path, cwd: &Path) -> tokio::process::Command {
         .env_remove("OAK_REPO")
         .env_remove("OAK_TRUSTED_REMOTES")
         .env("OAK_NO_UPDATE_CHECK", "1")
-        .env("OAK_AUTHOR", "tester")
+        .env("USER", "tester")
         .kill_on_drop(true);
     command
 }

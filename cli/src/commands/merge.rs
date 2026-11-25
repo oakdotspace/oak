@@ -1522,7 +1522,7 @@ fn complete_merge(
         None => None,
     };
 
-    let author = super::commit::get_author();
+    let author = super::authorship::new_commit_author();
 
     // Local merge commits don't carry messages: a real message only gets
     // attached when the server squash-merges a feature branch onto main,

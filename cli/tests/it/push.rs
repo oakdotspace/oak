@@ -2261,7 +2261,7 @@ async fn push_json_reports_the_exact_published_head() {
             ])
             .current_dir(root)
             .env("OAK_NO_UPDATE_CHECK", "1")
-            .env("OAK_AUTHOR", "tester")
+            .env("USER", "tester")
             .env_remove("OAK_API_KEY")
             .output()
             .unwrap()

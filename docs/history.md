@@ -14,6 +14,8 @@ oak log --json                 # machine-readable
 
 On your branch, the log shows your checkpoints. `main`'s history (the History tab on oak.space, or `oak log --remote`) is one squash commit per merged branch, with that branch's description as its message.
 
+A commit is by the account that pushed it, which the server records; a commit can't say who it's by. On `main` that is the account that pushed the merged branch, and whoever merged it when that's someone else. Imported Git history keeps its Git authors beside who imported it. `oak log --remote` and oak.space show this. Commits on your own branch name nobody until they're pushed, and commits from before the server recorded accounts show the name they were made with.
+
 The viewer takes arrow, vi and emacs keys; `?` lists them. See [reviewing](reviewing.md).
 
 ### Search history
@@ -32,7 +34,7 @@ oak blame src/parser/mod.rs --rev 1a2b3c4d
 oak blame src/parser/mod.rs --json     # machine-readable
 ```
 
-Lines you haven't committed are marked `Not committed`. A line that reached `main` through a merge belongs to that squash commit; a line of your own branch belongs to your checkpoint. Renamed files are followed back through their old names.
+Lines you haven't committed are marked `Not committed`. A line that reached `main` through a merge belongs to that squash commit; a line of your own branch belongs to your checkpoint, which names nobody. Renamed files are followed back through their old names.
 
 Blame uses the history you have. In a shallow clone, lines from before its oldest commit are marked `^` and carry that commit; a clone without `--shallow` has the rest.
 

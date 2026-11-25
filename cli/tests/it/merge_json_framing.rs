@@ -16,7 +16,7 @@ fn oak(dir: &Path, args: &[&str]) -> Output {
         .args(args)
         .current_dir(dir)
         .env("OAK_NO_UPDATE_CHECK", "1")
-        .env("OAK_AUTHOR", "qa")
+        .env("USER", "qa")
         .env("OAK_API_KEY", "synthetic-test-token")
         .env_remove("OAK_REMOTE")
         .stdin(std::process::Stdio::null())

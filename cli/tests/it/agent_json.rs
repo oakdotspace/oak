@@ -23,7 +23,7 @@ fn oak_with_env(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
         .args(args)
         .current_dir(dir)
         .env("OAK_NO_UPDATE_CHECK", "1")
-        .env("OAK_AUTHOR", "tester")
+        .env("USER", "tester")
         .env_remove("OAK_API_KEY")
         .env_remove("OAK_REMOTE")
         .env_remove("NO_COLOR")

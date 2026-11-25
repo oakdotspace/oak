@@ -1223,6 +1223,8 @@ mod tests {
             message: None,
             timestamp: commit.timestamp.to_rfc3339(),
             files: vec![],
+            account: None,
+            merged_by: None,
         };
         let body = serde_json::json!({"commits":[wire],"trees":trees.iter().map(oak_core::protocol::tree_to_wire).collect::<Vec<_>>()});
         assert!(serde_json::to_vec(&body).unwrap().len() < 20_000);
@@ -1417,6 +1419,8 @@ mod tests {
             message: None,
             timestamp: commit.timestamp.to_rfc3339(),
             files: Vec::new(),
+            account: None,
+            merged_by: None,
         };
 
         Mock::given(method("POST"))
@@ -1605,6 +1609,8 @@ mod tests {
             message: None,
             timestamp: commit.timestamp.to_rfc3339(),
             files: Vec::new(),
+            account: None,
+            merged_by: None,
         };
         let built = oak_core::build_tree(&manifest.entries).unwrap();
         let trees: Vec<_> = built

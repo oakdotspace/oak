@@ -26,7 +26,7 @@ const DEFAULT_BRANCH: &str = "tester";
 /// Minimal repo bootstrap mirroring `integration.rs`'s helper: a
 /// deterministic personal branch parented onto `main`.
 fn init_repo(dir: &Path) {
-    std::env::set_var("OAK_AUTHOR", "tester");
+    std::env::set_var("USER", "tester");
     let oak_dir = dir.join(".oak");
     fs::create_dir_all(&oak_dir).unwrap();
     let repo = SqliteRepository::open(&oak_dir.join("oak.db")).unwrap();

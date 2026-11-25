@@ -32,7 +32,7 @@ fn oak_env_with(
         .env("HOME", home)
         .env("USERPROFILE", home)
         .env("OAK_NO_UPDATE_CHECK", "1")
-        .env("OAK_AUTHOR", "tester")
+        .env("USER", "tester")
         .env_remove("OAK_REMOTE")
         .env_remove("NO_COLOR")
         .env_remove("CLICOLOR_FORCE")

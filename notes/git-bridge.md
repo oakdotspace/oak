@@ -205,7 +205,8 @@ pull request for it.
 - **Commits made in git come back.** When `oak/<name>` moved without the
   bridge (someone pushed to the pull request), the files those commits
   changed are written over the Oak branch's head in a throwaway checkout and
-  published as one Oak commit by the last git commit's author. The git branch
+  published as one Oak commit carrying the last git commit's author (Oak
+  shows the account the bridge pushes with). The git branch
   is not touched: its tip and the new Oak head are recorded as a pair.
 - **Both sides moved.** If they changed different files, git's commits come
   in and then Oak's head goes out on top of git's tip. If they changed the

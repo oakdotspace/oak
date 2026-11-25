@@ -357,18 +357,18 @@ You are on branch **{branch_name}** (parented onto `main`). Run
 /// cheap (branch-per-session is the expected workflow), so we don't bother
 /// trying to recycle prior names.
 ///
-/// Author derivation: `OAK_AUTHOR`, then the locally stored `oak whoami`
+/// Where the name comes from: the locally stored `oak whoami`
 /// username for the default remote, then `USER`, then `USERNAME`, falling back
 /// to `"work"`. Whitespace, slashes, and uppercase are sanitized.
 pub fn default_local_branch_name() -> String {
     format!("{}-{}", author_slug(), random_branch_suffix())
 }
 
-/// Sanitize the author env var into a branch-safe slug. Public so callers
+/// Sanitize the user name into a branch-safe slug. Public so callers
 /// that want the un-suffixed author component (display, search) can reuse
 /// the exact same derivation.
 pub fn author_slug() -> String {
-    let raw = super::credentials::preferred_author_name("work");
+    let raw = super::credentials::preferred_user_name("work");
 
     let cleaned: String = raw
         .trim()

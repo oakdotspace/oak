@@ -461,7 +461,7 @@ the server before or after the merge. See
   `recommended_next_commands`). Output is JSON; no paths, `-v`, `--oneline`, `-S`/`-G`
 
 ### oak blame FILE
-- The commit, author and date of each line. Default: the working tree's
+- The commit, author (on `main`; a branch's own commits name nobody) and date of each line. Default: the working tree's
   version, uncommitted lines marked (`commit: null`); `--rev HASH` (or unique
   prefix, or branch) for a commit's
 - `-L START,END` (`START,+COUNT`; either end may be left out, 1-based)
@@ -1109,7 +1109,7 @@ each branch gets a pull request titled and described from the branch
 description. A pull request merged or closed on GitHub closes its Oak branch;
 an Oak branch merged or closed closes its pull request and removes its git
 branch. Commits pushed to `oak/NAME` in git come back: the files they changed
-become one commit on the Oak branch by the last git commit's author
+become one commit on the Oak branch carrying the last git commit's author
 (`brought_in`), and main merged into the git branch (GitHub's "Update
 branch") is merged into the Oak branch too. A pull request opened in git
 gets an Oak branch of the same name (`created_in_oak`), which then syncs with

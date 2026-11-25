@@ -19,8 +19,8 @@ use wiremock::matchers::{body_partial_json, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// The branch name `oak init` creates locally under the new branch model.
-/// `init` derives the local branch name from `OAK_AUTHOR`/`USER`/`USERNAME`;
-/// `init_repo` pins `OAK_AUTHOR=tester` so this is deterministic.
+/// `init` derives the local branch name from the user/`USERNAME`;
+/// `init_repo` pins `USER=tester` so this is deterministic.
 const DEFAULT_BRANCH: &str = "tester";
 
 /// `oak sync` (the parent-merge phase of `oak pull`) is async because it
@@ -59,7 +59,7 @@ fn run_close_branch(path: &Path, name: &str) -> oak_core::Result<()> {
 /// name stays deterministic across tests. `test_init_creates_repo` is the
 /// one place that still drives `init::run` to validate its actual behavior.
 fn init_repo(dir: &Path) {
-    std::env::set_var("OAK_AUTHOR", "tester");
+    std::env::set_var("USER", "tester");
     let oak_dir = dir.join(".oak");
     fs::create_dir_all(&oak_dir).unwrap();
     let db_path = oak_dir.join("oak.db");
@@ -136,7 +136,7 @@ fn oak_bin(dir: &Path, args: &[&str]) -> std::process::Output {
         .args(args)
         .current_dir(dir)
         .env("OAK_NO_UPDATE_CHECK", "1")
-        .env("OAK_AUTHOR", "tester")
+        .env("USER", "tester")
         .env_remove("NO_COLOR")
         .env_remove("CLICOLOR_FORCE")
         .stdin(std::process::Stdio::null())
@@ -170,7 +170,7 @@ fn test_init_creates_repo() {
 /// the same repo by the same user don't collide on push.
 #[test]
 fn test_init_generates_suffixed_personal_branch() {
-    std::env::set_var("OAK_AUTHOR", "tester");
+    std::env::set_var("USER", "tester");
     let a = oak_cli::commands::init::default_local_branch_name();
     let b = oak_cli::commands::init::default_local_branch_name();
     assert!(

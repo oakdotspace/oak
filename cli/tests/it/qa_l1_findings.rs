@@ -18,7 +18,7 @@ fn oak_env(dir: &Path, home: &Path, args: &[&str], api_key: Option<&str>) -> Out
         .env("HOME", home)
         .env("USERPROFILE", home)
         .env("OAK_NO_UPDATE_CHECK", "1")
-        .env("OAK_AUTHOR", "tester")
+        .env("USER", "tester")
         .env_remove("OAK_REMOTE")
         .stdin(std::process::Stdio::null());
     match api_key {

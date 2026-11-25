@@ -128,7 +128,7 @@ oak export ../web-as-git --branch main --git-branch main
 
 `oak export` writes an Oak branch's history (by default the current one) into a new git repository and checks it out, ready to push anywhere.
 
-- Every commit on the branch comes across with its author, message, and timestamp, so exporting the same history twice gives the same Git commit ids. A history imported from Git exports back to the commits it came from.
+- Every commit on the branch comes across with its author, message, and timestamp, so exporting the same history twice gives the same Git commit ids. A history imported from Git exports back to the commits it came from. The commits Oak makes on `main` are by the account that pushed, at `NAME@users.noreply.oak.space`.
 - Merges within the branch keep both parents. A squash-merge on `main` exports as one commit, the way it reads on Oak.
 - Every tracked file is written as Oak stores it. Your `.gitignore`, `.gitattributes`, hooks, and signing settings don't change what's exported.
 - A checkpoint with no message gets `oak: <hash>` as its Git message.
@@ -206,7 +206,7 @@ oak bridge branches
 - A branch goes as the files at its head. Each run adds one Git commit holding the branch's changes against the commit on `main` it is based on, so a pull request shows the branch's own changes and the Git branch only moves forward.
 - The pull request's title is the first line of the branch's description and its body is the rest. Change the description and the next run updates the pull request.
 - A pull request merged or closed on GitHub closes its Oak branch. An Oak branch merged or closed in Oak closes its pull request and removes its Git branch.
-- Commits pushed to `oak/<name>` in Git come back to Oak: the files they changed become one commit on the Oak branch, by the author of the last Git commit.
+- Commits pushed to `oak/<name>` in Git come back to Oak: the files they changed become one commit on the Oak branch. It carries the last Git commit's author, and Oak shows the account the bridge pushes with.
 - `main` merged into the Git branch (GitHub's "Update branch") is merged into the Oak branch as well.
 - A pull request opened in Git gets an Oak branch of the same name, with the pull request's title and body as its description. From then on the two stay in step on the Git branch its author made; the bridge doesn't retitle the pull request or remove that branch. Pull requests from forks aren't brought in.
 - If both sides changed different files, Git's commits come in and Oak's head goes out on top. If they changed the same file, or the Git branch was rewritten, the branch is left alone and the run says why. `oak bridge branches --prefer-oak <name>` then puts Oak's files on top of whatever the Git branch holds, keeping Git's commits as history.

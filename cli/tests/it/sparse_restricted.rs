@@ -24,7 +24,7 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn init_repo(dir: &Path) {
-    unsafe { std::env::set_var("OAK_AUTHOR", "tester") };
+    unsafe { std::env::set_var("USER", "tester") };
     oak_cli::commands::init::run(dir, false).unwrap();
 }
 

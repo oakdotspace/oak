@@ -56,7 +56,7 @@ impl Fixture {
             .env("HOME", self.root.join("home"))
             .env_remove("XDG_CONFIG_HOME")
             .env("OAK_REMOTE", "http://127.0.0.1:9")
-            .env("OAK_AUTHOR", "worktree-seed-test")
+            .env("USER", "worktree-seed-test")
             .env("OAK_NO_UPDATE_CHECK", "1")
             .stdin(Stdio::null());
         command

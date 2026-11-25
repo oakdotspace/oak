@@ -63,7 +63,14 @@ struct RemoteLogCommitJson {
     merge_source_unavailable: Option<&'static str>,
     branch: String,
     timestamp: String,
+    /// The account that pushed it. For a commit from before accounts were
+    /// recorded, the name written in it; empty when there is none.
     author: String,
+    /// Whether `author` is an account the server recorded.
+    author_is_account: bool,
+    /// Who merged it, when the server made it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    merged_by: Option<String>,
     description: String,
     files_changed: usize,
 }
@@ -106,6 +113,9 @@ struct Walker<'a> {
     client: reqwest::Client,
     budget: ReviewPreparationBudget,
     known: HashMap<Hash, Commit>,
+    /// The accounts the server gave with the commits it sent: who pushed
+    /// each, and who had the server make it.
+    accounts: HashMap<String, (String, Option<String>)>,
 }
 
 impl Walker<'_> {
@@ -145,11 +155,19 @@ impl Walker<'_> {
             let commit = oak_core::protocol::commit_data_to_core(data)
                 .map_err(|e| OakError::Server(format!("invalid commit object from server: {e}")))?;
             // Rehydration re-derived the claimed hash from the content.
+            self.note_accounts(data);
             self.budget.record_verified_object();
             self.known.insert(commit.hash.clone(), commit);
         }
         Ok(Ok(()))
     }
+    fn note_accounts(&mut self, data: &oak_core::protocol::CommitData) {
+        if let Some(account) = &data.account {
+            self.accounts
+                .insert(data.hash.clone(), (account.clone(), data.merged_by.clone()));
+        }
+    }
+
     /// One `commits/info` request within the budget. The inner `Err` names
     /// the budget that ran out.
     async fn fetch(
@@ -229,6 +247,7 @@ impl Walker<'_> {
         };
         let commit = oak_core::protocol::commit_data_to_core(data)
             .map_err(|e| OakError::Server(format!("invalid commit object from server: {e}")))?;
+        self.note_accounts(data);
         self.budget.record_verified_object();
         let found = commit.hash.clone();
         self.known.insert(found.clone(), commit);
@@ -283,6 +302,7 @@ pub async fn run_json(
             std::time::Duration::from_secs(60),
         ),
         known: HashMap::new(),
+        accounts: HashMap::new(),
     };
 
     let (head, head_source, branch_label) = match from {
@@ -390,13 +410,42 @@ pub async fn run_json(
             merge_source_unavailable,
             branch: commit.branch_name.clone(),
             timestamp: commit.timestamp.to_rfc3339(),
-            author: commit.author.clone(),
+            author: super::authorship::name(&commit.author).to_string(),
+            author_is_account: false,
+            merged_by: None,
             description: output::commit_description_or_subject(&shown),
             files_changed: commit.files.len(),
         });
         cursor = commit.parent_hash.clone();
         if cursor.is_none() {
             complete = true;
+        }
+    }
+
+    // Commits this checkout already holds came without their accounts.
+    let unattributed: Vec<String> = rows
+        .iter()
+        .map(|row| row.hash.clone())
+        .filter(|hash| !walker.accounts.contains_key(hash))
+        .collect();
+    if !unattributed.is_empty() {
+        let found = super::authorship::fetch(
+            &walker.client,
+            &format!(
+                "{}/api/{}/{}",
+                walker.remote.remote_url, walker.remote.owner, walker.remote.repo_name
+            ),
+            walker.remote.token.as_deref(),
+            &unattributed,
+        )
+        .await;
+        walker.accounts.extend(found);
+    }
+    for row in &mut rows {
+        if let Some((account, merged_by)) = walker.accounts.get(&row.hash) {
+            row.author = account.clone();
+            row.author_is_account = true;
+            row.merged_by = merged_by.clone();
         }
     }
 

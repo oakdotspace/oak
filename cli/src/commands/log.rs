@@ -843,7 +843,7 @@ impl App {
                 .enumerate()
                 .filter(|(_, c)| {
                     c.hash.short().to_lowercase().contains(&query)
-                        || c.author.to_lowercase().contains(&query)
+                        || super::authorship::local(c).to_lowercase().contains(&query)
                         || c.message
                             .as_deref()
                             .map(|m| m.to_lowercase().contains(&query))
@@ -923,7 +923,7 @@ fn build_detail(commits: &[Commit], ctx: &RepoContext, commit_idx: usize) -> Vec
         ]),
         Line::from(vec![
             Span::styled("author  ", label),
-            Span::raw(commit.author.clone()),
+            Span::raw(super::authorship::local(commit).to_string()),
         ]),
         Line::from(vec![
             Span::styled("date    ", label),
@@ -1359,7 +1359,10 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
                     format!("{} ", c.hash.short()),
                     Style::default().fg(Color::Yellow),
                 ),
-                Span::styled(c.author.clone(), Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    super::authorship::local(c).to_string(),
+                    Style::default().fg(Color::DarkGray),
+                ),
             ]))
         })
         .collect();

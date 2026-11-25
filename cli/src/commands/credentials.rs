@@ -442,13 +442,11 @@ pub fn get_username_for_server(server: &str) -> Option<String> {
     credential_for_server(&creds, server).map(|c| c.username.clone())
 }
 
-/// Resolve the default author identity for local commits and personal branch
-/// names. `OAK_AUTHOR` is the explicit override; otherwise prefer the same
-/// locally-stored account name that `oak whoami` prints for the default remote,
-/// falling back to the OS user only when the user is not logged in.
-pub fn preferred_author_name(fallback: &str) -> String {
-    choose_author_name(
-        std::env::var("OAK_AUTHOR").ok().as_deref(),
+/// The name generated branch names start with: the same locally-stored account
+/// name that `oak whoami` prints for the default remote, or the OS user when
+/// nobody is logged in.
+pub fn preferred_user_name(fallback: &str) -> String {
+    choose_user_name(
         get_username_for_server(DEFAULT_REMOTE).as_deref(),
         std::env::var("USER").ok().as_deref(),
         std::env::var("USERNAME").ok().as_deref(),
@@ -456,14 +454,13 @@ pub fn preferred_author_name(fallback: &str) -> String {
     )
 }
 
-fn choose_author_name(
-    oak_author: Option<&str>,
+fn choose_user_name(
     oak_username: Option<&str>,
     user: Option<&str>,
     username: Option<&str>,
     fallback: &str,
 ) -> String {
-    [oak_author, oak_username, user, username]
+    [oak_username, user, username]
         .into_iter()
         .flatten()
         .map(str::trim)
@@ -527,7 +524,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        choose_author_name, credential_lock_path, load_credentials_from_path, migrated_credential,
+        choose_user_name, credential_lock_path, load_credentials_from_path, migrated_credential,
         remove_credential_from_path, resolve_token, save_credential_to_path, Credential,
         CREDENTIAL_LOCK_TIMEOUT_MS_FOR_TESTS, SAVE_CREDENTIAL_PAUSE_MS,
     };
@@ -1111,47 +1108,12 @@ mod tests {
     }
 
     #[test]
-    fn author_prefers_explicit_oak_author() {
-        assert_eq!(
-            choose_author_name(
-                Some("override"),
-                Some("oak-user"),
-                Some("machine"),
-                Some("windows"),
-                "fallback",
-            ),
-            "override"
-        );
-    }
-
-    #[test]
-    fn author_prefers_oak_whoami_over_machine_user() {
-        assert_eq!(
-            choose_author_name(None, Some("caviar"), Some("sanjayk"), None, "fallback"),
-            "caviar"
-        );
-    }
-
-    #[test]
-    fn author_falls_back_to_machine_user_when_logged_out() {
-        assert_eq!(
-            choose_author_name(None, None, Some("sanjayk"), Some("winuser"), "fallback"),
-            "sanjayk"
-        );
-    }
-
-    #[test]
-    fn author_ignores_empty_values() {
-        assert_eq!(
-            choose_author_name(
-                Some("  "),
-                Some(" caviar "),
-                Some("sanjayk"),
-                None,
-                "fallback"
-            ),
-            "caviar"
-        );
+    fn user_name_prefers_the_login_then_the_machine_user() {
+        let name = |login, user, username| choose_user_name(login, user, username, "fallback");
+        assert_eq!(name(Some(" caviar "), Some("sanjayk"), None), "caviar");
+        assert_eq!(name(None, Some("sanjayk"), Some("winuser")), "sanjayk");
+        assert_eq!(name(Some("  "), None, Some("winuser")), "winuser");
+        assert_eq!(name(None, None, None), "fallback");
     }
 
     #[test]

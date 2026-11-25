@@ -310,6 +310,8 @@ fn wire(commit: &Commit) -> oak_core::protocol::CommitData {
         message: None,
         timestamp: commit.timestamp.to_rfc3339(),
         files: vec![],
+        account: None,
+        merged_by: None,
     }
 }
 

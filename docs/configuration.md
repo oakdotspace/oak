@@ -44,7 +44,6 @@ If `XDG_CONFIG_HOME` is set to an absolute path, Oak uses `$XDG_CONFIG_HOME/oak`
 |---|---|
 | `OAK_DEVICE_KEY` | A device key (`oak device new`) to open [encrypted paths](encrypted-paths.md) with, instead of this machine's. |
 | `OAK_DEVICE_KEY_FILE` | A file holding one. |
-| `OAK_AUTHOR` | Author name on commits, and the prefix of generated branch names. Defaults to your login, then `USER` / `USERNAME`. |
 | `OAK_EMAIL` | Contact email for `oak feedback`. |
 
 ### Git bridge
@@ -96,6 +95,7 @@ If `XDG_CONFIG_HOME` is set to an absolute path, Oak uses `$XDG_CONFIG_HOME/oak`
 
 | Variable | Where |
 |---|---|
+| `OAK_BRIDGE_GIT_AUTHOR` | In the commits `oak bridge` makes from Git's: the Git author. |
 | `OAK_HOOK` | In [hooks](making-changes.md): the event name. |
 | `OAK_COMMIT`, `OAK_MARK` and the rest | In the scripts `oak mark follow` runs; see [marks](marks.md). |
 

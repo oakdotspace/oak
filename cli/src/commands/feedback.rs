@@ -24,7 +24,7 @@ use std::process::Command;
 use oak_core::{OakError, Result};
 use serde::{Deserialize, Serialize};
 
-use super::credentials::{effective_token, preferred_author_name};
+use super::credentials::{effective_token, preferred_user_name};
 use crate::output;
 
 const DEFAULT_REMOTE: &str = "https://oak.space";
@@ -264,12 +264,12 @@ fn strip_comment_lines(input: &str) -> String {
         .to_string()
 }
 
-/// Name to attribute the feedback to: `--name`, else the same identity local
-/// commits use (`OAK_AUTHOR` → logged-in username → OS user). Empty → omitted.
+/// Name to attribute the feedback to: `--name`, else the logged-in username, else
+/// the OS user. Empty → omitted.
 fn resolve_name(flag: Option<&str>) -> Option<String> {
     let name = match flag {
         Some(name) => name.trim().to_string(),
-        None => preferred_author_name(""),
+        None => preferred_user_name(""),
     };
     (!name.is_empty()).then_some(name)
 }
