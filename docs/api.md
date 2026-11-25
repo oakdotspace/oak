@@ -94,7 +94,7 @@ When the server can't read its storage it answers with a 5xx, never with an empt
 
 ## Docs
 
-A repository's docs folder (Settings → General → Docs folder) is served as its Docs tab and here. Pages you can't read under [path rules](path-permissions.md) are left out.
+A repository's docs folder (Settings → General → Docs folder) is served as its Docs tab and here. Pages you can't read under [path rules](path-permissions.md) are left out. Pages are listed in the order the folder's README lists them, one list item per page starting with its link (`- [Install](install.md)`); pages it doesn't list follow by name.
 
 | Method | Path | Description |
 |---|---|---|

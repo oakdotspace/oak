@@ -14,15 +14,39 @@ Oak doesn't run agents or make AI calls on your behalf, and it doesn't train on 
 
 Around that, oak.space has [groups](groups.md) and [path rules](path-permissions.md) for who can see and change each folder, [encrypted paths](encrypted-paths.md) for files the server can't read, [marks](marks.md) for recording what passed and what's deployed, [Pages](pages.md) for static sites, [webhooks](webhooks.md) and an [HTTP API](api.md).
 
-## Where to start
+## Pages
 
-| To | Read |
-|---|---|
-| Install the CLI and sign in | [install](install.md) |
-| Put a repo on Oak and merge a change | [quickstart](quickstart.md) |
-| Map what you know from git | [coming-from-git](coming-from-git.md) |
-| Set up a coding agent | [agents](agents.md) |
-| Look up a command or flag | [cli](cli.md) |
+- [Install and sign in](install.md)
+- [Quickstart](quickstart.md)
+- [Coming from Git](coming-from-git.md)
+- [Git](git.md)
+- [Working with agents](agents.md)
+- [Example: several agents on one repo](example-session.md)
+- [Branches and descriptions](branches.md)
+- [Making changes](making-changes.md)
+- [Reviewing branches](reviewing.md)
+- [Merging and conflicts](merging.md)
+- [History and inspection](history.md)
+- [Organizations and access](organizations.md)
+- [Groups](groups.md)
+- [Path rules](path-permissions.md)
+- [Passkeys and security keys](sign-in.md)
+- [API keys and tokens](api-keys.md)
+- [Marks](marks.md)
+- [Mark logs](mark-logs.md)
+- [Pages](pages.md)
+- [Webhooks](webhooks.md)
+- [CLI reference](cli.md)
+- [Files and environment variables](configuration.md)
+- [HTTP API reference](api.md)
+- [MCP server](mcp.md)
+- [Plans and limits](limits.md)
+- [Reading a repository without a clone](remote-inspection.md)
+- [Sparse clones](sparse-clones.md)
+- [Retention](retention.md)
+- [Encrypted paths](encrypted-paths.md)
+- [How Oak works](internals.md)
+- [Contributors](contributors.md)
 
 ## Reading these docs
 
