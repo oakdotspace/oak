@@ -292,8 +292,6 @@ These are interactive without flags and will hang or fail unattended:
   to ship instead of erroring.
 - `OAK_DEVICE_KEY` / `OAK_DEVICE_KEY_FILE` — a device key (`oak device new`)
   to open encrypted paths with. Secret: never print it.
-- `OAK_GITHUB_TOKEN` (then `GITHUB_TOKEN`, `GH_TOKEN`), or `OAK_GITHUB_APP_ID`
-  with `OAK_GITHUB_APP_KEY` — GitHub sign-in for `oak bridge`.
 - `OAK_EMAIL` — `oak feedback` contact.
 - `OAK_TIMINGS` (timings), `OAK_LOG` (tracing filter), `OAK_PROGRESS`
   (`always`/`never`/auto), `OAK_SPINNER`, `NO_COLOR`, `CLICOLOR_FORCE`, `CI`.

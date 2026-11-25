@@ -50,9 +50,6 @@ reqwest.workspace = true
 # process-default CryptoProvider at startup (main.rs). See the workspace
 # Cargo.toml for why we avoid the default aws-lc-rs backend.
 rustls.workspace = true
-# Already in the tree through rustls. `oak bridge` signs a GitHub App's
-# sign-in token with it.
-ring = "0.17"
 futures-util.workspace = true
 chrono.workspace = true
 tracing.workspace = true

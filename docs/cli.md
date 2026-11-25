@@ -597,18 +597,6 @@ oak export <DEST> --tree-only --at <HEAD|HASH> [--max-files N] [--max-bytes N]
 
 Replay a branch's history into a new Git repo, or write one commit's files. [Encrypted paths](encrypted-paths.md) are left out; `--decrypt PATH` writes one decrypted. See [Export back to Git](git.md).
 
-### oak bridge
-
-```text
-oak bridge push [GIT_URL] [-b BRANCH] [--git-branch NAME] [--no-fetch] [--verify] [--json]
-oak bridge status [--json]
-oak bridge branches [--prefer-oak BRANCH]... [--no-fetch] [--json]
-oak bridge lead [git|oak|off] --repo ORG/REPO [--git GIT_URL] [--git-branch NAME] [--hosted on|off] [--server URL] [--json]
-oak bridge pull <PATH> --repo ORG/REPO [--server URL] [--scratch DIR] [--git GIT_URL] [--map-from CHECKOUT] [--json]
-```
-
-`oak bridge push` appends the commits on `main` that a Git repository doesn't have yet to its branch and pushes it; `oak bridge status` shows the linked repository and how far it has been sent. See [Keep a Git repository in step](git.md). `oak bridge branches` sends open branches to Git, with pull requests on GitHub; see [Branches as pull requests](git.md). `oak bridge lead` says which side leads `main`, and while Git leads, `oak bridge pull` brings the Git repository's new commits onto `main`. See [Follow a Git repository](git.md).
-
 ### oak import
 
 ```text

@@ -11,21 +11,6 @@ use oak_core::{Commit, DEFAULT_BRANCH};
 /// The address the server writes beside an account's name.
 const NOREPLY_DOMAIN: &str = "users.noreply.oak.space";
 
-/// The git author of the commit being made, which only the git bridge sets:
-/// it keeps who made a git commit it brings into Oak.
-const BRIDGE_AUTHOR_VAR: &str = "OAK_BRIDGE_GIT_AUTHOR";
-
-/// What goes into a new commit's author field: nothing, except a git author
-/// the bridge carries over.
-pub fn new_commit_author() -> String {
-    std::env::var(BRIDGE_AUTHOR_VAR).unwrap_or_default()
-}
-
-/// The environment that makes a child `oak` keep a git commit's author.
-pub fn bridge_env(author: &str) -> (&'static str, &str) {
-    (BRIDGE_AUTHOR_VAR, author)
-}
-
 /// What the local history can say of a commit's author; often nothing.
 pub fn local(commit: &Commit) -> &str {
     if commit.branch_name == DEFAULT_BRANCH {
@@ -41,11 +26,6 @@ pub fn name(author: &str) -> &str {
         Some((name, rest)) if rest == format!("{name}@{NOREPLY_DOMAIN}>") => name,
         _ => author,
     }
-}
-
-/// A git author for an account.
-pub fn git_author(account: &str) -> String {
-    format!("{account} <{account}@{NOREPLY_DOMAIN}>")
 }
 
 /// The accounts the server recorded for commits, by hash: who pushed each and
@@ -100,7 +80,7 @@ mod tests {
     #[test]
     fn only_authors_the_server_wrote_lose_their_address() {
         assert_eq!(name("ana <ana@users.noreply.oak.space>"), "ana");
-        assert_eq!(name(&git_author("ana")), "ana");
+        assert_eq!(name("ana <ana@users.noreply.oak.space>"), "ana");
         assert_eq!(name("Ada <ada@example.com>"), "Ada <ada@example.com>");
         assert_eq!(
             name("bo <ana@users.noreply.oak.space>"),

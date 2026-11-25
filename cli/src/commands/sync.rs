@@ -489,7 +489,7 @@ fn complete_sync(
         _ => crate::worktree_update::WorktreeUpdate::none(),
     };
 
-    let author = super::authorship::new_commit_author();
+    let author = String::new();
 
     // Create sync commit on the CURRENT branch (not the parent). Sync
     // commits don't carry a message — feature-branch commits never do.
@@ -1377,7 +1377,7 @@ pub(crate) fn complete_reparent(
         Some(plan.old_tip.clone()),
         merged.root.clone(),
         &merged.trees,
-        super::authorship::new_commit_author(),
+        String::new(),
         None,
         chrono::Utc::now(),
         file_changes,

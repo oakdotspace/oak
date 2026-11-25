@@ -52,11 +52,11 @@ Oak has repositories, branches, push, pull and diff, but some of git's defaults 
 - **Tags.** Refer to commits by hash, or move a [mark](marks.md).
 - **Issues and review threads.** Review happens on the branch's page and with `oak branch review`.
 - **Submodules.** Imports leave them out.
-- **Other remotes.** You push to an Oak server. `oak export` writes a git repository you can push anywhere, and `oak bridge` keeps one in step.
+- **Other remotes.** You push to an Oak server. `oak export` writes a git repository you can push anywhere, and a repository on GitHub can be [kept in step](git.md).
 - **Branch rename.** `oak branch rename` is turned off for now.
 
 ## Git tools and an Oak repository
 
-Oak doesn't serve repositories to git. When a tool needs git, `oak export` writes the history into a separate directory, and `oak bridge push` keeps a git repository following `main`. See [git](git.md).
+Oak doesn't serve repositories to git. When a tool needs git, `oak export` writes the history into a separate directory, and a repository on GitHub can be kept in step. See [git](git.md).
 
 Inside an Oak checkout, don't run `git`. An Oak repository has a `.oak/` directory and no `.git`.

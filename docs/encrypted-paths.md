@@ -76,7 +76,7 @@ oak start "rotate the database password" --private secrets
 - **Moving a file out of an encrypted path** would publish it, so `oak commit` stops and names it. `oak commit --allow-decrypt` goes ahead.
 - **A conflict** on an encrypted file is resolved on your machine: the server can't merge its lines.
 - **The web** shows an encrypted file as encrypted, with its size and last change. [Pages](pages.md), docs, diffs and search leave it out.
-- **Git** gets nothing from it: `oak export` and the [bridge](git.md) leave it out. `oak export DEST --decrypt secrets` writes it decrypted on your machine.
+- **Git** gets nothing from it: `oak export` and [GitHub sync](git.md) leave it out. `oak export DEST --decrypt secrets` writes it decrypted on your machine.
 - **Older CLIs** can't push a change to an encrypted path.
 
 ## Device keys

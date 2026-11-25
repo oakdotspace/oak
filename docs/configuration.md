@@ -46,14 +46,6 @@ If `XDG_CONFIG_HOME` is set to an absolute path, Oak uses `$XDG_CONFIG_HOME/oak`
 | `OAK_DEVICE_KEY_FILE` | A file holding one. |
 | `OAK_EMAIL` | Contact email for `oak feedback`. |
 
-### Git bridge
-
-| Variable | Effect |
-|---|---|
-| `OAK_GITHUB_TOKEN` | GitHub token `oak bridge` uses for pull requests and for git over HTTPS to github.com. Falls back to `GITHUB_TOKEN`, then `GH_TOKEN`, then a GitHub App. |
-| `OAK_GITHUB_APP_ID`, `OAK_GITHUB_APP_KEY` | A GitHub App's id and the path of its private key; with no token set, `oak bridge` signs in as the app's installation. The key is never sent anywhere. |
-| `OAK_GITHUB_API_URL` | GitHub API address for `oak bridge branches` (default `https://api.github.com`). |
-
 ### Network
 
 | Variable | Effect |
@@ -95,7 +87,6 @@ If `XDG_CONFIG_HOME` is set to an absolute path, Oak uses `$XDG_CONFIG_HOME/oak`
 
 | Variable | Where |
 |---|---|
-| `OAK_BRIDGE_GIT_AUTHOR` | In the commits `oak bridge` makes from Git's: the Git author. |
 | `OAK_HOOK` | In [hooks](making-changes.md): the event name. |
 | `OAK_COMMIT`, `OAK_MARK` and the rest | In the scripts `oak mark follow` runs; see [marks](marks.md). |
 

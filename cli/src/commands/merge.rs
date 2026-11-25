@@ -1522,7 +1522,7 @@ fn complete_merge(
         None => None,
     };
 
-    let author = super::authorship::new_commit_author();
+    let author = String::new();
 
     // Local merge commits don't carry messages: a real message only gets
     // attached when the server squash-merges a feature branch onto main,
@@ -2594,7 +2594,7 @@ pub(crate) async fn merge_to_main_with_reply(
         let body = reply.body.unwrap_or_default();
         let body = String::from_utf8_lossy(&body);
         // Git leads this repository's main: the server recorded the merge
-        // for the bridge, which merges the branch's pull request in git.
+        // for its git sync, which merges the branch's pull request in git.
         // Only the typed code is read, never the server's text.
         let requested_in_git = serde_json::from_str::<serde_json::Value>(&body)
             .ok()

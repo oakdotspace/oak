@@ -230,7 +230,7 @@ fn export_decrypting(
 }
 
 /// Refuse a branch name git can't hold, before anything is written.
-pub(crate) fn check_git_branch_name(name: &str) -> Result<()> {
+fn check_git_branch_name(name: &str) -> Result<()> {
     let ok = Command::new("git")
         .args(["check-ref-format", "--branch", name])
         .stdout(Stdio::null())
@@ -247,13 +247,13 @@ pub(crate) fn check_git_branch_name(name: &str) -> Result<()> {
     }
 }
 
-pub(crate) fn git_spawn_error(e: std::io::Error) -> OakError {
+fn git_spawn_error(e: std::io::Error) -> OakError {
     OakError::Git(format!(
         "failed to run git (is git installed and on PATH?): {e}"
     ))
 }
 
-pub(crate) fn run_git(cmd: &mut Command, what: &str) -> Result<()> {
+fn run_git(cmd: &mut Command, what: &str) -> Result<()> {
     let out = cmd.output().map_err(git_spawn_error)?;
     if out.status.success() {
         Ok(())
@@ -379,7 +379,7 @@ fn collect_history(repo: &SqliteRepository, head: &Hash) -> Result<History> {
     })
 }
 
-pub(crate) type FileMap = HashMap<String, (Hash, FileMode)>;
+type FileMap = HashMap<String, (Hash, FileMode)>;
 
 /// Write `history` to `git fast-import` in `dest` as `refs/heads/<branch>`.
 fn stream_to_fast_import(
@@ -468,10 +468,7 @@ fn write_stream(
             Some(first) => files.get(*first).cloned().unwrap_or_else(|| empty.clone()),
             None => empty.clone(),
         };
-        let git_parents: Vec<GitParent> = parents
-            .iter()
-            .map(|p| GitParent::Mark(commit_marks[*p]))
-            .collect();
+        let git_parents: Vec<u64> = parents.iter().map(|p| commit_marks[*p]).collect();
         let mark = write_commit(
             repo,
             &mut w,
@@ -505,7 +502,7 @@ fn write_stream(
 
 /// A commit's files by path, without its encrypted paths except those in
 /// `decrypt`.
-pub(crate) fn file_map(
+fn file_map(
     repo: &dyn Repository,
     manifest: &oak_core::Manifest,
     decrypt: &[String],
@@ -522,25 +519,8 @@ pub(crate) fn file_map(
         .collect())
 }
 
-/// A parent as a fast-import stream names it: a commit written earlier in
-/// the same stream, or one the git repository already holds.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum GitParent {
-    Mark(u64),
-    Oid(String),
-}
-
-impl std::fmt::Display for GitParent {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            GitParent::Mark(mark) => write!(f, ":{mark}"),
-            GitParent::Oid(oid) => f.write_str(oid),
-        }
-    }
-}
-
 /// The marks handed out so far in one fast-import stream.
-pub(crate) struct FastImportMarks {
+struct FastImportMarks {
     next: u64,
     blobs: HashMap<Hash, u64>,
 }
@@ -559,16 +539,16 @@ impl Default for FastImportMarks {
 /// with `parents`, as deletions and modifications of `base`. Returns the
 /// commit's mark.
 ///
-/// `oak export` and `oak bridge` both write commits through here, so the same
-/// Oak commit on the same git parents is the same git commit in both.
+/// The server's git sync writes the same git commits so a change to what
+/// is written here changes the ids it has to match.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn write_commit(
+fn write_commit(
     repo: &SqliteRepository,
     w: &mut impl Write,
     marks: &mut FastImportMarks,
     refname: &str,
     commit: &Commit,
-    parents: &[GitParent],
+    parents: &[u64],
     base: &FileMap,
     current: &FileMap,
 ) -> Result<u64> {
@@ -623,10 +603,10 @@ pub(crate) fn write_commit(
     writeln!(w, "data {}", message.len())?;
     w.write_all(message.as_bytes())?;
     if let Some(first) = parents.first() {
-        writeln!(w, "from {first}")?;
+        writeln!(w, "from :{first}")?;
     }
     if let Some(merge) = parents.get(1) {
-        writeln!(w, "merge {merge}")?;
+        writeln!(w, "merge :{merge}")?;
     }
     let mut removed: Vec<&String> = base.keys().filter(|p| !current.contains_key(*p)).collect();
     removed.sort();
@@ -675,7 +655,7 @@ fn quote_path(path: &str) -> String {
     }
 }
 
-pub(crate) fn reject_git_internal_paths(manifest: &oak_core::Manifest) -> Result<()> {
+fn reject_git_internal_paths(manifest: &oak_core::Manifest) -> Result<()> {
     if let Some(entry) = manifest
         .entries
         .iter()

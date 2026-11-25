@@ -73,13 +73,6 @@ pub(crate) const REGISTRY: &[EnvVar] = &[
     },
     EnvVar {
         read_by: "oak",
-        name: "OAK_BRIDGE_GIT_AUTHOR",
-        category: "identity",
-        policy: ValuePolicy::Shown,
-        description: "Set by `oak bridge` for the commits it makes from git's: the git author, kept in the commit. Nothing shows it in place of the account that pushed.",
-    },
-    EnvVar {
-        read_by: "oak",
         name: "OAK_EMAIL",
         category: "identity",
         policy: ValuePolicy::Shown,
@@ -140,34 +133,6 @@ pub(crate) const REGISTRY: &[EnvVar] = &[
         category: "network",
         policy: ValuePolicy::Shown,
         description: "Blob preload requests in flight at once when a push exceeds the ordinary envelope (positive integer, default 3).",
-    },
-    EnvVar {
-        read_by: "oak",
-        name: "OAK_GITHUB_TOKEN",
-        category: "credential",
-        policy: ValuePolicy::PresenceOnly,
-        description: "GitHub token `oak bridge` uses for pull requests and for git over HTTPS to github.com (falls back to GITHUB_TOKEN, then GH_TOKEN, then a GitHub App).",
-    },
-    EnvVar {
-        read_by: "oak",
-        name: "OAK_GITHUB_APP_ID",
-        category: "credential",
-        policy: ValuePolicy::Shown,
-        description: "A GitHub App's id. With OAK_GITHUB_APP_KEY, `oak bridge` signs in as the app's installation on the linked repository when no token is set.",
-    },
-    EnvVar {
-        read_by: "oak",
-        name: "OAK_GITHUB_APP_KEY",
-        category: "credential",
-        policy: ValuePolicy::PresenceOnly,
-        description: "Path of the GitHub App's private key (.pem). The key is read to sign in and is never sent anywhere.",
-    },
-    EnvVar {
-        read_by: "oak",
-        name: "OAK_GITHUB_API_URL",
-        category: "network",
-        policy: ValuePolicy::NormalizedUrl,
-        description: "GitHub API address for `oak bridge branches` (default https://api.github.com).",
     },
     EnvVar {
         read_by: "oak",
