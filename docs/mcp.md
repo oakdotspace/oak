@@ -28,7 +28,7 @@ Every tool calls the Oak API with that key, so groups, path rules, hidden branch
 
 ### Tools
 
-Repositories are written `owner/name`. Where a tool takes `ref`, it is a branch name or a full commit hash, and defaults to `main`. Long answers are cut short with a note saying how to ask for the rest.
+Repositories are written `owner/name`. Where a tool takes `ref`, it is a branch, a [mark](marks.md) or a commit hash, and defaults to `main`. A unique prefix of a hash works too, from 7 characters. A name that is both is the branch first, then the mark. Long answers are cut short with a note saying how to ask for the rest.
 
 Repositories and files:
 
