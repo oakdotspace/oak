@@ -6,6 +6,7 @@ node_modules/
 *.profraw
 *.profdata
 **/assets/tailwind.css
+**/assets/vendor/viewers/
 **/.wrangler/
 .oak-local-chunks/
 .oak-postgres-data/
