@@ -927,6 +927,11 @@ mod tests {
             .unwrap()
     }
 
+    /// What child `index` writes once it is waiting for the `start` file.
+    fn ready_file(start: &Path, index: usize) -> PathBuf {
+        start.with_file_name(format!("ready-{index}"))
+    }
+
     /// Child body: wait for the start file, then save one distinct entry.
     /// Returns true when running as a child (the caller must return).
     fn run_saving_child_if_requested() -> bool {
@@ -936,6 +941,7 @@ mod tests {
         let path = PathBuf::from(std::env::var_os(LOCK_PATH_ENV).unwrap());
         let index: usize = std::env::var(LOCK_INDEX_ENV).unwrap().parse().unwrap();
         let start = PathBuf::from(std::env::var_os(LOCK_START_ENV).unwrap());
+        fs::write(ready_file(&start, index), b"").unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
         while !start.exists() {
             assert!(Instant::now() < deadline, "timed out waiting for start");
@@ -1061,8 +1067,8 @@ mod tests {
             .and_then(|v| v.parse().ok())
             .unwrap_or(5);
         let child_count = 16;
-        let mut lost_rounds = Vec::new();
-        for round in 0..rounds {
+        // The rounds run side by side: each has a file and lock of its own.
+        let run_round = || {
             let tmp = tempfile::tempdir().unwrap();
             let path = tmp.path().join("credentials");
             let start = tmp.path().join("start");
@@ -1091,15 +1097,30 @@ mod tests {
                 })
                 .collect();
             // Let every child reach the start barrier so they race the reap.
-            thread::sleep(Duration::from_millis(300));
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while (0..child_count).any(|i| !ready_file(&start, i).exists()) {
+                assert!(Instant::now() < deadline, "children never got ready");
+                thread::sleep(Duration::from_millis(5));
+            }
             fs::write(&start, b"go").unwrap();
             for mut child in children {
                 assert!(child.wait().unwrap().success(), "saving child failed");
             }
-            let saved = load_credentials_from_path(&path).unwrap().len();
-            if saved != child_count {
-                lost_rounds.push((round, saved));
-            }
+            load_credentials_from_path(&path).unwrap().len()
+        };
+        let mut lost_rounds = Vec::new();
+        for first in (0..rounds).step_by(5) {
+            let saved: Vec<usize> = thread::scope(|scope| {
+                let running: Vec<_> = (first..rounds.min(first + 5))
+                    .map(|_| scope.spawn(run_round))
+                    .collect();
+                running.into_iter().map(|r| r.join().unwrap()).collect()
+            });
+            lost_rounds.extend(
+                (first..)
+                    .zip(saved)
+                    .filter(|(_, saved)| *saved != child_count),
+            );
         }
         assert!(
             lost_rounds.is_empty(),

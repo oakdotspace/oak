@@ -21,7 +21,7 @@ async fn stale_pull_cannot_replace_newer_successfully_published_description() {
     repo.set_metadata(MetadataKey::RepoOwner, "oak").unwrap();
     repo.set_metadata(MetadataKey::RepoName, "oak").unwrap();
     Mock::given(method("GET")).and(path("/api/oak/oak/pull"))
-        .respond_with(ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(1)).set_body_json(serde_json::json!({
+        .respond_with(ResponseTemplate::new(200).set_delay(std::time::Duration::from_millis(400)).set_body_json(serde_json::json!({
             "head": null, "branch": {"name":"feature", "description":"old description", "parent_branch":"main", "status":"open", "created_at":branch.created_at.to_rfc3339()},
             "branches":[], "commits":[], "blobs":[], "trees":[]
         }))).expect(1).mount(&server).await;

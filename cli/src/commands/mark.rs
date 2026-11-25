@@ -1750,7 +1750,7 @@ async fn follow_many(target: RepoTarget, args: FollowArgs, json: bool) -> Result
         let wait = if running.is_empty() {
             args.wait_seconds
         } else {
-            args.wait_seconds.min(5)
+            args.wait_seconds.clamp(1, 5)
         };
         let cursors: BTreeMap<String, Value> = shared
             .lock()

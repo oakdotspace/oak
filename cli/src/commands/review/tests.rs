@@ -95,7 +95,7 @@ fn fork_point_partial_graph_never_certifies_stale_base_behind_target_gap() {
 /// and replaying a hydration loop (fetch the reported gaps,
 /// retry) converges on the complete-graph result.
 ///
-/// The seeds are split across four tests so nextest runs them side by side
+/// The seeds are split across eight tests so nextest runs them side by side
 /// (each seed materializes several SQLite repos, about 0.3s apiece).
 #[test]
 fn partial_graph_merge_base_is_full_graph_result_or_unavailable_shard_0() {
@@ -117,7 +117,27 @@ fn partial_graph_merge_base_is_full_graph_result_or_unavailable_shard_3() {
     partial_graph_merge_base_property(3);
 }
 
-const PROPERTY_SHARDS: u64 = 4;
+#[test]
+fn partial_graph_merge_base_is_full_graph_result_or_unavailable_shard_4() {
+    partial_graph_merge_base_property(4);
+}
+
+#[test]
+fn partial_graph_merge_base_is_full_graph_result_or_unavailable_shard_5() {
+    partial_graph_merge_base_property(5);
+}
+
+#[test]
+fn partial_graph_merge_base_is_full_graph_result_or_unavailable_shard_6() {
+    partial_graph_merge_base_property(6);
+}
+
+#[test]
+fn partial_graph_merge_base_is_full_graph_result_or_unavailable_shard_7() {
+    partial_graph_merge_base_property(7);
+}
+
+const PROPERTY_SHARDS: u64 = 8;
 
 fn partial_graph_merge_base_property(shard: u64) {
     // 64 seeds keep CI fast; set OAK_MERGE_BASE_PROPERTY_SEEDS for a soak.

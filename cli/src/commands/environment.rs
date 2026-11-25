@@ -402,6 +402,8 @@ pub(crate) const TEST_ONLY: &[&str] = &[
     // Debug builds only: forces the sibling-temp fallback of a working-tree
     // write (`worktree_update::Staging`).
     "OAK_TEST_NO_STAGING",
+    // Debug builds only: wait a tenth as long to retry or give up (`test_waits`).
+    "OAK_TEST_FAST_WAITS",
     // As if the file system could not clone files (debug builds only).
     "OAK_TEST_NO_FILE_CLONES",
     // Stops `oak import` after N published windows, as an interruption

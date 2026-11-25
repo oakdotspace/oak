@@ -2966,8 +2966,8 @@ async fn preload_one_batch(
             // The server's "changed during push; retry" family:
             // transient, never a statement about capabilities.
             if attempt < PRELOAD_HEAD_RETRIES {
-                tokio::time::sleep(std::time::Duration::from_millis(250 * (attempt as u64 + 1)))
-                    .await;
+                let wait = std::time::Duration::from_millis(250 * (attempt as u64 + 1));
+                tokio::time::sleep(crate::test_waits::scaled(wait)).await;
                 continue;
             }
             return Err(OakError::Server(format!(

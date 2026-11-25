@@ -626,7 +626,10 @@ async fn auth_status_and_repo_list_are_time_bounded() {
     let uri = server.uri();
     let started = std::time::Instant::now();
     let (auth, list) = tokio::task::spawn_blocking(move || {
-        let env = [("OAK_PROBE_TIMEOUT_SECS", "1")];
+        let env = [
+            ("OAK_PROBE_TIMEOUT_SECS", "1"),
+            ("OAK_TEST_FAST_WAITS", "1"),
+        ];
         let dir = fixture.repo_dir.path();
         let home = fixture.home.path();
         (
@@ -657,7 +660,7 @@ async fn auth_status_and_repo_list_are_time_bounded() {
     assert!(auth.status.success(), "{auth:?}");
     let value = json(&auth);
     assert_eq!(value["identity"]["state"], "unreachable", "{value}");
-    assert_eq!(value["identity"]["detail"], "timed out after 1s");
+    assert_eq!(value["identity"]["detail"], "timed out after 100ms");
 
     assert_eq!(list.status.code(), Some(6), "{list:?}");
     let value = json(&list);
@@ -666,7 +669,7 @@ async fn auth_status_and_repo_list_are_time_bounded() {
         value["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("timed out after 1s"),
+            .contains("timed out after 100ms"),
         "{value}"
     );
 }

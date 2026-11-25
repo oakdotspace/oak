@@ -156,7 +156,8 @@ async fn fetch_chunk_via_url(client: &reqwest::Client, url: &str) -> Result<Vec<
     let mut last_err = String::new();
     for attempt in 0..ATTEMPTS {
         if attempt > 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(200 * attempt as u64)).await;
+            let wait = std::time::Duration::from_millis(200 * attempt as u64);
+            tokio::time::sleep(crate::test_waits::scaled(wait)).await;
         }
         match client.get(url).send().await {
             Ok(resp) if resp.status().is_success() => {

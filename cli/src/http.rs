@@ -286,6 +286,7 @@ fn probe_timeout_override() -> Option<std::time::Duration> {
         .and_then(|value| value.trim().parse::<u64>().ok())
         .filter(|secs| (1..=300).contains(secs))
         .map(std::time::Duration::from_secs)
+        .map(crate::test_waits::scaled_in_child)
 }
 
 /// An API client for requests that follow a head probe: connecting and each
@@ -323,6 +324,7 @@ pub fn stall_read_timeout() -> std::time::Duration {
         .and_then(|value| value.trim().parse::<u64>().ok())
         .filter(|secs| (1..=3600).contains(secs))
         .map(std::time::Duration::from_secs)
+        .map(crate::test_waits::scaled_in_child)
         .unwrap_or(STALL_READ_TIMEOUT)
 }
 
@@ -340,7 +342,7 @@ pub(crate) fn stall_bounds(builder: reqwest::ClientBuilder) -> reqwest::ClientBu
 /// messages can embed URLs, so only the failure class is reported.
 pub fn transport_failure_reason(error: &reqwest::Error, timeout: std::time::Duration) -> String {
     if error.is_timeout() {
-        format!("timed out after {}s", timeout.as_secs())
+        format!("timed out after {timeout:?}")
     } else if error.is_connect() {
         "could not connect".to_string()
     } else if error.is_body() || error.is_decode() {
@@ -664,7 +666,7 @@ pub async fn send_idempotent_with_retry_until(
                 if wait >= remaining {
                     break;
                 }
-                tokio::time::sleep(wait).await;
+                tokio::time::sleep(crate::test_waits::scaled(wait)).await;
                 backoff = (backoff * 2).min(IDEMPOTENT_MAX_BACKOFF);
             }
             Ok(response) => return Ok(response),
@@ -677,7 +679,7 @@ pub async fn send_idempotent_with_retry_until(
                 if backoff >= remaining {
                     break;
                 }
-                tokio::time::sleep(backoff).await;
+                tokio::time::sleep(crate::test_waits::scaled(backoff)).await;
                 backoff = (backoff * 2).min(IDEMPOTENT_MAX_BACKOFF);
             }
         }
@@ -938,7 +940,7 @@ mod tests {
 
             // Hold back reads longer than the reply-header budget. A timer
             // that starts before body-stream backpressure clears will fire.
-            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
             let mut body_read = received.len() - header_end;
             let mut chunk = vec![0u8; 64 * 1024];
             while body_read < content_length {
@@ -960,7 +962,7 @@ mod tests {
             &[],
             // Well under the hold above, yet room for the server to drain
             // the buffered rest of the body and reply on a loaded machine.
-            std::time::Duration::from_millis(500),
+            std::time::Duration::from_millis(300),
         )
         .await
         .expect("slow body transmission must not consume the reply-header budget");

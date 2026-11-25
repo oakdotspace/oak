@@ -679,11 +679,18 @@ async fn refused_preload_is_a_capability_refusal_without_retry_or_login_advice()
     }
 }
 
+/// Don't sit out the client's real backoff: these tests check that it retries
+/// and how often, not how long it waits.
+fn fast_retries() {
+    std::env::set_var("OAK_TEST_FAST_WAITS", "1");
+}
+
 /// The server's "changed during push; retry" statuses and a repository head
 /// that moves under every attempt are transient: resent within the preload,
 /// and when they persist, an ordinary retryable server error.
 #[tokio::test(flavor = "current_thread")]
 async fn transient_preload_conflicts_are_retried_and_never_a_capability_refusal() {
+    fast_retries();
     for transient in ["409", "423", "425", "guard"] {
         let temp = TempDir::new().unwrap();
         let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
@@ -1346,10 +1353,10 @@ async fn preload_probe_runs_alone_and_fanout_is_bounded_to_three() {
     let seed = seed_branch(&repo, branch, &[1000]);
     let (server, state) = hosted(headless_capabilities(), Some(&seed.base)).await;
     publish_base(&state, branch, &seed.base);
-    state.lock().unwrap().push_delay_ms = 200;
+    state.lock().unwrap().push_delay_ms = 100;
     push(&repo, temp.path(), &server, branch).await.unwrap();
     let hosted = state.lock().unwrap();
-    let (with_first, max) = preload_overlap(&hosted.preload_arrivals, Duration::from_millis(200));
+    let (with_first, max) = preload_overlap(&hosted.preload_arrivals, Duration::from_millis(100));
     assert_eq!(with_first, 0, "the probe must run alone");
     assert!(max <= 3, "max in flight {max}");
     assert!(max >= 2, "no concurrency observed");
@@ -1359,6 +1366,7 @@ async fn preload_probe_runs_alone_and_fanout_is_bounded_to_three() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn transient_statuses_on_concurrent_preload_requests_are_retried() {
+    fast_retries();
     let temp = TempDir::new().unwrap();
     let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
     let branch = "feature-transient";
@@ -1377,6 +1385,7 @@ async fn transient_statuses_on_concurrent_preload_requests_are_retried() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn persistent_423_after_the_probe_fails_closed_with_a_truthful_count() {
+    fast_retries();
     let temp = TempDir::new().unwrap();
     let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
     let branch = "feature-423";
@@ -1414,8 +1423,8 @@ async fn a_401_midway_starts_no_new_preload_request_and_publishes_nothing() {
     {
         let mut hosted = state.lock().unwrap();
         // The probe runs alone, then three requests fan out together; the
-        // third arrival is refused at once while the other two take 300 ms.
-        hosted.push_delay_ms = 300;
+        // third arrival is refused at once while the other two take 150 ms.
+        hosted.push_delay_ms = 150;
         hosted.scripted_preload_status = HashMap::from([(3, 401)]);
         hosted.scripted_status_immediate = true;
     }
@@ -1434,6 +1443,7 @@ async fn a_401_midway_starts_no_new_preload_request_and_publishes_nothing() {
         );
         assert!(hosted.pushes.iter().all(|push| push.commits == 0));
         hosted.pushes.clear();
+        hosted.push_delay_ms = 0;
     }
     push(&repo, temp.path(), &server, branch).await.unwrap();
     let hosted = state.lock().unwrap();
@@ -1485,14 +1495,14 @@ async fn first_push_of_a_repository_fans_its_files_out() {
         .collect();
     let (_base, tip) = seed_commit_with_files(&repo, branch, files);
     let (server, state) = hosted(headless_capabilities(), None).await;
-    state.lock().unwrap().push_delay_ms = 200;
+    state.lock().unwrap().push_delay_ms = 100;
 
     push(&repo, temp.path(), &server, branch).await.unwrap();
 
     let hosted = state.lock().unwrap();
     // The first request, with the branch, is not among the arrivals: it has
     // been answered before any of these is sent.
-    let (_, max) = preload_overlap(&hosted.preload_arrivals, Duration::from_millis(200));
+    let (_, max) = preload_overlap(&hosted.preload_arrivals, Duration::from_millis(100));
     assert_eq!(hosted.preload_arrivals.len(), 7);
     assert!((2..=3).contains(&max), "max in flight {max}");
     let sent: usize = hosted.pushes.iter().map(|push| push.blobs).sum();

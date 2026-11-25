@@ -4997,7 +4997,7 @@ fn held_workdir_lock_exits_with_retryable_lock_code() {
     )
     .unwrap();
 
-    let out = oak(temp.path(), &["commit"]);
+    let out = oak_with_env(temp.path(), &["commit"], &[("OAK_TEST_FAST_WAITS", "1")]);
 
     assert_eq!(out.status.code(), Some(3));
     assert!(

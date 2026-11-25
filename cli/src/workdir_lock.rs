@@ -99,6 +99,7 @@ impl WorkdirLock {
     /// wait never exceeds `timeout`; on expiry the typed
     /// [`OakError::RepoLocked`] is returned.
     pub fn acquire_wait(oak_dir: &Path, timeout: Duration) -> Result<Self> {
+        let timeout = crate::test_waits::scaled_in_child(timeout);
         let deadline = Instant::now() + timeout;
         let mut backoff = LockBackoff::new();
         loop {

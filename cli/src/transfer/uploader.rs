@@ -46,7 +46,11 @@ const BATCH_MAX_CHUNKS: usize = 256;
 /// way: about one page of chunk bytes per concurrent uploader (≈3 × 128 MiB
 /// under preload) plus encoded request bodies, independent of blob size.
 const CONFIRM_GROUP_CHUNKS: usize = 16;
-const CONFIRM_LINGER: std::time::Duration = std::time::Duration::from_secs(2);
+const CONFIRM_LINGER: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(200)
+} else {
+    std::time::Duration::from_secs(2)
+};
 const CONFIRMS_IN_FLIGHT: usize = 2;
 
 /// `chunks/uploaded` is idempotent. The server answers 409 when a receipt it
@@ -241,7 +245,7 @@ async fn send_chunk_request_retrying_conflicts(
                 "push: {context} returned 409 Conflict; retrying in {} ms",
                 backoff.as_millis()
             ));
-            tokio::time::sleep(backoff).await;
+            tokio::time::sleep(crate::test_waits::scaled(backoff)).await;
             backoff = (backoff * 2).min(CHUNK_BUSY_MAX_BACKOFF);
             continue;
         };
@@ -261,7 +265,7 @@ async fn send_chunk_request_retrying_conflicts(
         }
         *busy_reserved += wait;
         drop(busy_reserved);
-        tokio::time::sleep(wait).await;
+        tokio::time::sleep(crate::test_waits::scaled(wait)).await;
         backoff = (backoff * 2).min(CHUNK_BUSY_MAX_BACKOFF);
     }
 }
@@ -1198,7 +1202,7 @@ mod tests {
             .map(|i| chunk(i, SMALL_CHUNK_THRESHOLD + 7 + i as usize))
             .collect();
         let linger_ms = CONFIRM_LINGER.as_millis() as u64;
-        fake.state.lock().unwrap().slow_put = Some((chunks[5].0.clone(), linger_ms + 1500));
+        fake.state.lock().unwrap().slow_put = Some((chunks[5].0.clone(), linger_ms + 500));
 
         let (result, counts) = upload(&server, &chunks).await;
         result.unwrap();
@@ -1445,7 +1449,7 @@ mod tests {
         // Long enough that the deadline can't pass before the body read
         // starts on a loaded machine; the server withholds the body for 5s.
         let state = ChunkBusyRetryState::new(
-            tokio::time::Instant::now() + std::time::Duration::from_secs(1),
+            tokio::time::Instant::now() + std::time::Duration::from_millis(400),
             std::time::Duration::ZERO,
         );
         let error =

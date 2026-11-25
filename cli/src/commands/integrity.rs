@@ -678,7 +678,7 @@ async fn send_with_bounded_admission(
             wait.as_secs(),
             remaining.as_secs(),
         ));
-        tokio::time::sleep(wait).await;
+        tokio::time::sleep(crate::test_waits::scaled(wait)).await;
     }
 }
 
@@ -2865,7 +2865,8 @@ mod tests {
         .await;
         result.expect("admitted after one Retry-After interval");
         assert_eq!(requests, 2);
-        assert!(elapsed >= std::time::Duration::from_secs(2), "{elapsed:?}");
+        let asked = std::time::Duration::from_secs(2);
+        assert!(elapsed >= crate::test_waits::scaled(asked), "{elapsed:?}");
     }
 
     #[tokio::test]

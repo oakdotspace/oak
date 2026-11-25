@@ -99,18 +99,14 @@ tempfile = "3.27"
 [profile.dev]
 debug = "line-tables-only"
 
-# Optimize the hashing, chunking, compression and SQLite crates even in dev
-# and test builds (profile.test inherits these). Every CLI test opens SQLite
-# repositories and hashes, chunks and compresses content; unoptimized (the C
-# libraries build at -O0 in dev) that dominated the slowest tests. Only these
-# leaf crates are rebuilt, and release builds are unaffected.
-[profile.dev.package.blake3]
-opt-level = 3
-[profile.dev.package.sha2]
-opt-level = 3
-[profile.dev.package.fastcdc]
-opt-level = 3
-[profile.dev.package.zstd-sys]
-opt-level = 3
-[profile.dev.package.libsqlite3-sys]
-opt-level = 3
+# Optimize every dependency even in dev and test builds (profile.test inherits
+# this). Every CLI test opens SQLite repositories and hashes, chunks,
+# compresses, encrypts and gzips content; unoptimized, that dominated the
+# slowest tests. They are compiled once per checkout, and release builds are
+# unaffected.
+[profile.dev.package."*"]
+opt-level = 2
+# The core library hashes, chunks and encrypts every byte the CLI handles, so
+# it is worth a slower compile (about a second) even in dev builds.
+[profile.dev.package.oakvcs-core]
+opt-level = 1

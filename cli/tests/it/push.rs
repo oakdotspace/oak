@@ -2619,13 +2619,16 @@ async fn full_publication_record_capacity_refuses_before_any_mutation_post() {
         .await;
     let records = temp.path().join(".oak/publication-attempts");
     std::fs::create_dir(&records).unwrap();
-    for _ in 0..4096 {
-        std::fs::write(
-            records.join(format!("{}.json", uuid::Uuid::new_v4())),
-            b"{}",
-        )
-        .unwrap();
-    }
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                for _ in 0..4096 / 8 {
+                    let record = records.join(format!("{}.json", uuid::Uuid::new_v4()));
+                    std::fs::write(record, b"{}").unwrap();
+                }
+            });
+        }
+    });
 
     let root = temp.path().to_path_buf();
     let output = tokio::task::spawn_blocking(move || {

@@ -37,6 +37,7 @@ fn clone_fails_instead_of_hanging_on_a_silent_server() {
         .env("OAK_NO_UPDATE_CHECK", "1")
         .env("OAK_HTTP_READ_TIMEOUT_SECS", "2")
         .env("OAK_PROBE_TIMEOUT_SECS", "2")
+        .env("OAK_TEST_FAST_WAITS", "1")
         .args(["clone", "acme/widgets", "dest", "--json"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -53,7 +54,7 @@ fn clone_fails_instead_of_hanging_on_a_silent_server() {
             let _ = child.kill();
             panic!("`oak clone` was still waiting on a silent server after 90s");
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(10));
     };
     let out = child.wait_with_output().unwrap();
     assert!(

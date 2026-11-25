@@ -320,13 +320,29 @@ fn json_patch_for_file(stdout: &str, what: &str) -> String {
         .to_string()
 }
 
+/// Run `check` over every case at once (each has a repository of its own) and
+/// fail with everything it reports.
+fn check_cases(check: impl Fn(&Case) -> Vec<String> + Sync) {
+    let check = &check;
+    let failures: Vec<String> = std::thread::scope(|scope| {
+        let running: Vec<_> = CASES
+            .iter()
+            .map(|case| scope.spawn(move || check(case)))
+            .collect();
+        running
+            .into_iter()
+            .flat_map(|case| case.join().expect("the case's own panic says why"))
+            .collect()
+    });
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
 #[test]
 fn printed_patches_apply_with_git_and_reproduce_exact_bytes() {
     if !git_available() {
         return;
     }
-    let mut failures = Vec::new();
-    for case in CASES {
+    check_cases(|case| {
         let repo = stage(case);
         let patch = ok(&oak(repo.path(), &["diff", "--print"]), "oak diff --print");
         assert_eq!(
@@ -335,9 +351,8 @@ fn printed_patches_apply_with_git_and_reproduce_exact_bytes() {
             "{}: every case here is a single hunk; got:\n{patch}",
             case.name
         );
-        failures.extend(check_round_trip(case, &patch, "print"));
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+        check_round_trip(case, &patch, "print")
+    });
 }
 
 #[test]
@@ -345,17 +360,15 @@ fn json_hunk_patches_apply_with_git_and_reproduce_exact_bytes() {
     if !git_available() {
         return;
     }
-    let mut failures = Vec::new();
-    for case in CASES {
+    check_cases(|case| {
         let repo = stage(case);
         let stdout = ok(
             &oak(repo.path(), &["diff", "--json", "--hunks"]),
             "oak diff --json --hunks",
         );
         let patch = json_patch_for_file(&stdout, case.name);
-        failures.extend(check_round_trip(case, &patch, "json"));
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+        check_round_trip(case, &patch, "json")
+    });
 }
 
 /// Branch and revision endpoints render patches from stored blobs through a
@@ -368,8 +381,8 @@ fn store_backed_branch_patches_apply_with_git_and_reproduce_exact_bytes() {
     if !git_available() {
         return;
     }
-    let mut failures = Vec::new();
-    for case in CASES {
+    check_cases(|case| {
+        let mut failures = Vec::new();
         // Commit `old` (and an anchor file so the base is never empty),
         // branch off, commit `new` (or the deletion) on the branch.
         let repo = tempfile::TempDir::new().unwrap();
@@ -407,7 +420,7 @@ fn store_backed_branch_patches_apply_with_git_and_reproduce_exact_bytes() {
         // Until that adapter adopts `oak_core::diff::unified_side_headers`,
         // only modifications are held to the full contract there.
         if case.old.is_none() || case.new.is_none() {
-            continue;
+            return failures;
         }
         let endpoint = ok(
             &oak(repo.path(), &["diff", "feat", "--json", "--hunks"]),
@@ -431,8 +444,8 @@ fn store_backed_branch_patches_apply_with_git_and_reproduce_exact_bytes() {
             &json_patch_for_file(&branch_diff, case.name),
             "branch diff --json --hunks",
         ));
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+        failures
+    });
 }
 
 /// Wider context can pull an unterminated final line into a hunk that a

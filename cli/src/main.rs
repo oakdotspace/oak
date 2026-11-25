@@ -2195,7 +2195,8 @@ fn main() {
                         state_file,
                         once,
                         checkout: !no_checkout,
-                        wait_seconds: wait.clamp(1, 55),
+                        // With `--once`, 0 looks without waiting.
+                        wait_seconds: wait.clamp(u64::from(!once), 55),
                     },
                     json,
                 )),
