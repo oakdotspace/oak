@@ -523,7 +523,8 @@ impl DerivedViewCommit {
 /// The result is an ordinary [`Commit`] — same hash format, same
 /// verification — with `manifest_hash` set to the pruned root, parents set
 /// to the parents' view commits, branch, author and timestamp copied, and
-/// `files` filtered to the paths the view keeps. When `redact_message` is
+/// `files` limited to the paths the view keeps
+/// ([`FileChange::limited_to`]). When `redact_message` is
 /// set (the source also changed paths the viewer can't read) the message is
 /// replaced with [`REDACTED_VIEW_MESSAGE`].
 ///
@@ -549,11 +550,7 @@ pub fn derive_view_commit(
     let files: Vec<FileChange> = source
         .files
         .iter()
-        .filter(|f| {
-            view.includes_file(&f.path)
-                || f.old_path.as_deref().is_some_and(|p| view.includes_file(p))
-        })
-        .cloned()
+        .filter_map(|f| f.limited_to(|p| view.includes_file(p)))
         .collect();
     let message = match &source.message {
         Some(_) if redact_message => Some(REDACTED_VIEW_MESSAGE.to_string()),
@@ -968,5 +965,47 @@ mod tests {
         };
         let files: Vec<&str> = c.files.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(files, ["apps/web/a.ts"]);
+    }
+
+    /// A rename across the view's edge keeps only the half inside it: the
+    /// other side's path is one the view leaves out.
+    #[test]
+    fn a_rename_across_the_view_edge_names_only_the_inside() {
+        use crate::{ChangeType, FileChange};
+        let v = view(&[""], &["secret"], &[]);
+        let rename = |from: &str, to: &str| FileChange {
+            path: to.to_string(),
+            change_type: ChangeType::Renamed,
+            old_blob_hash: Some(hash_string("content")),
+            new_blob_hash: Some(hash_string("content")),
+            old_path: Some(from.to_string()),
+            old_mode: None,
+            new_mode: None,
+        };
+        let mut source = commit(&hash_string("full"), None, None);
+        source.files = vec![
+            rename("secret/plan.md", "public/plan.md"),
+            rename("public/old.md", "secret/new.md"),
+            rename("public/a.md", "public/b.md"),
+            rename("secret/a.md", "secret/b.md"),
+        ];
+        let DerivedViewCommit::New(c) =
+            derive_view_commit(&source, &v, hash_string("p"), None, None, true).unwrap()
+        else {
+            panic!("expected new");
+        };
+        let files: Vec<_> = c
+            .files
+            .iter()
+            .map(|f| (f.change_type, f.path.as_str(), f.old_path.as_deref()))
+            .collect();
+        assert_eq!(
+            files,
+            [
+                (ChangeType::Added, "public/plan.md", None),
+                (ChangeType::Deleted, "public/old.md", None),
+                (ChangeType::Renamed, "public/b.md", Some("public/a.md")),
+            ]
+        );
     }
 }

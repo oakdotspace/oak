@@ -471,6 +471,39 @@ pub struct FileChange {
     pub new_mode: Option<FileMode>,
 }
 
+impl FileChange {
+    /// This change as it looks with only the paths `keep` accepts. A rename
+    /// with one side left out becomes the half that stays: a file moved in
+    /// is an add, one moved out is a delete. `None` when neither side stays.
+    pub fn limited_to(&self, keep: impl Fn(&str) -> bool) -> Option<FileChange> {
+        let Some(old_path) = self.old_path.as_deref() else {
+            return keep(&self.path).then(|| self.clone());
+        };
+        match (keep(old_path), keep(&self.path)) {
+            (true, true) => Some(self.clone()),
+            (false, true) => Some(FileChange {
+                path: self.path.clone(),
+                change_type: ChangeType::Added,
+                old_blob_hash: None,
+                new_blob_hash: self.new_blob_hash.clone(),
+                old_path: None,
+                old_mode: None,
+                new_mode: self.new_mode,
+            }),
+            (true, false) => Some(FileChange {
+                path: old_path.to_string(),
+                change_type: ChangeType::Deleted,
+                old_blob_hash: self.old_blob_hash.clone(),
+                new_blob_hash: None,
+                old_path: None,
+                old_mode: self.old_mode,
+                new_mode: None,
+            }),
+            (false, false) => None,
+        }
+    }
+}
+
 /// Validate that a commit's file-change records describe exactly the
 /// transition from `parent` to `current`.
 ///
