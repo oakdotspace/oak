@@ -665,7 +665,7 @@ Refresh local `main` only; never touches the working tree or merges.
 ### oak login / logout / whoami [-r URL]
 Authenticate against an Oak server; `whoami` prints the logged-in username
 (`--json`: `remote`, `username`, and `device` when this machine has a device
-key). `oak login` signs in through a browser, by password, GitHub or a passkey.
+key). `oak login` signs in through a browser, by password or GitHub.
 
 ### oak auth status [-r URL] [--json]
 Which credential is in use (its source, never the secret) and who you are.

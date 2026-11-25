@@ -69,7 +69,7 @@ oak logout [-r URL]
 oak whoami [-r URL] [--json]
 ```
 
-`oak login` signs in through your browser, with a password, GitHub or a [passkey](sign-in.md) (or prints a URL and asks for a one-time code when there's no browser) and saves a token in `~/.config/oak/credentials`. `whoami` prints the signed-in username, and this machine's device fingerprint when it has one; with `OAK_API_KEY` set it asks the server whose key it is. See [Install and sign in](install.md).
+`oak login` signs in through your browser, with a password or GitHub (or prints a URL and asks for a one-time code when there's no browser) and saves a token in `~/.config/oak/credentials`. `whoami` prints the signed-in username, and this machine's device fingerprint when it has one; with `OAK_API_KEY` set it asks the server whose key it is. See [Install and sign in](install.md).
 
 ### oak auth status
 

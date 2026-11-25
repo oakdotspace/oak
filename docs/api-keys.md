@@ -8,7 +8,7 @@ The CLI, the [HTTP API](api.md), CI jobs and agents all sign in with a bearer to
 Authorization: Bearer oak_...
 ```
 
-There are three kinds of token. ([Passkeys](sign-in.md) and [device keys](encrypted-paths.md) are something else.)
+There are three kinds of token. ([Device keys](encrypted-paths.md) are something else.)
 
 | Token | Comes from | Lifetime | Use it for |
 |---|---|---|---|
