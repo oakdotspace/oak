@@ -36,7 +36,7 @@ Repositories and files:
 - `oak_repo_list`: repositories you can read
 - `oak_repo_show`: one repository's description, visibility and `main` head
 - `oak_ls`: the files and folders in a folder
-- `oak_cat`: a file's contents, in line ranges for long files
+- `oak_cat`: a file's contents, in line ranges for long files. A line too long for one answer is cut, and `start_byte` reads the rest of it
 
 Branches and history:
 
@@ -50,7 +50,7 @@ Branches and history:
 
 Marks:
 
-- `oak_mark_list`, `oak_mark_show`, `oak_mark_moves` and `oak_mark_log`: the repository's [marks](marks.md), their moves and their [logs](mark-logs.md)
+- `oak_mark_list`, `oak_mark_show`, `oak_mark_moves` and `oak_mark_log`: the repository's [marks](marks.md), their moves and their [logs](mark-logs.md). Moves and logs come newest first; `before` takes the last answer's `next_before` for older ones
 
 Access:
 
