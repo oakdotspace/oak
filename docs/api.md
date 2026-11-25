@@ -57,6 +57,7 @@ When the server can't read its storage it answers with a 5xx, never with an empt
 
 | Method | Path | Description |
 |---|---|---|
+| `GET` | `/{owner}/{name}/events` | What happened to its branches (`branch.created`, `push`, `merge`), oldest first. Without `?after=`, the newest `?limit=` (50, at most 200); with it, what came after. `next` is the `after` to go on from, and nothing appears behind it. |
 | `GET` | `/{owner}/{name}/branches` | List branches, with descriptions, heads, and status. |
 | `POST` | `/{owner}/{name}/branches` | Create one: `{"name", "description"?, "parent_branch"?}`. For an open branch that already exists, sets its description. |
 | `GET` | `/{owner}/{name}/branches/{branch}` | One branch. Add `?record_read=1` to record that you've read it; the response includes who else has. |
