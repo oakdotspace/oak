@@ -1774,7 +1774,6 @@ pub mod colors {
     pub const GREEN: Color = Color("\x1b[32m");
     pub const YELLOW: Color = Color("\x1b[33m");
     pub const BLUE: Color = Color("\x1b[34m");
-    pub const MAGENTA: Color = Color("\x1b[35m");
     pub const CYAN: Color = Color("\x1b[36m");
     pub const WHITE: Color = Color("\x1b[37m");
     pub const BRIGHT_GREEN: Color = Color("\x1b[92m");

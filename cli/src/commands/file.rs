@@ -475,3 +475,75 @@ pub async fn inspect_remote(
     }
     Ok(verified)
 }
+
+#[cfg(test)]
+mod output_path_tests {
+    use super::*;
+
+    fn refusal(result: Result<PathBuf>) -> String {
+        match result {
+            Err(OakError::InvalidArgument(message)) => message,
+            other => panic!("expected an InvalidArgument refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn lexical_absolute_resolves_dots_and_stays_at_the_root() {
+        let cwd = Path::new("/work/tree/sub");
+        assert_eq!(
+            lexical_absolute(cwd, Path::new("./a/../b.txt")),
+            Path::new("/work/tree/sub/b.txt")
+        );
+        assert_eq!(
+            lexical_absolute(cwd, Path::new("../../x")),
+            Path::new("/work/x")
+        );
+        assert_eq!(
+            lexical_absolute(cwd, Path::new("/../../../y")),
+            Path::new("/y")
+        );
+    }
+
+    #[test]
+    fn output_path_refuses_empty_root_existing_and_missing_parent() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join(".oak")).unwrap();
+        std::fs::write(root.join("taken.txt"), b"keep").unwrap();
+
+        assert!(refusal(prepare_output_path(&root, &root, Path::new(""))).contains("new file"));
+        assert!(refusal(prepare_output_path(&root, &root, Path::new("/"))).contains("new file"));
+        assert!(
+            refusal(prepare_output_path(&root, &root, Path::new("taken.txt")))
+                .contains("refusing to overwrite")
+        );
+        assert!(
+            refusal(prepare_output_path(&root, &root, Path::new("nope/out.txt")))
+                .contains("not an existing directory")
+        );
+        assert_eq!(
+            prepare_output_path(&root, &root, Path::new("fresh.txt")).unwrap(),
+            root.join("fresh.txt")
+        );
+        assert_eq!(std::fs::read(root.join("taken.txt")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn output_path_refuses_the_metadata_directory_even_through_dots_and_symlinks() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join(".oak/inner")).unwrap();
+        std::fs::create_dir(root.join("sub")).unwrap();
+
+        for target in [".oak/oak.db", "sub/../.oak/out", ".oak/inner/out"] {
+            let message = refusal(prepare_output_path(&root, &root, Path::new(target)));
+            assert!(message.contains(".oak metadata"), "{target}: {message}");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join(".oak"), root.join("sub/link")).unwrap();
+            let message = refusal(prepare_output_path(&root, &root, Path::new("sub/link/out")));
+            assert!(message.contains(".oak metadata"), "{message}");
+        }
+    }
+}

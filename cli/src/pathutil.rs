@@ -77,7 +77,7 @@ fn normalize_lexically(p: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::repo_relative_str;
+    use super::{repo_relative, repo_relative_str};
 
     #[test]
     fn repo_relative_str_rejects_escape_through_missing_parent() {
@@ -112,5 +112,48 @@ mod tests {
             err.to_string().contains("not inside the repository"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn repo_relative_str_resolves_relative_and_absolute_inputs_from_a_subdirectory() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        let cwd = root.join("a/b");
+
+        // Not-yet-created leaf, relative with `..`, and absolute inside the repo.
+        let relative = repo_relative_str(&cwd, &root, "../new.txt").unwrap();
+        assert_eq!(relative, "a/new.txt");
+        let absolute = root.join("top.txt");
+        let absolute = repo_relative_str(&cwd, &root, absolute.to_str().unwrap()).unwrap();
+        assert_eq!(absolute, "top.txt");
+    }
+
+    #[test]
+    fn repo_relative_str_rejects_a_sibling_directory_sharing_the_root_prefix() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let root = base.join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(base.join("repo-evil")).unwrap();
+
+        let err = repo_relative_str(&root, &root, "../repo-evil/file.txt").unwrap_err();
+
+        assert!(
+            err.to_string().contains("not inside the repository"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn repo_relative_falls_back_to_the_resolved_path_outside_the_repo() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let root = base.join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let outside = repo_relative(&root, &root, std::path::Path::new("../elsewhere.txt"));
+
+        assert_eq!(outside, base.join("elsewhere.txt"));
     }
 }

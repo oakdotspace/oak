@@ -33,7 +33,6 @@ use crate::transfer::TransferSession;
 /// Default window limits. A window closes at the first first-parent commit
 /// that reaches any of them, so a single large merge can exceed them.
 pub const DEFAULT_WINDOW_COMMITS: usize = 1000;
-pub const DEFAULT_WINDOW_BYTES: u64 = 1024 * 1024 * 1024;
 pub const DEFAULT_WINDOW_TREES: usize = 50_000;
 
 /// What to import, and where to.
@@ -1019,5 +1018,97 @@ fn window_error(error: OakError, spec: &str, done_after: usize, total: usize) ->
         OakError::Http(detail) => OakError::Http(format!("{detail}. {note}")),
         OakError::InvalidArgument(detail) => OakError::InvalidArgument(format!("{detail}. {note}")),
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn oid(byte: u8) -> ObjectId {
+        ObjectId::from_hex(format!("{byte:02x}").repeat(20).as_bytes()).unwrap()
+    }
+
+    fn hash(text: &str) -> Hash {
+        Hash(text.to_string())
+    }
+
+    #[test]
+    fn a_window_in_flight_is_kept_only_when_the_server_reached_its_tip() {
+        let scratch = tempfile::tempdir().unwrap();
+        let window = [(oid(1), hash("h1")), (oid(2), hash("h2"))];
+
+        // The server's main is the window's tip: the crash came after it landed.
+        PublishedMap::write_pending(scratch.path(), &window).unwrap();
+        let mut landed = PublishedMap::load(scratch.path()).unwrap();
+        assert!(landed.tip().is_none());
+        landed
+            .settle_pending(scratch.path(), Some(&hash("h2")))
+            .unwrap();
+        assert_eq!(landed.tip(), Some(&hash("h2")));
+        assert!(!scratch.path().join(PENDING_FILE).exists());
+        let reloaded = PublishedMap::load(scratch.path()).unwrap();
+        assert_eq!(reloaded.order, vec![oid(1), oid(2)]);
+
+        // Any other main means the window never landed: it is dropped, not
+        // recorded, so those commits are converted and sent again.
+        let mut other = PublishedMap::default();
+        PublishedMap::write_pending(scratch.path(), &[(oid(3), hash("h3"))]).unwrap();
+        other
+            .settle_pending(scratch.path(), Some(&hash("elsewhere")))
+            .unwrap();
+        assert!(other.tip().is_none());
+        assert!(!scratch.path().join(PENDING_FILE).exists());
+        assert_eq!(PublishedMap::load(scratch.path()).unwrap().order.len(), 2);
+    }
+
+    #[test]
+    fn a_missing_or_empty_pending_file_settles_quietly() {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut map = PublishedMap::default();
+        map.settle_pending(scratch.path(), None).unwrap();
+        PublishedMap::write_pending(scratch.path(), &[]).unwrap();
+        map.settle_pending(scratch.path(), Some(&hash("x")))
+            .unwrap();
+        assert!(!scratch.path().join(PENDING_FILE).exists());
+        assert!(map.tip().is_none());
+    }
+
+    #[test]
+    fn published_map_skips_blank_lines_and_refuses_a_corrupt_commit_id() {
+        let scratch = tempfile::tempdir().unwrap();
+        let good = format!("\n{} h1\n", oid(7));
+        fs::write(scratch.path().join(MAP_FILE), good).unwrap();
+        assert_eq!(
+            PublishedMap::load(scratch.path()).unwrap().tip(),
+            Some(&hash("h1"))
+        );
+        fs::write(scratch.path().join(MAP_FILE), "not-a-commit-id h1\n").unwrap();
+        assert!(PublishedMap::load(scratch.path()).is_err());
+    }
+
+    #[test]
+    fn only_lost_answers_and_server_restarts_resume_on_their_own() {
+        assert!(is_resumable(&OakError::Http("connection reset".into())));
+        assert!(is_resumable(&OakError::Server(
+            "HTTP 503 Service Unavailable".into()
+        )));
+        assert!(!is_resumable(&OakError::Server(
+            "HTTP 403 Forbidden".into()
+        )));
+        assert!(!is_resumable(&OakError::InvalidArgument("bad".into())));
+    }
+
+    #[test]
+    fn progress_numbers_read_plainly() {
+        assert_eq!(human_bytes(999), "999 B");
+        assert_eq!(human_bytes(1_000), "1.0 KB");
+        assert_eq!(human_bytes(1_500_000), "1.5 MB");
+        assert!(human_bytes(u64::MAX).ends_with(" TB"));
+        assert_eq!(human_duration(59.4), "59s");
+        assert_eq!(human_duration(61.0), "1m 01s");
+        assert_eq!(human_duration(3_725.0), "1h 02m");
+        let line = progress_line(0, 0, 0, Instant::now(), true);
+        assert!(line.contains("0/0 commits (100.0%)"), "{line}");
     }
 }

@@ -228,4 +228,47 @@ mod tests {
             .unwrap()
             .is_none());
     }
+
+    #[test]
+    fn unsafe_paths_are_never_planned_or_written() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("clone");
+        fs::create_dir_all(root.join(".oak")).unwrap();
+        let entries = vec![
+            entry("ok/file", b"fine", FileMode::Regular),
+            entry("../escape", b"esc", FileMode::Regular),
+            entry(".oak/planted", b"meta", FileMode::Regular),
+        ];
+        let early = EarlyFiles::plan(&root, entries, None, &|_| false)
+            .unwrap()
+            .unwrap();
+        for content in [&b"fine"[..], b"esc", b"meta"] {
+            early.write(&oak_core::hash_bytes(content), content);
+        }
+        let written: Vec<String> = early.finish().into_keys().collect();
+        assert_eq!(written, ["ok/file"]);
+        assert!(!temp.path().join("escape").exists());
+        assert!(!root.join(".oak/planted").exists());
+    }
+
+    #[test]
+    fn a_file_that_appeared_after_planning_is_left_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir(temp.path().join(".oak")).unwrap();
+        let early = EarlyFiles::plan(
+            temp.path(),
+            vec![entry("note.txt", b"from the tree", FileMode::Regular)],
+            None,
+            &|_| false,
+        )
+        .unwrap()
+        .unwrap();
+        fs::write(temp.path().join("note.txt"), b"user bytes").unwrap();
+        early.write(&oak_core::hash_bytes(b"from the tree"), b"from the tree");
+        assert!(early.finish().is_empty());
+        assert_eq!(
+            fs::read(temp.path().join("note.txt")).unwrap(),
+            b"user bytes"
+        );
+    }
 }
