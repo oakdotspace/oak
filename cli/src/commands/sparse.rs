@@ -22,7 +22,7 @@ use crate::materialize::{apply_manifest, ApplyOpts, MissingBlobs};
 use crate::output;
 use crate::workdir_lock::WorkdirLock;
 
-/// What `oak sparse` should do. Mirrors the clap subcommands in `main.rs`.
+/// What `oak sparse` should do. Mirrors the clap subcommands in `cli_args.rs`.
 pub enum SparseAction {
     /// Print the active cone (or "full checkout").
     List { json: bool },

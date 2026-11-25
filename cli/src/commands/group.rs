@@ -111,7 +111,7 @@ pub struct Membership {
     pub active: bool,
 }
 
-/// What `oak group` does. Mirrors the clap subcommands in `main.rs`.
+/// What `oak group` does. Mirrors the clap subcommands in `cli_args.rs`.
 pub enum GroupAction {
     List,
     Show {

@@ -216,7 +216,7 @@ fn production_lines_skips_test_items_anywhere_in_a_file() {
 fn static_command_literals() -> Vec<(String, usize, String)> {
     let mut found = Vec::new();
     for path in cli_source_files() {
-        if path.ends_with("contract_tests.rs") {
+        if path.ends_with("contract_tests.rs") || path.ends_with("main_tests.rs") {
             continue;
         }
         let source = std::fs::read_to_string(&path).unwrap();
@@ -333,7 +333,7 @@ fn no_direct_process_exit_outside_the_epilogue() {
     ];
     let mut found: BTreeMap<String, usize> = BTreeMap::new();
     for path in cli_source_files() {
-        if path.ends_with("contract_tests.rs") {
+        if path.ends_with("contract_tests.rs") || path.ends_with("main_tests.rs") {
             continue;
         }
         let source = std::fs::read_to_string(&path).unwrap();

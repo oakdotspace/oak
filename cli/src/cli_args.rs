@@ -4,7 +4,7 @@
 use super::*;
 
 use clap::builder::styling::{AnsiColor, Styles};
-use clap::Subcommand;
+use clap::{Args, Subcommand};
 
 /// Green-on-default styling for clap's auto-generated help, so
 /// `oak <command> --help` matches the hand-rolled `oak --help` banner:
@@ -62,59 +62,13 @@ pub(super) struct Cli {
 #[derive(Subcommand)]
 pub(super) enum Commands {
     /// Create a repository in the current or given directory
-    Init {
-        /// Directory to initialize (defaults to current directory)
-        path: Option<PathBuf>,
-
-        /// Emit one JSON receipt on stdout (never prompts): the repository
-        /// path, the branch it starts on, and commits imported from git.
-        #[arg(long)]
-        json: bool,
-
-        /// Import the history of the git repository in this directory
-        /// without asking. Required to import when there is no terminal.
-        #[arg(long, conflicts_with = "no_import_git")]
-        import_git: bool,
-
-        /// Start an empty repository beside an existing `.git` without asking.
-        #[arg(long)]
-        no_import_git: bool,
-    },
+    Init(InitArgs),
 
     /// Create a local checkpoint within the current branch.
     ///
     /// Commits carry no message. The branch description says what the branch
     /// does: set it with `oak desc "..."`.
-    Commit {
-        /// Commit only changes under these paths (files or directories).
-        /// With no paths, every change in the working tree is committed.
-        paths: Vec<PathBuf>,
-
-        /// Refused compatibility flag: Oak commits are messageless; use `oak desc "..."` (or `oak desc --file`).
-        #[arg(short = 'm', long = "message", value_name = "TEXT")]
-        message: Option<String>,
-
-        /// Skip pre-commit and post-commit hooks for this commit
-        #[arg(long)]
-        no_verify: bool,
-
-        /// Commit files that leave an encrypted path, which stores them in
-        /// plaintext
-        #[arg(long)]
-        allow_decrypt: bool,
-
-        /// After checkpointing locally, explicitly publish pending branch commits
-        #[arg(long)]
-        push: bool,
-
-        /// Emit machine-readable JSON
-        #[arg(long)]
-        json: bool,
-
-        /// Suppress human success/no-op text
-        #[arg(long)]
-        quiet: bool,
-    },
+    Commit(CommitArgs),
 
     /// Squash-merge a branch into main on the server
     ///
@@ -127,91 +81,12 @@ pub(super) enum Commands {
     /// marks (`oak mark`). Path rules that need approval can refuse the merge
     /// until an owner approves. Use `--dry-run --json` for a read-only
     /// prediction, certified against the remote main head, first.
-    Merge {
-        /// Continue a merge after resolving conflicts
-        #[arg(long)]
-        r#continue: bool,
-
-        /// Abort a merge in progress
-        #[arg(long)]
-        abort: bool,
-
-        /// Preview the merge without pushing or changing files or branches.
-        /// Verifies main's head against the remote first (one request; main
-        /// is fetched only when it moved) so the verdict is certified
-        /// against the main this merge would land on.
-        #[arg(long)]
-        dry_run: bool,
-
-        /// With --dry-run: make no network request. The prediction then
-        /// uses local main as it is and is reported uncertified (exit 7).
-        #[arg(long, requires = "dry_run")]
-        offline: bool,
-
-        /// Branch to merge (defaults to current branch)
-        branch: Option<String>,
-
-        /// Emit machine-readable JSON. With --dry-run this emits the merge
-        /// prediction; otherwise it emits the actual server merge result.
-        #[arg(long)]
-        json: bool,
-
-        /// Merge without the approvals that path rules require (the merge
-        /// API's `?force=1`). Only an org admin can, and only where the
-        /// repo's approval policy lets a credential do it; otherwise the
-        /// refusal says where approvals are forced (often the branch page).
-        #[arg(long)]
-        force: bool,
-
-        /// Accepted so older scripts keep working; it changes nothing: no
-        /// check holds a merge back, so there is nothing to wait for. (It still takes an optional number of
-        /// minutes: put BRANCH before it, `oak merge BRANCH --wait`.)
-        #[arg(
-            long,
-            hide = true,
-            value_name = "MINUTES",
-            num_args = 0..=1,
-            default_missing_value = "30",
-            value_parser = parse_merge_wait_minutes
-        )]
-        wait: Option<u64>,
-    },
+    Merge(MergeArgs),
 
     /// Switch to a branch, or detach HEAD at a commit
     ///
     /// With no name, pick a branch interactively.
-    Switch {
-        /// Branch name or commit hash. Omit to pick a branch interactively.
-        name: Option<String>,
-
-        /// Create a new branch and switch to it. Omit NAME to generate one.
-        #[arg(short = 'c', long = "create")]
-        create: bool,
-
-        /// Start from latest available main cleanly, discarding current working-tree changes
-        #[arg(long)]
-        clean: bool,
-
-        /// Deprecated alias for --clean when creating a branch.
-        #[arg(long, hide = true)]
-        discard: bool,
-
-        /// Detach HEAD at the given commit (treat name as commit hash)
-        #[arg(short, long)]
-        detach: bool,
-
-        /// Accepted for symmetry with `oak branch ... --remote`; behaves
-        /// exactly like plain `oak switch NAME`, which already fetches NAME
-        /// from the configured remote when it is not available locally.
-        #[arg(long, requires = "name", conflicts_with_all = ["create", "detach"])]
-        remote: bool,
-
-        /// Emit one JSON receipt on stdout (progress on stderr): the branch
-        /// and head now checked out, and the ones before. Needs NAME or -c
-        /// (the interactive picker cannot run under --json).
-        #[arg(long)]
-        json: bool,
-    },
+    Switch(SwitchArgs),
 
     /// Close a branch, defaulting to the current branch
     ///
@@ -225,64 +100,17 @@ pub(super) enum Commands {
     /// detected afterwards and reported as `closed_after_head_moved` (exit 5);
     /// `fence_verified: "unchecked"` (exit 6) means the final re-check could
     /// not run. Exit 0 only when every branch is confirmed closed at its pin.
-    Close {
-        /// Branch name, or BRANCH@FULL_HEAD (repeatable with --remote --json)
-        #[arg(value_name = "NAME")]
-        names: Vec<String>,
-
-        /// Close the branch on the configured remote without switching to it
-        #[arg(long)]
-        remote: bool,
-
-        /// Explicit audit reason for closing the branch
-        #[arg(long, value_name = "REASON")]
-        reason: Option<String>,
-
-        /// Emit machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
+    Close(CloseArgs),
 
     /// Set the current branch description
-    Desc {
-        /// New description
-        #[arg(conflicts_with = "file")]
-        description: Option<String>,
-
-        /// Read description from a UTF-8 file, or '-' for stdin
-        #[arg(long, value_name = "FILE")]
-        file: Option<String>,
-
-        /// Emit a JSON receipt: branch, description, local_saved, and
-        /// remote_synced (true/false/"unknown"/"not_linked") with retry guidance
-        #[arg(long)]
-        json: bool,
-
-        /// Append the text (inline or --file) to the current description,
-        /// after a blank line (the existing text is kept byte for byte).
-        /// Refuses (`description_stale`, with a machine `state`) instead of
-        /// overwriting when the local description is pending or differs from
-        /// the remote one (exit 5), or when the remote copy cannot be read
-        /// (`remote_unverified`, exit 6, retryable); the error names the
-        /// exact refresh command.
-        #[arg(long)]
-        append: bool,
-
-        /// Set the note only key holders of the encrypted path PATH can read.
-        /// The rest of the description stays
-        #[arg(long, value_name = "PATH", conflicts_with = "append")]
-        private: Option<String>,
-    },
+    Desc(DescArgs),
 
     /// Make and manage parallel checkouts of this repository
     ///
     /// A worktree is a separate checkout on its own branch, made from this
     /// one without downloading anything already here. Use one per parallel
     /// task. One branch can be checked out in only one of them.
-    Worktree {
-        #[command(subcommand)]
-        action: WorktreeCommands,
-    },
+    Worktree(WorktreeArgs),
 
     /// Start a task in a new worktree on a new branch
     ///
@@ -302,68 +130,19 @@ pub(super) enum Commands {
     /// In a worktree made by `oak start`, a finish that publishes everything
     /// then deletes the worktree (kept when the branch conflicts with main,
     /// or with --keep-worktree).
-    Finish {
-        /// Branch description to save before finishing.
-        #[arg(long, conflicts_with = "desc_file")]
-        desc: Option<String>,
-
-        /// Read branch description from a UTF-8 file, or '-' for stdin.
-        #[arg(long = "desc-file", value_name = "FILE")]
-        desc_file: Option<String>,
-
-        /// Keep the worktree after finishing.
-        #[arg(long)]
-        keep_worktree: bool,
-
-        /// Emit machine-readable JSON.
-        #[arg(long)]
-        json: bool,
-    },
+    Finish(FinishArgs),
 
     /// Manage branches
-    Branch {
-        /// Emit machine-readable JSON. With no subcommand, lists branches.
-        #[arg(long)]
-        json: bool,
-
-        /// Print the current branch name, compatible with git branch --show-current
-        #[arg(long)]
-        show_current: bool,
-
-        #[command(subcommand)]
-        action: Option<BranchCommands>,
-    },
+    Branch(BranchArgs),
 
     /// Agent-oriented machine-readable state
-    Agent {
-        #[command(subcommand)]
-        action: AgentCommands,
-    },
+    Agent(AgentArgs),
 
     /// Inspect and mechanically resolve in-progress conflicts
-    Conflict {
-        #[command(subcommand)]
-        action: ConflictCommands,
-    },
+    Conflict(ConflictArgs),
 
     /// Restore working directory files to their HEAD state
-    Restore {
-        /// Paths to restore (restores everything if omitted)
-        paths: Vec<PathBuf>,
-
-        /// Source commit hash or HEAD to restore from (defaults to HEAD)
-        #[arg(short, long)]
-        source: Option<String>,
-
-        /// Skip confirmation prompt (also -y/--yes)
-        #[arg(short, long, visible_short_alias = 'y', visible_alias = "yes")]
-        force: bool,
-
-        /// Emit one JSON receipt on stdout (the discard list goes to
-        /// stderr). Cannot prompt, so it requires --force.
-        #[arg(long)]
-        json: bool,
-    },
+    Restore(RestoreArgs),
 
     /// Browse changes vs HEAD, a branch, or a commit
     ///
@@ -375,34 +154,7 @@ pub(super) enum Commands {
     Diff(DiffArgs),
 
     /// Show the status of the working directory
-    Status {
-        /// Emit machine-readable JSON
-        #[arg(long)]
-        json: bool,
-
-        /// Emit bounded machine-readable JSON with recall metadata (implies
-        /// --json)
-        #[arg(long, conflicts_with_all = ["porcelain", "short"])]
-        compact: bool,
-
-        /// Emit stable compact changed-path rows for scripts
-        #[arg(long, conflicts_with = "json")]
-        porcelain: bool,
-
-        /// Alias for --porcelain, compatible with git status --short
-        #[arg(short = 's', long = "short", conflicts_with = "json")]
-        short: bool,
-
-        /// Apply pending remote-merge branch reconciliation before printing
-        #[arg(long, conflicts_with_all = ["porcelain", "short"])]
-        reconcile: bool,
-
-        /// Add a `fingerprint` object to the --json document — the same
-        /// read-only working-tree identity as `oak diff --json
-        /// --fingerprint` (the id `oak change capture` would record)
-        #[arg(long, requires = "json")]
-        fingerprint: bool,
-    },
+    Status(StatusArgs),
 
     /// Print the current HEAD commit hash, bare, for scripts
     Hash,
@@ -426,44 +178,7 @@ pub(super) enum Commands {
     Blame(BlameArgs),
 
     /// Push commits to remote server
-    Push {
-        /// Server URL. If omitted, OAK_REMOTE overrides the stored remote for this invocation.
-        #[arg(
-            long = "server",
-            short_alias = 'r',
-            alias = "remote",
-            value_name = "URL"
-        )]
-        remote: Option<String>,
-
-        /// Force push: overwrite remote history even when diverged
-        #[arg(short, long)]
-        force: bool,
-
-        /// Link a not-yet-linked repo to ORG/REPO without the interactive
-        /// org picker. ORG must be an existing organization slug; the repo
-        /// is created on the server if it doesn't exist. Lets scripted /
-        /// agent pushes (no TTY) link a fresh repo on first push.
-        #[arg(long = "repo", value_name = "ORG/REPO", env = "OAK_REPO")]
-        repo: Option<String>,
-
-        /// Emit one machine-readable result after publication succeeds.
-        #[arg(long)]
-        json: bool,
-
-        /// Read-only: report what push would send (outgoing commits with
-        /// parent/merge-parent edges, trees, and which referenced blobs the
-        /// server already has) using push's own planner, bound to the local
-        /// head and the observed server heads. The blob fields report server
-        /// presence, not the upload set: push may still send present blobs
-        /// inline (small operations) or re-upload blobs lacking verified
-        /// receipts. `transport` names how push would publish the plan and
-        /// `publication_blocked` is set when push would refuse it. Sends no
-        /// mutating request. Output is JSON. Before a first push, pass
-        /// --repo ORG/REPO for the destination; nothing is linked or created.
-        #[arg(long)]
-        plan: bool,
-    },
+    Push(PushArgs),
 
     /// Update this branch, then merge in main
     ///
@@ -475,80 +190,16 @@ pub(super) enum Commands {
     /// "interrupted_update"`, and commit/finish/reset exit 4 with
     /// `interrupted_worktree_update` until it is recovered): `oak pull
     /// --abort` recovers and stops; `oak pull` recovers and then pulls.
-    Pull {
-        /// Server URL. If omitted, OAK_REMOTE overrides the stored remote for this invocation.
-        #[arg(
-            long = "server",
-            short_alias = 'r',
-            alias = "remote",
-            value_name = "URL"
-        )]
-        remote: Option<String>,
-
-        /// Force pull: discard local commits not on remote and sync with remote HEAD
-        #[arg(short, long)]
-        force: bool,
-
-        /// Continue a parent-sync after resolving conflicts
-        #[arg(long)]
-        r#continue: bool,
-
-        /// Abort a parent-sync in progress, or recover from an interrupted
-        /// working-tree update without pulling (with --json: one receipt of
-        /// what was written back, removed, and left untouched)
-        #[arg(long)]
-        abort: bool,
-
-        /// Emit one JSON receipt on stdout (progress on stderr): branch,
-        /// head_before/after, parent, parent_head_before/after,
-        /// commits_fetched, description outcome, convergence, and unknowns.
-        /// Exit codes are unchanged (a parent-sync conflict still exits 5
-        /// after printing the receipt). With --continue: a small receipt
-        /// (branch and head after the sync completed).
-        #[arg(long)]
-        json: bool,
-
-        /// Refresh only the current branch head and metadata from the
-        /// remote; skip the parent sync. Reports `parent_synced: false`, and
-        /// `oak status` keeps showing that the branch still needs `oak pull`.
-        #[arg(long, conflicts_with_all = ["continue", "abort"])]
-        branch_only: bool,
-    },
+    Pull(PullArgs),
 
     /// Refresh the local copy of main
     ///
     /// Doesn't touch the working tree or merge anything. Useful for previewing
     /// what's new on main before deciding to `oak pull` or `oak merge`
-    Fetch {
-        /// Server URL. If omitted, OAK_REMOTE overrides the stored remote for this invocation.
-        #[arg(
-            long = "server",
-            short_alias = 'r',
-            alias = "remote",
-            value_name = "URL"
-        )]
-        remote: Option<String>,
-
-        /// Emit one JSON receipt on stdout (progress on stderr): local
-        /// `main` head before and after, and whether it moved.
-        #[arg(long)]
-        json: bool,
-    },
+    Fetch(FetchArgs),
 
     /// Discard uncommitted changes (reset to HEAD)
-    Reset {
-        /// Specific path to reset (file or directory). If omitted, resets entire working directory.
-        path: Option<PathBuf>,
-
-        /// Skip confirmation prompt (also -y/--yes)
-        #[arg(short, long, visible_short_alias = 'y', visible_alias = "yes")]
-        force: bool,
-
-        /// Emit one JSON receipt on stdout (the discard list goes to
-        /// stderr). Cannot prompt, so it requires --force.
-        #[arg(long)]
-        json: bool,
-    },
+    Reset(ResetArgs),
 
     /// Clone a repository from the server
     ///
@@ -567,45 +218,7 @@ pub(super) enum Commands {
     /// check the local checkout, `blob` inspects one blob on the remote, and
     /// `compact` rewrites an old local database in the current format.
     #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
-    Doctor {
-        #[command(subcommand)]
-        action: Option<DoctorCommands>,
-
-        /// Repository in ORG/REPO form
-        #[arg(long, value_name = "ORG/REPO", required = true)]
-        repo: Option<String>,
-
-        /// Server URL
-        #[arg(
-            long = "server",
-            short_alias = 'r',
-            alias = "remote",
-            value_name = "URL"
-        )]
-        remote: Option<String>,
-
-        /// Verification strength. Metadata checks graph/mapping structure;
-        /// physical existence/bytes require authentication, and byte proof
-        /// also requires explicit depth plus a chunk or byte budget.
-        #[arg(long, value_enum, default_value = "metadata")]
-        verify: commands::integrity::Verification,
-
-        /// Limit verification to the newest N commits.
-        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
-        depth: Option<u32>,
-
-        /// Maximum chunk objects to verify in this request.
-        #[arg(long, value_name = "N")]
-        max_chunks: Option<usize>,
-
-        /// Maximum object bytes to download in this request.
-        #[arg(long, value_name = "BYTES")]
-        max_bytes: Option<u64>,
-
-        /// Emit the structured content-integrity report
-        #[arg(long)]
-        json: bool,
-    },
+    Doctor(DoctorArgs),
 
     /// List the environment variables Oak reads
     ///
@@ -613,26 +226,17 @@ pub(super) enum Commands {
     /// dependency-honored ones (proxies, HOME, TMPDIR), their effective values
     /// (secrets as presence only), and background network behaviour
     #[command(alias = "env")]
-    Environment {
-        #[arg(long)]
-        json: bool,
-    },
+    Environment(EnvironmentArgs),
 
     /// Capture uncommitted changes without committing
-    Change {
-        #[command(subcommand)]
-        action: ChangeCommands,
-    },
+    Change(ChangeArgs),
 
     /// Manage Oak Pages sites (https://NAME.oak.page/)
     ///
     /// Oak Pages: static sites served at https://NAME.oak.page/ from a folder
     /// of a repo's main branch
     #[command(alias = "site")]
-    Page {
-        #[command(subcommand)]
-        action: SiteCommands,
-    },
+    Page(PageArgs),
 
     /// Manage a sparse (partial) checkout
     ///
@@ -644,14 +248,7 @@ pub(super) enum Commands {
     /// In a clone made with `--path`, a change fetches the checkout again, so
     /// commit and push first. `disable` is refused there: clone again with
     /// `--path /` for everything.
-    Sparse {
-        #[command(subcommand)]
-        action: Option<SparseCommands>,
-
-        /// Emit machine-readable JSON (for the default list view).
-        #[arg(long)]
-        json: bool,
-    },
+    Sparse(SparseArgs),
 
     /// Move and follow marks: named pointers to commits on main
     ///
@@ -660,28 +257,7 @@ pub(super) enum Commands {
     /// paths, moves the mark when the check passes, and deploys the move. A
     /// rollback moves it back. Marks live on the server; creating and
     /// changing them takes an organization owner or admin
-    Mark {
-        #[command(subcommand)]
-        action: MarkCommands,
-
-        /// The repository as OWNER/NAME, instead of this checkout's.
-        #[arg(long, value_name = "OWNER/NAME", global = true)]
-        repo: Option<String>,
-
-        /// Server URL (with --repo).
-        #[arg(
-            long = "server",
-            short_alias = 'r',
-            alias = "remote",
-            global = true,
-            value_name = "URL"
-        )]
-        remote: Option<String>,
-
-        /// Emit machine-readable JSON.
-        #[arg(long, global = true)]
-        json: bool,
-    },
+    Mark(MarkArgs),
 
     /// Read a repository's docs
     ///
@@ -689,31 +265,7 @@ pub(super) enum Commands {
     /// page is a Markdown or text file in the repository's docs folder, named
     /// by its path there without the extension (`oak docs merging`). Without
     /// --repo this reads Oak's own docs (oak/oak).
-    Docs {
-        /// The page to print, such as `merging` or `cli`.
-        page: Option<String>,
-
-        /// List the pages that contain every one of these words.
-        #[arg(long, short = 's', value_name = "WORDS", conflicts_with = "page")]
-        search: Option<String>,
-
-        /// The repository as OWNER/NAME (default: oak/oak).
-        #[arg(long, value_name = "OWNER/NAME")]
-        repo: Option<String>,
-
-        /// Server URL.
-        #[arg(
-            long = "server",
-            short_alias = 'r',
-            alias = "remote",
-            value_name = "URL"
-        )]
-        remote: Option<String>,
-
-        /// Emit machine-readable JSON.
-        #[arg(long)]
-        json: bool,
-    },
+    Docs(DocsArgs),
 
     /// Keep only the newest versions of files in a directory
     ///
@@ -721,65 +273,20 @@ pub(super) enum Commands {
     /// serving their content and reclaims the storage. Content an open branch
     /// head or a file outside the rule still uses is always kept. Rules
     /// live on the server; changing one needs an organization owner or admin.
-    Retention {
-        #[command(subcommand)]
-        action: Option<RetentionCommands>,
-
-        /// The repository as OWNER/NAME, instead of this checkout's.
-        #[arg(long, value_name = "OWNER/NAME", global = true)]
-        repo: Option<String>,
-
-        /// Server URL (with --repo).
-        #[arg(
-            long = "server",
-            short_alias = 'r',
-            alias = "remote",
-            global = true,
-            value_name = "URL"
-        )]
-        remote: Option<String>,
-
-        /// Emit machine-readable JSON.
-        #[arg(long, global = true)]
-        json: bool,
-    },
+    Retention(RetentionArgs),
 
     /// Encrypted files and folders
     ///
     /// Files in an encrypted path, and their names, are encrypted on this
     /// machine before they are sent, so the server can't read them. Everyone
     /// who reads the path needs its key as well as access to it.
-    Crypt {
-        #[command(subcommand)]
-        action: CryptCommands,
-
-        /// Emit machine-readable JSON.
-        #[arg(long, global = true)]
-        json: bool,
-    },
+    Crypt(CryptArgs),
 
     /// This machine's device key
     ///
     /// The key that encrypted paths give their keys to. One per machine; its
     /// private half never leaves it.
-    Device {
-        #[command(subcommand)]
-        action: DeviceCommands,
-
-        /// Server URL.
-        #[arg(
-            long = "server",
-            short_alias = 'r',
-            alias = "remote",
-            global = true,
-            value_name = "URL"
-        )]
-        remote: Option<String>,
-
-        /// Emit machine-readable JSON.
-        #[arg(long, global = true)]
-        json: bool,
-    },
+    Device(DeviceArgs),
 
     /// List a repo's path rules and the groups that own them
     ///
@@ -787,24 +294,7 @@ pub(super) enum Commands {
     /// there needs that group's approval (`required`, `advisory` or `off`),
     /// and who may read and write it. Rules live on the server; ones over
     /// paths you can't read aren't listed.
-    Access {
-        /// The repository as OWNER/NAME, instead of this checkout's.
-        #[arg(long, value_name = "OWNER/NAME")]
-        repo: Option<String>,
-
-        /// Server URL (with --repo).
-        #[arg(
-            long = "server",
-            short_alias = 'r',
-            alias = "remote",
-            value_name = "URL"
-        )]
-        remote: Option<String>,
-
-        /// Emit machine-readable JSON.
-        #[arg(long)]
-        json: bool,
-    },
+    Access(AccessArgs),
 
     /// Show who owns a path, or what this branch touches
     ///
@@ -812,59 +302,13 @@ pub(super) enum Commands {
     /// the rules the current branch touches, with their owner groups, approval
     /// settings and approval state (the same block is in `oak finish --json`
     /// and `oak merge --json`). Read-only.
-    Owners {
-        /// A repo-relative path.
-        #[arg(
-            value_name = "PATH",
-            required_unless_present = "branch",
-            conflicts_with = "branch"
-        )]
-        path: Option<String>,
-
-        /// The path rules the current branch touches.
-        #[arg(long)]
-        branch: bool,
-
-        /// The repository as OWNER/NAME, instead of this checkout's.
-        #[arg(long, value_name = "OWNER/NAME", conflicts_with = "branch")]
-        repo: Option<String>,
-
-        /// Server URL (with --repo).
-        #[arg(
-            long = "server",
-            short_alias = 'r',
-            alias = "remote",
-            value_name = "URL"
-        )]
-        remote: Option<String>,
-
-        /// Emit machine-readable JSON.
-        #[arg(long)]
-        json: bool,
-    },
+    Owners(OwnersArgs),
 
     /// List the groups you're in
     ///
     /// The groups you're in, across your orgs (or in --org). The one this
     /// checkout works as (`oak group switch`) is marked with `*`.
-    Groups {
-        /// Only this org's groups (default: all of yours).
-        #[arg(long, value_name = "ORG")]
-        org: Option<String>,
-
-        /// Server URL (defaults to OAK_REMOTE, then oak.space).
-        #[arg(
-            long = "server",
-            short_alias = 'r',
-            alias = "remote",
-            value_name = "URL"
-        )]
-        remote: Option<String>,
-
-        /// Emit machine-readable JSON.
-        #[arg(long)]
-        json: bool,
-    },
+    Groups(GroupsArgs),
 
     /// Manage an org's groups and their repo access
     ///
@@ -875,70 +319,20 @@ pub(super) enum Commands {
     /// org has the built-in `public` (anyone) and `members` (everyone in the
     /// org). `oak team` is the old name.
     #[command(alias = "team")]
-    Group {
-        #[command(subcommand)]
-        action: GroupCommands,
-
-        /// The org (default: this checkout's).
-        #[arg(long, global = true, value_name = "ORG")]
-        org: Option<String>,
-
-        /// Server URL (defaults to OAK_REMOTE, then oak.space).
-        #[arg(
-            long = "server",
-            short_alias = 'r',
-            alias = "remote",
-            global = true,
-            value_name = "URL"
-        )]
-        remote: Option<String>,
-
-        /// Emit machine-readable JSON.
-        #[arg(long, global = true)]
-        json: bool,
-    },
+    Group(GroupArgs),
 
     /// List a directory on the remote
     ///
     /// List a directory on the remote without a clone or checkout change (e.g.
     /// a directory outside a partial checkout). Permission-filtered by the
     /// server; never changes refs or the working tree.
-    Ls {
-        /// Repo-relative directory (default: the repo root).
-        #[arg(default_value = "")]
-        path: String,
-        /// Required: list the remote (there is no local `oak ls`).
-        #[arg(long)]
-        remote: bool,
-        /// Remote branch name or full commit hash.
-        #[arg(long, default_value = "main")]
-        rev: String,
-        /// Stop after this many entries (the JSON says `truncated`).
-        #[arg(long, default_value_t = 1000)]
-        max_entries: usize,
-        #[arg(long)]
-        json: bool,
-    },
+    Ls(LsArgs),
 
     /// Print one file from the remote
     ///
     /// Print one file from the remote, hash-verified against the pinned commit
     /// (same as `oak doctor file --remote`). Read-only.
-    Cat {
-        /// Repo-relative file path.
-        path: String,
-        /// Required: read from the remote.
-        #[arg(long)]
-        remote: bool,
-        /// Remote branch name or full commit hash.
-        #[arg(long, default_value = "main")]
-        rev: String,
-        /// Maximum bytes to read; a larger file is reported, not printed.
-        #[arg(long, default_value_t = 16 * 1024 * 1024, value_parser = clap::value_parser!(u64).range(1..=268435456))]
-        max_bytes: u64,
-        #[arg(long)]
-        json: bool,
-    },
+    Cat(CatArgs),
 
     /// Approve a branch's changes in paths your groups own
     ///
@@ -952,41 +346,7 @@ pub(super) enum Commands {
     /// (`OAK_API_KEY=<key> oak approve`). `oak login` tokens, ordinary keys and
     /// org agents' keys are refused. With no --path, approves every touched
     /// rule you may. Run from a checkout, or name the target with --repo.
-    Approve {
-        /// The branch (defaults to the current one).
-        #[arg(value_name = "BRANCH", conflicts_with = "branch_flag")]
-        branch: Option<String>,
-
-        /// The branch, as `--repo` targets take it.
-        #[arg(long = "branch", value_name = "NAME")]
-        branch_flag: Option<String>,
-
-        /// Approve one path rule, named by its path (a directory or file).
-        #[arg(long = "path", value_name = "PATH")]
-        boundary: Option<String>,
-
-        /// The head you reviewed (defaults to this checkout's); a branch that
-        /// has moved since is refused.
-        #[arg(long, value_name = "HASH")]
-        head: Option<String>,
-
-        /// The repository as OWNER/NAME, instead of this checkout's.
-        #[arg(long, value_name = "OWNER/NAME")]
-        repo: Option<String>,
-
-        /// Server URL (with --repo).
-        #[arg(
-            long = "server",
-            short_alias = 'r',
-            alias = "remote",
-            value_name = "URL"
-        )]
-        remote: Option<String>,
-
-        /// Emit machine-readable JSON.
-        #[arg(long)]
-        json: bool,
-    },
+    Approve(ApproveArgs),
 
     /// Publish a git history to a new repo on the server
     ///
@@ -999,53 +359,7 @@ pub(super) enum Commands {
     ///
     /// When it finishes, `oak clone ORG/REPO --shallow` gives you a checkout.
     /// To convert a git checkout in place instead, use `oak init --import-git`.
-    Import {
-        /// The git repository to import (a working tree or a bare repository).
-        path: PathBuf,
-
-        /// The new repository on the server, as ORG/REPO. It's created if it
-        /// doesn't exist, and must not already have history.
-        #[arg(long, value_name = "ORG/REPO")]
-        repo: String,
-
-        /// Server URL.
-        #[arg(
-            long = "server",
-            short_alias = 'r',
-            alias = "remote",
-            value_name = "URL"
-        )]
-        remote: Option<String>,
-
-        /// Where to keep the import's scratch store and resume state
-        /// (default: a directory under your cache directory). Removed when
-        /// the import finishes.
-        #[arg(long, value_name = "DIR")]
-        scratch: Option<PathBuf>,
-
-        /// Close a window once it holds this many commits.
-        #[arg(long, default_value_t = crate::commands::import::DEFAULT_WINDOW_COMMITS,
-              value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=100_000))]
-        window_commits: usize,
-
-        /// Close a window once it holds this many megabytes of new file content.
-        #[arg(long, default_value_t = 1024,
-              value_parser = clap::value_parser!(u64).range(1..=25_600))]
-        window_mb: u64,
-
-        /// Convert the history and report what would be uploaded, with the
-        /// time each phase took, without contacting the server.
-        #[arg(long)]
-        dry_run: bool,
-
-        /// With --dry-run, stop after this many commits (for measuring).
-        #[arg(long, hide = true, requires = "dry_run")]
-        max_commits: Option<usize>,
-
-        /// Emit one JSON receipt on stdout; progress goes to stderr.
-        #[arg(long)]
-        json: bool,
-    },
+    Import(ImportArgs),
 
     /// Export history into a git repository
     ///
@@ -1056,140 +370,31 @@ pub(super) enum Commands {
     /// the branch keep both parents, so a history imported from git exports
     /// back to the same commits. Every tracked file is written, whatever
     /// .gitignore or your git hooks say.
-    Export {
-        /// Destination directory for the new git repo (created if missing).
-        dest: PathBuf,
-
-        /// Oak branch to export (default: current branch).
-        #[arg(short, long)]
-        branch: Option<String>,
-
-        /// Name to use for the resulting git branch (default: same as the
-        /// oak branch). Pass `main` if you want the export to land on
-        /// git's conventional default.
-        #[arg(long = "git-branch")]
-        git_branch: Option<String>,
-
-        /// Write into a destination that isn't empty. In an existing git
-        /// repository this overwrites the branch and leaves its files alone.
-        #[arg(short, long, conflicts_with = "tree_only")]
-        force: bool,
-
-        /// Write this encrypted path as plaintext (encrypted paths are left
-        /// out otherwise). Needs its key here. Repeatable
-        #[arg(long, value_name = "PATH", conflicts_with = "tree_only")]
-        decrypt: Vec<String>,
-
-        /// Materialize exactly one pinned tree (no history replay, no git):
-        /// every file is hash-verified before the staged directory is renamed
-        /// into DEST. DEST must be absent or an empty directory. Requires --at.
-        #[arg(long, requires = "at", conflicts_with_all = ["branch", "git_branch"])]
-        tree_only: bool,
-
-        /// Commit to materialize with --tree-only: HEAD or a full 64-character hash
-        #[arg(long, requires = "tree_only")]
-        at: Option<String>,
-
-        /// --tree-only: maximum files before refusing (nothing is written)
-        #[arg(long, requires = "tree_only",
-              default_value_t = oak_core::sqlite::tree_inspect::DEFAULT_TREE_MAX_FILES,
-              value_parser = clap::value_parser!(u64).range(1..=10_000_000))]
-        max_files: u64,
-
-        /// --tree-only: maximum total logical bytes before refusing
-        #[arg(long, requires = "tree_only",
-              default_value_t = oak_core::sqlite::tree_inspect::DEFAULT_TREE_MAX_BYTES,
-              value_parser = clap::value_parser!(u64).range(0..=1_099_511_627_776))]
-        max_bytes: u64,
-
-        /// --tree-only: emit one machine-readable export receipt
-        #[arg(long, requires = "tree_only")]
-        json: bool,
-    },
+    Export(ExportArgs),
 
     /// Upgrade oak to the latest version
     ///
     /// Downloads the latest release from oak.space and checks its signature
     /// before replacing this binary. There is one release line.
-    Upgrade {
-        /// Skip confirmation prompt (also -y/--yes)
-        #[arg(short, long, visible_short_alias = 'y', visible_alias = "yes")]
-        force: bool,
-        /// Ignored: there is one release line now. Accepted so scripts that
-        /// still pass it keep working.
-        #[arg(long, hide = true, value_name = "CHANNEL")]
-        channel: Option<String>,
-        /// Ignored, like `--channel`.
-        #[arg(long, hide = true)]
-        canary: bool,
-    },
+    Upgrade(UpgradeArgs),
 
     /// Log in to an Oak server
-    Login {
-        /// Server URL
-        #[arg(
-            long = "server",
-            short_alias = 'r',
-            alias = "remote",
-            value_name = "URL"
-        )]
-        remote: Option<String>,
-    },
+    Login(LoginArgs),
 
     /// Log out of an Oak server
-    Logout {
-        /// Server URL
-        #[arg(
-            long = "server",
-            short_alias = 'r',
-            alias = "remote",
-            value_name = "URL"
-        )]
-        remote: Option<String>,
-    },
+    Logout(LogoutArgs),
 
     /// Print the logged-in username for an Oak server
-    Whoami {
-        /// Server URL
-        #[arg(
-            long = "server",
-            short_alias = 'r',
-            alias = "remote",
-            value_name = "URL"
-        )]
-        remote: Option<String>,
-
-        /// Emit machine-readable JSON (`remote`, `username`, `device`).
-        #[arg(long)]
-        json: bool,
-    },
+    Whoami(WhoamiArgs),
 
     /// List, move, or change the visibility of repositories
-    Repo {
-        #[command(subcommand)]
-        action: RepoCommands,
-    },
+    Repo(RepoArgs),
 
     /// Inspect credentials and account identity (read-only)
-    Auth {
-        #[command(subcommand)]
-        action: AuthCommands,
-    },
+    Auth(AuthArgs),
 
     /// Open the repository in the web browser
-    Open {
-        /// Print the URL instead of launching a browser
-        #[arg(long, conflicts_with = "json")]
-        print: bool,
-
-        /// Emit the URL and repository identity as JSON without launching a browser
-        #[arg(long)]
-        json: bool,
-
-        /// Open the Oak Pages site NAME (https://NAME.oak.page/) instead
-        #[arg(long, value_name = "NAME", alias = "site")]
-        page: Option<String>,
-    },
+    Open(OpenArgs),
 
     /// Send feedback or a feature request to the Oak team
     ///
@@ -1200,48 +405,7 @@ pub(super) enum Commands {
     /// optional — pass --email, set OAK_EMAIL, or answer the one-time
     /// interactive prompt (cached in ~/.config/oak/feedback.json).
     #[command(alias = "feature-request")]
-    Feedback {
-        /// Feedback text to send
-        #[arg(
-            short = 'm',
-            long = "message",
-            value_name = "TEXT",
-            conflicts_with = "file"
-        )]
-        message: Option<String>,
-
-        /// Read the feedback text from a UTF-8 file, or '-' for stdin
-        #[arg(long, value_name = "FILE")]
-        file: Option<String>,
-
-        /// Contact email so the team can follow up (optional; defaults to
-        /// OAK_EMAIL, then the cached address in ~/.config/oak/feedback.json)
-        #[arg(long, value_name = "EMAIL")]
-        email: Option<String>,
-
-        /// Name to attribute the feedback to (defaults to your Oak identity)
-        #[arg(long, value_name = "NAME")]
-        name: Option<String>,
-
-        /// Short title for the request
-        #[arg(long, value_name = "TITLE")]
-        title: Option<String>,
-
-        /// Server base URL (default: OAK_REMOTE, then the current repo's
-        /// remote, then https://oak.space)
-        #[arg(
-            long = "server",
-            short_alias = 'r',
-            alias = "remote",
-            value_name = "URL"
-        )]
-        remote: Option<String>,
-
-        /// Emit a machine-readable JSON result:
-        /// {"id": ..., "ref": "fb-N", "status": ...}
-        #[arg(long)]
-        json: bool,
-    },
+    Feedback(FeedbackArgs),
 
     /// Print or install a shell-completion script for `oak`.
     ///
@@ -1258,16 +422,7 @@ pub(super) enum Commands {
     ///
     /// elvish and powershell can be printed but not installed.
     #[command(verbatim_doc_comment)]
-    Completions {
-        /// Shell to generate completions for.
-        #[arg(value_name = "SHELL", required_unless_present = "install")]
-        shell: Option<clap_complete::Shell>,
-
-        /// Write the script to your shell's completions directory instead of
-        /// printing it.
-        #[arg(long)]
-        install: bool,
-    },
+    Completions(CompletionsArgs),
 
     /// Split a branch's commits into independent branches
     ///
@@ -1299,21 +454,7 @@ pub(super) enum Commands {
     ///   pick aabbcc
     ///   EOF
     #[command(alias = "histedit", verbatim_doc_comment)]
-    Split {
-        /// Edit this branch instead of the current one.
-        #[arg(long, value_name = "BRANCH")]
-        from: Option<String>,
-        /// Apply a todo-list plan non-interactively (file path, or `-` for stdin).
-        #[arg(long, value_name = "FILE")]
-        plan: Option<String>,
-        /// Print the resulting branch/commit structure without writing anything.
-        #[arg(long)]
-        dry_run: bool,
-        /// With --plan: emit one JSON receipt on stdout (the branches the
-        /// plan wrote and their heads; `written: false` for --dry-run).
-        #[arg(long, requires = "plan")]
-        json: bool,
-    },
+    Split(SplitArgs),
 
     /// Manage the bundled agent skill
     ///
@@ -1321,10 +462,1010 @@ pub(super) enum Commands {
     /// format that teaches coding agents like Claude Code how to drive Oak. The
     /// files are baked into this binary, so the installed skill always
     /// documents the CLI version that wrote it
-    Skill {
-        #[command(subcommand)]
-        action: SkillCommands,
-    },
+    Skill(SkillArgs),
+}
+
+#[derive(Args)]
+pub(super) struct InitArgs {
+    /// Directory to initialize (defaults to current directory)
+    pub(super) path: Option<PathBuf>,
+
+    /// Emit one JSON receipt on stdout (never prompts): the repository
+    /// path, the branch it starts on, and commits imported from git.
+    #[arg(long)]
+    pub(super) json: bool,
+
+    /// Import the history of the git repository in this directory
+    /// without asking. Required to import when there is no terminal.
+    #[arg(long, conflicts_with = "no_import_git")]
+    pub(super) import_git: bool,
+
+    /// Start an empty repository beside an existing `.git` without asking.
+    #[arg(long)]
+    pub(super) no_import_git: bool,
+}
+
+#[derive(Args)]
+pub(super) struct CommitArgs {
+    /// Commit only changes under these paths (files or directories).
+    /// With no paths, every change in the working tree is committed.
+    pub(super) paths: Vec<PathBuf>,
+
+    /// Refused compatibility flag: Oak commits are messageless; use `oak desc "..."` (or `oak desc --file`).
+    #[arg(short = 'm', long = "message", value_name = "TEXT")]
+    pub(super) message: Option<String>,
+
+    /// Skip pre-commit and post-commit hooks for this commit
+    #[arg(long)]
+    pub(super) no_verify: bool,
+
+    /// Commit files that leave an encrypted path, which stores them in
+    /// plaintext
+    #[arg(long)]
+    pub(super) allow_decrypt: bool,
+
+    /// After checkpointing locally, explicitly publish pending branch commits
+    #[arg(long)]
+    pub(super) push: bool,
+
+    /// Emit machine-readable JSON
+    #[arg(long)]
+    pub(super) json: bool,
+
+    /// Suppress human success/no-op text
+    #[arg(long)]
+    pub(super) quiet: bool,
+}
+
+#[derive(Args)]
+pub(super) struct MergeArgs {
+    /// Continue a merge after resolving conflicts
+    #[arg(long)]
+    pub(super) r#continue: bool,
+
+    /// Abort a merge in progress
+    #[arg(long)]
+    pub(super) abort: bool,
+
+    /// Preview the merge without pushing or changing files or branches.
+    /// Verifies main's head against the remote first (one request; main
+    /// is fetched only when it moved) so the verdict is certified
+    /// against the main this merge would land on.
+    #[arg(long)]
+    pub(super) dry_run: bool,
+
+    /// With --dry-run: make no network request. The prediction then
+    /// uses local main as it is and is reported uncertified (exit 7).
+    #[arg(long, requires = "dry_run")]
+    pub(super) offline: bool,
+
+    /// Branch to merge (defaults to current branch)
+    pub(super) branch: Option<String>,
+
+    /// Emit machine-readable JSON. With --dry-run this emits the merge
+    /// prediction; otherwise it emits the actual server merge result.
+    #[arg(long)]
+    pub(super) json: bool,
+
+    /// Merge without the approvals that path rules require (the merge
+    /// API's `?force=1`). Only an org admin can, and only where the
+    /// repo's approval policy lets a credential do it; otherwise the
+    /// refusal says where approvals are forced (often the branch page).
+    #[arg(long)]
+    pub(super) force: bool,
+
+    /// Accepted so older scripts keep working; it changes nothing: no
+    /// check holds a merge back, so there is nothing to wait for. (It still takes an optional number of
+    /// minutes: put BRANCH before it, `oak merge BRANCH --wait`.)
+    #[arg(
+        long,
+        hide = true,
+        value_name = "MINUTES",
+        num_args = 0..=1,
+        default_missing_value = "30",
+        value_parser = parse_merge_wait_minutes
+    )]
+    pub(super) wait: Option<u64>,
+}
+
+#[derive(Args)]
+pub(super) struct SwitchArgs {
+    /// Branch name or commit hash. Omit to pick a branch interactively.
+    pub(super) name: Option<String>,
+
+    /// Create a new branch and switch to it. Omit NAME to generate one.
+    #[arg(short = 'c', long = "create")]
+    pub(super) create: bool,
+
+    /// Start from latest available main cleanly, discarding current working-tree changes
+    #[arg(long)]
+    pub(super) clean: bool,
+
+    /// Deprecated alias for --clean when creating a branch.
+    #[arg(long, hide = true)]
+    pub(super) discard: bool,
+
+    /// Detach HEAD at the given commit (treat name as commit hash)
+    #[arg(short, long)]
+    pub(super) detach: bool,
+
+    /// Accepted for symmetry with `oak branch ... --remote`; behaves
+    /// exactly like plain `oak switch NAME`, which already fetches NAME
+    /// from the configured remote when it is not available locally.
+    #[arg(long, requires = "name", conflicts_with_all = ["create", "detach"])]
+    pub(super) remote: bool,
+
+    /// Emit one JSON receipt on stdout (progress on stderr): the branch
+    /// and head now checked out, and the ones before. Needs NAME or -c
+    /// (the interactive picker cannot run under --json).
+    #[arg(long)]
+    pub(super) json: bool,
+}
+
+#[derive(Args)]
+pub(super) struct CloseArgs {
+    /// Branch name, or BRANCH@FULL_HEAD (repeatable with --remote --json)
+    #[arg(value_name = "NAME")]
+    pub(super) names: Vec<String>,
+
+    /// Close the branch on the configured remote without switching to it
+    #[arg(long)]
+    pub(super) remote: bool,
+
+    /// Explicit audit reason for closing the branch
+    #[arg(long, value_name = "REASON")]
+    pub(super) reason: Option<String>,
+
+    /// Emit machine-readable JSON
+    #[arg(long)]
+    pub(super) json: bool,
+}
+
+#[derive(Args)]
+pub(super) struct DescArgs {
+    /// New description
+    #[arg(conflicts_with = "file")]
+    pub(super) description: Option<String>,
+
+    /// Read description from a UTF-8 file, or '-' for stdin
+    #[arg(long, value_name = "FILE")]
+    pub(super) file: Option<String>,
+
+    /// Emit a JSON receipt: branch, description, local_saved, and
+    /// remote_synced (true/false/"unknown"/"not_linked") with retry guidance
+    #[arg(long)]
+    pub(super) json: bool,
+
+    /// Append the text (inline or --file) to the current description,
+    /// after a blank line (the existing text is kept byte for byte).
+    /// Refuses (`description_stale`, with a machine `state`) instead of
+    /// overwriting when the local description is pending or differs from
+    /// the remote one (exit 5), or when the remote copy cannot be read
+    /// (`remote_unverified`, exit 6, retryable); the error names the
+    /// exact refresh command.
+    #[arg(long)]
+    pub(super) append: bool,
+
+    /// Set the note only key holders of the encrypted path PATH can read.
+    /// The rest of the description stays
+    #[arg(long, value_name = "PATH", conflicts_with = "append")]
+    pub(super) private: Option<String>,
+}
+
+#[derive(Args)]
+pub(super) struct WorktreeArgs {
+    #[command(subcommand)]
+    pub(super) action: WorktreeCommands,
+}
+
+#[derive(Args)]
+pub(super) struct FinishArgs {
+    /// Branch description to save before finishing.
+    #[arg(long, conflicts_with = "desc_file")]
+    pub(super) desc: Option<String>,
+
+    /// Read branch description from a UTF-8 file, or '-' for stdin.
+    #[arg(long = "desc-file", value_name = "FILE")]
+    pub(super) desc_file: Option<String>,
+
+    /// Keep the worktree after finishing.
+    #[arg(long)]
+    pub(super) keep_worktree: bool,
+
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    pub(super) json: bool,
+}
+
+#[derive(Args)]
+pub(super) struct BranchArgs {
+    /// Emit machine-readable JSON. With no subcommand, lists branches.
+    #[arg(long)]
+    pub(super) json: bool,
+
+    /// Print the current branch name, compatible with git branch --show-current
+    #[arg(long)]
+    pub(super) show_current: bool,
+
+    #[command(subcommand)]
+    pub(super) action: Option<BranchCommands>,
+}
+
+#[derive(Args)]
+pub(super) struct AgentArgs {
+    #[command(subcommand)]
+    pub(super) action: AgentCommands,
+}
+
+#[derive(Args)]
+pub(super) struct ConflictArgs {
+    #[command(subcommand)]
+    pub(super) action: ConflictCommands,
+}
+
+#[derive(Args)]
+pub(super) struct RestoreArgs {
+    /// Paths to restore (restores everything if omitted)
+    pub(super) paths: Vec<PathBuf>,
+
+    /// Source commit hash or HEAD to restore from (defaults to HEAD)
+    #[arg(short, long)]
+    pub(super) source: Option<String>,
+
+    /// Skip confirmation prompt (also -y/--yes)
+    #[arg(short, long, visible_short_alias = 'y', visible_alias = "yes")]
+    pub(super) force: bool,
+
+    /// Emit one JSON receipt on stdout (the discard list goes to
+    /// stderr). Cannot prompt, so it requires --force.
+    #[arg(long)]
+    pub(super) json: bool,
+}
+
+#[derive(Args)]
+pub(super) struct StatusArgs {
+    /// Emit machine-readable JSON
+    #[arg(long)]
+    pub(super) json: bool,
+
+    /// Emit bounded machine-readable JSON with recall metadata (implies
+    /// --json)
+    #[arg(long, conflicts_with_all = ["porcelain", "short"])]
+    pub(super) compact: bool,
+
+    /// Emit stable compact changed-path rows for scripts
+    #[arg(long, conflicts_with = "json")]
+    pub(super) porcelain: bool,
+
+    /// Alias for --porcelain, compatible with git status --short
+    #[arg(short = 's', long = "short", conflicts_with = "json")]
+    pub(super) short: bool,
+
+    /// Apply pending remote-merge branch reconciliation before printing
+    #[arg(long, conflicts_with_all = ["porcelain", "short"])]
+    pub(super) reconcile: bool,
+
+    /// Add a `fingerprint` object to the --json document — the same
+    /// read-only working-tree identity as `oak diff --json
+    /// --fingerprint` (the id `oak change capture` would record)
+    #[arg(long, requires = "json")]
+    pub(super) fingerprint: bool,
+}
+
+#[derive(Args)]
+pub(super) struct PushArgs {
+    /// Server URL. If omitted, OAK_REMOTE overrides the stored remote for this invocation.
+    #[arg(
+        long = "server",
+        short_alias = 'r',
+        alias = "remote",
+        value_name = "URL"
+    )]
+    pub(super) remote: Option<String>,
+
+    /// Force push: overwrite remote history even when diverged
+    #[arg(short, long)]
+    pub(super) force: bool,
+
+    /// Link a not-yet-linked repo to ORG/REPO without the interactive
+    /// org picker. ORG must be an existing organization slug; the repo
+    /// is created on the server if it doesn't exist. Lets scripted /
+    /// agent pushes (no TTY) link a fresh repo on first push.
+    #[arg(long = "repo", value_name = "ORG/REPO", env = "OAK_REPO")]
+    pub(super) repo: Option<String>,
+
+    /// Emit one machine-readable result after publication succeeds.
+    #[arg(long)]
+    pub(super) json: bool,
+
+    /// Read-only: report what push would send (outgoing commits with
+    /// parent/merge-parent edges, trees, and which referenced blobs the
+    /// server already has) using push's own planner, bound to the local
+    /// head and the observed server heads. The blob fields report server
+    /// presence, not the upload set: push may still send present blobs
+    /// inline (small operations) or re-upload blobs lacking verified
+    /// receipts. `transport` names how push would publish the plan and
+    /// `publication_blocked` is set when push would refuse it. Sends no
+    /// mutating request. Output is JSON. Before a first push, pass
+    /// --repo ORG/REPO for the destination; nothing is linked or created.
+    #[arg(long)]
+    pub(super) plan: bool,
+}
+
+#[derive(Args)]
+pub(super) struct PullArgs {
+    /// Server URL. If omitted, OAK_REMOTE overrides the stored remote for this invocation.
+    #[arg(
+        long = "server",
+        short_alias = 'r',
+        alias = "remote",
+        value_name = "URL"
+    )]
+    pub(super) remote: Option<String>,
+
+    /// Force pull: discard local commits not on remote and sync with remote HEAD
+    #[arg(short, long)]
+    pub(super) force: bool,
+
+    /// Continue a parent-sync after resolving conflicts
+    #[arg(long)]
+    pub(super) r#continue: bool,
+
+    /// Abort a parent-sync in progress, or recover from an interrupted
+    /// working-tree update without pulling (with --json: one receipt of
+    /// what was written back, removed, and left untouched)
+    #[arg(long)]
+    pub(super) abort: bool,
+
+    /// Emit one JSON receipt on stdout (progress on stderr): branch,
+    /// head_before/after, parent, parent_head_before/after,
+    /// commits_fetched, description outcome, convergence, and unknowns.
+    /// Exit codes are unchanged (a parent-sync conflict still exits 5
+    /// after printing the receipt). With --continue: a small receipt
+    /// (branch and head after the sync completed).
+    #[arg(long)]
+    pub(super) json: bool,
+
+    /// Refresh only the current branch head and metadata from the
+    /// remote; skip the parent sync. Reports `parent_synced: false`, and
+    /// `oak status` keeps showing that the branch still needs `oak pull`.
+    #[arg(long, conflicts_with_all = ["continue", "abort"])]
+    pub(super) branch_only: bool,
+}
+
+#[derive(Args)]
+pub(super) struct FetchArgs {
+    /// Server URL. If omitted, OAK_REMOTE overrides the stored remote for this invocation.
+    #[arg(
+        long = "server",
+        short_alias = 'r',
+        alias = "remote",
+        value_name = "URL"
+    )]
+    pub(super) remote: Option<String>,
+
+    /// Emit one JSON receipt on stdout (progress on stderr): local
+    /// `main` head before and after, and whether it moved.
+    #[arg(long)]
+    pub(super) json: bool,
+}
+
+#[derive(Args)]
+pub(super) struct ResetArgs {
+    /// Specific path to reset (file or directory). If omitted, resets entire working directory.
+    pub(super) path: Option<PathBuf>,
+
+    /// Skip confirmation prompt (also -y/--yes)
+    #[arg(short, long, visible_short_alias = 'y', visible_alias = "yes")]
+    pub(super) force: bool,
+
+    /// Emit one JSON receipt on stdout (the discard list goes to
+    /// stderr). Cannot prompt, so it requires --force.
+    #[arg(long)]
+    pub(super) json: bool,
+}
+
+#[derive(Args)]
+pub(super) struct DoctorArgs {
+    #[command(subcommand)]
+    pub(super) action: Option<DoctorCommands>,
+
+    /// Repository in ORG/REPO form
+    #[arg(long, value_name = "ORG/REPO", required = true)]
+    pub(super) repo: Option<String>,
+
+    /// Server URL
+    #[arg(
+        long = "server",
+        short_alias = 'r',
+        alias = "remote",
+        value_name = "URL"
+    )]
+    pub(super) remote: Option<String>,
+
+    /// Verification strength. Metadata checks graph/mapping structure;
+    /// physical existence/bytes require authentication, and byte proof
+    /// also requires explicit depth plus a chunk or byte budget.
+    #[arg(long, value_enum, default_value = "metadata")]
+    pub(super) verify: commands::integrity::Verification,
+
+    /// Limit verification to the newest N commits.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+    pub(super) depth: Option<u32>,
+
+    /// Maximum chunk objects to verify in this request.
+    #[arg(long, value_name = "N")]
+    pub(super) max_chunks: Option<usize>,
+
+    /// Maximum object bytes to download in this request.
+    #[arg(long, value_name = "BYTES")]
+    pub(super) max_bytes: Option<u64>,
+
+    /// Emit the structured content-integrity report
+    #[arg(long)]
+    pub(super) json: bool,
+}
+
+#[derive(Args)]
+pub(super) struct EnvironmentArgs {
+    #[arg(long)]
+    pub(super) json: bool,
+}
+
+#[derive(Args)]
+pub(super) struct ChangeArgs {
+    #[command(subcommand)]
+    pub(super) action: ChangeCommands,
+}
+
+#[derive(Args)]
+pub(super) struct PageArgs {
+    #[command(subcommand)]
+    pub(super) action: SiteCommands,
+}
+
+#[derive(Args)]
+pub(super) struct SparseArgs {
+    #[command(subcommand)]
+    pub(super) action: Option<SparseCommands>,
+
+    /// Emit machine-readable JSON (for the default list view).
+    #[arg(long)]
+    pub(super) json: bool,
+}
+
+#[derive(Args)]
+pub(super) struct MarkArgs {
+    #[command(subcommand)]
+    pub(super) action: MarkCommands,
+
+    /// The repository as OWNER/NAME, instead of this checkout's.
+    #[arg(long, value_name = "OWNER/NAME", global = true)]
+    pub(super) repo: Option<String>,
+
+    /// Server URL (with --repo).
+    #[arg(
+        long = "server",
+        short_alias = 'r',
+        alias = "remote",
+        global = true,
+        value_name = "URL"
+    )]
+    pub(super) remote: Option<String>,
+
+    /// Emit machine-readable JSON.
+    #[arg(long, global = true)]
+    pub(super) json: bool,
+}
+
+#[derive(Args)]
+pub(super) struct DocsArgs {
+    /// The page to print, such as `merging` or `cli`.
+    pub(super) page: Option<String>,
+
+    /// List the pages that contain every one of these words.
+    #[arg(long, short = 's', value_name = "WORDS", conflicts_with = "page")]
+    pub(super) search: Option<String>,
+
+    /// The repository as OWNER/NAME (default: oak/oak).
+    #[arg(long, value_name = "OWNER/NAME")]
+    pub(super) repo: Option<String>,
+
+    /// Server URL.
+    #[arg(
+        long = "server",
+        short_alias = 'r',
+        alias = "remote",
+        value_name = "URL"
+    )]
+    pub(super) remote: Option<String>,
+
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    pub(super) json: bool,
+}
+
+#[derive(Args)]
+pub(super) struct RetentionArgs {
+    #[command(subcommand)]
+    pub(super) action: Option<RetentionCommands>,
+
+    /// The repository as OWNER/NAME, instead of this checkout's.
+    #[arg(long, value_name = "OWNER/NAME", global = true)]
+    pub(super) repo: Option<String>,
+
+    /// Server URL (with --repo).
+    #[arg(
+        long = "server",
+        short_alias = 'r',
+        alias = "remote",
+        global = true,
+        value_name = "URL"
+    )]
+    pub(super) remote: Option<String>,
+
+    /// Emit machine-readable JSON.
+    #[arg(long, global = true)]
+    pub(super) json: bool,
+}
+
+#[derive(Args)]
+pub(super) struct CryptArgs {
+    #[command(subcommand)]
+    pub(super) action: CryptCommands,
+
+    /// Emit machine-readable JSON.
+    #[arg(long, global = true)]
+    pub(super) json: bool,
+}
+
+#[derive(Args)]
+pub(super) struct DeviceArgs {
+    #[command(subcommand)]
+    pub(super) action: DeviceCommands,
+
+    /// Server URL.
+    #[arg(
+        long = "server",
+        short_alias = 'r',
+        alias = "remote",
+        global = true,
+        value_name = "URL"
+    )]
+    pub(super) remote: Option<String>,
+
+    /// Emit machine-readable JSON.
+    #[arg(long, global = true)]
+    pub(super) json: bool,
+}
+
+#[derive(Args)]
+pub(super) struct AccessArgs {
+    /// The repository as OWNER/NAME, instead of this checkout's.
+    #[arg(long, value_name = "OWNER/NAME")]
+    pub(super) repo: Option<String>,
+
+    /// Server URL (with --repo).
+    #[arg(
+        long = "server",
+        short_alias = 'r',
+        alias = "remote",
+        value_name = "URL"
+    )]
+    pub(super) remote: Option<String>,
+
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    pub(super) json: bool,
+}
+
+#[derive(Args)]
+pub(super) struct OwnersArgs {
+    /// A repo-relative path.
+    #[arg(
+        value_name = "PATH",
+        required_unless_present = "branch",
+        conflicts_with = "branch"
+    )]
+    pub(super) path: Option<String>,
+
+    /// The path rules the current branch touches.
+    #[arg(long)]
+    pub(super) branch: bool,
+
+    /// The repository as OWNER/NAME, instead of this checkout's.
+    #[arg(long, value_name = "OWNER/NAME", conflicts_with = "branch")]
+    pub(super) repo: Option<String>,
+
+    /// Server URL (with --repo).
+    #[arg(
+        long = "server",
+        short_alias = 'r',
+        alias = "remote",
+        value_name = "URL"
+    )]
+    pub(super) remote: Option<String>,
+
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    pub(super) json: bool,
+}
+
+#[derive(Args)]
+pub(super) struct GroupsArgs {
+    /// Only this org's groups (default: all of yours).
+    #[arg(long, value_name = "ORG")]
+    pub(super) org: Option<String>,
+
+    /// Server URL (defaults to OAK_REMOTE, then oak.space).
+    #[arg(
+        long = "server",
+        short_alias = 'r',
+        alias = "remote",
+        value_name = "URL"
+    )]
+    pub(super) remote: Option<String>,
+
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    pub(super) json: bool,
+}
+
+#[derive(Args)]
+pub(super) struct GroupArgs {
+    #[command(subcommand)]
+    pub(super) action: GroupCommands,
+
+    /// The org (default: this checkout's).
+    #[arg(long, global = true, value_name = "ORG")]
+    pub(super) org: Option<String>,
+
+    /// Server URL (defaults to OAK_REMOTE, then oak.space).
+    #[arg(
+        long = "server",
+        short_alias = 'r',
+        alias = "remote",
+        global = true,
+        value_name = "URL"
+    )]
+    pub(super) remote: Option<String>,
+
+    /// Emit machine-readable JSON.
+    #[arg(long, global = true)]
+    pub(super) json: bool,
+}
+
+#[derive(Args)]
+pub(super) struct LsArgs {
+    /// Repo-relative directory (default: the repo root).
+    #[arg(default_value = "")]
+    pub(super) path: String,
+    /// Required: list the remote (there is no local `oak ls`).
+    #[arg(long)]
+    pub(super) remote: bool,
+    /// Remote branch name or full commit hash.
+    #[arg(long, default_value = "main")]
+    pub(super) rev: String,
+    /// Stop after this many entries (the JSON says `truncated`).
+    #[arg(long, default_value_t = 1000)]
+    pub(super) max_entries: usize,
+    #[arg(long)]
+    pub(super) json: bool,
+}
+
+#[derive(Args)]
+pub(super) struct CatArgs {
+    /// Repo-relative file path.
+    pub(super) path: String,
+    /// Required: read from the remote.
+    #[arg(long)]
+    pub(super) remote: bool,
+    /// Remote branch name or full commit hash.
+    #[arg(long, default_value = "main")]
+    pub(super) rev: String,
+    /// Maximum bytes to read; a larger file is reported, not printed.
+    #[arg(long, default_value_t = 16 * 1024 * 1024, value_parser = clap::value_parser!(u64).range(1..=268435456))]
+    pub(super) max_bytes: u64,
+    #[arg(long)]
+    pub(super) json: bool,
+}
+
+#[derive(Args)]
+pub(super) struct ApproveArgs {
+    /// The branch (defaults to the current one).
+    #[arg(value_name = "BRANCH", conflicts_with = "branch_flag")]
+    pub(super) branch: Option<String>,
+
+    /// The branch, as `--repo` targets take it.
+    #[arg(long = "branch", value_name = "NAME")]
+    pub(super) branch_flag: Option<String>,
+
+    /// Approve one path rule, named by its path (a directory or file).
+    #[arg(long = "path", value_name = "PATH")]
+    pub(super) boundary: Option<String>,
+
+    /// The head you reviewed (defaults to this checkout's); a branch that
+    /// has moved since is refused.
+    #[arg(long, value_name = "HASH")]
+    pub(super) head: Option<String>,
+
+    /// The repository as OWNER/NAME, instead of this checkout's.
+    #[arg(long, value_name = "OWNER/NAME")]
+    pub(super) repo: Option<String>,
+
+    /// Server URL (with --repo).
+    #[arg(
+        long = "server",
+        short_alias = 'r',
+        alias = "remote",
+        value_name = "URL"
+    )]
+    pub(super) remote: Option<String>,
+
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    pub(super) json: bool,
+}
+
+#[derive(Args)]
+pub(super) struct ImportArgs {
+    /// The git repository to import (a working tree or a bare repository).
+    pub(super) path: PathBuf,
+
+    /// The new repository on the server, as ORG/REPO. It's created if it
+    /// doesn't exist, and must not already have history.
+    #[arg(long, value_name = "ORG/REPO")]
+    pub(super) repo: String,
+
+    /// Server URL.
+    #[arg(
+        long = "server",
+        short_alias = 'r',
+        alias = "remote",
+        value_name = "URL"
+    )]
+    pub(super) remote: Option<String>,
+
+    /// Where to keep the import's scratch store and resume state
+    /// (default: a directory under your cache directory). Removed when
+    /// the import finishes.
+    #[arg(long, value_name = "DIR")]
+    pub(super) scratch: Option<PathBuf>,
+
+    /// Close a window once it holds this many commits.
+    #[arg(long, default_value_t = crate::commands::import::DEFAULT_WINDOW_COMMITS,
+          value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=100_000))]
+    pub(super) window_commits: usize,
+
+    /// Close a window once it holds this many megabytes of new file content.
+    #[arg(long, default_value_t = 1024,
+          value_parser = clap::value_parser!(u64).range(1..=25_600))]
+    pub(super) window_mb: u64,
+
+    /// Convert the history and report what would be uploaded, with the
+    /// time each phase took, without contacting the server.
+    #[arg(long)]
+    pub(super) dry_run: bool,
+
+    /// With --dry-run, stop after this many commits (for measuring).
+    #[arg(long, hide = true, requires = "dry_run")]
+    pub(super) max_commits: Option<usize>,
+
+    /// Emit one JSON receipt on stdout; progress goes to stderr.
+    #[arg(long)]
+    pub(super) json: bool,
+}
+
+#[derive(Args)]
+pub(super) struct ExportArgs {
+    /// Destination directory for the new git repo (created if missing).
+    pub(super) dest: PathBuf,
+
+    /// Oak branch to export (default: current branch).
+    #[arg(short, long)]
+    pub(super) branch: Option<String>,
+
+    /// Name to use for the resulting git branch (default: same as the
+    /// oak branch). Pass `main` if you want the export to land on
+    /// git's conventional default.
+    #[arg(long = "git-branch")]
+    pub(super) git_branch: Option<String>,
+
+    /// Write into a destination that isn't empty. In an existing git
+    /// repository this overwrites the branch and leaves its files alone.
+    #[arg(short, long, conflicts_with = "tree_only")]
+    pub(super) force: bool,
+
+    /// Write this encrypted path as plaintext (encrypted paths are left
+    /// out otherwise). Needs its key here. Repeatable
+    #[arg(long, value_name = "PATH", conflicts_with = "tree_only")]
+    pub(super) decrypt: Vec<String>,
+
+    /// Materialize exactly one pinned tree (no history replay, no git):
+    /// every file is hash-verified before the staged directory is renamed
+    /// into DEST. DEST must be absent or an empty directory. Requires --at.
+    #[arg(long, requires = "at", conflicts_with_all = ["branch", "git_branch"])]
+    pub(super) tree_only: bool,
+
+    /// Commit to materialize with --tree-only: HEAD or a full 64-character hash
+    #[arg(long, requires = "tree_only")]
+    pub(super) at: Option<String>,
+
+    /// --tree-only: maximum files before refusing (nothing is written)
+    #[arg(long, requires = "tree_only",
+          default_value_t = oak_core::sqlite::tree_inspect::DEFAULT_TREE_MAX_FILES,
+          value_parser = clap::value_parser!(u64).range(1..=10_000_000))]
+    pub(super) max_files: u64,
+
+    /// --tree-only: maximum total logical bytes before refusing
+    #[arg(long, requires = "tree_only",
+          default_value_t = oak_core::sqlite::tree_inspect::DEFAULT_TREE_MAX_BYTES,
+          value_parser = clap::value_parser!(u64).range(0..=1_099_511_627_776))]
+    pub(super) max_bytes: u64,
+
+    /// --tree-only: emit one machine-readable export receipt
+    #[arg(long, requires = "tree_only")]
+    pub(super) json: bool,
+}
+
+#[derive(Args)]
+pub(super) struct UpgradeArgs {
+    /// Skip confirmation prompt (also -y/--yes)
+    #[arg(short, long, visible_short_alias = 'y', visible_alias = "yes")]
+    pub(super) force: bool,
+    /// Ignored: there is one release line now. Accepted so scripts that
+    /// still pass it keep working.
+    #[arg(long, hide = true, value_name = "CHANNEL")]
+    pub(super) channel: Option<String>,
+    /// Ignored, like `--channel`.
+    #[arg(long, hide = true)]
+    pub(super) canary: bool,
+}
+
+#[derive(Args)]
+pub(super) struct LoginArgs {
+    /// Server URL
+    #[arg(
+        long = "server",
+        short_alias = 'r',
+        alias = "remote",
+        value_name = "URL"
+    )]
+    pub(super) remote: Option<String>,
+}
+
+#[derive(Args)]
+pub(super) struct LogoutArgs {
+    /// Server URL
+    #[arg(
+        long = "server",
+        short_alias = 'r',
+        alias = "remote",
+        value_name = "URL"
+    )]
+    pub(super) remote: Option<String>,
+}
+
+#[derive(Args)]
+pub(super) struct WhoamiArgs {
+    /// Server URL
+    #[arg(
+        long = "server",
+        short_alias = 'r',
+        alias = "remote",
+        value_name = "URL"
+    )]
+    pub(super) remote: Option<String>,
+
+    /// Emit machine-readable JSON (`remote`, `username`, `device`).
+    #[arg(long)]
+    pub(super) json: bool,
+}
+
+#[derive(Args)]
+pub(super) struct RepoArgs {
+    #[command(subcommand)]
+    pub(super) action: RepoCommands,
+}
+
+#[derive(Args)]
+pub(super) struct AuthArgs {
+    #[command(subcommand)]
+    pub(super) action: AuthCommands,
+}
+
+#[derive(Args)]
+pub(super) struct OpenArgs {
+    /// Print the URL instead of launching a browser
+    #[arg(long, conflicts_with = "json")]
+    pub(super) print: bool,
+
+    /// Emit the URL and repository identity as JSON without launching a browser
+    #[arg(long)]
+    pub(super) json: bool,
+
+    /// Open the Oak Pages site NAME (https://NAME.oak.page/) instead
+    #[arg(long, value_name = "NAME", alias = "site")]
+    pub(super) page: Option<String>,
+}
+
+#[derive(Args)]
+pub(super) struct FeedbackArgs {
+    /// Feedback text to send
+    #[arg(
+        short = 'm',
+        long = "message",
+        value_name = "TEXT",
+        conflicts_with = "file"
+    )]
+    pub(super) message: Option<String>,
+
+    /// Read the feedback text from a UTF-8 file, or '-' for stdin
+    #[arg(long, value_name = "FILE")]
+    pub(super) file: Option<String>,
+
+    /// Contact email so the team can follow up (optional; defaults to
+    /// OAK_EMAIL, then the cached address in ~/.config/oak/feedback.json)
+    #[arg(long, value_name = "EMAIL")]
+    pub(super) email: Option<String>,
+
+    /// Name to attribute the feedback to (defaults to your Oak identity)
+    #[arg(long, value_name = "NAME")]
+    pub(super) name: Option<String>,
+
+    /// Short title for the request
+    #[arg(long, value_name = "TITLE")]
+    pub(super) title: Option<String>,
+
+    /// Server base URL (default: OAK_REMOTE, then the current repo's
+    /// remote, then https://oak.space)
+    #[arg(
+        long = "server",
+        short_alias = 'r',
+        alias = "remote",
+        value_name = "URL"
+    )]
+    pub(super) remote: Option<String>,
+
+    /// Emit a machine-readable JSON result:
+    /// {"id": ..., "ref": "fb-N", "status": ...}
+    #[arg(long)]
+    pub(super) json: bool,
+}
+
+#[derive(Args)]
+pub(super) struct CompletionsArgs {
+    /// Shell to generate completions for.
+    #[arg(value_name = "SHELL", required_unless_present = "install")]
+    pub(super) shell: Option<clap_complete::Shell>,
+
+    /// Write the script to your shell's completions directory instead of
+    /// printing it.
+    #[arg(long)]
+    pub(super) install: bool,
+}
+
+#[derive(Args)]
+pub(super) struct SplitArgs {
+    /// Edit this branch instead of the current one.
+    #[arg(long, value_name = "BRANCH")]
+    pub(super) from: Option<String>,
+    /// Apply a todo-list plan non-interactively (file path, or `-` for stdin).
+    #[arg(long, value_name = "FILE")]
+    pub(super) plan: Option<String>,
+    /// Print the resulting branch/commit structure without writing anything.
+    #[arg(long)]
+    pub(super) dry_run: bool,
+    /// With --plan: emit one JSON receipt on stdout (the branches the
+    /// plan wrote and their heads; `written: false` for --dry-run).
+    #[arg(long, requires = "plan")]
+    pub(super) json: bool,
+}
+
+#[derive(Args)]
+pub(super) struct SkillArgs {
+    #[command(subcommand)]
+    pub(super) action: SkillCommands,
 }
 
 #[derive(Subcommand)]
@@ -3347,4 +3488,22 @@ pub(super) enum GroupAgentCommands {
         /// Agent name.
         agent: String,
     },
+}
+
+/// `--wait` takes an optional value, so `oak merge --wait my-branch` reads
+/// the branch name as the timeout (fb-363). Keep `--wait 15` / `--wait=15`
+/// working, but turn a non-numeric value into a usage error that names the
+/// intended invocation instead of a bare "invalid digit".
+fn parse_merge_wait_minutes(value: &str) -> Result<u64, String> {
+    value.parse::<u64>().map_err(|_| {
+        if value.chars().all(|c| c.is_ascii_digit() || c == '-' || c == '+') {
+            format!("`{value}` is not a whole number of minutes")
+        } else {
+            format!(
+                "`--wait` takes an optional timeout in minutes, so `{value}` was read as the timeout. \
+                 To merge branch `{value}`, put the branch first: `oak merge {value} --wait` \
+                 (or `oak merge {value} --wait=N` for an N-minute timeout)"
+            )
+        }
+    })
 }

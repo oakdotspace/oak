@@ -296,7 +296,7 @@ fn run_external_difftool(
 }
 
 /// Everything `oak diff` can be asked to do, bundled so the
-/// dispatcher has one signature. Built in `main.rs` straight from the CLI
+/// dispatcher has one signature. Built in `run` straight from the CLI
 /// flags.
 pub struct DiffRequest {
     pub args: Vec<std::path::PathBuf>,

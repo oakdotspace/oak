@@ -27,7 +27,7 @@ use crate::output;
 
 pub const SCHEMA_VERSION: u32 = 1;
 
-/// What `oak view` should do. Mirrors the clap subcommands in `main.rs`.
+/// What `oak view` should do. Mirrors the clap subcommands in `cli_args.rs`.
 pub enum ViewAction {
     Show,
     Add {
