@@ -30,10 +30,12 @@ Every tool calls the Oak API with that key, so groups, path rules, hidden branch
 
 Repositories are written `owner/name`. Where a tool takes `ref`, it is a branch, a [mark](marks.md) or a commit hash, and defaults to `main`. A unique prefix of a hash works too, from 7 characters. A name that is both is the branch first, then the mark. Long answers are cut short with a note saying how to ask for the rest.
 
+An answer is at most about 80 KB, or 256 KB when you ask for more with `max_bytes`. A longer one has patches or the ends of lists left out, with `truncated` and a note saying how to ask for the rest. `oak_log` takes `path`, for the commits that changed a file or folder, and `files` false to leave out each commit's file list.
+
 Repositories and files:
 
 - `oak_whoami`: the account the connection acts as
-- `oak_repo_list`: repositories you can read
+- `oak_repo_list`: your repositories, with a name `query` and paging; `include_public` adds other people's public ones
 - `oak_repo_show`: one repository's description, visibility and `main` head
 - `oak_ls`: the files and folders in a folder
 - `oak_cat`: a file's contents, in line ranges for long files. A line too long for one answer is cut, and `start_byte` reads the rest of it
