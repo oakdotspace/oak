@@ -11,15 +11,15 @@ use zeroize::Zeroizing;
 use super::chunked::{ChunkKeys, CHUNKED_MIN};
 use super::device::{random, recipient_string, DeviceIdentity};
 use super::identity::KeyFile;
-use super::keylist::{
-    EntryBody, Holder, HolderKey, KeyList, NewKey, Op, SignedEntry, Wrap, DEVICE_WRAP_TYPE, VERSION,
-};
 use super::names::NameKey;
 use super::notes::SealedNote;
 use super::seal::{ContentKey, Purpose};
 use super::{
     covers, tampered, BlobHeader, EncryptedPaths, FolderId, PathState, WorktreeCodec,
     BLOB_FORMAT_V2,
+};
+use crate::crypt::keylist::{
+    EntryBody, Holder, HolderKey, KeyList, NewKey, Op, SignedEntry, Wrap, DEVICE_WRAP_TYPE, VERSION,
 };
 use crate::{OakError, Result};
 
@@ -50,7 +50,7 @@ fn recipient(holder: &Holder) -> Result<Box<dyn age::Recipient + Send>> {
     let invalid = || OakError::EncryptedPath(format!("{} has no usable key", holder.name));
     match &holder.key {
         HolderKey::Device { x25519, .. } => {
-            let text = super::keylist::decode32(x25519)
+            let text = crate::crypt::keylist::decode32(x25519)
                 .and_then(|key| recipient_string(&key))
                 .ok_or_else(invalid)?;
             Ok(Box::new(
@@ -785,5 +785,91 @@ mod tests {
             a.sign_entry(serde_json::to_string(&body).unwrap())
         };
         assert!(KeyList::verify(&[first, empty]).is_err());
+    }
+
+    #[test]
+    fn entries_with_a_bad_signature_or_format_are_refused() {
+        let a = device("a");
+        let (_, first) = create("s", &a, None).unwrap();
+        let b = device("b");
+        let v = KeyList::verify(std::slice::from_ref(&first)).unwrap();
+        let keys = unlock(&v, &a).unwrap().unwrap();
+        let granted = grant(&v, &a, &keys, vec![b.public().holder(None)]).unwrap();
+        let ok = [first.clone(), granted.clone()];
+        assert!(KeyList::verify(&ok).is_ok());
+
+        // Another device's signature over the same body, a flipped
+        // signature, a non-hex one, a short one and an empty one.
+        let by_other = SignedEntry {
+            body: granted.body.clone(),
+            signature: b.sign_entry(granted.body.clone()).signature,
+        };
+        let mut flipped = granted.clone();
+        let last = flipped.signature.pop().unwrap();
+        flipped.signature.push(if last == '0' { '1' } else { '0' });
+        for signature in [
+            by_other.signature,
+            flipped.signature,
+            "zz".repeat(64),
+            granted.signature[..64].to_string(),
+            String::new(),
+        ] {
+            let bad = SignedEntry {
+                body: granted.body.clone(),
+                signature,
+            };
+            assert!(KeyList::verify(&[first.clone(), bad]).is_err());
+        }
+
+        // Signed correctly, but written by a newer format.
+        let newer = a.sign_entry(granted.body.replacen("\"version\":1", "\"version\":2", 1));
+        assert_ne!(newer.body, granted.body);
+        let err = KeyList::verify(&[first.clone(), newer]).unwrap_err();
+        assert!(err.to_string().contains("newer format"), "{err}");
+
+        // Not JSON, and too large to even parse.
+        assert!(KeyList::verify(&[first.clone(), a.sign_entry("not json".into())]).is_err());
+        let huge = a.sign_entry(" ".repeat(crate::crypt::keylist::MAX_BODY_BYTES + 1));
+        assert!(huge.parse().is_err());
+    }
+
+    #[test]
+    fn a_list_longer_than_the_limit_is_refused_before_it_is_checked() {
+        let a = device("a");
+        let (_, first) = create("s", &a, None).unwrap();
+        let entries = vec![first; crate::crypt::keylist::MAX_ENTRIES + 1];
+        let err = KeyList::verify(&entries).unwrap_err();
+        assert!(err.to_string().contains("too long"), "{err}");
+    }
+
+    #[test]
+    fn damaged_or_foreign_blobs_are_refused_not_returned() {
+        let a = device("a");
+        let (folder, first) = create("s", &a, None).unwrap();
+        let ring = Keyring::open(&state("s", folder, &[first]), Some(&a), &[]).unwrap();
+        // A second folder with its own key, same device.
+        let (other_folder, other_first) = create("s", &a, None).unwrap();
+        let other =
+            Keyring::open(&state("s", other_folder, &[other_first]), Some(&a), &[]).unwrap();
+
+        let mut large = vec![0u8; CHUNKED_MIN];
+        blake3::Hasher::new().finalize_xof().fill(&mut large);
+        for content in [&b"small secret"[..], &large[..]] {
+            let blob = ring.seal("s/x", content, None).unwrap().unwrap();
+            // Every shorter prefix is refused (it never panics or yields data).
+            let step = (blob.len() / 64).max(1);
+            for len in (0..blob.len()).step_by(step).chain([blob.len() - 1]) {
+                let cut = &blob[..len];
+                assert!(!matches!(ring.open(cut), Ok(Some(_))), "prefix {len}");
+            }
+            // A flipped byte in the middle and at the end.
+            for at in [blob.len() / 2, blob.len() - 1] {
+                let mut bad = blob.clone();
+                bad[at] ^= 1;
+                assert!(!matches!(ring.open(&bad), Ok(Some(_))), "flip {at}");
+            }
+            // Sealed under another folder's key.
+            assert!(!matches!(other.open(&blob), Ok(Some(_))));
+        }
     }
 }

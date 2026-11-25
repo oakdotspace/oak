@@ -197,4 +197,26 @@ mod tests {
             assert!(place(&framed, blobs, 0, len).is_err(), "{framed:?}");
         }
     }
+
+    #[test]
+    fn size_limits_are_enforced_by_place_not_trusted_from_the_header() {
+        let too_many = vec![(0u32, 0u32); MAX_FILES + 1];
+        assert!(place(&too_many, 1, 0, 0).is_err());
+        // Exactly at the file limit with distinct empty files is fine.
+        let at_limit: Vec<(u32, u32)> = (0..MAX_FILES as u32).map(|i| (i, 0)).collect();
+        assert_eq!(place(&at_limit, MAX_FILES, 0, 0).unwrap().len(), MAX_FILES);
+        // The byte limit counts only the bytes after the JSON header.
+        let over = MAX_STORED_BYTES + 1;
+        assert!(place(&[(0, over as u32)], 1, 10, 10 + over).is_err());
+        assert!(place(
+            &[(0, MAX_STORED_BYTES as u32)],
+            1,
+            10,
+            10 + MAX_STORED_BYTES
+        )
+        .is_ok());
+        // No files and no bytes is a valid body; a start past the end is not.
+        assert!(place(&[], 0, 0, 0).unwrap().is_empty());
+        assert!(place(&[(0, 1)], 1, 5, 4).is_err());
+    }
 }

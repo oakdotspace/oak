@@ -978,4 +978,32 @@ mod tests {
         assert!(out.conflicts[1].branch_entry.is_none());
         assert_eq!(out.root, Tree::empty_hash());
     }
+
+    #[test]
+    fn text_merge_with_crlf_lines_keeps_them_and_merges_clean() {
+        let base = "a\r\nb\r\nc\r\nd\r\ne\r\nf\r\ng\r\nh\r\n";
+        let branch = "A\r\nb\r\nc\r\nd\r\ne\r\nf\r\ng\r\nh\r\n";
+        let parent = "a\r\nb\r\nc\r\nd\r\ne\r\nf\r\ng\r\nH\r\n";
+        match three_way_merge_text(base, branch, parent) {
+            TextMerge::Clean(merged) => {
+                assert_eq!(merged, "A\r\nb\r\nc\r\nd\r\ne\r\nf\r\ng\r\nH\r\n");
+            }
+            other => panic!("expected a clean merge, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn text_merge_of_empty_sides() {
+        // Everything empty merges to empty; one side adding to an empty base
+        // is taken as is.
+        assert!(matches!(three_way_merge_text("", "", ""), TextMerge::Clean(m) if m.is_empty()));
+        assert!(matches!(
+            three_way_merge_text("", "new\n", ""),
+            TextMerge::Clean(m) if m == "new\n"
+        ));
+        assert!(matches!(
+            three_way_merge_text("x\n", "", "x\n"),
+            TextMerge::Clean(m) if m.is_empty()
+        ));
+    }
 }

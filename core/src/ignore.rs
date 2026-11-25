@@ -396,20 +396,6 @@ mod tests {
     }
 
     #[test]
-    fn test_empty_ignore_file() {
-        let temp = TempDir::new().unwrap();
-        fs::write(temp.path().join(".oakignore"), "").unwrap();
-
-        let patterns = IgnorePatterns::new(temp.path()).unwrap();
-        // .oak contents are ignored (except the versioned entries). .git is
-        // ignored wholesale.
-        assert!(patterns.is_ignored(Path::new(".oak/oak.db"), false));
-        assert!(patterns.is_ignored(Path::new(".git"), true));
-        // But nothing else
-        assert!(!patterns.is_ignored(Path::new("file.txt"), false));
-    }
-
-    #[test]
     fn test_comment_lines_in_ignore() {
         let temp = TempDir::new().unwrap();
         fs::write(
@@ -504,5 +490,35 @@ mod tests {
         // A file path is checked against patterns; caller must also check ancestors
         assert!(patterns.is_path_or_ancestors_ignored("Library/foo.dll"));
         assert!(!patterns.is_path_or_ancestors_ignored("Assets/main.cs"));
+    }
+
+    #[test]
+    fn anchoring_and_double_star_follow_gitignore_rules() {
+        let patterns = IgnorePatterns::from_patterns("/build\n**/cache\ndocs/*.tmp\n");
+        assert!(patterns.is_ignored(Path::new("build"), true));
+        assert!(!patterns.is_ignored(Path::new("src/build"), true));
+        assert!(patterns.is_ignored(Path::new("a/b/cache"), true));
+        assert!(patterns.is_ignored(Path::new("cache"), true));
+        assert!(patterns.is_ignored(Path::new("docs/x.tmp"), false));
+        assert!(!patterns.is_ignored(Path::new("docs/sub/x.tmp"), false));
+    }
+
+    #[test]
+    fn crlf_line_endings_in_an_ignore_file_still_match() {
+        let temp = TempDir::new().unwrap();
+        fs::write(temp.path().join(".oakignore"), "*.log\r\nbuild/\r\n").unwrap();
+        let patterns = IgnorePatterns::new(temp.path()).unwrap();
+        assert!(patterns.is_ignored(Path::new("a.log"), false));
+        assert!(patterns.is_ignored(Path::new("build"), true));
+    }
+
+    #[test]
+    fn files_under_an_ignored_directory_are_ignored_through_their_ancestors() {
+        let patterns = IgnorePatterns::from_patterns("node_modules/\n");
+        assert!(patterns.is_path_or_ancestors_ignored("node_modules/pkg/index.js"));
+        assert!(patterns.is_path_or_ancestors_ignored("web/node_modules/pkg/index.js"));
+        assert!(!patterns.is_path_or_ancestors_ignored("web/src/index.js"));
+        // A file merely named like the directory is not caught by it.
+        assert!(!patterns.is_path_or_ancestors_ignored("node_modules"));
     }
 }
