@@ -1,5 +1,5 @@
 //! The branch an API command points at, and with what credential — shared by
-//! `oak approve` and other repo-scoped commands. Two ways to name the target:
+//! repo-scoped commands. Two ways to name the target:
 //!
 //! * from a checkout: the remote, repo, current branch and its head
 //!   come from the workspace;
@@ -124,13 +124,6 @@ impl Target {
             local_head,
             token: remote.token,
         })
-    }
-
-    pub(crate) fn authed(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        match &self.token {
-            Some(token) => req.header("authorization", format!("Bearer {token}")),
-            None => req,
-        }
     }
 }
 

@@ -64,7 +64,6 @@ When the server can't read its storage it answers with a 5xx, never with an empt
 | `GET` | `/{owner}/{name}/commits/{hash}/changes` | What changed between a commit and its parent, or since `?from=` (a commit hash), with patches. `?path=` for one file or folder, `?max_bytes=` to cap the patches. |
 | `GET` | `/{owner}/{name}/branches/{branch}/conflicts` | Whether it would merge cleanly now (`clean`), and the `conflict_files` if not. |
 | `GET` | `/{owner}/{name}/branches/{branch}/wait` | Held until the branch or its target moves, or it closes: `?head=`, `?target_head=` are what you saw, `?timeout=` up to 50 seconds. Answers `state` (`open`, `merged`, `closed`) and the heads. |
-| `GET` `POST` | `/{owner}/{name}/branches/{branch}/approvals` | The approvals [path rules](path-permissions.md) want, or approve: `{"path"?, "expected_head"?}`. Approving takes a key with the Review scope. |
 | `POST` | `/{owner}/{name}/branches/{branch}/merge` | Squash-merge onto the parent. See below. |
 | `POST` | `/{owner}/{name}/branches/{branch}/sync` | Merge the parent into the branch. `409` with `code: "branch_moved"` (retryable) if it received new commits meanwhile. |
 | `POST` | `/{owner}/{name}/branches/{branch}/close` | Close a branch. Idempotent. |
@@ -80,7 +79,6 @@ When the server can't read its storage it answers with a 5xx, never with an empt
 | `200` | Merged. The body has `commit_hash` (the new commit on `main`) and `merge_parent_hash` (the branch tip). |
 | `409` with `conflict_paths` | The branch conflicts with `main`. Sync, resolve, and push. |
 | `409` with `code: "main_moved"` or `"branch_moved"` | `main` or the branch changed during the merge. Nothing was merged; retry. |
-| `409` with `code: "approvals_required"` | A [path rule](path-permissions.md) needs approvals the branch doesn't have yet (`missing_approvals`). |
 | `400` "already closed" | The branch was already merged or closed. |
 
 ## Commits and content

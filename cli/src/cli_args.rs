@@ -78,8 +78,7 @@ pub(super) enum Commands {
     /// branch; the closed state is mirrored locally. There is no later `oak
     /// push` step. The branch description becomes the squash commit message.
     /// Nothing runs on the server before or after it; record what passed with
-    /// marks (`oak mark`). Path rules that need approval can refuse the merge
-    /// until an owner approves. Use `--dry-run --json` for a read-only
+    /// marks (`oak mark`). Use `--dry-run --json` for a read-only
     /// prediction, certified against the remote main head, first.
     Merge(MergeArgs),
 
@@ -290,18 +289,15 @@ pub(super) enum Commands {
 
     /// List a repo's path rules and the groups that own them
     ///
-    /// Each rule is a directory or file with its owner group, whether a change
-    /// there needs that group's approval (`required`, `advisory` or `off`),
-    /// and who may read and write it. Rules live on the server; ones over
+    /// Each rule is a directory or file with its owner group and who may read and write it. Rules live on the server; ones over
     /// paths you can't read aren't listed.
     Access(AccessArgs),
 
     /// Show who owns a path, or what this branch touches
     ///
     /// The deepest path rule covering a path says who owns it. With --branch,
-    /// the rules the current branch touches, with their owner groups, approval
-    /// settings and approval state (the same block is in `oak finish --json`
-    /// and `oak merge --json`). Read-only.
+    /// the rules the current branch touches, with their owner groups (the
+    /// same block is in `oak finish --json` and `oak merge --json`). Read-only.
     Owners(OwnersArgs),
 
     /// List the groups you're in
@@ -333,20 +329,6 @@ pub(super) enum Commands {
     /// Print one file from the remote, hash-verified against the pinned commit
     /// (same as `oak doctor file --remote`). Read-only.
     Cat(CatArgs),
-
-    /// Approve a branch's changes in paths your groups own
-    ///
-    /// Where a path rule's approval setting is `required`, `oak merge` is
-    /// refused (HTTP 409, `approvals_required`) until someone in its owner
-    /// group, who didn't work on the branch, approves the branch's changes
-    /// there. Editing them needs a new approval; other pushes keep it.
-    ///
-    /// An approval comes from a person: use the branch page, or an API key
-    /// created with the `Review` scope under Settings → API keys
-    /// (`OAK_API_KEY=<key> oak approve`). `oak login` tokens, ordinary keys and
-    /// org agents' keys are refused. With no --path, approves every touched
-    /// rule you may. Run from a checkout, or name the target with --repo.
-    Approve(ApproveArgs),
 
     /// Publish a git history to a new repo on the server
     ///
@@ -547,11 +529,8 @@ pub(super) struct MergeArgs {
     #[arg(long)]
     pub(super) json: bool,
 
-    /// Merge without the approvals that path rules require (the merge
-    /// API's `?force=1`). Only an org admin can, and only where the
-    /// repo's approval policy lets a credential do it; otherwise the
-    /// refusal says where approvals are forced (often the branch page).
-    #[arg(long)]
+    /// Accepted so older scripts keep working; it changes nothing.
+    #[arg(long, hide = true)]
     pub(super) force: bool,
 
     /// Accepted so older scripts keep working; it changes nothing: no
@@ -1166,43 +1145,6 @@ pub(super) struct CatArgs {
     /// Maximum bytes to read; a larger file is reported, not printed.
     #[arg(long, default_value_t = 16 * 1024 * 1024, value_parser = clap::value_parser!(u64).range(1..=268435456))]
     pub(super) max_bytes: u64,
-    #[arg(long)]
-    pub(super) json: bool,
-}
-
-#[derive(Args)]
-pub(super) struct ApproveArgs {
-    /// The branch (defaults to the current one).
-    #[arg(value_name = "BRANCH", conflicts_with = "branch_flag")]
-    pub(super) branch: Option<String>,
-
-    /// The branch, as `--repo` targets take it.
-    #[arg(long = "branch", value_name = "NAME")]
-    pub(super) branch_flag: Option<String>,
-
-    /// Approve one path rule, named by its path (a directory or file).
-    #[arg(long = "path", value_name = "PATH")]
-    pub(super) boundary: Option<String>,
-
-    /// The head you reviewed (defaults to this checkout's); a branch that
-    /// has moved since is refused.
-    #[arg(long, value_name = "HASH")]
-    pub(super) head: Option<String>,
-
-    /// The repository as OWNER/NAME, instead of this checkout's.
-    #[arg(long, value_name = "OWNER/NAME")]
-    pub(super) repo: Option<String>,
-
-    /// Server URL (with --repo).
-    #[arg(
-        long = "server",
-        short_alias = 'r',
-        alias = "remote",
-        value_name = "URL"
-    )]
-    pub(super) remote: Option<String>,
-
-    /// Emit machine-readable JSON.
     #[arg(long)]
     pub(super) json: bool,
 }
@@ -3128,9 +3070,6 @@ pub(super) enum CryptCommands {
         /// key too.
         #[arg(long, value_name = "FINGERPRINT")]
         recovery: Option<String>,
-        /// Whether a change there needs the owner group's approval.
-        #[arg(long, value_parser = ["required", "advisory", "off"], default_value = "required")]
-        approval: String,
     },
     /// Give waiting readers the key
     ///

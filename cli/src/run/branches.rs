@@ -310,7 +310,7 @@ pub(crate) fn merge(cwd: &Path, rt: &Runtime, args: MergeArgs) -> oak_core::Resu
         offline,
         branch,
         json,
-        force,
+        force: _,
         wait,
     } = args;
 
@@ -325,10 +325,6 @@ pub(crate) fn merge(cwd: &Path, rt: &Runtime, args: MergeArgs) -> oak_core::Resu
             Err(oak_core::OakError::InvalidArgument(
                 "`oak merge --wait` cannot be combined with --dry-run".to_string(),
             ))
-        } else if force {
-            Err(oak_core::OakError::InvalidArgument(
-                "`oak merge --force` cannot be combined with --dry-run".to_string(),
-            ))
         } else {
             commands::review::merge_preview_branch_json(cwd, branch.as_deref(), offline, rt)
         }
@@ -336,17 +332,12 @@ pub(crate) fn merge(cwd: &Path, rt: &Runtime, args: MergeArgs) -> oak_core::Resu
         Err(oak_core::OakError::InvalidArgument(
             "`oak merge --wait` cannot be combined with --continue or --abort".to_string(),
         ))
-    } else if force && (r#continue || abort) {
-        Err(oak_core::OakError::InvalidArgument(
-            "`oak merge --force` cannot be combined with --continue or --abort".to_string(),
-        ))
     } else {
         rt.block_on(commands::merge::run(
             cwd,
             r#continue,
             abort,
             branch.as_deref(),
-            force,
             json,
         ))
     }
@@ -452,29 +443,6 @@ pub(crate) fn close(cwd: &Path, rt: &Runtime, args: CloseArgs) -> oak_core::Resu
             }
         }
     }
-}
-
-pub(crate) fn approve(cwd: &Path, rt: &Runtime, args: ApproveArgs) -> oak_core::Result<()> {
-    let ApproveArgs {
-        branch,
-        branch_flag,
-        boundary,
-        head,
-        repo,
-        remote,
-        json,
-    } = args;
-    rt.block_on(commands::approve::run(
-        cwd,
-        &commands::branch_target::TargetArgs {
-            repo,
-            branch: branch.or(branch_flag),
-            remote,
-        },
-        boundary.as_deref(),
-        head.as_deref(),
-        json,
-    ))
 }
 
 /// The exact command that re-sends the same description, or `None` when it

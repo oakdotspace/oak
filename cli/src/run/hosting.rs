@@ -497,13 +497,11 @@ pub(crate) fn crypt(cwd: &Path, rt: &Runtime, args: CryptArgs) -> oak_core::Resu
             owner,
             readers,
             recovery,
-            approval,
         } => rt.block_on(commands::crypt::add(
             cwd,
             &path,
             &owner,
             readers,
-            &approval,
             recovery.as_deref(),
             json,
         )),

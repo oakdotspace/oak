@@ -36,14 +36,13 @@ pub async fn run(
     continue_merge: bool,
     abort_merge: bool,
     branch: Option<&str>,
-    force: bool,
     json: bool,
 ) -> Result<()> {
-    match run_once(path, continue_merge, abort_merge, branch, force, json).await {
+    match run_once(path, continue_merge, abort_merge, branch, json).await {
         Err(OakError::RemoteMoved { origin }) if crate::http::is_trusted_origin(&origin) => {
             let old = super::stored_remote_url(path)?.unwrap_or_default();
             super::follow_remote_move(path, &old, &origin)?;
-            run_once(path, continue_merge, abort_merge, branch, force, json).await
+            run_once(path, continue_merge, abort_merge, branch, json).await
         }
         result => result,
     }
@@ -54,7 +53,6 @@ async fn run_once(
     continue_merge: bool,
     abort_merge: bool,
     branch: Option<&str>,
-    force: bool,
     json: bool,
 ) -> Result<()> {
     if branch.is_some() && (continue_merge || abort_merge) {
@@ -138,10 +136,7 @@ async fn run_once(
             None
         }
     };
-    let (merged, impact) = tokio::join!(
-        push_branch_for_merge(&ctx, &branch_name, force, json),
-        impact
-    );
+    let (merged, impact) = tokio::join!(push_branch_for_merge(&ctx, &branch_name, json), impact);
     match merged? {
         Some(reply) => {
             merge_to_main_with_reply(
@@ -149,15 +144,12 @@ async fn run_once(
                 repo.as_ref(),
                 root,
                 &branch_name,
-                force,
                 json,
                 Some((reply, impact)),
             )
             .await
         }
-        None => {
-            merge_to_main_via_server(&lock, repo.as_ref(), root, &branch_name, force, json).await
-        }
+        None => merge_to_main_via_server(&lock, repo.as_ref(), root, &branch_name, json).await,
     }
 }
 
@@ -393,7 +385,6 @@ pub(crate) fn refuse_conflicts_outside_cone<'a>(
 async fn push_branch_for_merge(
     ctx: &crate::resolve::RepoContext,
     branch_name: &str,
-    force: bool,
     suppress_result: bool,
 ) -> Result<Option<MergeReply>> {
     let repo = SqliteRepository::open(&ctx.db_path()?)?;
@@ -423,7 +414,6 @@ async fn push_branch_for_merge(
         &repo_name,
         branch_name,
         api_key.as_deref(),
-        force,
         !suppress_result,
     )
     .await
@@ -2407,8 +2397,7 @@ struct MergeSuccessJson<'a> {
     parent_hash: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     merge_parent_hash: Option<&'a str>,
-    /// The ownership boundaries the merged branch touched, with their
-    /// approval state. Absent when the repo has no boundaries.
+    /// The ownership boundaries the merged branch touched. Absent when the repo has no boundaries.
     #[serde(skip_serializing_if = "Option::is_none")]
     impact: Option<super::access::ImpactJson>,
 }
@@ -2476,10 +2465,9 @@ pub(crate) async fn merge_to_main_via_server(
     repo: &dyn Repository,
     root: &Path,
     branch_name: &str,
-    force: bool,
     json: bool,
 ) -> Result<()> {
-    merge_to_main_with_reply(lock, repo, root, branch_name, force, json, None).await
+    merge_to_main_with_reply(lock, repo, root, branch_name, json, None).await
 }
 
 /// What the merge endpoint answered: read off the wire, or relayed by a
@@ -2501,7 +2489,6 @@ pub(crate) async fn merge_to_main_with_reply(
     repo: &dyn Repository,
     root: &Path,
     branch_name: &str,
-    force: bool,
     json: bool,
     relayed: Option<(MergeReply, Option<super::access::ImpactJson>)>,
 ) -> Result<()> {
@@ -2529,9 +2516,8 @@ pub(crate) async fn merge_to_main_with_reply(
     // prefix). The trailing-slash trim
     // keeps a `https://oak.space/` remote from producing a `//api/...` URL.
     let url = format!(
-        "{remote}/api/{owner}/{repo_name}/branches/{}/merge{}",
+        "{remote}/api/{owner}/{repo_name}/branches/{}/merge",
         super::branch_api_segment(branch_name),
-        if force { "?force=1" } else { "" },
         remote = remote.trim_end_matches('/'),
     );
 
@@ -2548,7 +2534,7 @@ pub(crate) async fn merge_to_main_with_reply(
                 None
             };
             // Nothing on the server holds a merge back, so the merge is a
-            // single POST. Path-rule approvals come back as a typed refusal.
+            // single POST.
             let client = crate::http::api_client();
             let mut req = client.post(&url);
             if let Some(t) = &token {
@@ -2570,13 +2556,9 @@ pub(crate) async fn merge_to_main_with_reply(
     };
     let status = reply.status;
     if status == reqwest::StatusCode::PRECONDITION_FAILED {
-        // A refusal, not an ambiguous mutation outcome. Only typed codes are
-        // read — never render the remote body: proxies and custom servers
+        // A refusal, not an ambiguous mutation outcome. Never render the
+        // remote body: proxies and custom servers
         // may include private diagnostics in it.
-        let body = reply.body.unwrap_or_default();
-        if let Some(refused) = super::approve::merge_refusal(branch_name, &body) {
-            return Err(refused);
-        }
         return Err(OakError::Server(format!(
             "Merge refused by the server: HTTP 412 Precondition Failed. Nothing was merged; \
              run `oak merge --dry-run --json` to see where '{branch_name}' stands, then retry `oak merge`."
@@ -2623,9 +2605,6 @@ pub(crate) async fn merge_to_main_with_reply(
             ));
             output::item(&format!("To wait for it: {wait}"));
             return Ok(());
-        }
-        if let Some(refused) = super::approve::merge_refusal(branch_name, body.as_bytes()) {
-            return Err(refused);
         }
         return Err(server_merge_conflict_error(branch_name, &body));
     }
@@ -3611,7 +3590,7 @@ mod tests {
             .await;
 
         let lock = crate::workdir_lock::WorkdirLock::acquire(&oak_dir).unwrap();
-        let error = merge_to_main_via_server(&lock, &repo, temp.path(), "feature", false, false)
+        let error = merge_to_main_via_server(&lock, &repo, temp.path(), "feature", false)
             .await
             .unwrap_err()
             .to_string();
@@ -3623,59 +3602,6 @@ mod tests {
             repo.get_branch_head("main").unwrap(),
             Some(main.hash.clone())
         );
-    }
-
-    #[test]
-    fn a_refused_force_says_why_without_quoting_the_server() {
-        let body = |policy: &str| {
-            format!(
-                r#"{{"error":"remote text","code":"approvals_required","force_policy":"{policy}"}}"#
-            )
-        };
-        let message = |policy: &str| {
-            super::super::approve::merge_refusal("feature", body(policy).as_bytes())
-                .unwrap()
-                .to_string()
-        };
-        assert!(message("browser").contains("on the branch page"));
-        assert!(message("nobody").contains("doesn't let anyone"));
-        assert!(message("any_credential").contains("only an org admin"));
-        assert!(!message("<script>").contains("--force"));
-    }
-
-    #[test]
-    fn only_typed_approval_refusals_are_rendered() {
-        let typed = br#"{"error":"remote text","code":"approvals_required","retryable":false,
-            "missing_approvals":[{"path":"apps/web","owner_team":"web","approvers":["@group/web"]},
-                                 {"path":"lab","owner_team":"lab","approvers":[]}],
-            "hidden_missing_approvals":2}"#;
-        let refused = super::super::approve::merge_refusal("feature", typed).unwrap();
-        let message = refused.to_string();
-        assert!(!message.contains("--force"), "{message}");
-        assert!(message.contains("apps/web (@group/web)"), "{message}");
-        assert!(message.contains("only an org admin"), "{message}");
-        assert!(
-            message.contains("2 path rule(s) you can't see"),
-            "{message}"
-        );
-        assert!(!message.contains("remote text"), "{message}");
-        let OakError::ApprovalRefused {
-            missing, hidden, ..
-        } = refused
-        else {
-            panic!("typed refusal");
-        };
-        assert_eq!((missing.len(), hidden), (2, 2));
-
-        // Everything else is an untyped refusal.
-        for body in [
-            &br#"{"error":"CI is running"}"#[..],
-            br#"{"code":"findings_open"}"#,
-            b"<html>412</html>",
-            b"",
-        ] {
-            assert!(super::super::approve::merge_refusal("feature", body).is_none());
-        }
     }
 
     #[test]

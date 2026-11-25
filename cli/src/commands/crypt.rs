@@ -67,7 +67,6 @@ pub async fn add(
     path: &str,
     owner: &str,
     readers: Vec<String>,
-    approval: &str,
     recovery: Option<&str>,
     json: bool,
 ) -> Result<()> {
@@ -85,7 +84,6 @@ pub async fn add(
     let mut body = serde_json::json!({
         "path": path,
         "owner_group": owner,
-        "approval": approval,
         "encrypted": entry,
     });
     let mut warnings = Vec::new();

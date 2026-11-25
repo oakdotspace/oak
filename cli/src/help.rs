@@ -117,10 +117,6 @@ pub(crate) fn help_groups() -> Vec<HelpGroup> {
                     "finish",
                     "Finalize a branch: preflight, push, description sync",
                 ),
-                (
-                    "approve",
-                    "Approve a branch's changes in paths your groups own",
-                ),
                 ("merge", "Squash-merge a branch into main on the server"),
                 ("close", "Close a branch without merging"),
                 ("worktree", "Make and manage parallel checkouts"),

@@ -1148,7 +1148,7 @@ pub async fn switch(
         "This checkout now works as @group/{slug}: you see and change what the group can"
     ));
     output::print_line(
-        "Merging and approving still take your own access. `oak group switch --clear` goes back.",
+        "Merging still takes your own access. `oak group switch --clear` goes back.",
     );
     Ok(())
 }

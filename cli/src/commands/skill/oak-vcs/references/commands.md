@@ -7,12 +7,12 @@
 - [Create or get a repo](#create-or-get-a-repo): init, clone
 - [Working tree](#working-tree): status, diff, commit, restore, reset, conflict, change capture/export
 - [Branches & tasks](#branches--tasks): branch, start, switch, desc, finish, close, split
-- [Review & merge](#review--merge): merge (approvals: [Groups](#approvals))
+- [Review & merge](#review--merge): merge
 - [History & inspection](#history--inspection): log, blame, hash, agent state, doctor file/tree/refs
 - [Sparse checkouts](#sparse-checkouts): sparse, restricted content
 - [Sync with the server](#sync-with-the-server): push, pull, fetch
 - [Account & repos](#account--repos): key, login/logout/whoami, auth status, repo list, repo visibility
-- [Groups and path rules](#groups-and-path-rules): groups, group, access, owners, encrypted paths (crypt, device), approve, partial checkouts, repo move/adopt
+- [Groups and path rules](#groups-and-path-rules): groups, group, access, owners, encrypted paths (crypt, device), partial checkouts, repo move/adopt
 - [Marks](#marks): mark list, show, create, move, rollback, moves, log, follow (what has passed what; deploys)
 - [Sites](#sites): Oak Pages
 - [Retention](#retention): retention list, set, remove; expired history versions
@@ -436,14 +436,13 @@ the checkout has commits the server doesn't. See
 
 ## Review & merge
 
-Ownership-boundary approvals ([Approvals](#approvals)) gate the merge.
-Nothing else does: Oak runs none of your code on the server; see
+Nothing on the server gates a merge: Oak runs none of your code there; see
 [merging.md](merging.md).
 
 ### oak merge [BRANCH]
 Squash-merge into `main`, server-side. Test locally first: nothing runs on
 the server before or after the merge. See
-[merging.md](merging.md) for `--force` (approvals),
+[merging.md](merging.md) for
 `--dry-run --json`, and `--continue`/`--abort`.
 
 ## History & inspection
@@ -719,15 +718,14 @@ access. A new agent is on no group, so it reaches only public repos until
 `oak group switch NAME` makes a 30-day key whose grant is that group and
 uses it for this checkout only (the old key is kept in `.oak/` and put back
 by `--clear`). You then see and change exactly what the group can; merging
-and approving still take your own credentials. It refuses in a checkout of
+still takes your own credentials. It refuses in a checkout of
 the whole repo when the group can't read all of it: switch in a
 `--path` clone instead. `oak team` is the old name of `oak group` and
 still works; JSON from `oak group` is `schema_version` 2 (`group`/`groups`
 keys).
 
 A repo's **path rules** live on the server as ownership boundaries: a
-directory or a single file, the group that owns it, an approval setting (`required`,
-`advisory` or `off`), whether owners may approve their own branch, and who
+directory or a single file, the group that owns it, and who
 may read and write it (`readers`/`writers`; `null` means everyone who can
 read the repo, or the path). A path belongs to the deepest boundary
 covering it. Access only narrows going down: you read a path only if every
@@ -737,7 +735,7 @@ credentials, and a boundary over a path you can't read isn't listed:
 ```bash
 oak access --json                         # `path_rules`: every rule you can see (--repo OWNER/NAME: no checkout)
 oak owners apps/web/src/app.ts --json     # `path_rule`: the deepest rule covering a path
-oak owners --branch --json                # what the current branch touches, with approval state
+oak owners --branch --json                # what the current branch touches
 ```
 
 Path rules are edited in the repo's Settings → Access on the web, or over the
@@ -790,37 +788,9 @@ oak export DEST --decrypt DIR             # an export leaves encrypted paths out
 
 `oak owners --branch --json` is read-only. From the branch's changes
 (committed since the fork point, plus uncommitted work) it reports
-`touched_boundaries` (`path`, `owner_team` (the owner group), `approval`, `approvers`,
-`changed_files`, `approved`), `approvals_enforced`, `missing_approvals`
-(boundary paths) and `hidden_missing_approvals` (ones you can't see, never
-named). The same `impact` block rides on `oak finish --json` and
+`touched_boundaries` (`path`, `owner_team` (the owner group), `changed_files`). The same `impact` block rides on `oak finish --json` and
 `oak merge --json`. It is absent in repos
 without boundaries.
-
-### Approvals
-
-Where a touched boundary's approval is `required`, a merge needs an approval
-from its owner group, from someone who didn't work on the branch (unless the
-boundary allows `self_approve`). `advisory` boundaries show an approval is
-wanted but don't block; `off` ones say nothing. Pushing keeps an approval as
-long as the branch's changes inside that boundary are unchanged.
-
-`oak merge` is refused with exit 1 and code `approvals_required`, carrying
-`missing_approvals` (`path`, `owner_team` (the owner group), `approvers`). `--wait` doesn't
-wait: nothing but an approval clears it. Who may force past it is a repo setting (Settings → Access): by default
-an org admin, on the branch page only, so `oak merge --force` doesn't. It can
-also allow an org admin's own credentials, or no one. A force is audited.
-
-```bash
-oak approve feature --path apps/web --json   # one boundary
-oak approve feature --json                   # every touched boundary you may
-oak approve --repo acme/mono --branch feature --json   # no checkout
-```
-
-An approval comes from a person: the branch page, or an API key created with
-the `Review` scope under Settings → API keys (`OAK_API_KEY=<key> oak approve`).
-`oak login` tokens, ordinary keys and org agents' keys are refused with
-`review_key_required`. **Agents: never approve.** Report who needs to.
 
 ### Partial checkouts (views)
 

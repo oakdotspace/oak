@@ -732,18 +732,6 @@ pub fn classify_in(err: &OakError, context: &AdviceContext) -> ErrorContract {
                 .next(Next::carried(refresh_commands))
         }
 
-        // ---- approvals ---------------------------------------------------------
-        // The code was parsed from the refusal reason where it was received
-        // (`ErrorCode::from_approval_reason`). Waiting never clears a
-        // refusal, so it is not retryable unchanged.
-        OakError::ApprovalRefused {
-            code,
-            recommended_next_commands,
-            ..
-        } => contract(*code, Exit::Failure)
-            .retryable(false)
-            .next(Next::carried(recommended_next_commands)),
-
         // ---- commands with their own established exit codes ---------------------
         // `oak feedback`: a failed request exits 1 (not the remote class),
         // and repo advice is unrelated.
@@ -1022,22 +1010,6 @@ pub fn sample_errors() -> Vec<OakError> {
             message: s("stale"),
             refresh_commands: vec![s("oak pull --branch-only --json")],
         },
-        OakError::ApprovalRefused {
-            code: ErrorCode::ApprovalsRequired,
-            server_code: None,
-            message: s("needs approval"),
-            missing: Vec::new(),
-            hidden: 0,
-            recommended_next_commands: vec![s("oak owners --branch --json")],
-        },
-        OakError::ApprovalRefused {
-            code: ErrorCode::ApprovalRefused,
-            server_code: Some(s("some_future_server_reason")),
-            message: s("refused"),
-            missing: Vec::new(),
-            hidden: 0,
-            recommended_next_commands: vec![s("oak open --print")],
-        },
         OakError::PushCapabilityUnavailable {
             message: s("needs staged_v1"),
             recommended_next_commands: vec![s("oak push --plan --json")],
@@ -1259,7 +1231,6 @@ mod tests {
                 (OakErrorKind::Usage, false),
                 (OakErrorKind::DescriptionStale, false),
                 (OakErrorKind::DescriptionStale, true),
-                (OakErrorKind::ApprovalRefused, false),
             ]
             .into_iter()
             .collect::<std::collections::BTreeSet<_>>()
@@ -1270,21 +1241,6 @@ mod tests {
             classify(&OakError::InvalidArgument("server said retry".to_string())).retryable,
             None
         );
-    }
-
-    #[test]
-    fn approval_refusals_keep_the_code_parsed_where_they_were_received() {
-        let refusal = |code: ErrorCode| OakError::ApprovalRefused {
-            code,
-            server_code: None,
-            message: "refused".to_string(),
-            missing: Vec::new(),
-            hidden: 0,
-            recommended_next_commands: Vec::new(),
-        };
-        for code in ErrorCode::APPROVAL_REASONS {
-            assert_eq!(classify(&refusal(*code)).code, *code);
-        }
     }
 
     #[test]

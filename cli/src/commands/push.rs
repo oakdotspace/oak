@@ -3467,9 +3467,7 @@ struct EndpointPushOutcome {
 
 /// Ask the push to merge the branch in the same request, where the server
 /// takes push-merges; the caller then handles [`EndpointPushOutcome::merge_reply`].
-pub(crate) struct PushMergeIntent {
-    pub force: bool,
-}
+pub(crate) struct PushMergeIntent;
 
 /// The `merge` half of a push-merge reply.
 #[derive(Deserialize)]
@@ -4550,7 +4548,6 @@ pub(crate) async fn push_and_merge_async(
     repo_name: &str,
     branch_name: &str,
     api_key: Option<&str>,
-    force_merge: bool,
     emit_result: bool,
 ) -> Result<Option<super::merge::MergeReply>> {
     let repo_path = format!("{owner}/{repo_name}");
@@ -4565,7 +4562,7 @@ pub(crate) async fn push_and_merge_async(
         None,
         Some(&repo_path),
         emit_result,
-        Some(&PushMergeIntent { force: force_merge }),
+        Some(&PushMergeIntent),
     )
     .await?;
     Ok(outcome.merge_reply)
@@ -5948,11 +5945,10 @@ async fn push_async_with_endpoint_outcome(
     let mut request_paths: Vec<String> = merge
         .filter(|_| owns_transfer_session)
         .zip(branch_name)
-        .map(|(intent, branch)| {
+        .map(|(_, branch)| {
             format!(
-                "{remote}/api/{endpoint_path}/branches/{}/push-merge{}",
+                "{remote}/api/{endpoint_path}/branches/{}/push-merge",
                 super::branch_api_segment(branch),
-                if intent.force { "?force=1" } else { "" },
             )
         })
         .into_iter()
@@ -6253,8 +6249,7 @@ async fn offer_land_on_main_after_first_push(
             .interact()
             .unwrap_or(false);
         if confirm {
-            super::merge::merge_to_main_via_server(&lock, repo, work_tree, name, false, false)
-                .await?;
+            super::merge::merge_to_main_via_server(&lock, repo, work_tree, name, false).await?;
         }
     } else if !is_interactive() {
         output::info(

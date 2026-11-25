@@ -38,7 +38,7 @@ The client recomputes the hash of every commit and tree it receives and refuses 
 
 Access is given to [groups](groups.md). A repository is readable by the groups and people it is granted to, by its organization's owners and admins, and by everyone if it is public.
 
-[Path rules](path-permissions.md) narrow that per folder: a rule names a folder, the group that owns it, who else may read or write it, and whether changes to it need the owner group's approval before they merge. A folder you can't read is left out of clones, pulls, the web pages and the API, and so are branches and commits that touch it.
+[Path rules](path-permissions.md) narrow that per folder: a rule names a folder, the group that owns it, and who else may read or write it. A folder you can't read is left out of clones, pulls, the web pages and the API, and so are branches and commits that touch it.
 
 [Encrypted paths](encrypted-paths.md) are encrypted on your machine, names included, so the server stores and serves only ciphertext for them. Nothing else in a repository is encrypted that way.
 

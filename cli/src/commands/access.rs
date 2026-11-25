@@ -1,14 +1,13 @@
 //! `oak access` and `oak owners`: a repo's ownership boundaries.
 //!
 //! Boundaries live on the server (`/api/:owner/:name/boundaries`): a path (a
-//! directory, or a single file), the group that owns it, whether a change
-//! there needs that group's approval (`required`, `advisory` or `off`), and
+//! directory, or a single file), the group that owns it, and
 //! who may read and write it. Nothing about them is in the repo, so these
 //! commands always ask the server, with the caller's own credentials: a
 //! boundary over a path the caller can't read isn't listed.
 //!
 //! `oak owners --branch` is the impact block: the boundaries the current
-//! branch touches, with their owner group, approval setting and state. The same
+//! branch touches, with their owner group. The same
 //! block rides on `oak finish --json` and `oak merge --json`.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,18 +37,12 @@ pub struct Boundary {
     /// The owning group. Older servers send `owner_team`.
     #[serde(rename = "owner_group", alias = "owner_team")]
     pub owner_team: String,
-    /// `required`, `advisory` or `off`.
-    pub approval: String,
-    #[serde(default)]
-    pub self_approve: bool,
     /// `None`: everyone who can read the repo (and the boundary above).
     #[serde(default)]
     pub readers: Option<Vec<String>>,
     /// `None`: everyone who can read the path.
     #[serde(default)]
     pub writers: Option<Vec<String>>,
-    #[serde(default)]
-    pub approvers: Vec<String>,
     #[serde(default)]
     pub encrypted: bool,
     #[serde(default)]
@@ -354,8 +347,7 @@ pub async fn access(target: RepoTarget, json: bool) -> Result<()> {
     }
     if boundaries.is_empty() {
         output::print_line(&format!(
-            "{} has no path rules: repo access applies everywhere, and no approvals are \
-             needed.",
+            "{} has no path rules: repo access applies everywhere.",
             target.slug()
         ));
         return Ok(());
@@ -364,15 +356,9 @@ pub async fn access(target: RepoTarget, json: bool) -> Result<()> {
     sorted.sort_by(|a, b| a.path.cmp(&b.path));
     for b in &sorted {
         output::print_line(&format!(
-            "{:<32} @group/{}  approval: {}{}{}",
+            "{:<32} @group/{}{}",
             display_path(&b.path),
             b.owner_team,
-            b.approval,
-            if b.self_approve {
-                " (owners may approve their own)"
-            } else {
-                ""
-            },
             if b.encrypted { "  encrypted" } else { "" }
         ));
         output::print_line(&format!(
@@ -416,15 +402,14 @@ pub async fn owners(target: RepoTarget, path: &str, json: bool) -> Result<()> {
     }
     match boundary {
         Some(b) => output::print_line(&format!(
-            "{} is covered by the path rule on {}, owned by @group/{} (approval: {}){}",
+            "{} is covered by the path rule on {}, owned by @group/{}{}",
             display_path(&path),
             display_path(&b.path),
             b.owner_team,
-            b.approval,
             if b.encrypted { ". It is encrypted" } else { "" }
         )),
         None => output::print_line(&format!(
-            "No path rule covers {}: repo access applies, and no approval is needed.",
+            "No path rule covers {}: repo access applies.",
             display_path(&path)
         )),
     }
@@ -435,31 +420,18 @@ pub async fn owners(target: RepoTarget, path: &str, json: bool) -> Result<()> {
 // Impact: the boundaries a branch touches
 // ---------------------------------------------------------------------------
 
-/// The boundaries a set of changed paths falls in, with their approval state.
+/// The boundaries a set of changed paths falls in.
 /// The same block rides on `oak finish --json` and `oak merge --json`.
 #[derive(Serialize, Debug, Clone, Default)]
 pub struct ImpactJson {
     pub touched_boundaries: Vec<TouchedBoundaryJson>,
-    /// Paths of `required` boundaries still needing an approval.
-    pub missing_approvals: Vec<String>,
-    /// Boundaries you can't see that also still need one. They block the
-    /// merge the same, and are never named.
-    pub hidden_missing_approvals: usize,
-    /// The server gates this branch on approvals.
-    pub approvals_enforced: bool,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub caveats: Vec<String>,
 }
 
 #[derive(Serialize, Debug, Clone, PartialEq, Eq)]
 pub struct TouchedBoundaryJson {
     pub path: String,
     pub owner_team: String,
-    pub approval: String,
-    pub approvers: Vec<String>,
     pub changed_files: usize,
-    /// `None` when the server didn't say (the branch isn't pushed yet).
-    pub approved: Option<bool>,
 }
 
 /// The impact of `paths` over `boundaries`; `None` when the repo has none.
@@ -482,87 +454,14 @@ pub fn impact_over<'a>(
             .map(|(changed_files, b)| TouchedBoundaryJson {
                 path: b.path.clone(),
                 owner_team: b.owner_team.clone(),
-                approval: b.approval.clone(),
-                approvers: b.approvers.clone(),
                 changed_files,
-                approved: None,
             })
             .collect(),
-        ..ImpactJson::default()
     })
 }
 
-impl ImpactJson {
-    /// Fold in the server's approval state for the branch, or say it's
-    /// unknown.
-    pub fn with_approvals(mut self, approvals: Option<Value>) -> Self {
-        let Some(approvals) = approvals else {
-            self.caveats.push(
-                "approval state is unknown here; the branch may not be pushed, or the server \
-                 didn't answer"
-                    .to_string(),
-            );
-            return self;
-        };
-        self.approvals_enforced = approvals["enforced"].as_bool() == Some(true);
-        self.missing_approvals = super::approve::parse_missing(&approvals)
-            .into_iter()
-            .map(|m| m.path)
-            .collect();
-        self.hidden_missing_approvals =
-            approvals["hidden_missing_approvals"].as_u64().unwrap_or(0) as usize;
-        let approved: BTreeMap<String, bool> = approvals["boundaries"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|b| Some((b["path"].as_str()?.to_string(), b["approved"].as_bool()?)))
-            .collect();
-        for t in &mut self.touched_boundaries {
-            t.approved = approved.get(&t.path).copied();
-        }
-        self
-    }
-}
-
-/// Which branch of which repo a checkout's approvals live on:
-/// `(remote, owner, repo, branch)`.
-pub fn approvals_source(repo: &dyn Repository) -> Option<(String, String, String, String)> {
-    use oak_core::MetadataKey;
-    Some((
-        repo.get_metadata(MetadataKey::RemoteUrl).ok().flatten()?,
-        repo.get_metadata(MetadataKey::RepoOwner).ok().flatten()?,
-        repo.get_metadata(MetadataKey::RepoName).ok().flatten()?,
-        repo.get_current_branch_name().ok().flatten()?,
-    ))
-}
-
-/// The server's approval state for a branch; `None` when it can't say (not
-/// pushed, an older server, offline).
-pub async fn fetch_approvals(
-    (remote, owner, repo, branch): (String, String, String, String),
-) -> Option<Value> {
-    let url = format!(
-        "{}/api/{}/{}/branches/{}/approvals",
-        remote.trim_end_matches('/'),
-        urlencoding::encode(&owner),
-        urlencoding::encode(&repo),
-        super::branch_api_segment(&branch),
-    );
-    let mut request = crate::http::api_client()
-        .get(url)
-        .timeout(crate::http::read_only_probe_timeout());
-    if let Some(token) = super::credentials::effective_token(&remote) {
-        request = request.header("authorization", format!("Bearer {token}"));
-    }
-    let response = request.send().await.ok()?;
-    if !response.status().is_success() {
-        return None;
-    }
-    response.json().await.ok()
-}
-
 /// The impact block for `paths` in the checkout `repo`: the boundaries from
-/// the server, plus the branch's approval state. `None` when the repo has no
+/// the server. `None` when the repo has no
 /// boundaries (or the server can't say).
 pub async fn impact_for(repo: &dyn Repository, paths: &[String]) -> Option<ImpactJson> {
     let target = RepoTarget::of_checkout(repo)?;
@@ -570,12 +469,7 @@ pub async fn impact_for(repo: &dyn Repository, paths: &[String]) -> Option<Impac
         .await
         .ok()
         .flatten()?;
-    let impact = impact_over(&boundaries, paths.iter().map(String::as_str))?;
-    let approvals = match approvals_source(repo) {
-        Some(source) => fetch_approvals(source).await,
-        None => None,
-    };
-    Some(impact.with_approvals(approvals))
+    impact_over(&boundaries, paths.iter().map(String::as_str))
 }
 
 /// Every path the current branch changes: its committed contribution since
@@ -618,14 +512,7 @@ pub async fn branch_impact(cwd: &Path, json: bool) -> Result<()> {
     })?;
     let boundaries = fetch_boundaries(&target, REQUEST_TIMEOUT).await?;
     let impact = match boundaries {
-        Some(boundaries) => {
-            let approvals = match approvals_source(&repo) {
-                Some(source) => fetch_approvals(source).await,
-                None => None,
-            };
-            impact_over(&boundaries, paths.iter().map(String::as_str))
-                .map(|i| i.with_approvals(approvals))
-        }
+        Some(boundaries) => impact_over(&boundaries, paths.iter().map(String::as_str)),
         None => None,
     };
     if json {
@@ -637,49 +524,27 @@ pub async fn branch_impact(cwd: &Path, json: bool) -> Result<()> {
             impact: Option<ImpactJson>,
             recommended_next_commands: Vec<String>,
         }
-        let recommended_next_commands = match &impact {
-            Some(i) if !i.missing_approvals.is_empty() || i.hidden_missing_approvals > 0 => {
-                vec!["oak open --print".to_string()]
-            }
-            _ => Vec::new(),
-        };
         return output::print_json(&BranchImpactJson {
             schema_version: SCHEMA_VERSION,
             changed_paths: paths.len(),
             impact,
-            recommended_next_commands,
+            recommended_next_commands: Vec::new(),
         });
     }
     let Some(impact) = impact else {
-        output::print_line("This repo has no path rules: no approvals are needed.");
+        output::print_line("This repo has no path rules.");
         return Ok(());
     };
     if impact.touched_boundaries.is_empty() {
         output::print_line("The branch touches no path rule.");
     }
     for t in &impact.touched_boundaries {
-        let state = match (t.approval.as_str(), t.approved) {
-            ("off", _) => String::new(),
-            (_, Some(true)) => "  ✓ approved".to_string(),
-            (_, Some(false)) => "  needs approval".to_string(),
-            (_, None) => String::new(),
-        };
         output::print_line(&format!(
-            "touches {:<28} {} file(s)  @group/{} ({}){state}",
+            "touches {:<28} {} file(s)  @group/{}",
             display_path(&t.path),
             t.changed_files,
             t.owner_team,
-            t.approval,
         ));
-    }
-    if impact.hidden_missing_approvals > 0 {
-        output::print_line(&format!(
-            "still needs approval: {} path rule(s) you can't see",
-            impact.hidden_missing_approvals
-        ));
-    }
-    for c in &impact.caveats {
-        output::warning(c);
     }
     Ok(())
 }
@@ -688,16 +553,13 @@ pub async fn branch_impact(cwd: &Path, json: bool) -> Result<()> {
 mod tests {
     use super::*;
 
-    fn boundary(id: i64, path: &str, team: &str, approval: &str) -> Boundary {
+    fn boundary(id: i64, path: &str, team: &str) -> Boundary {
         Boundary {
             id,
             path: path.to_string(),
             owner_team: team.to_string(),
-            approval: approval.to_string(),
-            self_approve: false,
             readers: None,
             writers: None,
-            approvers: vec![format!("@group/{team}")],
             can_edit: false,
             encrypted: false,
         }
@@ -706,9 +568,9 @@ mod tests {
     #[test]
     fn the_deepest_boundary_owns_a_path() {
         let all = [
-            boundary(1, "", "platform", "required"),
-            boundary(2, "apps", "eng", "advisory"),
-            boundary(3, "apps/web", "web", "required"),
+            boundary(1, "", "platform"),
+            boundary(2, "apps", "eng"),
+            boundary(3, "apps/web", "web"),
         ];
         assert_eq!(owner_of(&all, "apps/web/src/a.ts").unwrap().id, 3);
         assert_eq!(owner_of(&all, "apps/webby/a.ts").unwrap().id, 2);
@@ -717,11 +579,11 @@ mod tests {
     }
 
     #[test]
-    fn impact_counts_files_per_boundary_and_folds_in_approvals() {
+    fn impact_counts_files_per_boundary() {
         let all = [
-            boundary(1, "", "platform", "off"),
-            boundary(3, "apps/web", "web", "required"),
-            boundary(4, "services/billing", "billing", "required"),
+            boundary(1, "", "platform"),
+            boundary(3, "apps/web", "web"),
+            boundary(4, "services/billing", "billing"),
         ];
         let impact = impact_over(
             &all,
@@ -739,25 +601,6 @@ mod tests {
             .map(|t| (t.path.as_str(), t.changed_files))
             .collect();
         assert_eq!(touched, [("", 1), ("apps/web", 2), ("services/billing", 1)]);
-        let impact = impact.with_approvals(Some(serde_json::json!({
-            "enforced": true,
-            "boundaries": [
-                {"path": "apps/web", "approved": true},
-                {"path": "services/billing", "approved": false},
-            ],
-            "missing_approvals": [
-                {"path": "services/billing", "owner_team": "billing", "approvers": ["@team/billing"]}
-            ],
-            "hidden_missing_approvals": 1,
-        })));
-        assert!(impact.approvals_enforced);
-        assert_eq!(impact.missing_approvals, ["services/billing"]);
-        assert_eq!(impact.hidden_missing_approvals, 1);
-        assert_eq!(impact.touched_boundaries[1].approved, Some(true));
-        assert_eq!(impact.touched_boundaries[2].approved, Some(false));
-        assert_eq!(impact.touched_boundaries[0].approved, None);
-        let unknown = impact.clone().with_approvals(None);
-        assert!(unknown.caveats.iter().any(|c| c.contains("unknown")));
         assert!(impact_over(&[], ["x"]).is_none());
     }
 
@@ -765,7 +608,7 @@ mod tests {
     fn boundaries_parse_with_defaults() {
         let parsed: Boundary = serde_json::from_value(serde_json::json!({
             "id": 12, "path": "services/billing", "owner_team": "billing",
-            "approval": "required", "readers": null, "writers": ["@team/billing"],
+            "readers": null, "writers": ["@team/billing"],
         }))
         .unwrap();
         assert_eq!(parsed.readers, None);
@@ -773,6 +616,6 @@ mod tests {
             parsed.writers.as_deref(),
             Some(&["@team/billing".to_string()][..])
         );
-        assert!(!parsed.self_approve && !parsed.can_edit && parsed.approvers.is_empty());
+        assert!(!parsed.can_edit);
     }
 }

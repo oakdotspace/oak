@@ -737,7 +737,7 @@ async fn merge_refuses_dirty_working_tree() {
     oak_cli::commands::commit::run(temp.path()).unwrap();
     write_file(temp.path(), "file.txt", "uncommitted edit\n");
 
-    let err = oak_cli::commands::merge::run(temp.path(), false, false, None, false, false)
+    let err = oak_cli::commands::merge::run(temp.path(), false, false, None, false)
         .await
         .expect_err("merge over uncommitted changes must refuse");
     assert!(
@@ -865,7 +865,7 @@ async fn merge_pushes_branch_before_server_merge() {
         .mount(&server)
         .await;
 
-    oak_cli::commands::merge::run(temp.path(), false, false, None, false, false)
+    oak_cli::commands::merge::run(temp.path(), false, false, None, false)
         .await
         .unwrap();
 
@@ -956,16 +956,9 @@ async fn merge_explicit_main_child_without_switching_checkout() {
         .mount(&server)
         .await;
 
-    oak_cli::commands::merge::run(
-        temp.path(),
-        false,
-        false,
-        Some(DEFAULT_BRANCH),
-        false,
-        false,
-    )
-    .await
-    .unwrap();
+    oak_cli::commands::merge::run(temp.path(), false, false, Some(DEFAULT_BRANCH), false)
+        .await
+        .unwrap();
 
     let repo = open_repo(temp.path());
     assert!(

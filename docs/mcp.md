@@ -47,7 +47,6 @@ Branches and history:
 - `oak_diff`: what a branch changes, with patches: the same changes its page shows
 - `oak_compare`: what changed between any two refs, with patches: from `server-prod` to `main`, for example
 - `oak_merge_preview`: whether a branch would merge cleanly now, and which files would conflict
-- `oak_approvals`: approvals a branch needs from path rule owners, and who has given them
 - `oak_log`: a branch's history, newest first
 - `oak_commit_show`: one commit, its changed files and every mark's log at it
 

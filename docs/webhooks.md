@@ -13,7 +13,6 @@ A webhook makes oak.space send an HTTP `POST` to a URL of yours when something h
 | `merge` | A branch is squash-merged onto `main`. |
 | `branch.closed` | A branch is closed without merging. |
 | `branch.reopened` | A closed branch is reopened. |
-| `branch.approved` | Someone [approves a path rule's changes](path-permissions.md) on a branch. Approving several at once sends one event each. |
 | `mark.moved` | A [mark](marks.md) is created, moved forward or rolled back. `commit` is where it points now. |
 | `mark.checked` | A mark's [follower](marks.md) finished checking a commit, passed or failed. `commit` is the commit it checked. |
 
@@ -84,7 +83,6 @@ X-Oak-Signature-256: sha256=5d61…
 | `timestamp` | When the delivery was sent (RFC 3339, UTC). |
 | `mark`, `move_id`, `move_kind`, `from_commit` | On `mark.moved`: the mark, the move, `create`, `forward` or `rollback`, and where it was before. |
 | `mark`, `result`, `headline` | On `mark.checked`: the mark, `passed` or `failed`, and the first line of the mark log the follower wrote. |
-| `boundary` | The approved path rule's path (a directory or file), on `branch.approved` (`""` is the whole repo). |
 | `description` | The start of the branch's description, up to 500 characters, when the branch has one. |
 | `url` | The page for the branch, when the event has one. |
 

@@ -6,16 +6,13 @@ use std::process::{Command, Output};
 use wiremock::matchers::{body_partial_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-fn boundary(id: i64, dir: &str, team: &str, approval: &str) -> serde_json::Value {
+fn boundary(id: i64, dir: &str, team: &str) -> serde_json::Value {
     serde_json::json!({
         "id": id,
         "path": dir,
         "owner_team": team,
-        "approval": approval,
-        "self_approve": false,
         "readers": null,
         "writers": null,
-        "approvers": [format!("@group/{team}")],
         "can_edit": false,
     })
 }
@@ -26,9 +23,9 @@ async fn server() -> MockServer {
         .and(path("/api/acme/mono/boundaries"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "boundaries": [
-                boundary(1, "", "platform", "advisory"),
-                boundary(2, "apps/web", "web", "required"),
-                boundary(3, "apps/web/admin", "admin", "off"),
+                boundary(1, "", "platform"),
+                boundary(2, "apps/web", "web"),
+                boundary(3, "apps/web/admin", "admin"),
             ]
         })))
         .mount(&server)
@@ -149,7 +146,6 @@ async fn access_lists_the_path_rules_and_owners_picks_the_deepest() {
     let body = json_of(&out);
     assert_eq!(body["path"], "apps/web/src/main.ts");
     assert_eq!(body["path_rule"]["path"], "apps/web");
-    assert_eq!(body["path_rule"]["approval"], "required");
 
     let out = oak(args(&[
         "owners",

@@ -5,7 +5,6 @@
 access	json	
 agent publication forget	json	
 agent state	json	
-approve	json	
 auth status	json	
 blame	json	
 branch	json	

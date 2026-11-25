@@ -94,8 +94,8 @@ still appear there.)
 - `error.retryable` is present only where the answer follows from what the
   failure is: `true` for `repo_locked`, `integrity_admission_busy`,
   `worktree_capture_raced` and `description_stale` with state
-  `remote_unverified`; `false` for parser-rejected usage errors, approval
-  refusals and the other `description_stale` states. Absent means not known — in particular an `invalid_argument`
+  `remote_unverified`; `false` for parser-rejected usage errors
+  and the other `description_stale` states. Absent means not known — in particular an `invalid_argument`
   raised by a command (not the parser) says nothing about retrying.
 - `error.recommended_next_commands` are exact invocations that parse; ones
   that need a checkout are only offered inside one.
@@ -135,14 +135,6 @@ with nothing paused), `merge_invariant_violation` (5),
 `git_error`, `remote_repo_not_found` and `remote_repo_already_exists`
 (exit 6). `oak whoami` with no credential is `auth_required` (exit 6); with
 `OAK_API_KEY` set it asks the server whose key it is.
-
-Approval refusals (`oak approve`, `oak merge`) keep the server's reason as
-the code: `approvals_required`, `review_key_required`, `branch_moved`,
-`branch_closed`, `self_approval`, `not_an_owner`, `nothing_to_approve`,
-`boundary_not_touched`, `boundary_outside_view`, `service_account`, `view`,
-`not_found`, `internal`. A reason from a newer server that this client does
-not know is `approval_refused` with the raw value in `error.server_code`:
-when `error.server_code` is present, key on it rather than on `error.code`.
 
 Small receipts (`schema_version`, `kind`, the operation's own result,
 `recommended_next_commands`; progress goes to stderr):

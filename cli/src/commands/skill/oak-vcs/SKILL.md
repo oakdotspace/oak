@@ -34,8 +34,7 @@ Check with `ls .oak` or `oak status`.
 5. **Merging is a server-side squash** (`oak merge`), and nothing runs on the
    server: test locally first. Each deployable thing has a **mark**, a named
    pointer on main that a machine follows: it tests each change, moves the
-   mark when the tests pass, and deploys the move. Path rules can require an owner's approval before
-   a merge. There is no `oak ci` or `oak workflow`. See
+   mark when the tests pass, and deploys the move. There is no `oak ci` or `oak workflow`. See
    [references/merging.md](references/merging.md).
 6. **No stash.** `oak switch -c` carries dirty files that main didn't change
    onto the new branch, and refuses (exit 4) when main changed one. `--clean`
@@ -135,8 +134,7 @@ commit around it. Details:
 ## Groups, path rules and partial checkouts
 
 Repo access comes from **groups**. A repo can also have **path rules** on
-directories: an owner group, whether changes there need its approval, and who
-may read or write. Directories you can't read are simply absent.
+directories: an owner group, and who may read or write. Directories you can't read are simply absent.
 
 - `oak access --json` lists the rules; `oak owners PATH --json` names the one
   covering a path. `oak ls|cat --remote` peeks without cloning.
@@ -145,9 +143,8 @@ may read or write. Directories you can't read are simply absent.
 - Files in an **encrypted path** (`oak crypt status --json`) never go, by
   content or by name, into anything public: other paths, branch names, the
   description (`oak desc --private PATH` is for that).
-- Before finishing, `oak owners --branch --json` names the groups whose
-  approval is needed. Put them in the description and your report. Never try
-  to approve your own branch.
+- `oak owners --branch --json` names the groups that own what your branch
+  touches.
 
 Details: [references/commands.md](references/commands.md#groups-and-path-rules).
 
@@ -181,7 +178,7 @@ data loss).
 - [references/commands.md](references/commands.md): every command and flag,
   including clone integrity options, marks, sites and
   retention.
-- [references/merging.md](references/merging.md): merging, approvals, marks,
+- [references/merging.md](references/merging.md): merging, marks,
   checkout-free review, and "did this branch land?". Read before merging or
   moving a mark.
 - [references/json-and-automation.md](references/json-and-automation.md):

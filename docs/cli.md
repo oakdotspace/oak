@@ -291,7 +291,7 @@ The JSON names the phase that completed. A step that was clearly rejected may na
 ### oak merge
 
 ```text
-oak merge [BRANCH] [--force] [--dry-run [--offline]] [--json]
+oak merge [BRANCH] [--dry-run [--offline]] [--json]
 oak merge --continue | --abort
 ```
 
@@ -301,7 +301,6 @@ Squash-merge a branch (default: the current one) onto `main` and close it. The b
 |---|---|
 | `--dry-run` | With `--json`: predict the merge and change nothing. The prediction is certified against the server's current `main`; exit 7 means it couldn't be certified. |
 | `--offline` | With `--dry-run`: make no network request. The prediction uses your local `main` and is reported uncertified (exit 7). |
-| `--force` | Sends the merge API's `?force=1` override: merge past a required [approval](path-permissions.md), where the repository's approval policy allows it (org admins only). |
 | `--continue` / `--abort` | Finish or cancel a merge after resolving conflicts. |
 
 ### oak conflict
@@ -399,22 +398,21 @@ Open the repo on oak.space, or just print its URL. `--page NAME` opens that [Oak
 
 ## Reviewing
 
-### oak owners / oak access / oak approve
+### oak owners / oak access
 
 ```text
 oak owners PATH [--json]
 oak owners --branch [--json]
 oak access [--json]
-oak approve [BRANCH] [--path DIR] [--head HASH] [--json]
 ```
 
-`oak owners PATH` shows the [path rule](path-permissions.md) that covers a path: its owner group, approval setting, readers and writers. `oak owners --branch` shows what the current branch touches and which approvals it still needs. `oak access` lists the repo's path rules you can see. `oak approve` approves every touched rule you may approve, or one with `--path`; `--head HASH` is the head you reviewed, and a branch that has moved since is refused. It needs an API key with the **Review** scope.
+`oak owners PATH` shows the [path rule](path-permissions.md) that covers a path: its owner group, readers and writers. `oak owners --branch` shows what the current branch touches. `oak access` lists the repo's path rules you can see.
 
 ### oak crypt
 
 ```text
 oak crypt init [--json]
-oak crypt add PATH --owner GROUP [--reader WHO]... [--recovery FINGERPRINT] [--approval required|advisory|off] [--json]
+oak crypt add PATH --owner GROUP [--reader WHO]... [--recovery FINGERPRINT] [--json]
 oak crypt grant PATH [@USER]... [--fingerprint FINGERPRINT]... [--yes] [--json]
 oak crypt grant PATH --recipient RECIPIENT [--name NAME] [--json]
 oak crypt grant PATH --recovery [--fingerprint FINGERPRINT] [--json]
@@ -489,7 +487,7 @@ oak repo move ORG/SOURCE --into ORG/TARGET:PATH --owner-group GROUP [--dry-run] 
 oak repo adopt
 ```
 
-Move a repo into a directory of another repo, with its history. With the default force policy the move has to be started from the web; `--dry-run` shows the plan, and `--no-wait` starts the move and returns without following it. `oak repo adopt`, run in a checkout of a moved repo, carries its work to a new checkout of the target.
+Move a repo into a directory of another repo, with its history. It takes an organization owner or admin. `--dry-run` shows the plan, and `--no-wait` starts the move and returns without following it. `oak repo adopt`, run in a checkout of a moved repo, carries its work to a new checkout of the target.
 
 ### oak branch triage
 

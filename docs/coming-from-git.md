@@ -45,7 +45,7 @@ Oak has repositories, branches, push, pull and diff, but some of git's defaults 
 | `.gitignore` | `.oakignore` | Same syntax. Oak reads `.gitignore` when there's no `.oakignore`. |
 | `.git/hooks/pre-commit` | `.oak/hooks/pre-commit` | Local only, like Git. |
 | GitHub Actions | Your own CI, plus [marks](marks.md) | Oak runs no checks. Your tests record what passed by moving a mark, and deploy machines follow one. |
-| `CODEOWNERS` | Path rules | Set per folder in the repository's Settings → Access: who owns, reads, writes and approves it. See [path-permissions](path-permissions.md). |
+| `CODEOWNERS` | Path rules | Set per folder in the repository's Settings → Access: who owns, reads and writes it. See [path-permissions](path-permissions.md). |
 
 ## What git has that Oak doesn't
 

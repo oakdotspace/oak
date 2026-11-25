@@ -8,7 +8,7 @@ use oak_core::{
     Repository, SqliteRepository,
 };
 use serde_json::Value;
-use wiremock::matchers::{header, method, path, query_param};
+use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const AGENT_STATE_SCHEMA_VERSION: i64 = 2;
@@ -4204,7 +4204,7 @@ fn actual_merge_json_errors_use_json_envelope() {
 }
 
 #[tokio::test]
-async fn merge_force_json_posts_force_query_and_prints_success() {
+async fn merge_force_is_accepted_and_changes_nothing() {
     let temp = fixture_repo();
     let dir = temp.path();
     let branch_name = current_branch(dir);
@@ -4271,7 +4271,7 @@ async fn merge_force_json_posts_force_query_and_prints_success() {
         .await;
     Mock::given(method("POST"))
         .and(path(format!("/api/oak/oak/branches/{branch_name}/merge")))
-        .and(query_param("force", "1"))
+        .and(wiremock::matchers::query_param_is_missing("force"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "message": "forced squash merge",
             "commit_hash": squash_hash,
@@ -4954,7 +4954,7 @@ fn merge_dry_run_json_emits_error_envelope_when_it_fails_before_its_payload() {
 
     // A rejected flag combination is also pre-payload.
     let repo = fixture_repo();
-    let out = oak(repo.path(), &["merge", "--dry-run", "--json", "--force"]);
+    let out = oak(repo.path(), &["merge", "--dry-run", "--json", "--wait"]);
     assert_eq!(out.status.code(), Some(2), "stderr:\n{}", stderr(&out));
     let envelope: Value = serde_json::from_str(&stdout(&out)).unwrap_or_else(|err| {
         panic!(

@@ -61,7 +61,7 @@ Inside a repository, [path rules](path-permissions.md) treat the key as a member
 
 - It isn't you. A boundary that lists `@you` doesn't reach it, and it never has an owner's or admin's full access, whoever made it.
 - It follows your membership. Leave a group and your keys lose it on their next request.
-- It does an agent's work: clone, pull, push branches, describe and close them, move the [marks](marks.md) its groups own and write their logs. Merging, approving, and anything under settings take your own credential.
+- It does an agent's work: clone, pull, push branches, describe and close them, move the [marks](marks.md) its groups own and write their logs. Merging and anything under settings take your own credential.
 - If its groups can't read every directory, it's a [restricted reader](path-permissions.md) like any other. It gets a checkout without those directories and doesn't see branches that touch them.
 
 `GET /api/whoami` with such a key answers with a `grant` block (`org`, `groups`), so an agent can tell what it is.
@@ -101,7 +101,7 @@ curl -X POST https://oak.space/api/orgs/acme/agents/nightly-agent/keys \
 | `write` | Push branches, describe, close, reopen and rename them, move the marks its groups own and write their logs, in repos its groups can write. |
 | `release` | Move [marks](marks.md) (still only the ones the key's groups own), without `write`. No other scope implies it. |
 
-Scopes are required. Merging, approving, creating repositories and settings take a person's credential, so an agent's key can't carry `merge`, `review` or `admin`. A key works only inside its organization: the repositories its groups reach (`/api/{org}/{repo}/...`), `/api/repos`, `/api/whoami` and `/api/capabilities`. A repository its groups weren't given answers 404, and anything else out of reach answers 403 saying why. `GET /api/whoami` answers with a `grant` block listing its groups.
+Scopes are required. Merging, creating repositories and settings take a person's credential, so an agent's key can't carry `merge` or `admin`. A key works only inside its organization: the repositories its groups reach (`/api/{org}/{repo}/...`), `/api/repos`, `/api/whoami` and `/api/capabilities`. A repository its groups weren't given answers 404, and anything else out of reach answers 403 saying why. `GET /api/whoami` answers with a `grant` block listing its groups.
 
 Organization agents and their keys can only be managed from a signed-in session, never with an API key, so a key can't mint itself a stronger one.
 

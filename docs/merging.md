@@ -21,7 +21,7 @@ What each step is for:
 
 - **`oak pull` first.** It merges the current `main` into your branch, so conflicts come up on your branch rather than during the merge.
 - **`oak merge --dry-run`** predicts the merge without pushing or touching files. It checks `main`'s head on the server first, so the prediction is for the `main` the merge would land on; `--offline` skips that and says the prediction is uncertified.
-- **`oak merge`** asks the server to squash the branch onto `main` and close it. Only approvals a [path rule](path-permissions.md) asks for can hold it up.
+- **`oak merge`** asks the server to squash the branch onto `main` and close it.
 
 You can merge a branch you aren't on: `oak merge fix-login-redirect`. On oak.space, a branch's page has a Merge button, and the Branches list has Merge selected for landing several branches at once.
 
@@ -92,6 +92,5 @@ Open the commit on oak.space and press Revert: Oak lands a new commit on `main` 
 |---|---|---|
 | Conflicts (409 with `conflict_paths`) | The branch and `main` changed the same lines. | `oak pull`, resolve, push, merge again. |
 | `main_moved` / `branch_moved` (409, retryable) | Someone landed on `main`, or pushed to the branch, during the merge. Nothing was merged. | Retry. |
-| `approvals_required` (409) | A [path rule](path-permissions.md) needs an approval the branch doesn't have. | Ask the owner group; `oak owners --branch` names it. |
 | "already closed" (400) | The branch was already merged or closed. | Check `oak branch show <name> --remote`. |
 | "Repository isn't linked to an organization yet" | The repo has never been pushed. | `oak push --repo <org>/<name>` first. |

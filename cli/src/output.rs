@@ -879,16 +879,6 @@ pub struct JsonErrorBody {
     /// the way.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub local_changes: Option<LocalChangesJson>,
-    /// `approvals_required` only: the boundaries still needing an approval.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub missing_approvals: Vec<oak_core::MissingApproval>,
-    /// `approvals_required` only: others, which you can't read.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub hidden_missing_approvals: Option<usize>,
-    /// The refusal reason exactly as the server sent it, when it is not one
-    /// of the codes this client knows (`code` is then `approval_refused`).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub server_code: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -951,9 +941,6 @@ impl JsonErrorEnvelope {
             retryable: contract.retryable,
             outside_view: None,
             local_changes: None,
-            missing_approvals: Vec::new(),
-            hidden_missing_approvals: None,
-            server_code: None,
         };
         // Detail blocks: each is a projection of one variant's own fields.
         // They add to the envelope; they never decide code/exit/advice.
@@ -1001,16 +988,6 @@ impl JsonErrorEnvelope {
                     retry_command: details.retry_command.clone(),
                     manual_recovery_commands: details.manual_recovery_commands.clone(),
                 });
-            }
-            oak_core::OakError::ApprovalRefused {
-                server_code,
-                missing,
-                hidden,
-                ..
-            } => {
-                body.missing_approvals = missing.clone();
-                body.hidden_missing_approvals = (*hidden > 0).then_some(*hidden);
-                body.server_code = server_code.clone();
             }
             oak_core::OakError::LocalChangesWouldBeOverwritten { paths, total, .. } => {
                 body.local_changes = Some(LocalChangesJson {

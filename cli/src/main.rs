@@ -621,7 +621,6 @@ fn main() {
         Commands::Group(args) => run::hosting::group(&cwd, &rt, args),
         Commands::Ls(args) => run::inspect::ls(&cwd, &rt, args),
         Commands::Cat(args) => run::inspect::cat(&cwd, &rt, args),
-        Commands::Approve(args) => run::branches::approve(&cwd, &rt, args),
         Commands::Export(args) => run::setup::export(&cwd, args),
         Commands::Import(args) => run::setup::import(&cwd, &rt, args),
         Commands::Upgrade(args) => run::setup::upgrade(&rt, args),

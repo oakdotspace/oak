@@ -49,7 +49,7 @@ The same grants are in the repository's Settings → Access. Granting access tak
 
 ## Folders
 
-Inside a repository, [path rules](path-permissions.md) narrow access to folders by group: a rule's owner group approves changes there, and its readers and writers can be `@group/name`. Rules are edited in Settings → Access, under the grants.
+Inside a repository, [path rules](path-permissions.md) narrow access to folders by group: a rule's owner group can always read and write there, and its other readers and writers can be `@group/name`. Rules are edited in Settings → Access, under the grants.
 
 ## Agents on groups
 

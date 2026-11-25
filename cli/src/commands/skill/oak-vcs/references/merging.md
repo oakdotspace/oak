@@ -29,14 +29,9 @@ oak merge --dry-run --json  # merge prediction certified against remote main; no
 oak merge --json          # machine-readable server merge result
 oak merge --continue      # after resolving conflicts
 oak merge --abort         # abandon an in-progress merge
-oak merge --force         # org admins: merge without required path-rule approvals (?force=1)
 ```
 
-Path rules that need approval refuse the merge until an owner approves (see
-[Approvals](commands.md#approvals)). `--force` gets past that only for an org
-admin, and only where the repo's approval policy lets a credential do it;
-the refusal says when it doesn't. Use it only when the user asked to land
-without the approval. `--wait` is still accepted so older scripts keep
+`--wait` is still accepted so older scripts keep
 working, but it does nothing: nothing on the server holds a merge back.
 
 **Agent norm: don't merge your own branch unless the user explicitly asked

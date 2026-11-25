@@ -409,22 +409,6 @@ pub enum OakError {
         refresh_commands: Vec<String>,
     },
 
-    /// The approvals gate or `oak approve` refused (`code` says why). Waiting
-    /// never clears it.
-    #[error("{message}")]
-    ApprovalRefused {
-        /// The closed code for the refusal reason.
-        code: ErrorCode,
-        /// The reason exactly as the server sent it, when this client does
-        /// not know it (`code` is then [`ErrorCode::ApprovalRefused`]).
-        server_code: Option<String>,
-        message: String,
-        missing: Vec<MissingApproval>,
-        /// Other boundaries missing an approval, which the caller can't read.
-        hidden: usize,
-        recommended_next_commands: Vec<String>,
-    },
-
     /// Publication is impossible with the protocols the server advertises
     /// (for example the push needs `staged_v1` and the server has not
     /// activated it). A deterministic server-capability refusal, not a usage
@@ -458,17 +442,6 @@ pub enum OakError {
     /// key list that didn't verify.
     #[error("{0}")]
     EncryptedPath(String),
-}
-
-/// An ownership boundary a merge still needs an approval for.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct MissingApproval {
-    /// The boundary's directory (`""` is the repo root).
-    pub path: String,
-    /// The team that owns it.
-    pub owner_team: String,
-    /// Who can approve (principals such as `@team/web`); empty when no one can.
-    pub approvers: Vec<String>,
 }
 
 pub type Result<T> = std::result::Result<T, OakError>;
@@ -609,20 +582,6 @@ closed_vocabulary! {
         FinishPhaseFailed => "finish_phase_failed",
         CommitPhaseFailed => "commit_phase_failed",
         DescriptionStale => "description_stale",
-        // Approvals.
-        ApprovalsRequired => "approvals_required",
-        ApprovalRefused => "approval_refused",
-        ReviewKeyRequired => "review_key_required",
-        BranchMoved => "branch_moved",
-        SelfApproval => "self_approval",
-        NotAnOwner => "not_an_owner",
-        NothingToApprove => "nothing_to_approve",
-        BoundaryNotTouched => "boundary_not_touched",
-        BoundaryOutsideView => "boundary_outside_view",
-        ServiceAccount => "service_account",
-        ApprovalInternal => "internal",
-        ApprovalNotFound => "not_found",
-        View => "view",
         PullRequired => "pull_required",
         HeadMoved => "head_moved",
         RevisionConflict => "revision_conflict",
@@ -726,39 +685,6 @@ fn local_changes_message(
         )),
     }
     message
-}
-
-impl ErrorCode {
-    /// The code for an approval refusal reason sent by the server or raised
-    /// by this client. Every reason
-    /// the server emits keeps its exact string; a reason from a newer server
-    /// is `None` and is reported as `approval_refused` plus `server_code`.
-    pub fn from_approval_reason(reason: &str) -> Option<ErrorCode> {
-        Self::APPROVAL_REASONS
-            .iter()
-            .copied()
-            .find(|code| code.as_str() == reason)
-    }
-
-    /// Every approval refusal reason this client knows.
-    pub const APPROVAL_REASONS: &'static [ErrorCode] = &[
-        // Raised by the client.
-        ErrorCode::ApprovalsRequired,
-        ErrorCode::ApprovalRefused,
-        // The server's table.
-        ErrorCode::BoundaryNotTouched,
-        ErrorCode::BoundaryOutsideView,
-        ErrorCode::BranchClosed,
-        ErrorCode::BranchMoved,
-        ErrorCode::ApprovalInternal,
-        ErrorCode::NotAnOwner,
-        ErrorCode::ApprovalNotFound,
-        ErrorCode::NothingToApprove,
-        ErrorCode::ReviewKeyRequired,
-        ErrorCode::SelfApproval,
-        ErrorCode::ServiceAccount,
-        ErrorCode::View,
-    ];
 }
 
 /// The CLI exit-code table (`oak --help`). Closed: a failure exits with one
@@ -885,7 +811,6 @@ closed_vocabulary! {
         FeedbackFailed => "FeedbackFailed",
         RestrictedContent => "RestrictedContent",
         DescriptionStale => "DescriptionStale",
-        ApprovalRefused => "ApprovalRefused",
         PushCapabilityUnavailable => "PushCapabilityUnavailable",
         PathOutsideView => "PathOutsideView",
         EncryptedPathLocked => "EncryptedPathLocked",
@@ -990,7 +915,6 @@ impl OakError {
             OakError::FeedbackFailed { .. } => OakErrorKind::FeedbackFailed,
             OakError::RestrictedContent(_) => OakErrorKind::RestrictedContent,
             OakError::DescriptionStale { .. } => OakErrorKind::DescriptionStale,
-            OakError::ApprovalRefused { .. } => OakErrorKind::ApprovalRefused,
             OakError::PushCapabilityUnavailable { .. } => OakErrorKind::PushCapabilityUnavailable,
             OakError::PathOutsideView { .. } => OakErrorKind::PathOutsideView,
             OakError::EncryptedPathLocked { .. } => OakErrorKind::EncryptedPathLocked,
@@ -1020,40 +944,6 @@ mod contract_vocabulary_tests {
                 "{wire} is not snake_case"
             );
         }
-    }
-
-    /// The server's approval refusal codes, pinned: each must pass through
-    /// with its exact string.
-    #[test]
-    fn every_server_approval_reason_keeps_its_exact_code() {
-        const SERVER_TABLE: &[&str] = &[
-            "boundary_not_touched",
-            "boundary_outside_view",
-            "branch_closed",
-            "branch_moved",
-            "internal",
-            "not_an_owner",
-            "not_found",
-            "nothing_to_approve",
-            "review_key_required",
-            "self_approval",
-            "service_account",
-            "view",
-        ];
-        for reason in SERVER_TABLE {
-            assert_eq!(
-                ErrorCode::from_approval_reason(reason).map(ErrorCode::as_str),
-                Some(*reason)
-            );
-        }
-        assert_eq!(
-            ErrorCode::from_approval_reason("approvals_required"),
-            Some(ErrorCode::ApprovalsRequired)
-        );
-        assert_eq!(
-            ErrorCode::from_approval_reason("a_newer_servers_reason"),
-            None
-        );
     }
 
     #[test]

@@ -1,10 +1,10 @@
 # Path rules
 
-Rules on folders: who owns, reads, writes and approves them, and publishing a folder of a private repository.
+Rules on folders: who owns, reads and writes them, and publishing a folder of a private repository.
 
-[Groups](groups.md) decide who can see a repository at all. Inside a repository, path rules decide who reads and writes each folder or file, and whose approval a change there needs. A private repository can also publish a folder to everyone.
+[Groups](groups.md) decide who can see a repository at all. Inside a repository, path rules decide who reads and writes each folder or file. A private repository can also publish a folder to everyone.
 
-Path rules live on the server, in the repository's Settings → Access: a row per rule (owner group, readers, writers, approval, self-approve), edited in place, and a last row to add one. Organization owners and admins change them there; a group's maintainers can also change the rules their group owns with `oak` or the API. A change takes effect on the next request and is recorded in the organization's audit log. Nothing about them is in the repository's files, so a branch can't change the rules that apply to it.
+Path rules live on the server, in the repository's Settings → Access: a row per rule (owner group, readers, writers), edited in place, and a last row to add one. Organization owners and admins change them there; a group's maintainers can also change the rules their group owns with `oak` or the API. A change takes effect on the next request and is recorded in the organization's audit log. Nothing about them is in the repository's files, so a branch can't change the rules that apply to it.
 
 ## Rules
 
@@ -13,8 +13,6 @@ A rule (also called a boundary) is a path in one repository, a directory or a si
 | Setting | Means |
 |---|---|
 | **Owner group** | The group that owns the path. It can always read and write it, as far as the rules above let it. |
-| **Approval** | `required`: a change needs the owner group's approval before it merges. `advisory`: the branch shows the approval is wanted, but it doesn't block. `off`: neither. |
-| **Owners may approve their own branches** | Off by default. |
 | **Readers** | Who can read the path. Blank means everyone who can read the repo. |
 | **Writers** | Who can change it. Blank means everyone who can read it. |
 
@@ -29,13 +27,13 @@ Readers and writers are lists of:
 | `@public` | Everyone, including people with no access to the repo at all. |
 | *(an empty list)* | Organization owners and admins only. |
 
-Organization owners and admins always have full access. A repository with no rules has no restrictions, and nothing waits for an approval.
+Organization owners and admins always have full access. A repository with no rules has no restrictions.
 
 ## Nested rules
 
 A path belongs to its deepest rule.
 
-- **Ownership and approval** come from that rule alone.
+- **Ownership** comes from that rule alone.
 - **Access only narrows going down.** You can read a path only if every rule above it lets you. A nested rule can close its path further, but can't reopen what an enclosing rule closed.
 - `@public` is the exception: a rule that names it opens its path to everyone, whatever encloses it. Only organization owners and admins can set it.
 
@@ -55,15 +53,7 @@ A rule can also be [encrypted](encrypted-paths.md): its files are encrypted befo
 
 So the maintainers of `eng` can split `apps/` among eng's sub-groups, and each sub-group's maintainers can split their own directory further.
 
-Changing rules also takes write access to the repository. Changing a rule's owner group or approval setting clears the approvals branches already had for it.
-
-## Approvals
-
-The rules a branch touches are the deepest rule of each file it changes. Each `required` one needs an approval from someone on its owner group who didn't work on the branch before the branch can merge. An approval lasts as long as that rule's part of the change stays the same; editing elsewhere, or merging `main` in, keeps it.
-
-Approve on the branch's page, or with `oak approve` and an API key that has the Review scope. `oak approve --path apps/web` approves one rule, and `oak owners --branch` shows what a branch needs.
-
-Organization owners and admins can merge past missing approvals, as the repository's Forcing past approvals setting (Settings → Access) allows.
+Changing rules also takes write access to the repository.
 
 ## Restricted paths
 
@@ -100,7 +90,7 @@ Outsiders can read a published directory on the web (the file tree and the files
 | Request | Does |
 |---|---|
 | `GET /api/{owner}/{repo}/boundaries` | The rules whose paths you can read, plus `view_required` and `hidden_directories` |
-| `POST /api/{owner}/{repo}/boundaries` | Add one: `{"path", "owner_group", "approval"?, "self_approve"?, "readers"?, "writers"?}` |
+| `POST /api/{owner}/{repo}/boundaries` | Add one: `{"path", "owner_group", "readers"?, "writers"?}` |
 | `PATCH /api/{owner}/{repo}/boundaries/{id}` | Change one; `readers`/`writers` take `null` for the default |
 | `DELETE /api/{owner}/{repo}/boundaries/{id}` | Delete one |
 | `GET /api/{owner}/{repo}/owners?path=P` | The rule that owns `P` |

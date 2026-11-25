@@ -24,8 +24,7 @@ pub struct FinishJson {
     pub description_synced: bool,
     pub unpushed_before: usize,
     pub unpushed_after: usize,
-    /// The ownership boundaries the branch touches, with their approval
-    /// state. Absent when the repo has no boundaries.
+    /// The ownership boundaries the branch touches. Absent when the repo has no boundaries.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub impact: Option<super::access::ImpactJson>,
     /// Whether the finished branch still merges into its parent.
