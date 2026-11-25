@@ -61,6 +61,7 @@ When the server can't read its storage it answers with a 5xx, never with an empt
 | `POST` | `/{owner}/{name}/branches` | Create one: `{"name", "description"?, "parent_branch"?}`. For an open branch that already exists, sets its description. |
 | `GET` | `/{owner}/{name}/branches/{branch}` | One branch. Add `?record_read=1` to record that you've read it; the response includes who else has. |
 | `GET` | `/{owner}/{name}/branches/{branch}/changes` | What the branch changes, with patches. `?path=` for one file, `?max_bytes=` to cap the patches. |
+| `GET` | `/{owner}/{name}/commits/{hash}/changes` | What changed between a commit and its parent, or since `?from=` (a commit hash), with patches. `?path=` for one file or folder, `?max_bytes=` to cap the patches. |
 | `GET` | `/{owner}/{name}/branches/{branch}/conflicts` | Whether it would merge cleanly now (`clean`), and the `conflict_files` if not. |
 | `GET` | `/{owner}/{name}/branches/{branch}/wait` | Held until the branch or its target moves, or it closes: `?head=`, `?target_head=` are what you saw, `?timeout=` up to 50 seconds. Answers `state` (`open`, `merged`, `closed`) and the heads. |
 | `GET` `POST` | `/{owner}/{name}/branches/{branch}/approvals` | The approvals [path rules](path-permissions.md) want, or approve: `{"path"?, "expected_head"?}`. Approving takes a key with the Review scope. |
