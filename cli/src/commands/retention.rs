@@ -160,22 +160,6 @@ async fn fetch(target: &RepoTarget) -> Result<ListWire> {
         .map_err(|e| OakError::Server(format!("unreadable retention response: {e}")))
 }
 
-fn human_bytes(bytes: i64) -> String {
-    let b = bytes.max(0) as f64;
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
-    let mut value = b;
-    let mut unit = 0;
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
-        value /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{bytes} B")
-    } else {
-        format!("{value:.1} {}", UNITS[unit])
-    }
-}
-
 /// `oak retention [list]`.
 pub async fn list(target: RepoTarget, json: bool) -> Result<()> {
     let wire = fetch(&target).await?;
@@ -210,11 +194,7 @@ pub async fn list(target: RepoTarget, json: bool) -> Result<()> {
         let expired = if rule.expired_blobs == 0 {
             String::new()
         } else {
-            format!(
-                "  ({} older version(s) expired, {})",
-                rule.expired_blobs,
-                human_bytes(rule.expired_bytes)
-            )
+            format!("  ({} older version(s) expired)", rule.expired_blobs)
         };
         output::print_line(&format!(
             "{:<32} keep {}{expired}",
@@ -342,7 +322,5 @@ mod tests {
         .unwrap();
         assert_eq!(wire.rules[0].keep_versions, 3);
         assert!(wire.can_edit);
-        assert_eq!(human_bytes(2048), "2.0 KiB");
-        assert_eq!(human_bytes(12), "12 B");
     }
 }
