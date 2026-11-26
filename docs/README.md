@@ -30,7 +30,6 @@ Around that, oak.space has [groups](groups.md) and [path rules](path-permissions
 - [Organizations and access](organizations.md)
 - [Groups](groups.md)
 - [Path rules](path-permissions.md)
-- [Passkeys and security keys](sign-in.md)
 - [API keys and tokens](api-keys.md)
 - [Marks](marks.md)
 - [Mark logs](mark-logs.md)
