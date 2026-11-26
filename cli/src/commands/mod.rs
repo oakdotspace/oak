@@ -446,7 +446,6 @@ pub mod remote_read;
 pub mod repo;
 // Full-screen repository picker for bare `oak clone`.
 pub mod mark_log;
-pub mod repo_move;
 pub mod repo_picker;
 pub mod repo_visibility;
 pub mod reset;

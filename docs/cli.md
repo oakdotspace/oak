@@ -468,15 +468,6 @@ oak repo visibility [public | private] [--repo OWNER/NAME] [--json] [-r URL]
 
 With no argument, print whether the repository is public or private (this checkout's, unless `--repo`). With `public` or `private`, change it; only owners and admins of the repository's organization can. `oak group grant public REPO` and `oak group revoke public REPO` do the same through the group commands.
 
-### oak repo move / adopt
-
-```text
-oak repo move ORG/SOURCE --into ORG/TARGET:PATH --owner-group GROUP [--dry-run] [--no-wait]
-oak repo adopt
-```
-
-Move a repo into a directory of another repo, with its history. It takes an organization owner or admin. `--dry-run` shows the plan, and `--no-wait` starts the move and returns without following it. `oak repo adopt`, run in a checkout of a moved repo, carries its work to a new checkout of the target.
-
 ### oak branch triage
 
 ```text

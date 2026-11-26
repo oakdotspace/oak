@@ -1765,63 +1765,6 @@ pub(super) enum RepoCommands {
         )]
         remote: Option<String>,
     },
-
-    /// Move a repo, with history, into another repo
-    ///
-    /// Move a repo, with its history, into a directory of another repo. The
-    /// source is archived and records where it went; the directory gets a path
-    /// rule owned by --owner-group. Org owners and admins only; with the
-    /// default force policy the start has to come from the web.
-    Move {
-        /// The repo to move, as ORG/REPO.
-        #[arg(value_name = "ORG/REPO")]
-        source: String,
-
-        /// Where it goes: ORG/REPO:PATH (e.g. `acme/mono:apps/web`).
-        #[arg(long, value_name = "ORG/REPO:PATH")]
-        into: String,
-
-        /// The group that owns the directory afterwards (`--owner-team`
-        /// still works).
-        #[arg(long = "owner-group", alias = "owner-team", value_name = "GROUP")]
-        owner_team: String,
-
-        /// Show what it would do. Changes nothing.
-        #[arg(long)]
-        dry_run: bool,
-
-        /// Start it and return without following it.
-        #[arg(long)]
-        no_wait: bool,
-
-        /// Emit machine-readable JSON
-        #[arg(long)]
-        json: bool,
-
-        /// Server URL
-        #[arg(
-            long = "server",
-            short_alias = 'r',
-            alias = "remote",
-            value_name = "URL"
-        )]
-        remote: Option<String>,
-    },
-
-    /// Follow a moved repo with a new checkout
-    ///
-    /// Carry this checkout's work to where its repo moved: a new checkout of
-    /// that directory beside this one, with this branch's commits as one commit
-    /// and dirty files left dirty. This checkout isn't touched.
-    Adopt {
-        /// Where to put the new checkout (default: beside this one).
-        #[arg(long, value_name = "DIR")]
-        into: Option<std::path::PathBuf>,
-
-        /// Emit machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
 }
 
 #[derive(Subcommand)]

@@ -28,10 +28,6 @@ use crate::{
     TreeEntryKind, DEFAULT_BRANCH,
 };
 
-/// The closed branch a repo move keeps the moved repo's rewritten history on.
-/// The merge that moved it in is followed into that history.
-pub const IMPORTED_HISTORY_PREFIX: &str = "imported-history-";
-
 /// What a commit's recorded file changes say about one path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PathRecord {
@@ -526,10 +522,7 @@ impl Walk<'_> {
             let into_trunk = commit.branch_name == DEFAULT_BRANCH || commit.message.is_some();
             match merged {
                 Some(merged) => {
-                    if !into_trunk
-                        || merged.branch_name == commit.branch_name
-                        || merged.branch_name.starts_with(IMPORTED_HISTORY_PREFIX)
-                    {
+                    if !into_trunk || merged.branch_name == commit.branch_name {
                         parents.push(merged);
                     }
                 }

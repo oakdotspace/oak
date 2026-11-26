@@ -68,31 +68,6 @@ pub(crate) fn repo(cwd: &Path, rt: &Runtime, args: RepoArgs) -> oak_core::Result
                 Ok(())
             }
         })(),
-        RepoArgs {
-            action:
-                RepoCommands::Move {
-                    source,
-                    into,
-                    owner_team,
-                    dry_run,
-                    no_wait,
-                    json,
-                    remote,
-                },
-        } => (|| {
-            rt.block_on(commands::repo_move::move_repo(
-                remote_arg_or_env_or_default(remote.as_deref())?,
-                &source,
-                &into,
-                &owner_team,
-                dry_run,
-                !no_wait,
-                json,
-            ))
-        })(),
-        RepoArgs {
-            action: RepoCommands::Adopt { into, json },
-        } => rt.block_on(commands::repo_move::adopt(cwd, into, json)),
     }
 }
 

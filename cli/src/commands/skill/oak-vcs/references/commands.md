@@ -12,7 +12,7 @@
 - [Sparse checkouts](#sparse-checkouts): sparse, restricted content
 - [Sync with the server](#sync-with-the-server): push, pull, fetch
 - [Account & repos](#account--repos): key, login/logout/whoami, auth status, repo list, repo visibility
-- [Groups and path rules](#groups-and-path-rules): groups, group, access, owners, encrypted paths (crypt, device), partial checkouts, repo move/adopt
+- [Groups and path rules](#groups-and-path-rules): groups, group, access, owners, encrypted paths (crypt, device), partial checkouts
 - [Marks](#marks): mark list, show, create, move, rollback, moves, log, follow (what has passed what; deploys)
 - [Sites](#sites): Oak Pages
 - [Retention](#retention): retention list, set, remove; expired history versions
@@ -723,18 +723,6 @@ an `outside_view` block (`paths`) and `recommended_next_commands` such as
 `oak sparse add libs/ui`. Run those; don't work around it by recreating
 files elsewhere. Build errors about a missing sibling directory are the same
 signal.
-
-### Moving a repo into another
-
-`oak repo move acme/web --into acme/mono:apps/web --owner-group web` asks the
-server to replay `acme/web`'s history into that directory, archive the
-source and give the directory a path rule owned by the group (org owners and
-admins; with the default force policy the start has to come from the web, and
-`--dry-run` shows the plan). An old checkout of the moved repo can carry its
-work over with `oak repo adopt`: it clones the new location beside it,
-commits this branch's changes there as one commit and leaves dirty files
-dirty. A file changed on both sides lands as `<file>.adopted` and the command
-exits 5.
 
 ### Peeking at the remote without widening your checkout
 

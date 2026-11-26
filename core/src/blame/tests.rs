@@ -273,27 +273,6 @@ fn a_squash_merge_keeps_its_lines_and_a_pull_merge_does_not() {
 }
 
 #[test]
-fn moved_in_history_is_followed() {
-    let mut r = Repo::new();
-    let old = r.commit(
-        "imported-history-x",
-        [None, None],
-        None,
-        &[("x/f", "1\n")],
-        vec![],
-    );
-    let main = r.commit("main", [None, None], None, &[("g", "g\n")], vec![]);
-    let landed = r.commit(
-        "main",
-        [Some(&main), Some(&old)],
-        Some("move x"),
-        &[("g", "g\n"), ("x/f", "1\n")],
-        vec![],
-    );
-    assert_eq!(r.blame(&landed, "x/f", "1\n"), by(&[&old]));
-}
-
-#[test]
 fn renames_are_followed_from_records_and_from_content() {
     for recorded in [true, false] {
         let mut r = Repo::new();
