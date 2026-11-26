@@ -117,7 +117,7 @@ If your site needs a build step, commit the build output to a folder and point t
 
 You can publish a site from a private repo. The site itself is public, so only publish folders you mean to share. Files that [path rules](path-permissions.md) hide from a repo's readers, and files in [encrypted paths](encrypted-paths.md), are never published, whatever folder the site points at. Path rules apply as they are now, not as they were when the site was deployed: restricting a folder takes it off the site straight away, and a rollback can't bring it back.
 
-To keep a site private, set a password in **Settings → Pages** or with `oak page set NAME --password-user USER --password-file FILE`. Visitors then get a browser sign-in prompt (HTTP Basic Auth).
+To keep a site private, set a password in **Settings → Pages** or with `oak page set NAME --password-user USER --password-file FILE`. Visitors then get a browser sign-in prompt (HTTP Basic Auth). After 20 wrong passwords in 15 minutes, an address has to wait a while before it can try again.
 
 ## Limits
 
