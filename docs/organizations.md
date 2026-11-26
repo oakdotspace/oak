@@ -2,7 +2,7 @@
 
 ## Organizations
 
-Every repository belongs to an organization, at `oak.space/<organization>/<repo>`. Every account comes with a personal organization named after its username, which has exactly one member. To work with others, create an organization from your home page (or `POST /api/orgs`) and invite them.
+Every repository belongs to an organization, at `oak.space/<organization>/<repo>`. An organization is known only by its lowercase name, the same one in its URLs and clone paths. Every account comes with a personal organization named after its username, which has exactly one member. To work with others, create an organization from your home page (or `POST /api/orgs`) and invite them.
 
 Storage is counted per organization, and content is stored once per organization, so the same large file in five of its repositories counts once. Each repository's first push of it still uploads it, since a repository can only use content it has sent or published itself. See [limits](limits.md).
 

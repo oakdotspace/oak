@@ -6356,8 +6356,6 @@ pub(crate) async fn fetch_remote_branch_head(
 #[derive(Deserialize)]
 struct OrganizationItem {
     slug: String,
-    name: String,
-    emoji: Option<String>,
     role: Option<String>,
 }
 
@@ -6474,17 +6472,12 @@ async fn setup_remote_identity(
             .organizations
             .iter()
             .map(|ws| {
-                let emoji = ws
-                    .emoji
-                    .as_deref()
-                    .map(|e| format!("{e} "))
-                    .unwrap_or_default();
                 let role = ws
                     .role
                     .as_deref()
                     .map(|r| format!(" [{r}]"))
                     .unwrap_or_default();
-                format!("{}{} ({}){}", emoji, ws.name, ws.slug, role)
+                format!("{}{}", ws.slug, role)
             })
             .collect();
         items.push("+ Create new organization…".to_string());
@@ -6537,19 +6530,10 @@ async fn create_organization_interactive(
         ));
     }
 
-    let display_name: String = Input::new()
-        .with_prompt("Organization display name")
-        .with_initial_text(&slug)
-        .interact_text()
-        .map_err(|e| OakError::Io(std::io::Error::other(e)))?;
-
     let resp = client
         .post(format!("{remote}/api/orgs"))
         .header("authorization", format!("Bearer {token}"))
-        .json(&serde_json::json!({
-            "slug": slug,
-            "name": display_name.trim(),
-        }))
+        .json(&serde_json::json!({ "slug": slug }))
         .send()
         .await
         .map_err(|e| OakError::Http(e.to_string()))?;

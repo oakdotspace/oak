@@ -122,9 +122,9 @@ Outside the JSON API, `https://oak.space/{owner}/{name}/docs/llms.txt` is the sa
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/orgs` | Your organizations. |
-| `POST` | `/orgs` | Create one: `{"slug", "name", "description"?}`. |
+| `POST` | `/orgs` | Create one: `{"slug", "description"?}`. The slug is lowercase and is the organization's only name. |
 | `GET` | `/orgs/{slug}` | One organization. |
-| `PATCH` | `/orgs/{slug}` | Update its name or description. |
+| `PATCH` | `/orgs/{slug}` | Update its description: `{"description"}`. |
 | `DELETE` | `/orgs/{slug}` | Delete it. |
 | `GET` | `/orgs/{slug}/members` | Members and roles. |
 | `POST` | `/orgs/{slug}/members` | Add someone: `{"username", "role"?: "member"\|"admin"\|"owner"}`. |
