@@ -35,7 +35,6 @@ async fn pull_blob_ingest_validates_mapping_before_any_local_write() {
                 size: 6,
             },
         ],
-        mapping_proof_token: None,
     }];
 
     let error = oak_cli::commands::pull::fetch_and_store_blobs(

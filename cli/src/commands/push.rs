@@ -946,12 +946,6 @@ enum ServerPushCapability {
     PhaseOneOrdinaryBootstrap,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct NegotiatedServerPushCapability {
-    transport: ServerPushCapability,
-    content_receipt_enforcement_required: bool,
-}
-
 #[derive(Clone, Copy)]
 struct FirstPublicationState<'a> {
     /// The commit whose files come first in what is uploaded
@@ -1037,7 +1031,7 @@ async fn select_push_transport(
     }
     validate_push_operation_caps(totals)?;
     let capability = server_push_capability(client, remote, api_key).await?;
-    let transport = match capability.transport {
+    let transport = match capability {
         ServerPushCapability::PhaseOneOrdinaryBootstrap if allow_phase_one_ordinary_bootstrap => {
             PushTransport::PhaseOneOrdinaryBootstrap
         }
@@ -1055,7 +1049,7 @@ async fn select_push_transport(
             PushTransport::StagedRequiredUnavailable
         }
     };
-    Ok((transport, Some(capability.transport)))
+    Ok((transport, Some(capability)))
 }
 
 async fn select_push_transport_for_plan(
@@ -1100,8 +1094,7 @@ async fn select_push_transport_for_plan(
         if !staged_protocol_required(upper_bound) {
             return Ok(PushTransportDecision::ordinary(upper_bound));
         }
-        remote_missing_staged_blobs(client, remote, endpoint_path, api_key, &unproven, false)
-            .await?
+        remote_missing_staged_blobs(client, remote, endpoint_path, api_key, &unproven).await?
     };
     select_push_transport_for_missing(
         client,
@@ -1373,26 +1366,12 @@ fn validate_blob_check_missing(
     Ok(missing)
 }
 
-fn validate_receipt_predicate_ack(
-    response: &BlobCheckResponse,
-    required: bool,
-    context: &str,
-) -> Result<()> {
-    if required && !response.verified_receipts_required {
-        return Err(OakError::InvalidArgument(format!(
-            "{context} did not acknowledge the verified-receipt predicate; a server replica may be too old for this publication. Retry after every replica is upgraded. No remote state was mutated"
-        )));
-    }
-    Ok(())
-}
-
 async fn remote_missing_staged_blobs(
     client: &reqwest::Client,
     remote: &str,
     endpoint_path: &str,
     api_key: Option<&str>,
     blobs: &[PlannedBlob],
-    require_verified_receipts: bool,
 ) -> Result<std::collections::HashSet<Hash>> {
     let mut missing = std::collections::HashSet::new();
     for page in blobs.chunks(BLOB_CHECK_PAGE_HASHES) {
@@ -1402,7 +1381,6 @@ async fn remote_missing_staged_blobs(
                 .post(format!("{remote}/api/{endpoint_path}/blobs/check"))
                 .json(&BlobCheckRequest {
                     hashes: hashes.clone(),
-                    require_verified_receipts,
                     verify_content: false,
                 }),
             api_key,
@@ -1430,7 +1408,6 @@ async fn remote_missing_staged_blobs(
                 "push admission phase could not decode staged blob content check: {error}; no remote state was mutated"
             ))
         })?;
-        validate_receipt_predicate_ack(&proof, require_verified_receipts, "staged blob check")?;
         let checked = validate_blob_check_missing(&hashes, proof.missing, "staged blob check")?;
         for hash in checked {
             missing.insert(Hash::from_hex(&hash).map_err(|error| {
@@ -1855,7 +1832,6 @@ fn admit_outgoing_blob(
         content,
         size,
         chunks: Vec::new(),
-        mapping_proof_token: None,
     }))
 }
 
@@ -1882,7 +1858,6 @@ fn materialize_planned_blob_batch(
             content,
             size: descriptor.size,
             chunks: Vec::new(),
-            mapping_proof_token: None,
         });
     }
     Ok(PreplannedObjects {
@@ -2078,8 +2053,7 @@ async fn publish_phase_one_ordinary_bootstrap(
         // An earlier attempt may have stored some of them.
         if !(framed && repo_needs_creation) {
             let missing =
-                remote_missing_staged_blobs(&client, remote, endpoint_path, api_key, &rest, false)
-                    .await?;
+                remote_missing_staged_blobs(&client, remote, endpoint_path, api_key, &rest).await?;
             rest.retain(|blob| missing.contains(&blob.hash));
         }
         let batches = split_ordinary_preload_batches(rest, framed).map_err(|reason| {
@@ -2327,8 +2301,7 @@ pub(crate) async fn upload_import_blobs(
     }
     if check_remote_blobs && !planned.is_empty() {
         let missing =
-            remote_missing_staged_blobs(&client, remote, endpoint_path, api_key, &planned, false)
-                .await?;
+            remote_missing_staged_blobs(&client, remote, endpoint_path, api_key, &planned).await?;
         planned.retain(|blob| missing.contains(&blob.hash));
     }
     if !planned.is_empty() {
@@ -3317,17 +3290,14 @@ async fn server_push_capability(
     client: &reqwest::Client,
     remote: &str,
     api_key: Option<&str>,
-) -> Result<NegotiatedServerPushCapability> {
+) -> Result<ServerPushCapability> {
     let response = with_auth(client.get(format!("{remote}/api/capabilities")), api_key)
         .timeout(std::time::Duration::from_secs(10))
         .send()
         .await
         .map_err(|error| OakError::Http(error.to_string()))?;
     if matches!(response.status().as_u16(), 404 | 405) {
-        return Ok(NegotiatedServerPushCapability {
-            transport: ServerPushCapability::Legacy,
-            content_receipt_enforcement_required: false,
-        });
+        return Ok(ServerPushCapability::Legacy);
     }
     if !response.status().is_success() {
         return Err(OakError::InvalidArgument(format!(
@@ -3340,11 +3310,7 @@ async fn server_push_capability(
             .await
             .map_err(|_| OakError::Http("server capability response timed out".to_string()))?
             .map_err(|error| OakError::Http(error.to_string()))?;
-    let content_receipt_enforcement_required = capability["content_receipt_enforcement_required"]
-        .as_bool()
-        .unwrap_or(false);
-    // A fixed server deliberately advertises this exact append-only shape
-    // while staged workers/backfills are still coming online. It preserves
+    // The server advertises this exact append-only shape. It preserves
     // object-only ordinary pushes (which cannot move a head) and one bounded
     // ordinary publication, unlike an unknown legacy server whose semantics
     // cannot be assumed safely.
@@ -3358,13 +3324,10 @@ async fn server_push_capability(
         && capability["known_loss_protocol"] == oak_core::protocol::KNOWN_LOSS_PROTOCOL
         && capability["ordinary_bootstrap_protocol"]
             == oak_core::protocol::ORDINARY_BOOTSTRAP_PROTOCOL;
-    Ok(NegotiatedServerPushCapability {
-        transport: if phase_one_ordinary {
-            ServerPushCapability::PhaseOneOrdinaryBootstrap
-        } else {
-            ServerPushCapability::Legacy
-        },
-        content_receipt_enforcement_required,
+    Ok(if phase_one_ordinary {
+        ServerPushCapability::PhaseOneOrdinaryBootstrap
+    } else {
+        ServerPushCapability::Legacy
     })
 }
 
@@ -4200,7 +4163,6 @@ pub(crate) async fn plan_json_for_repo(
             &endpoint_path,
             api_key,
             &objects.blobs,
-            false,
         )
         .await
         {
@@ -5636,24 +5598,18 @@ async fn push_async_with_endpoint_outcome(
             .map(ToString::to_string)
             .collect();
         hashes.sort();
-        let negotiated = Some(server_push_capability(&client, remote, api_key).await?);
-        let require_verified_receipts = negotiated
-            .as_ref()
-            .is_some_and(|capability| capability.content_receipt_enforcement_required);
-        let hydrate_from_legacy = negotiated
-            .as_ref()
-            .is_some_and(|capability| capability.transport == ServerPushCapability::Legacy);
-        // This is a metadata-only ownership/receipt query. Generic live proof
+        let hydrate_from_legacy =
+            server_push_capability(&client, remote, api_key).await? == ServerPushCapability::Legacy;
+        // This is a metadata-only ownership query. Generic live proof
         // is rate-limited and belongs to explicit repair commands, not routine
         // push planning. Exact legacy servers still hydrate and hash the bytes
-        // before mutation because they cannot negotiate receipt semantics.
+        // before mutation.
         for page in hashes.chunks(BLOB_CHECK_PAGE_HASHES) {
             let proof_request = with_auth(
                 client
                     .post(format!("{remote}/api/{endpoint_path}/blobs/check"))
                     .json(&BlobCheckRequest {
                         hashes: page.to_vec(),
-                        require_verified_receipts,
                         verify_content: false,
                     }),
                 api_key,
@@ -5681,11 +5637,6 @@ async fn push_async_with_endpoint_outcome(
                     "push admission phase could not decode remote blob proof: {error}; no remote state was mutated"
                 ))
             })?;
-            validate_receipt_predicate_ack(
-                &proof,
-                require_verified_receipts,
-                "remote missing-blob proof",
-            )?;
             let mut unproven: Vec<String> =
                 validate_blob_check_missing(page, proof.missing, "remote missing-blob proof")?
                     .into_iter()
@@ -5809,7 +5760,6 @@ async fn push_async_with_endpoint_outcome(
                     .post(format!("{remote}/api/{endpoint_path}/blobs/check"))
                     .json(&BlobCheckRequest {
                         hashes: page.to_vec(),
-                        require_verified_receipts: false,
                         verify_content: false,
                     }),
                 api_key,
@@ -5826,7 +5776,6 @@ async fn push_async_with_endpoint_outcome(
                         .json()
                         .await
                         .map_err(|e| OakError::Http(e.to_string()))?;
-                    validate_receipt_predicate_ack(&body, false, "blob presence check")?;
                     missing.extend(validate_blob_check_missing(
                         page,
                         body.missing,
@@ -6651,10 +6600,9 @@ mod tests {
         admit_local_blob_descriptor, admit_outgoing_blob, collect_planned_objects, commit_to_wire,
         local_blob_mapping, map_outgoing_blobs, materialize_planned_blob_batch,
         parse_remote_identity, plan_outgoing_commits, prepare_staged_mapping_proofs,
-        publication_reconciliation_context, remote_missing_staged_blobs, select_staged_protocol,
-        server_push_capability, split_staged_blob_batches, split_staged_tree_batches_with_limits,
-        staged_protocol_required, validate_blob_check_missing, validate_external_edge_proofs,
-        validate_push_operation_caps, validate_receipt_predicate_ack,
+        publication_reconciliation_context, select_staged_protocol, server_push_capability,
+        split_staged_blob_batches, split_staged_tree_batches_with_limits, staged_protocol_required,
+        validate_blob_check_missing, validate_external_edge_proofs, validate_push_operation_caps,
         validate_successful_publication_ack, PlannedBlob, PreparedChunk, PushOperationTotals,
         ServerPushCapability, BOOTSTRAP_BATCH_SIZE,
     };
@@ -6672,7 +6620,7 @@ mod tests {
     use oak_core::OakError;
     use oak_core::{
         hash_bytes,
-        protocol::{tree_to_wire, BlobCheckResponse, BlobData, PushResponse},
+        protocol::{tree_to_wire, BlobData, PushResponse},
         Blob, Branch, ChunkInfo, Commit, FileMode, Hash, ManifestEntry, MetadataKey, Repository,
         SqliteRepository, Tree, TreeEntry, TreeEntryKind,
     };
@@ -6933,67 +6881,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn strict_receipt_check_requires_an_exact_server_acknowledgement() {
-        let legacy_or_old_replica = BlobCheckResponse {
-            missing: Vec::new(),
-            verified_content: false,
-            verified_receipts_required: false,
-        };
-        let error =
-            validate_receipt_predicate_ack(&legacy_or_old_replica, true, "staged blob check")
-                .unwrap_err();
-        assert!(error.to_string().contains("did not acknowledge"));
-        assert!(error.to_string().contains("No remote state was mutated"));
-
-        let strict = BlobCheckResponse {
-            missing: Vec::new(),
-            verified_content: false,
-            verified_receipts_required: true,
-        };
-        validate_receipt_predicate_ack(&strict, true, "staged blob check").unwrap();
-        validate_receipt_predicate_ack(&legacy_or_old_replica, false, "ordinary blob check")
-            .unwrap();
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn strict_receipt_check_rejects_a_mixed_old_replica_before_mutation() {
-        use wiremock::matchers::{body_json, method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let server = MockServer::start().await;
-        let hash = Hash::from_hex(&"ab".repeat(32)).unwrap();
-        Mock::given(method("POST"))
-            .and(path("/api/oak/oak/blobs/check"))
-            .and(body_json(serde_json::json!({
-                "hashes": [hash.as_str()],
-                "require_verified_receipts": true
-            })))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "missing": []
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let error = remote_missing_staged_blobs(
-            &crate::http::api_client(),
-            &server.uri(),
-            "oak/oak",
-            None,
-            &[PlannedBlob {
-                hash,
-                size: 1,
-                chunk_refs: 1,
-            }],
-            true,
-        )
-        .await
-        .unwrap_err();
-        assert!(error.to_string().contains("did not acknowledge"));
-        assert!(error.to_string().contains("No remote state was mutated"));
-    }
-
     #[tokio::test(flavor = "current_thread")]
     async fn phase_one_bootstrap_requires_its_explicit_capability() {
         use wiremock::matchers::{method, path};
@@ -7020,7 +6907,6 @@ mod tests {
             server_push_capability(&crate::http::api_client(), &server.uri(), None)
                 .await
                 .unwrap()
-                .transport
         }
 
         assert_eq!(
@@ -7821,7 +7707,6 @@ mod tests {
             content: content.to_vec(),
             size: content.len() as u64,
             chunks: Vec::new(),
-            mapping_proof_token: None,
         };
         let small: Vec<Vec<u8>> = (0..4)
             .map(|index| pseudo_random(4 * 1024 * 1024 + index, 77 + index as u32))

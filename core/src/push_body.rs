@@ -160,7 +160,6 @@ mod tests {
                     content: Vec::new(),
                     size: i as u64,
                     chunks: Vec::new(),
-                    mapping_proof_token: None,
                 })
                 .collect(),
             trees: Vec::new(),

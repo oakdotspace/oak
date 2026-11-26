@@ -503,7 +503,6 @@ mod tests {
                     size: (content.len() - mid) as u32,
                 },
             ],
-            mapping_proof_token: None,
         };
         (blob, hashes)
     }

@@ -26,11 +26,9 @@
 //!    `Tree`, …). Don't merge them — they serialize differently. The
 //!    [`tree_data_to_core`] / [`tree_to_wire`] helpers convert between the two.
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 
-use crate::{
-    hash_bytes, ChangeType, Commit, FileChange, FileMode, Hash, Tree, TreeEntry, TreeEntryKind,
-};
+use crate::{ChangeType, Commit, FileChange, FileMode, Hash, Tree, TreeEntry, TreeEntryKind};
 
 pub const STAGED_ENVELOPE_MAX_COMMITS: usize = 500;
 pub const STAGED_OPERATION_MAX_COMMITS: usize = 100_000;
@@ -53,7 +51,6 @@ pub const RETENTION_PROTOCOL: &str = "expired_v1";
 pub const OPERATOR_LOSS_REASON: &str = "operator_adjudicated_loss";
 /// `missing_content[].reason_code` for content a retention rule expired.
 pub const RETENTION_EXPIRED_REASON: &str = "retention_expired";
-pub const MAPPING_PROOF_PROTOCOL: &str = "async_v1";
 pub const ORDINARY_BOOTSTRAP_PROTOCOL: &str = "headless_preload_v1";
 pub const MAPPING_PROOF_MAX_BLOBS: usize = 128;
 pub const MAPPING_PROOF_MAX_SET_CHUNK_REFS: usize = 131_072;
@@ -197,11 +194,6 @@ pub struct BlobData {
     /// Chunk metadata for large/chunked blobs (empty for small blobs).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chunks: Vec<ChunkRefData>,
-    /// Opaque proof identity for the exact inactive mapping generation this
-    /// staged blob is asking the server to activate. Ordinary/legacy blobs
-    /// omit it, so deployed readers remain wire-compatible.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mapping_proof_token: Option<String>,
 }
 
 /// Tree object for wire transfer. One row per directory; entries are the
@@ -252,57 +244,6 @@ pub struct PushRequest {
     /// trees, so the server can store them as a batch.
     #[serde(default)]
     pub trees: Vec<TreeData>,
-}
-
-/// Versioned staged-push request. It intentionally has a distinct endpoint
-/// and DTO so a mixed deployment can never send "do not advance" semantics
-/// to an old `/push` handler that ignores unknown fields and moves a head.
-#[derive(Serialize, Deserialize)]
-pub struct StagedPushRequest {
-    /// Opaque operation-scoped session identifier. Every batch and the final
-    /// CAS for one logical push must reuse the same value.
-    pub stage_id: String,
-    /// Exact branch head observed by the whole-operation planner. This field
-    /// is required on the wire; JSON null explicitly means "expect no head".
-    #[serde(deserialize_with = "deserialize_required_optional_string")]
-    pub expected_branch_head: Option<String>,
-    pub branch: BranchPushData,
-    /// False publishes a fully validated immutable closure without visible
-    /// branch metadata/head changes. True performs the final atomic CAS.
-    pub finalize: bool,
-    /// Permit a deliberate non-descendant branch target. This never bypasses
-    /// the expected-head CAS, stage ownership, or closure/receipt validation.
-    #[serde(default)]
-    pub force: bool,
-    /// Required for finalization and forbidden for staging.
-    pub target_head: Option<String>,
-    pub commits: Vec<CommitData>,
-    pub blobs: Vec<BlobData>,
-    #[serde(default)]
-    pub trees: Vec<TreeData>,
-}
-
-/// Best-effort release of an unfinished staged operation. The path supplies
-/// the opaque stage id; these fields bind the abort to the same immutable
-/// branch boundary as every staged batch.
-#[derive(Serialize, Deserialize)]
-pub struct StagedAbortRequest {
-    pub branch_name: String,
-    #[serde(deserialize_with = "deserialize_required_optional_string")]
-    pub expected_branch_head: Option<String>,
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct StagedAbortResponse {
-    pub aborted: bool,
-    pub state: String,
-}
-
-fn deserialize_required_optional_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Option::<String>::deserialize(deserializer)
 }
 
 /// Branch push data (branch-like container metadata).
@@ -568,12 +509,6 @@ fn is_zero(value: &u32) -> bool {
 #[derive(Serialize, Deserialize)]
 pub struct BlobCheckRequest {
     pub hashes: Vec<String>,
-    /// Require the server to omit mappings that do not already have durable,
-    /// generation-matched blob and child-chunk receipts. This is a metadata
-    /// predicate: it must not trigger object-store reads or consume live-proof
-    /// quota. Older servers ignore this append-only field.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub require_verified_receipts: bool,
     /// Ask the server to physically read and content-hash every requested
     /// blob it reports as present. This expensive operation is reserved for
     /// explicit diagnosis/repair; routine push planning uses receipt metadata.
@@ -593,91 +528,6 @@ pub struct BlobCheckResponse {
     /// Absent on legacy servers and therefore false/fail-closed.
     #[serde(default, skip_serializing_if = "is_false")]
     pub verified_content: bool,
-    /// Acknowledge that the server applied the request's strict durable
-    /// receipt predicate. Clients require this on strict requests so a mixed
-    /// deployment cannot silently route them to an older replica that ignored
-    /// the append-only request field.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub verified_receipts_required: bool,
-}
-
-/// Exact mapping headers submitted before paged chunk metadata. Keeping the
-/// mapping itself out of this request lets a 25 GiB blob use bounded requests.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BlobProofRequest {
-    pub blobs: Vec<BlobProofDescriptor>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BlobProofDescriptor {
-    pub hash: String,
-    pub size: u64,
-    /// Hash of the canonical ordered `(hash, offset, size)` chunk sequence.
-    pub mapping_digest: String,
-    pub total_chunks: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BlobProofChunk {
-    pub hash: String,
-    pub offset: u64,
-    pub size: u32,
-}
-
-/// Stable identity of one ordered blob-to-chunk layout. This deliberately
-/// matches Oakspace's stored receipt digest byte-for-byte; changing it requires
-/// a new protocol version and a receipt migration.
-pub fn blob_mapping_digest(chunks: &[BlobProofChunk]) -> String {
-    let mut canonical = Vec::with_capacity(chunks.len().saturating_mul(84));
-    for (index, chunk) in chunks.iter().enumerate() {
-        canonical.extend_from_slice(&(index as u64).to_be_bytes());
-        canonical.extend_from_slice(&chunk.offset.to_be_bytes());
-        canonical.extend_from_slice(&chunk.size.to_be_bytes());
-        canonical.extend_from_slice(chunk.hash.as_bytes());
-    }
-    hash_bytes(&canonical).to_string()
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BlobProofPagesRequest {
-    pub pages: Vec<BlobProofMappingPage>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BlobProofMappingPage {
-    pub blob_index: u32,
-    pub first_chunk_index: u32,
-    pub chunks: Vec<BlobProofChunk>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BlobProofPagesResponse {
-    pub accepted_chunks: u32,
-    pub complete_blobs: Vec<u32>,
-    pub all_mappings_complete: bool,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BlobProofFinalizeRequest {}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BlobProofResponse {
-    pub verified: Vec<String>,
-    pub missing: Vec<String>,
-    /// Opaque identity binding principal, repository, request digest, exact
-    /// mapping generation, and its base generation. Required on every
-    /// successful proof, including synchronous HTTP 200 responses.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub proof_token: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mapping_proof_job: Option<MappingProofJob>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MappingProofJob {
-    pub token: String,
-    pub status: String,
-    pub retry_after_ms: u64,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -1087,204 +937,20 @@ mod tests {
     }
 
     #[test]
-    fn async_mapping_proof_wire_is_versioned_and_exact() {
-        let request = BlobProofRequest {
-            blobs: vec![BlobProofDescriptor {
-                hash: "a".repeat(64),
-                size: 3,
-                mapping_digest: "6ed22faf011636d53e22b7f48e5c9ac2ef718887ebc0b7009ddb08476fdced82"
-                    .to_string(),
-                total_chunks: 1,
-            }],
-        };
-        assert_eq!(MAPPING_PROOF_PROTOCOL, "async_v1");
-        assert_eq!(
-            serde_json::to_value(&request).unwrap(),
-            serde_json::json!({
-                "blobs": [{
-                    "hash": "a".repeat(64),
-                    "size": 3,
-                    "mapping_digest": "6ed22faf011636d53e22b7f48e5c9ac2ef718887ebc0b7009ddb08476fdced82",
-                    "total_chunks": 1
-                }]
-            })
-        );
-        assert_eq!(
-            serde_json::to_string(&request).unwrap(),
-            format!(
-                "{{\"blobs\":[{{\"hash\":\"{}\",\"size\":3,\"mapping_digest\":\"6ed22faf011636d53e22b7f48e5c9ac2ef718887ebc0b7009ddb08476fdced82\",\"total_chunks\":1}}]}}",
-                "a".repeat(64)
-            )
-        );
-
-        let created: BlobProofResponse = serde_json::from_value(serde_json::json!({
-            "verified": [],
-            "missing": [],
-            "mapping_proof_job": {
-                "token": "proof-token",
-                "status": "uploading",
-                "retry_after_ms": 500
-            }
-        }))
-        .unwrap();
-        assert_eq!(
-            created.mapping_proof_job.as_ref().unwrap().token,
-            "proof-token"
-        );
-        assert_eq!(
-            serde_json::to_string(&created).unwrap(),
-            "{\"verified\":[],\"missing\":[],\"mapping_proof_job\":{\"token\":\"proof-token\",\"status\":\"uploading\",\"retry_after_ms\":500}}"
-        );
-
-        let pages = BlobProofPagesRequest {
-            pages: vec![BlobProofMappingPage {
-                blob_index: 0,
-                first_chunk_index: 0,
-                chunks: vec![BlobProofChunk {
-                    hash: "c".repeat(64),
-                    offset: 0,
-                    size: 3,
-                }],
-            }],
-        };
-        assert_eq!(
-            serde_json::to_value(&pages).unwrap(),
-            serde_json::json!({
-                "pages": [{
-                    "blob_index": 0,
-                    "first_chunk_index": 0,
-                    "chunks": [{
-                        "hash": "c".repeat(64),
-                        "offset": 0,
-                        "size": 3
-                    }]
-                }]
-            })
-        );
-        assert_eq!(
-            serde_json::to_string(&pages).unwrap(),
-            format!(
-                "{{\"pages\":[{{\"blob_index\":0,\"first_chunk_index\":0,\"chunks\":[{{\"hash\":\"{}\",\"offset\":0,\"size\":3}}]}}]}}",
-                "c".repeat(64)
-            )
-        );
-
-        let accepted: BlobProofPagesResponse = serde_json::from_value(serde_json::json!({
-            "accepted_chunks": 1,
-            "complete_blobs": [0],
-            "all_mappings_complete": true
-        }))
-        .unwrap();
-        assert!(accepted.all_mappings_complete);
-        assert_eq!(
-            serde_json::to_string(&accepted).unwrap(),
-            "{\"accepted_chunks\":1,\"complete_blobs\":[0],\"all_mappings_complete\":true}"
-        );
-
-        assert_eq!(
-            serde_json::to_value(BlobProofFinalizeRequest {}).unwrap(),
-            serde_json::json!({})
-        );
-
-        let finalized: BlobProofResponse = serde_json::from_value(serde_json::json!({
-            "verified": [],
-            "missing": [],
-            "mapping_proof_job": {
-                "token": "proof-token",
-                "status": "pending",
-                "retry_after_ms": 500
-            }
-        }))
-        .unwrap();
-        assert_eq!(
-            finalized.mapping_proof_job.as_ref().unwrap().status,
-            "pending"
-        );
-        assert_eq!(
-            serde_json::to_string(&finalized).unwrap(),
-            "{\"verified\":[],\"missing\":[],\"mapping_proof_job\":{\"token\":\"proof-token\",\"status\":\"pending\",\"retry_after_ms\":500}}"
-        );
-
-        let terminal = serde_json::to_value(BlobProofResponse {
-            verified: vec!["a".repeat(64)],
-            missing: Vec::new(),
-            proof_token: Some("proof-token".to_string()),
-            mapping_proof_job: None,
-        })
-        .unwrap();
-        assert_eq!(terminal["proof_token"], "proof-token");
-        assert_eq!(
-            serde_json::to_string(&BlobProofResponse {
-                verified: vec!["a".repeat(64)],
-                missing: Vec::new(),
-                proof_token: Some("proof-token".to_string()),
-                mapping_proof_job: None,
-            })
-            .unwrap(),
-            format!(
-                "{{\"verified\":[\"{}\"],\"missing\":[],\"proof_token\":\"proof-token\"}}",
-                "a".repeat(64)
-            )
-        );
-    }
-
-    #[test]
-    fn mapping_digest_matches_the_stored_receipt_identity() {
-        let chunks = vec![
-            BlobProofChunk {
-                hash: "c".repeat(64),
-                offset: 0,
-                size: 3,
-            },
-            BlobProofChunk {
-                hash: "c".repeat(64),
-                offset: 3,
-                size: 3,
-            },
-        ];
-
-        assert_eq!(
-            blob_mapping_digest(&chunks[..1]),
-            "6ed22faf011636d53e22b7f48e5c9ac2ef718887ebc0b7009ddb08476fdced82"
-        );
-        assert_eq!(
-            blob_mapping_digest(&chunks),
-            "2604417dcfdfa8bc4fc85d2b24a965fb8d7c328d00723c31b75ad7bbdaa194fe"
-        );
-        assert_eq!(
-            blob_mapping_digest(&[]),
-            "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
-        );
-    }
-
-    #[test]
     fn blob_check_verified_content_is_append_only_and_fail_closed() {
         let legacy: BlobCheckResponse =
             serde_json::from_value(serde_json::json!({ "missing": [] })).unwrap();
         assert!(!legacy.verified_content);
-        assert!(!legacy.verified_receipts_required);
 
         let ordinary = serde_json::to_value(BlobCheckRequest {
             hashes: vec!["ab".repeat(32)],
-            require_verified_receipts: false,
             verify_content: false,
         })
         .unwrap();
         assert!(ordinary.get("verify_content").is_none());
-        assert!(ordinary.get("require_verified_receipts").is_none());
-
-        let receipt_strict = serde_json::to_value(BlobCheckRequest {
-            hashes: vec!["ab".repeat(32)],
-            require_verified_receipts: true,
-            verify_content: false,
-        })
-        .unwrap();
-        assert_eq!(receipt_strict["require_verified_receipts"], true);
-        assert!(receipt_strict.get("verify_content").is_none());
 
         let verified = serde_json::to_value(BlobCheckRequest {
             hashes: vec!["ab".repeat(32)],
-            require_verified_receipts: false,
             verify_content: true,
         })
         .unwrap();
@@ -1292,7 +958,7 @@ mod tests {
     }
 
     #[test]
-    fn staged_push_protocol_is_structurally_separate_from_legacy_push() {
+    fn push_and_commit_info_fields_are_append_only() {
         let ordinary: PushRequest = serde_json::from_value(serde_json::json!({
             "expected_head": null,
             "branch": null,
@@ -1304,29 +970,6 @@ mod tests {
         let ordinary = serde_json::to_value(&ordinary).unwrap();
         assert!(ordinary.get("finalize").is_none());
 
-        let staged = serde_json::to_value(StagedPushRequest {
-            stage_id: "0123456789abcdef0123456789abcdef".to_string(),
-            expected_branch_head: None,
-            branch: BranchPushData {
-                name: "main".to_string(),
-                description: None,
-                parent_branch: None,
-                status: "open".to_string(),
-                created_at: "2026-01-01T00:00:00Z".to_string(),
-                close_reason: None,
-            },
-            finalize: false,
-            force: true,
-            target_head: None,
-            commits: Vec::new(),
-            blobs: Vec::new(),
-            trees: Vec::new(),
-        })
-        .unwrap();
-        assert_eq!(staged["expected_branch_head"], serde_json::Value::Null);
-        assert_eq!(staged["finalize"], false);
-        assert_eq!(staged["force"], true);
-        assert!(staged["branch"].get("close_reason").is_none());
         let legacy_branch: BranchPushData = serde_json::from_value(serde_json::json!({
             "name": "main",
             "description": null,
@@ -1336,35 +979,6 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(legacy_branch.close_reason, None);
-        let mut missing_boundary = staged.clone();
-        missing_boundary
-            .as_object_mut()
-            .unwrap()
-            .remove("expected_branch_head");
-        assert!(serde_json::from_value::<StagedPushRequest>(missing_boundary).is_err());
-
-        let legacy_staged: StagedPushRequest = serde_json::from_value(serde_json::json!({
-            "stage_id": "0123456789abcdef0123456789abcdef",
-            "expected_branch_head": null,
-            "branch": {
-                "name": "main",
-                "description": null,
-                "parent_branch": null,
-                "status": "open",
-                "created_at": "2026-01-01T00:00:00Z"
-            },
-            "finalize": false,
-            "target_head": null,
-            "commits": [],
-            "blobs": [],
-            "trees": []
-        }))
-        .unwrap();
-        assert!(
-            !legacy_staged.force,
-            "omitted force must remain fail-closed"
-        );
-
         let ordinary_info = serde_json::to_value(CommitInfoRequest {
             hashes: vec!["cd".repeat(32)],
             metadata_only: false,
@@ -1377,21 +991,6 @@ mod tests {
         })
         .unwrap();
         assert_eq!(metadata_info["metadata_only"], true);
-
-        let abort = serde_json::to_value(StagedAbortRequest {
-            branch_name: "main".to_string(),
-            expected_branch_head: None,
-        })
-        .unwrap();
-        assert_eq!(abort["branch_name"], "main");
-        assert!(abort.get("expected_branch_head").is_some());
-        let response: StagedAbortResponse = serde_json::from_value(serde_json::json!({
-            "aborted": true,
-            "state": "aborted"
-        }))
-        .unwrap();
-        assert!(response.aborted);
-        assert_eq!(response.state, "aborted");
     }
 
     #[test]
