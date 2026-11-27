@@ -2,9 +2,9 @@
 
 Guidance for AI coding agents working in this repository.
 
-Oak is version control built for you and your agents. This repo holds the
-reusable VCS library (`core/`) and the `oak` CLI (`cli/`). Agents are among
-the CLI's main users, so you're working on a tool you also use.
+Oak is a version control system and hosting platform designed for agents. 
+This repo holds the reusable VCS library (`core/`) and the `oak` CLI (`cli/`). 
+Agents are among the CLI's main users, so you're working on a tool you also use.
 
 > Claude Code reads `CLAUDE.md`, which is a one-line `@AGENTS.md` import, so
 > this file is the single source of truth.

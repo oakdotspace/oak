@@ -1,9 +1,6 @@
 # Oak
 
-Version control built for you and your agents.
-
-We're building a new collaboration system for a non-human future. Below is
-why you might use Oak instead of git.
+We're building a new version control system for agents. 
 
 Install the CLI:
 
@@ -26,6 +23,8 @@ executable and put it on your `PATH`. `oak upgrade` keeps it current.
 
 ## Quick start
 
+Just tell your agent to use it or install the CLI yourself above.
+
 ```bash
 oak clone acme/app            # or `oak init` in a new directory
 cd app
@@ -45,7 +44,7 @@ The docs are in [`docs/`](docs/), served at
 [oak.space/oak/oak/docs](https://oak.space/oak/oak/docs) and readable with
 `oak docs`. Every command has `oak <command> --help`.
 
-## Philosophy
+## Differences from Git
 
 Imagine what making software will be like in two years. Agents are going to
 write a _lot_ of perfect code, and we're nearly there already.
