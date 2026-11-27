@@ -485,3 +485,6 @@ fn verify_signature(ed25519: &str, body: &str, signature: &str) -> bool {
 fn verify_signature(_: &str, _: &str, _: &str) -> bool {
     false
 }
+
+#[cfg(all(test, feature = "ssh-signature"))]
+mod tests;
