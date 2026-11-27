@@ -13,7 +13,7 @@ default-members = ["core", "cli"]
 resolver = "2"
 
 [workspace.package]
-version = "0.128.0"
+version = "0.129.0"
 edition = "2021"
 authors = ["Oak Contributors"]
 license = "Apache-2.0"
@@ -24,7 +24,7 @@ license = "Apache-2.0"
 # workspace builds resolve to ./core directly, so no `[patch.crates-io]` is
 # needed. This version must track `[workspace.package].version` above on every
 # release — the publish-crates workflow refuses to publish if they differ.
-oak-core = { package = "oakvcs-core", version = "0.128.0", path = "core" }
+oak-core = { package = "oakvcs-core", version = "0.129.0", path = "core" }
 
 # Core dependencies
 thiserror = "2.0"
