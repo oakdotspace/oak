@@ -2436,7 +2436,7 @@ mod tests {
             ("commands/reset.rs", "apply_manifest(", 2, "oak reset: the user asks to discard"),
             ("commands/reset.rs", "reset_to_manifest(", 1, "definition"),
             ("commands/restore.rs", "apply_manifest(", 1, "oak restore: the user asks to discard"),
-            ("commands/merge.rs", "apply_manifest(", 1, "merge/pull --abort: undoes exactly the paths the conflict write-out changed"),
+            ("commands/merge/conflicts.rs", "apply_manifest(", 1, "merge/pull --abort: undoes exactly the paths the conflict write-out changed"),
             ("commands/sync.rs", "reset_to_manifest(", 1, "pull --continue of a sync paused by an older binary: commits and resets to the user's resolved whole-tree snapshot"),
             // Only where nothing is on disk.
             ("commands/hydrate.rs", "apply_manifest(", 1, "hydration writes files that are absent"),
@@ -2474,9 +2474,14 @@ mod tests {
         sources(&src, &mut files);
         let mut found: Vec<(String, &str, usize)> = Vec::new();
         for file in files {
+            // Standalone unit-test submodules (`#[cfg(test)] mod tests;`)
+            // build fixtures by writing trees directly.
+            if file.file_name().and_then(|n| n.to_str()) == Some("tests.rs") {
+                continue;
+            }
             let text = fs::read_to_string(&file).unwrap();
-            // Unit tests build fixtures by writing trees directly.
-            let code = text.split("#[cfg(test)]\nmod tests").next().unwrap();
+            // Inline unit tests build fixtures by writing trees directly.
+            let code = text.split("#[cfg(test)]\nmod tests {").next().unwrap();
             let code: String = code
                 .lines()
                 .filter(|line| !line.trim_start().starts_with("//"))

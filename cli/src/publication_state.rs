@@ -579,7 +579,8 @@ impl AttemptStore {
         Ok(record)
     }
 
-    pub fn has_records(&self) -> Result<bool> {
+    #[cfg(test)]
+    fn has_records(&self) -> Result<bool> {
         Ok(!self.record_paths()?.is_empty())
     }
 

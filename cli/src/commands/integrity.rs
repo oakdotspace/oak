@@ -876,7 +876,8 @@ pub async fn blob_info_scoped(
 /// remains authoritative and will distinguish an absent repo. Truncation is
 /// never automatic; a historical-only failure merely recommends an explicit
 /// `--shallow` retry.
-pub async fn preflight_clone(
+#[cfg(test)]
+async fn preflight_clone(
     remote: &str,
     repo: &str,
     shallow: bool,

@@ -2212,7 +2212,7 @@ use super::tui::TerminalGuard;
 
 /// Run the browser over a prepared set of file entries. Returns immediately with
 /// a "No differences" notice if the set is empty.
-pub(crate) fn run_tui_entries(entries: Vec<FileEntry>, title: &str) -> Result<()> {
+fn run_tui_entries(entries: Vec<FileEntry>, title: &str) -> Result<()> {
     if entries.is_empty() {
         output::info("No differences");
         return Ok(());

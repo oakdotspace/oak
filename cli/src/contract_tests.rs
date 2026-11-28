@@ -208,12 +208,25 @@ fn production_lines_skips_test_items_anywhere_in_a_file() {
     );
 }
 
+fn is_test_only_source(path: &std::path::Path) -> bool {
+    path.ends_with("contract_tests.rs")
+        || path.ends_with("main_tests.rs")
+        || matches!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("tests.rs")
+        )
+        || path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with("_fixtures.rs"))
+}
+
 /// `(file, line, literal)` for every `"oak <lowercase verb>..."` literal that
 /// is a whole string with no `{`/`}`/escape and does not read as prose.
 fn static_command_literals() -> Vec<(String, usize, String)> {
     let mut found = Vec::new();
     for path in cli_source_files() {
-        if path.ends_with("contract_tests.rs") || path.ends_with("main_tests.rs") {
+        if is_test_only_source(&path) {
             continue;
         }
         let source = std::fs::read_to_string(&path).unwrap();
@@ -330,7 +343,7 @@ fn no_direct_process_exit_outside_the_epilogue() {
     ];
     let mut found: BTreeMap<String, usize> = BTreeMap::new();
     for path in cli_source_files() {
-        if path.ends_with("contract_tests.rs") || path.ends_with("main_tests.rs") {
+        if is_test_only_source(&path) {
             continue;
         }
         let source = std::fs::read_to_string(&path).unwrap();
