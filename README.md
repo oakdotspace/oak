@@ -1,6 +1,6 @@
 # Oak
 
-We're building a new version control system for agents. 
+We're building a new version control system for agents.
 
 Install the CLI:
 
@@ -70,29 +70,23 @@ depend on, stale code.
 powerful as possible, they need as much context as possible. That also makes
 it important to limit that power and put guardrails in place where you can.
 
-We're building Oak to be opinionated for these extremes:
+Oak is built around those assumptions:
 
-- No review system
-- No CI system
-- Monorepos are first-class
-- Trunk-based development is first-class
+**No review system.** Agents push their work when it's done and merge it in,
+with no review gate in between.
 
-**No review system.** Agents push their work when it's done and merge it in.
-There are no extra steps between done and merged.
+**No CI system.** Agents test their work locally and merge when tests pass.
+When you want a shared record of what has passed, [marks](docs/marks.md) are
+named pointers on `main` that people and bots move forward.
 
-**No CI system.** Agents test their work locally and merge when it passes.
-That cuts the time and cost of every merge. When you want a shared record of
-what has passed, [marks](docs/marks.md) are named pointers on
-`main` that people and bots move forward.
+**Monorepos.** Coordinating changes across groups and services stays linear,
+which makes keeping agents up to date simpler. Path rules control who can see
+and change each folder, and shallow and sparse clones let an agent start on a
+big repo without pulling all of it.
 
-**Monorepos are first-class.** Coordinating changes across groups and
-services becomes linear, which makes keeping agents up to date simpler. Path
-rules let you control who can see and change each folder, and shallow and
-sparse clones let an agent start on a big repo without pulling all of it.
-
-**Trunk-based development is first-class.** Every branch comes off `main`
-and merges back as soon as possible, which reduces the chance of conflicts.
-Changes land quickly, and get fixed quickly when needed.
+**Trunk-based development.** Every branch comes off `main` and merges back
+quickly, which reduces conflicts. Changes land quickly and get fixed quickly
+when needed.
 
 ## Scale
 

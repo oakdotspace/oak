@@ -2,25 +2,23 @@
 
 Core version-control primitives for [Oak](https://oak.space).
 
-`oak-core` is the shared foundation used by both the Oak CLI and the Oak
-server. It is free of network and server concerns so the same content model
-and hashing rules are used on both sides of a `push`/`pull`. Its only storage
-is the optional client-side local repository (the default `local-repo`
-feature: a SQLite backend), which the server leaves off.
+`oak-core` is shared by the Oak CLI and the Oak server. It has no network or
+server code, so both sides of a `push`/`pull` use the same content model and
+hashing rules. Its only storage is the optional local SQLite repository (the
+default `local-repo` feature), which the server leaves off.
 
 ## What's in here
 
-- **Content hashing** — BLAKE3-based, content-addressed object IDs.
-- **Content-defined chunking** — [`fastcdc`](https://crates.io/crates/fastcdc)-based
-  splitting for efficient large-file storage and deduplication.
-- **Data model** — `Blob`, `Manifest`, `Commit`, `Tree`, `Branch`,
-  and the related wire types that travel between client and server.
-- **Diff & merge** — line-level diffing and 3-way merge helpers.
-- **Ignore handling** — `.oakignore` and `.gitignore` pattern matching.
+- **Content hashing.** BLAKE3 content-addressed object IDs.
+- **Content-defined chunking.** [`fastcdc`](https://crates.io/crates/fastcdc)
+  splitting for large-file storage and deduplication.
+- **Data model.** `Blob`, `Manifest`, `Commit`, `Tree`, `Branch`, and the
+  wire types shared between client and server.
+- **Diff and merge.** Line-level diffing and 3-way merge helpers.
+- **Ignore handling.** `.oakignore` and `.gitignore` pattern matching.
 
-Because these types define both the on-disk hashes and the sync wire
-format, the CLI and server must build against the *same* `oak-core` —
-that is exactly why it lives in its own crate.
+Both the CLI and server build against `oak-core` so they compute the same
+on-disk hashes and use the same sync wire format.
 
 ## Usage
 
