@@ -163,6 +163,7 @@ mod tests {
                 })
                 .collect(),
             trees: Vec::new(),
+            hash_format: None,
         }
     }
 

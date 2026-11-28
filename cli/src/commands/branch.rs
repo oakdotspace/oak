@@ -1738,6 +1738,12 @@ struct RenameBranchResponse {
 /// when the server specifically says that old name is absent, keep the
 /// rename local and let a later `oak push` publish it.
 pub fn rename_branch(path: &Path, old_name: &str, new_name: &str) -> Result<()> {
+    if old_name == oak_core::DEFAULT_BRANCH {
+        return Err(OakError::InvalidArgument(format!(
+            "cannot rename the `{}` branch",
+            oak_core::DEFAULT_BRANCH
+        )));
+    }
     validate_rename_target_name(new_name)?;
     let ctx = crate::resolve::resolve(path)?;
     let repo = ctx.open()?;

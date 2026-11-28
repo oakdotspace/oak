@@ -238,7 +238,7 @@ oak branch show <NAME> [--remote] [--json]
 oak branch rename <OLD> <NEW>
 ```
 
-List branches, print the current one, or show one branch's details. `--remote` reads the server and prints JSON; `oak branch list --remote` lists open branches unless you pass `--status closed` or `--status all`, the 1,000 most recently active by default: `--limit N` changes how many, and when more follow the JSON has a `next_cursor` to pass to `--after` (and the command for the next page in `recommended_next_commands`). `--all` reads every page. `rename` is temporarily disabled. To close a branch, use `oak close`. Other `oak branch` subcommands: `triage`, `review` and `diff`.
+List branches, print the current one, or show one branch's details. `--remote` reads the server and prints JSON; `oak branch list --remote` lists open branches unless you pass `--status closed` or `--status all`, the 1,000 most recently active by default: `--limit N` changes how many, and when more follow the JSON has a `next_cursor` to pass to `--after` (and the command for the next page in `recommended_next_commands`). `--all` reads every page. `oak branch rename <old> <new>` renames a branch without altering commit hashes. To close a branch, use `oak close`. Other `oak branch` subcommands: `triage`, `review` and `diff`.
 
 ### oak close
 

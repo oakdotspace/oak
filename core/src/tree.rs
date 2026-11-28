@@ -6,7 +6,9 @@
 //! instead of O(files) per commit.
 
 use crate::error::{OakError, Result};
-use crate::hash::{hash_bytes, hash_string, Hash};
+use crate::hash::Hash;
+#[cfg(test)]
+use crate::hash::{hash_bytes, hash_string};
 use crate::{FileChange, FileMode, Manifest, ManifestEntry, RenameConfig};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -67,7 +69,12 @@ impl Tree {
     /// Build a tree from its direct children, sorting and computing the hash.
     /// Rejects entry names that would corrupt the canonical preimage (see
     /// [`validate_entry_name`]).
-    pub fn new(mut entries: Vec<TreeEntry>) -> Result<Self> {
+    pub fn new(entries: Vec<TreeEntry>) -> Result<Self> {
+        Self::new_with_format(crate::HashFormat::V1, entries)
+    }
+
+    /// Build a tree under an explicit [`crate::HashFormat`].
+    pub fn new_with_format(format: crate::HashFormat, mut entries: Vec<TreeEntry>) -> Result<Self> {
         for e in &entries {
             validate_entry_name(&e.name)?;
         }
@@ -81,7 +88,7 @@ impl Tree {
                 "duplicate tree entry name {duplicate:?}"
             )));
         }
-        Ok(Self::new_sorted_unchecked(entries))
+        Ok(Self::new_sorted_unchecked_with_format(format, entries))
     }
 
     /// [`Tree::new`] without name validation. Only for callers whose entries
@@ -93,7 +100,14 @@ impl Tree {
     }
 
     fn new_sorted_unchecked(entries: Vec<TreeEntry>) -> Self {
-        let hash = hash_bytes(&serialize_entries(&entries));
+        Self::new_sorted_unchecked_with_format(crate::HashFormat::V1, entries)
+    }
+
+    fn new_sorted_unchecked_with_format(
+        format: crate::HashFormat,
+        entries: Vec<TreeEntry>,
+    ) -> Self {
+        let hash = crate::hash_format::hash_tree(format, &serialize_entries(&entries));
         Tree { hash, entries }
     }
 
@@ -156,15 +170,25 @@ impl Tree {
 
     /// The hash of an empty tree (no entries). Equal to `hash_string("")`.
     pub fn empty() -> Self {
+        Self::empty_for(crate::HashFormat::V1)
+    }
+
+    /// The empty tree under an explicit [`crate::HashFormat`].
+    pub fn empty_for(format: crate::HashFormat) -> Self {
         Tree {
-            hash: hash_string(""),
+            hash: Self::empty_hash_for(format),
             entries: Vec::new(),
         }
     }
 
     /// Hash that represents an empty tree. Useful as a sentinel.
     pub fn empty_hash() -> Hash {
-        hash_string("")
+        Self::empty_hash_for(crate::HashFormat::V1)
+    }
+
+    /// Hash that represents an empty tree under `format`.
+    pub fn empty_hash_for(format: crate::HashFormat) -> Hash {
+        crate::hash_format::hash_tree(format, b"")
     }
 
     /// Find a direct child by name.

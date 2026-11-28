@@ -773,6 +773,10 @@ pub(super) async fn preload_one_batch(
     let mut blobs = objects.blobs;
     let inline_blobs = blobs.iter().filter(|blob| !blob.content.is_empty()).count() as u64;
     let inline_bytes: u64 = blobs.iter().map(|blob| blob.content.len() as u64).sum();
+    let wire_hash_format = match repo.hash_format()? {
+        oak_core::HashFormat::V1 => None,
+        other => Some(other.as_str().to_string()),
+    };
     for attempt in 0..=PRELOAD_HEAD_RETRIES {
         let expected_head = repo_head
             .lock()
@@ -789,6 +793,7 @@ pub(super) async fn preload_one_batch(
             commits: Vec::new(),
             blobs,
             trees: Vec::new(),
+            hash_format: wire_hash_format.clone(),
         };
         let mut request = request;
         let WireBody {

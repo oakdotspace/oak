@@ -72,7 +72,20 @@ pub(super) fn plan_outgoing_commits(
                 "push admission phase rejected outgoing graph: missing parent or merge parent {hash}; no remote state was mutated"
             ))
         })?;
-        if commit.branch_name != branch_name {
+        // Commits retain their immutable origin `branch_name` across renames.
+        // For `main`, every commit must originate on `main`. For a feature
+        // branch, `main` commits (and heads of distinct other branches) remain
+        // external boundaries, while pre-rename commits on this branch's own
+        // lineage are part of the outgoing graph.
+        let is_foreign_branch = if branch_name == oak_core::DEFAULT_BRANCH {
+            commit.branch_name != oak_core::DEFAULT_BRANCH
+        } else {
+            commit.branch_name == oak_core::DEFAULT_BRANCH
+                || (commit.branch_name != branch_name
+                    && repo.get_branch(&commit.branch_name)?.is_some()
+                    && repo.get_branch_head(&commit.branch_name)?.as_ref() == Some(&hash))
+        };
+        if is_foreign_branch {
             return Err(OakError::InvalidArgument(format!(
                 "push admission phase rejected outgoing {branch_name} graph: dependency {hash} belongs to branch {}; no remote state was mutated",
                 commit.branch_name
@@ -118,7 +131,15 @@ pub(super) fn collect_unproven_external_edges(
             external.insert(hash);
             continue;
         };
-        if commit.branch_name != branch_name {
+        let is_external = if branch_name == oak_core::DEFAULT_BRANCH {
+            commit.branch_name != oak_core::DEFAULT_BRANCH
+        } else {
+            commit.branch_name == oak_core::DEFAULT_BRANCH
+                || (commit.branch_name != branch_name
+                    && repo.get_branch(&commit.branch_name)?.is_some()
+                    && repo.get_branch_head(&commit.branch_name)?.as_ref() == Some(&hash))
+        };
+        if is_external {
             external.insert(hash);
             continue;
         }

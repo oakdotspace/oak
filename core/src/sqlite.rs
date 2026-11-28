@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
+#[cfg(test)]
 use crate::hash::hash_bytes;
+use crate::hash_format::{hash_chunk, hash_tree, HashFormat};
 use crate::{
     Blob, Branch, BranchStatus, ChangeType, ChunkInfo, CloseReason, Commit, FileChange, FileMode,
     Hash, Manifest, ManifestEntry, MetadataKey, OakError, Result, Tree, TreeEntry, TreeEntryKind,
@@ -83,7 +85,7 @@ const MIGRATION_0011_SERVE_MAPPING_PROOFS: &str =
 
 /// SQLite-backed repository for local storage
 pub struct SqliteRepository {
-    conn: Mutex<Connection>,
+    pub(crate) conn: Mutex<Connection>,
     /// For reading objects while `conn` is busy on another thread.
     readers: ReaderPool,
     /// Whole-tree flattens served through this handle
@@ -376,6 +378,10 @@ fn encode_blob(content: &[u8]) -> Result<(std::borrow::Cow<'_, [u8]>, i64)> {
     }
 }
 
+pub(crate) fn encode_blob_bytes(content: &[u8]) -> Result<(std::borrow::Cow<'_, [u8]>, i64)> {
+    encode_blob(content)
+}
+
 /// Decode stored blob content given its codec marker.
 fn decode_blob(content: Vec<u8>, codec: i64) -> Result<Vec<u8>> {
     if codec == CODEC_ZSTD {
@@ -385,12 +391,30 @@ fn decode_blob(content: Vec<u8>, codec: i64) -> Result<Vec<u8>> {
     }
 }
 
+pub(crate) fn decode_blob_bytes(content: Vec<u8>, codec: i64) -> Result<Vec<u8>> {
+    decode_blob(content, codec)
+}
+
+/// Read the repository's configured content-addressing [`HashFormat`].
+fn read_hash_format(conn: &Connection) -> Result<HashFormat> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM metadata WHERE key = ?1",
+            params![MetadataKey::HashFormat.as_str()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| OakError::Database(e.to_string()))?;
+    HashFormat::from_metadata(value.as_deref())
+}
+
 /// Insert a tree in the new on-disk format (migration 0008): its canonical hash
 /// preimage, zstd-compressed, as a single `trees.content` row — no per-entry
 /// `tree_entries` rows. `conn` may be a plain connection, a transaction, or a
 /// savepoint (all deref to `Connection`).
 fn insert_tree_row(conn: &Connection, tree: &Tree) -> Result<()> {
-    let canonical = Tree::new(tree.entries.clone())?;
+    let format = read_hash_format(conn)?;
+    let canonical = Tree::new_with_format(format, tree.entries.clone())?;
     if canonical.hash != tree.hash {
         return Err(OakError::InvalidHash(format!(
             "tree {} does not match content hash {}",
@@ -451,6 +475,132 @@ fn read_tree_entries(conn: &Connection, hash: &Hash) -> Result<Tree> {
     })
 }
 
+/// Resolve the commit hashes belonging to `branch_name` (oldest-first).
+///
+/// For `main`, commits always carry `branch_name = 'main'` (since `main` can
+/// never be renamed), so the indexed `branch_name` lookup is exact and avoids
+/// walking deep trunk histories.
+///
+/// For non-`main` branches, `commits.branch_name` is an immutable hashed field
+/// (the origin branch name at commit time) and is never rewritten on rename.
+/// Membership therefore follows first-parent (`parent_hash`) lineage from
+/// `branch_heads[branch_name]` down to `main` (or a stacked parent branch's
+/// head). When no `branch_heads` row exists for `branch_name`, falls back to
+/// `commits.branch_name` while excluding commits owned by another branch's
+/// lineage (preserving compatibility with headless test fixtures without
+/// leaking renamed commits onto a reused branch name).
+fn branch_lineage_hashes(conn: &Connection, branch_name: &str) -> Result<Vec<String>> {
+    if branch_name == crate::DEFAULT_BRANCH {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT hash FROM commits WHERE branch_name = ?1 ORDER BY timestamp ASC",
+            )
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        let hashes: Vec<String> = stmt
+            .query_map(params![branch_name], |row| row.get(0))
+            .map_err(|e| OakError::Database(e.to_string()))?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        return Ok(hashes);
+    }
+
+    let head: Option<String> = conn
+        .query_row(
+            "SELECT head_hash FROM branch_heads WHERE branch_name = ?1",
+            params![branch_name],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| OakError::Database(e.to_string()))?;
+
+    if let Some(head_hash) = head {
+        let parent_head: Option<String> = conn
+            .query_row(
+                "SELECT bh.head_hash FROM branches b \
+                 JOIN branch_heads bh ON bh.branch_name = b.parent_branch \
+                 WHERE b.name = ?1 AND b.parent_branch IS NOT NULL AND b.parent_branch <> ?2",
+                params![branch_name, crate::DEFAULT_BRANCH],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        return walk_first_parent_lineage(conn, &head_hash, parent_head.as_deref());
+    }
+
+    // No `branch_heads` row for `branch_name`: fall back to `commits.branch_name`,
+    // excluding commits reachable from any other non-`main` branch head.
+    let mut stmt = conn
+        .prepare_cached("SELECT hash FROM commits WHERE branch_name = ?1 ORDER BY timestamp ASC")
+        .map_err(|e| OakError::Database(e.to_string()))?;
+    let candidates: Vec<String> = stmt
+        .query_map(params![branch_name], |row| row.get(0))
+        .map_err(|e| OakError::Database(e.to_string()))?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| OakError::Database(e.to_string()))?;
+    drop(stmt);
+
+    if candidates.is_empty() {
+        return Ok(candidates);
+    }
+
+    let mut heads_stmt = conn
+        .prepare_cached("SELECT head_hash FROM branch_heads WHERE branch_name <> ?1")
+        .map_err(|e| OakError::Database(e.to_string()))?;
+    let other_heads: Vec<String> = heads_stmt
+        .query_map(params![crate::DEFAULT_BRANCH], |row| row.get(0))
+        .map_err(|e| OakError::Database(e.to_string()))?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| OakError::Database(e.to_string()))?;
+    drop(heads_stmt);
+
+    if other_heads.is_empty() {
+        return Ok(candidates);
+    }
+
+    let mut owned_by_other = HashSet::new();
+    for other_head in other_heads {
+        for h in walk_first_parent_lineage(conn, &other_head, None)? {
+            owned_by_other.insert(h);
+        }
+    }
+    Ok(candidates
+        .into_iter()
+        .filter(|h| !owned_by_other.contains(h))
+        .collect())
+}
+
+fn walk_first_parent_lineage(
+    conn: &Connection,
+    head_hash: &str,
+    stop_hash: Option<&str>,
+) -> Result<Vec<String>> {
+    let mut stmt = conn
+        .prepare_cached("SELECT branch_name, parent_hash FROM commits WHERE hash = ?1")
+        .map_err(|e| OakError::Database(e.to_string()))?;
+    let mut visited = HashSet::new();
+    let mut lineage = Vec::new();
+    let mut current = Some(head_hash.to_string());
+    while let Some(hash) = current {
+        if stop_hash.is_some_and(|stop| stop == hash) || !visited.insert(hash.clone()) {
+            break;
+        }
+        let row: Option<(String, Option<String>)> = stmt
+            .query_row(params![hash.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        let Some((commit_branch, parent_hash)) = row else {
+            break;
+        };
+        if commit_branch == crate::DEFAULT_BRANCH {
+            break;
+        }
+        lineage.push(hash);
+        current = parent_hash;
+    }
+    lineage.reverse();
+    Ok(lineage)
+}
+
 /// A row of `branch_name, parent_hash, merge_parent_hash, manifest_hash`.
 fn commit_links_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CommitLinks> {
     Ok(CommitLinks {
@@ -462,9 +612,9 @@ fn commit_links_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CommitLinks> {
 }
 
 /// The tree in a `trees.content` row, checked against its hash.
-fn decode_tree_row(hash: &Hash, content: &[u8]) -> Result<Tree> {
+fn decode_tree_row(format: HashFormat, hash: &Hash, content: &[u8]) -> Result<Tree> {
     let raw = zstd_decompress_tree(content)?;
-    let actual = hash_bytes(&raw);
+    let actual = hash_tree(format, &raw);
     if &actual != hash {
         return Err(OakError::InvalidHash(format!(
             "tree {} does not match stored content hash {}",
@@ -513,6 +663,9 @@ fn flatten_stored_tree(conn: &Connection, root: &Hash) -> Result<(Vec<ManifestEn
     const INLINE: usize = 48;
     const THREADS: usize = 4;
 
+    let format = read_hash_format(conn)?;
+    let empty_tree_hash = Tree::empty_hash_for(format);
+
     let mut stmt = conn
         .prepare_cached("SELECT content FROM trees WHERE hash = ?1")
         .map_err(|e| OakError::Database(e.to_string()))?;
@@ -536,7 +689,7 @@ fn flatten_stored_tree(conn: &Connection, root: &Hash) -> Result<(Vec<ManifestEn
             for item in &mut items {
                 if let FlatItem::Unread(path, hash) = item {
                     // The empty tree needs no row.
-                    if *hash != Tree::empty_hash() {
+                    if *hash != empty_tree_hash {
                         let path = std::mem::take(path);
                         unread.push((directories.len(), path, hash.clone()));
                     }
@@ -560,7 +713,7 @@ fn flatten_stored_tree(conn: &Connection, root: &Hash) -> Result<(Vec<ManifestEn
                     continue;
                 };
                 if reads as usize <= INLINE {
-                    let items = flat_items(&prefix, decode_tree_row(&hash, &content)?);
+                    let items = flat_items(&prefix, decode_tree_row(format, &hash, &content)?);
                     place(number, items, &mut directories, &mut unread);
                     continue;
                 }
@@ -570,7 +723,7 @@ fn flatten_stored_tree(conn: &Connection, root: &Hash) -> Result<(Vec<ManifestEn
                         let decoded = decoded_tx.clone();
                         scope.spawn(move || {
                             for (number, prefix, hash, content) in jobs_rx {
-                                let items = decode_tree_row(&hash, &content)
+                                let items = decode_tree_row(format, &hash, &content)
                                     .map(|tree| flat_items(&prefix, tree));
                                 if decoded.send((number, items)).is_err() {
                                     return;
@@ -999,9 +1152,16 @@ impl std::io::Read for StoredBlobReader {
 }
 
 impl SqliteRepository {
+    /// Content-addressing format of this repository (`HashFormat::V1` when unset).
+    pub fn hash_format(&self) -> Result<HashFormat> {
+        let conn = self.conn.lock().unwrap();
+        read_hash_format(&conn)
+    }
+
     /// A stored tree flattened, with the paths it stores.
     fn flatten_stored(&self, root: &Hash) -> Result<Vec<ManifestEntry>> {
-        if root == &Tree::empty_hash() {
+        let format = self.hash_format()?;
+        if root == &Tree::empty_hash_for(format) {
             return Ok(Vec::new());
         }
         let conn = self.conn.lock().unwrap();
@@ -1557,6 +1717,7 @@ impl SqliteRepository {
 
         let mut trees_backfilled = 0u64;
         if !legacy_trees.is_empty() {
+            let format = read_hash_format(&conn)?;
             let tx = conn
                 .transaction()
                 .map_err(|e| OakError::Database(e.to_string()))?;
@@ -1564,7 +1725,7 @@ impl SqliteRepository {
                 let hash = Hash(h.clone());
                 let tree = read_tree_entries(&tx, &hash)?;
                 // Integrity: the reconstructed tree must re-hash to its key.
-                if hash_bytes(&tree.canonical_bytes()) != hash {
+                if hash_tree(format, &tree.canonical_bytes()) != hash {
                     return Err(OakError::Database(format!(
                         "tree {h} failed integrity check during compaction"
                     )));
@@ -1718,8 +1879,9 @@ impl SqliteRepository {
         }
 
         if require_root {
+            let format = read_hash_format(&tx)?;
             let root = &commit.manifest_hash;
-            let root_present: bool = *root == Tree::empty_hash()
+            let root_present: bool = *root == Tree::empty_hash_for(format)
                 || tx
                     .query_row(
                         "SELECT EXISTS(SELECT 1 FROM trees WHERE hash = ?1)",
@@ -2404,8 +2566,9 @@ impl Repository for SqliteRepository {
 
     fn get_tree(&self, hash: &Hash) -> Result<Option<Tree>> {
         self.tree_reads.fetch_add(1, Ordering::Relaxed);
-        if hash == &Tree::empty_hash() {
-            return Ok(Some(Tree::empty()));
+        let format = self.hash_format()?;
+        if hash == &Tree::empty_hash_for(format) {
+            return Ok(Some(Tree::empty_for(format)));
         }
         // New format (migration 0008): a single compressed-content row.
         // `content` is NULL for legacy trees still stored as tree_entries rows.
@@ -2420,7 +2583,7 @@ impl Repository for SqliteRepository {
 
         match row {
             None => Ok(None), // no such tree
-            Some(Some(content)) => Ok(Some(decode_tree_row(hash, &content)?)),
+            Some(Some(content)) => Ok(Some(decode_tree_row(format, hash, &content)?)),
             // legacy fallback
             Some(None) => Ok(Some(read_tree_entries(&self.conn.lock().unwrap(), hash)?)),
         }
@@ -2429,7 +2592,8 @@ impl Repository for SqliteRepository {
     /// Reads one line of the stored listing instead of building the tree. The
     /// listing is not hashed again: a history walk makes thousands of these.
     fn get_tree_entry(&self, tree: &Hash, name: &str) -> Result<Option<Option<TreeEntry>>> {
-        if tree == &Tree::empty_hash() {
+        let format = self.hash_format()?;
+        if tree == &Tree::empty_hash_for(format) {
             return Ok(Some(None));
         }
         let content: Option<Option<Vec<u8>>> = {
@@ -2462,7 +2626,8 @@ impl Repository for SqliteRepository {
     }
 
     fn has_tree(&self, hash: &Hash) -> Result<bool> {
-        if hash == &Tree::empty_hash() {
+        let format = self.hash_format()?;
+        if hash == &Tree::empty_hash_for(format) {
             return Ok(true);
         }
         let conn = self.conn.lock().unwrap();
@@ -2730,6 +2895,12 @@ impl Repository for SqliteRepository {
         if old_name == new_name {
             return Ok(());
         }
+        if old_name == crate::DEFAULT_BRANCH || new_name == crate::DEFAULT_BRANCH {
+            return Err(OakError::InvalidArgument(format!(
+                "cannot rename the `{}` branch",
+                crate::DEFAULT_BRANCH
+            )));
+        }
         if new_name.is_empty() {
             return Err(OakError::Database("new branch name cannot be empty".into()));
         }
@@ -2770,9 +2941,10 @@ impl Repository for SqliteRepository {
             return Err(OakError::BranchAlreadyExists(new_name.to_string()));
         }
 
-        // Insert renamed row, repoint all references, then delete the old row.
-        // Insert-before-update keeps FK semantics correct if foreign_keys are
-        // ever turned on; the order below is safe with FKs OFF too.
+        // Insert renamed row, repoint mutable ref/metadata references, then
+        // delete the old row. `commits.branch_name` is a hashed commit field
+        // and stays immutable — branch commit membership follows first-parent
+        // lineage from `branch_heads`.
         let generation = advance_description_generation(&tx)?;
         tx.execute(
             "INSERT INTO branches (name, description, parent_branch, status, close_reason, created_at, description_pending, description_generation) \
@@ -2783,12 +2955,6 @@ impl Repository for SqliteRepository {
 
         tx.execute(
             "UPDATE branches SET parent_branch = ?1 WHERE parent_branch = ?2",
-            params![new_name, old_name],
-        )
-        .map_err(|e| OakError::Database(e.to_string()))?;
-
-        tx.execute(
-            "UPDATE commits SET branch_name = ?1 WHERE branch_name = ?2",
             params![new_name, old_name],
         )
         .map_err(|e| OakError::Database(e.to_string()))?;
@@ -3257,19 +3423,10 @@ impl Repository for SqliteRepository {
     }
 
     fn get_commits_for_branch(&self, branch_name: &str) -> Result<Vec<Commit>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn
-            .prepare("SELECT hash FROM commits WHERE branch_name = ?1 ORDER BY timestamp ASC")
-            .map_err(|e| OakError::Database(e.to_string()))?;
-
-        let hashes: Vec<String> = stmt
-            .query_map(params![branch_name], |row| row.get(0))
-            .map_err(|e| OakError::Database(e.to_string()))?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|e| OakError::Database(e.to_string()))?;
-
-        drop(stmt);
-        drop(conn);
+        let hashes = {
+            let conn = self.conn.lock().unwrap();
+            branch_lineage_hashes(&conn, branch_name)?
+        };
 
         let mut commits = Vec::new();
         for hash in hashes {
@@ -3282,14 +3439,17 @@ impl Repository for SqliteRepository {
 
     fn count_commits_for_branch(&self, branch_name: &str) -> Result<usize> {
         let conn = self.conn.lock().unwrap();
-        let count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM commits WHERE branch_name = ?1",
-                params![branch_name],
-                |row| row.get(0),
-            )
-            .map_err(|e| OakError::Database(e.to_string()))?;
-        Ok(count as usize)
+        if branch_name == crate::DEFAULT_BRANCH {
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM commits WHERE branch_name = ?1",
+                    params![branch_name],
+                    |row| row.get(0),
+                )
+                .map_err(|e| OakError::Database(e.to_string()))?;
+            return Ok(count as usize);
+        }
+        Ok(branch_lineage_hashes(&conn, branch_name)?.len())
     }
 
     fn merge_child_exists(&self, branch_head: &Hash) -> Result<bool> {
@@ -3452,7 +3612,8 @@ impl Repository for SqliteRepository {
     // --- Chunk operations ---
 
     fn store_chunk(&self, hash: &Hash, content: &[u8]) -> Result<()> {
-        let actual = hash_bytes(content);
+        let format = self.hash_format()?;
+        let actual = hash_chunk(format, content);
         if &actual != hash {
             return Err(OakError::InvalidHash(format!(
                 "chunk {} does not match content hash {}",
@@ -6177,6 +6338,144 @@ mod tests {
                 .as_deref(),
             Some("https://example.com")
         );
+    }
+
+    #[test]
+    fn rename_preserves_commit_hash_and_branch_lineage_and_isolates_reused_names() {
+        let repo = SqliteRepository::in_memory().unwrap();
+        let empty = Tree::empty_hash();
+
+        repo.store_branch(&Branch::new("main".into(), None, None))
+            .unwrap();
+        let m1 = Commit::new(
+            "main".into(),
+            None,
+            None,
+            empty.clone(),
+            "a".into(),
+            Some("m1".into()),
+            vec![],
+        )
+        .unwrap();
+        repo.store_commit(&m1).unwrap();
+        repo.set_branch_head("main", &m1.hash).unwrap();
+
+        // Create branch `old`, commit c1 and c2.
+        repo.store_branch(&Branch::new(
+            "old".into(),
+            Some("work".into()),
+            Some("main".into()),
+        ))
+        .unwrap();
+        let c1 = Commit::new(
+            "old".into(),
+            Some(m1.hash.clone()),
+            None,
+            empty.clone(),
+            "a".into(),
+            None,
+            vec![],
+        )
+        .unwrap();
+        let c2 = Commit::new(
+            "old".into(),
+            Some(c1.hash.clone()),
+            None,
+            empty.clone(),
+            "a".into(),
+            None,
+            vec![],
+        )
+        .unwrap();
+        repo.store_commit(&c1).unwrap();
+        repo.store_commit(&c2).unwrap();
+        repo.set_branch_head("old", &c2.hash).unwrap();
+        repo.set_current_branch("old").unwrap();
+
+        // Rename `old` -> `new`: commits keep their immutable origin `branch_name = "old"`
+        // so hash verification still passes, and lineage follows `branch_heads["new"]`.
+        repo.rename_branch("old", "new").unwrap();
+        assert_eq!(
+            repo.get_current_branch_name().unwrap().as_deref(),
+            Some("new")
+        );
+        assert_eq!(repo.get_branch_head("new").unwrap(), Some(c2.hash.clone()));
+        assert_eq!(repo.get_branch_head("old").unwrap(), None);
+
+        let stored_c1 = repo.get_commit(&c1.hash).unwrap().unwrap();
+        let stored_c2 = repo.get_commit(&c2.hash).unwrap().unwrap();
+        assert_eq!(stored_c1.branch_name, "old");
+        assert_eq!(stored_c2.branch_name, "old");
+        stored_c1.verify_fields().unwrap();
+        stored_c2.verify_fields().unwrap();
+
+        let new_commits = repo.get_commits_for_branch("new").unwrap();
+        assert_eq!(
+            new_commits
+                .iter()
+                .map(|c| c.hash.clone())
+                .collect::<Vec<_>>(),
+            vec![c1.hash.clone(), c2.hash.clone()]
+        );
+        assert_eq!(repo.count_commits_for_branch("new").unwrap(), 2);
+
+        // Commit c3 on `new` and rename again to `final`.
+        let c3 = Commit::new(
+            "new".into(),
+            Some(c2.hash.clone()),
+            None,
+            empty.clone(),
+            "a".into(),
+            None,
+            vec![],
+        )
+        .unwrap();
+        repo.store_commit(&c3).unwrap();
+        repo.set_branch_head("new", &c3.hash).unwrap();
+        repo.rename_branch("new", "final").unwrap();
+
+        let final_commits = repo.get_commits_for_branch("final").unwrap();
+        assert_eq!(
+            final_commits
+                .iter()
+                .map(|c| c.hash.clone())
+                .collect::<Vec<_>>(),
+            vec![c1.hash.clone(), c2.hash.clone(), c3.hash.clone()]
+        );
+        let since_c1 = repo.get_commits_since("final", Some(&c1.hash)).unwrap();
+        assert_eq!(
+            since_c1.iter().map(|c| c.hash.clone()).collect::<Vec<_>>(),
+            vec![c2.hash.clone(), c3.hash.clone()]
+        );
+
+        // Reuse the old branch name `old`: must NOT inherit c1/c2 from `final`!
+        repo.store_branch(&Branch::new("old".into(), None, Some("main".into())))
+            .unwrap();
+        assert!(repo.get_commits_for_branch("old").unwrap().is_empty());
+        let d1 = Commit::new(
+            "old".into(),
+            Some(m1.hash.clone()),
+            None,
+            empty,
+            "a".into(),
+            None,
+            vec![],
+        )
+        .unwrap();
+        repo.store_commit(&d1).unwrap();
+        repo.set_branch_head("old", &d1.hash).unwrap();
+        let reused_commits = repo.get_commits_for_branch("old").unwrap();
+        assert_eq!(
+            reused_commits
+                .iter()
+                .map(|c| c.hash.clone())
+                .collect::<Vec<_>>(),
+            vec![d1.hash]
+        );
+
+        // Renaming `main` is rejected.
+        assert!(repo.rename_branch("main", "trunk").is_err());
+        assert!(repo.rename_branch("final", "main").is_err());
     }
 }
 

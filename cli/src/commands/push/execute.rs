@@ -94,6 +94,15 @@ pub async fn push_branch_metadata(
         commits: Vec::new(),
         blobs: Vec::new(),
         trees: Vec::new(),
+        hash_format: oak_core::HashFormat::from_metadata(
+            repo.get_metadata(oak_core::MetadataKey::HashFormat)
+                .ok()
+                .flatten()
+                .as_deref(),
+        )
+        .ok()
+        .filter(|f| f.is_v2())
+        .map(|f| f.as_str().to_string()),
     };
 
     let client = crate::http::api_client();
@@ -1423,6 +1432,11 @@ pub(super) async fn push_async_with_endpoint_outcome(
             commits: commit_data,
             blobs,
             trees,
+            hash_format: repo
+                .hash_format()
+                .ok()
+                .filter(|f| f.is_v2())
+                .map(|f| f.as_str().to_string()),
         };
         let mut ordinary_request = ordinary_request;
         let WireBody {

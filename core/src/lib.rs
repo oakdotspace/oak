@@ -27,6 +27,8 @@ pub mod view;
 #[cfg(feature = "local-repo")]
 pub mod blame;
 #[cfg(feature = "local-repo")]
+pub mod hash_migration;
+#[cfg(feature = "local-repo")]
 pub mod sqlite;
 #[cfg(feature = "local-repo")]
 pub mod traits;
@@ -104,6 +106,17 @@ impl Blob {
         }
     }
 
+    /// Create a blob hashed under an explicit [`HashFormat`].
+    pub fn new_with_format(format: HashFormat, content: Vec<u8>) -> Self {
+        let size = content.len() as u64;
+        let hash = hash_format::hash_blob(format, &content);
+        Blob {
+            hash,
+            content,
+            size,
+        }
+    }
+
     /// Create a blob from a string
     pub fn from_string(s: &str) -> Self {
         Self::new(s.as_bytes().to_vec())
@@ -121,6 +134,11 @@ impl Blob {
         Self::new(Vec::new())
     }
 
+    /// The zero-byte blob under an explicit [`HashFormat`].
+    pub fn empty_for(format: HashFormat) -> Self {
+        Self::new_with_format(format, Vec::new())
+    }
+
     /// Hash of zero-byte content (`af1349b9…`, BLAKE3 of the empty input).
     ///
     /// Under the v1 content-addressing format this value is *also*
@@ -131,7 +149,12 @@ impl Blob {
     /// use this constant and tree-side code `Tree::empty_hash`: under a
     /// domain-separated format they diverge and both call sites stay correct.
     pub fn empty_hash() -> Hash {
-        hash_format::hash_blob(HashFormat::V1, b"")
+        Self::empty_hash_for(HashFormat::V1)
+    }
+
+    /// Hash of zero-byte content under `format`.
+    pub fn empty_hash_for(format: HashFormat) -> Hash {
+        hash_format::hash_blob(format, b"")
     }
 
     /// Is `hash` the hash of zero-byte content?
@@ -139,7 +162,12 @@ impl Blob {
     /// This is the one blob hash whose content is fully determined by the
     /// hash itself, which is what makes [`ensure_empty_blob`] sound.
     pub fn is_empty_hash(hash: &Hash) -> bool {
-        hash == &Self::empty_hash()
+        Self::is_empty_hash_for(HashFormat::V1, hash)
+    }
+
+    /// Is `hash` the zero-byte blob hash under `format`?
+    pub fn is_empty_hash_for(format: HashFormat, hash: &Hash) -> bool {
+        hash == &Self::empty_hash_for(format)
     }
 }
 
@@ -949,14 +977,37 @@ impl Commit {
         files: Vec<FileChange>,
         timestamp: DateTime<Utc>,
     ) -> Result<Self> {
+        Self::with_timestamp_and_format(
+            HashFormat::V1,
+            branch_name,
+            parent_hash,
+            merge_parent_hash,
+            manifest_hash,
+            author,
+            message,
+            files,
+            timestamp,
+        )
+    }
+
+    /// Create a commit at a specific timestamp under an explicit [`HashFormat`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_timestamp_and_format(
+        format: HashFormat,
+        branch_name: String,
+        parent_hash: Option<Hash>,
+        merge_parent_hash: Option<Hash>,
+        manifest_hash: Hash,
+        author: String,
+        message: Option<String>,
+        files: Vec<FileChange>,
+        timestamp: DateTime<Utc>,
+    ) -> Result<Self> {
         validate_commit_field("branch name", &branch_name)?;
         validate_commit_field("author", &author)?;
 
-        // `None` message hashes like `Some("")` in v1 — that's part of the
-        // on-the-wire hash derivation. Fine: both represent "no human-written
-        // message," and we don't intentionally produce `Some("")` anywhere.
         let hash = hash_format::hash_commit(
-            hash_format::HashFormat::V1,
+            format,
             &hash_format::CommitFields {
                 branch_name: &branch_name,
                 parent_hash: parent_hash.as_ref(),
@@ -1018,6 +1069,35 @@ impl Commit {
         files: Vec<FileChange>,
         timestamp: DateTime<Utc>,
     ) -> Result<Self> {
+        Self::rehydrate_verified_with_format(
+            HashFormat::V1,
+            claimed_hash,
+            branch_name,
+            parent_hash,
+            merge_parent_hash,
+            manifest_hash,
+            author,
+            message,
+            files,
+            timestamp,
+        )
+    }
+
+    /// Reconstruct a commit from stored/wire fields under an explicit [`HashFormat`],
+    /// verifying that the fields reproduce `claimed_hash`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rehydrate_verified_with_format(
+        format: HashFormat,
+        claimed_hash: &Hash,
+        branch_name: String,
+        parent_hash: Option<Hash>,
+        merge_parent_hash: Option<Hash>,
+        manifest_hash: Hash,
+        author: String,
+        message: Option<String>,
+        files: Vec<FileChange>,
+        timestamp: DateTime<Utc>,
+    ) -> Result<Self> {
         validate_commit_field("branch name", &branch_name)?;
         validate_commit_field("author", &author)?;
 
@@ -1031,7 +1111,7 @@ impl Commit {
             timestamp: &timestamp,
             files: &files,
         };
-        let exact = hash_format::hash_commit(hash_format::HashFormat::V1, &fields);
+        let exact = hash_format::hash_commit(format, &fields);
 
         let verified_timestamp = if &exact == claimed_hash {
             Some(timestamp)
@@ -1042,7 +1122,7 @@ impl Commit {
             (1..1_000).find_map(|tail| {
                 let candidate = timestamp + chrono::Duration::nanoseconds(tail);
                 let hash = hash_format::hash_commit(
-                    hash_format::HashFormat::V1,
+                    format,
                     &hash_format::CommitFields {
                         timestamp: &candidate,
                         ..fields
@@ -1054,21 +1134,12 @@ impl Commit {
             None
         };
 
-        // Second legacy class: commits hashed before `merge_parent_hash`
+        // Second legacy class (v1 only): commits hashed before `merge_parent_hash`
         // entered the v1 preimage (~April 2026 and earlier) used a 6-field
-        // preimage with no merge_parent line at all. Their timestamps
-        // reproduce exactly, so no nanosecond-tail search is needed here.
-        //
-        // Strictly gated on `merge_parent_hash.is_none()`: every commit of
-        // that era has no merge parent, and the gate removes the only
-        // theoretical two-preimage ambiguity — a commit *with* a merge
-        // parent can only ever verify under today's 7-field rule. Accepting
-        // the 6-field match is safe because both preimages are versions of
-        // the same trusted v1 scheme over the same fields; a match still
-        // proves the fields are byte-identical to what was originally
-        // hashed.
+        // preimage with no merge_parent line at all.
         let verified_timestamp = verified_timestamp.or_else(|| {
-            (merge_parent_hash.is_none()
+            (format.is_v1()
+                && merge_parent_hash.is_none()
                 && &hash_format::hash_commit_v1_pre_merge_parent(&fields) == claimed_hash)
                 .then_some(timestamp)
         });
@@ -1099,7 +1170,18 @@ impl Commit {
     /// (repair passes, integrity inspection). File rows are not part of the
     /// v1 preimage, so they are not cloned into the check.
     pub fn verify_fields(&self) -> Result<()> {
-        Commit::rehydrate_verified(
+        self.verify_fields_with_format(HashFormat::V1)
+    }
+
+    /// Check that this commit's own fields reproduce its hash under `format`.
+    pub fn verify_fields_with_format(&self, format: HashFormat) -> Result<()> {
+        let files = if format.is_v2() {
+            self.files.clone()
+        } else {
+            Vec::new()
+        };
+        Commit::rehydrate_verified_with_format(
+            format,
             &self.hash,
             self.branch_name.clone(),
             self.parent_hash.clone(),
@@ -1107,7 +1189,7 @@ impl Commit {
             self.manifest_hash.clone(),
             self.author.clone(),
             self.message.clone(),
-            Vec::new(),
+            files,
             self.timestamp,
         )
         .map(|_| ())

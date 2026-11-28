@@ -109,6 +109,10 @@ pub struct RepoResponse {
     pub owner: Option<String>,
     pub emoji: Option<String>,
     pub updated_at: Option<String>,
+    /// Content-addressing format of the repository (`"v2"` when upgraded;
+    /// omitted for `"v1"` repositories for backwards compatibility).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash_format: Option<String>,
 }
 
 /// List of repositories response.
@@ -244,6 +248,10 @@ pub struct PushRequest {
     /// trees, so the server can store them as a batch.
     #[serde(default)]
     pub trees: Vec<TreeData>,
+    /// Content-addressing format of the objects in this push (`"v2"` when
+    /// pushing to a v2 repository; omitted for `"v1"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash_format: Option<String>,
 }
 
 /// Branch push data (branch-like container metadata).
@@ -316,6 +324,12 @@ pub struct BranchPullData {
     pub created_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub close_reason: Option<String>,
+    /// Authoritative head commit hash for this branch when that commit is
+    /// included in the response. Allows clients to resolve branch heads even
+    /// after a branch rename where commits retain their immutable origin
+    /// `branch_name`. Omitted when absent or excluded by a shallow response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
 }
 
 /// Branch rename event included in pull responses so other clones can
@@ -385,6 +399,10 @@ pub struct PullResponse {
     /// A client whose stored version differs asks for them again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encrypted_paths: Option<String>,
+    /// Content-addressing format of the repository (`"v2"` for v2 repos;
+    /// omitted for `"v1"` repos).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash_format: Option<String>,
 }
 
 /// Query value for `/pull?tags=` and the `release_protocol` capability.
@@ -713,6 +731,14 @@ pub struct ErrorResponse {
 /// entry order and recomputes the hash) and reject any payload whose claimed
 /// hash doesn't match the content.
 pub fn tree_data_to_core(td: &TreeData) -> Result<Tree, String> {
+    tree_data_to_core_with_format(crate::HashFormat::V1, td)
+}
+
+/// Convert a wire [`TreeData`] to a core [`Tree`] under an explicit [`crate::HashFormat`].
+pub fn tree_data_to_core_with_format(
+    format: crate::HashFormat,
+    td: &TreeData,
+) -> Result<Tree, String> {
     let tree_hash = Hash::from_hex(&td.hash).map_err(|e| e.to_string())?;
     let mut entries = Vec::with_capacity(td.entries.len());
     for e in &td.entries {
@@ -744,11 +770,7 @@ pub fn tree_data_to_core(td: &TreeData) -> Result<Tree, String> {
             size: e.size.filter(|_| kind == TreeEntryKind::Blob),
         });
     }
-    // `Tree::new` sorts entries into canonical order and recomputes the hash
-    // over the canonical preimage — the same recipe used when the tree was
-    // first created. If the recomputed hash differs from what the peer claimed,
-    // the content doesn't match its address: reject it.
-    let tree = Tree::new(entries).map_err(|e| e.to_string())?;
+    let tree = Tree::new_with_format(format, entries).map_err(|e| e.to_string())?;
     if tree.hash != tree_hash {
         return Err(format!(
             "tree hash mismatch: peer claimed {}, content hashes to {}",
@@ -817,6 +839,14 @@ pub fn file_mode_to_wire(mode: FileMode) -> &'static str {
 /// Oak commit hash from canonical fields, and reject any payload whose claimed
 /// hash cannot be reproduced from them.
 pub fn commit_data_to_core(cd: &CommitData) -> Result<Commit, String> {
+    commit_data_to_core_with_format(crate::HashFormat::V1, cd)
+}
+
+/// Convert a wire [`CommitData`] to a core [`Commit`] under an explicit [`crate::HashFormat`].
+pub fn commit_data_to_core_with_format(
+    format: crate::HashFormat,
+    cd: &CommitData,
+) -> Result<Commit, String> {
     let claimed_hash = wire_hash("commit", &cd.hash)?;
     let parent_hash = wire_optional_hash("parent", cd.parent_hash.as_ref())?;
     let merge_parent_hash = wire_optional_hash("merge parent", cd.merge_parent_hash.as_ref())?;
@@ -831,11 +861,8 @@ pub fn commit_data_to_core(cd: &CommitData) -> Result<Commit, String> {
         .map(|(i, f)| file_change_data_to_core(f, i))
         .collect::<Result<_, _>>()?;
 
-    // `rehydrate_verified` (rather than a plain recompute-and-compare)
-    // tolerates microsecond-truncated timestamps on commits that hashed
-    // nanosecond ones — every squash-merge the server stored before
-    // `Commit::new` started truncating. See its docs.
-    Commit::rehydrate_verified(
+    Commit::rehydrate_verified_with_format(
+        format,
         &claimed_hash,
         cd.branch_name.clone(),
         parent_hash,
@@ -1304,5 +1331,77 @@ mod tests {
             err.contains("invalid file change #0 type"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn branch_pull_head_and_hash_format_wire_fields_are_append_only() {
+        // Legacy payloads without `head` or `hash_format` parse cleanly.
+        let legacy_pull: PullResponse = serde_json::from_value(serde_json::json!({
+            "head": null,
+            "branch": {
+                "name": "main",
+                "description": null,
+                "parent_branch": null,
+                "status": "open",
+                "created_at": "2026-01-01T00:00:00Z"
+            },
+            "branches": [],
+            "commits": [],
+            "blobs": [],
+            "trees": []
+        }))
+        .unwrap();
+        assert!(legacy_pull.hash_format.is_none());
+        assert!(legacy_pull.branch.as_ref().unwrap().head.is_none());
+        let serialized = serde_json::to_value(&legacy_pull).unwrap();
+        assert!(serialized.get("hash_format").is_none());
+        assert!(serialized["branch"].get("head").is_none());
+
+        // v2 commit & tree round-trip through format-aware wire helpers.
+        let v2_blob = crate::Blob::new_with_format(crate::HashFormat::V2, b"hello v2".to_vec());
+        let v2_tree = Tree::new_with_format(
+            crate::HashFormat::V2,
+            vec![TreeEntry {
+                name: "a.txt".to_string(),
+                kind: TreeEntryKind::Blob,
+                hash: v2_blob.hash.clone(),
+                mode: FileMode::Regular,
+                size: Some(8),
+            }],
+        )
+        .unwrap();
+        let wire_tree = tree_to_wire(&v2_tree);
+        assert!(tree_data_to_core(&wire_tree).is_err());
+        let parsed_tree = tree_data_to_core_with_format(crate::HashFormat::V2, &wire_tree).unwrap();
+        assert_eq!(parsed_tree.hash, v2_tree.hash);
+
+        let ts = chrono::DateTime::parse_from_rfc3339("2026-07-04T08:25:15.778307Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let v2_commit = Commit::with_timestamp_and_format(
+            crate::HashFormat::V2,
+            "feature".to_string(),
+            None,
+            None,
+            v2_tree.hash.clone(),
+            "alice".to_string(),
+            None,
+            vec![FileChange {
+                path: "a.txt".to_string(),
+                change_type: ChangeType::Added,
+                old_blob_hash: None,
+                new_blob_hash: Some(v2_blob.hash),
+                old_path: None,
+                old_mode: None,
+                new_mode: Some(FileMode::Regular),
+            }],
+            ts,
+        )
+        .unwrap();
+        let wire_commit = commit_to_wire(&v2_commit);
+        assert!(commit_data_to_core(&wire_commit).is_err());
+        let parsed_commit =
+            commit_data_to_core_with_format(crate::HashFormat::V2, &wire_commit).unwrap();
+        assert_eq!(parsed_commit.hash, v2_commit.hash);
     }
 }

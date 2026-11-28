@@ -72,7 +72,7 @@ use chrono::{DateTime, Utc};
 
 /// Repository-level content-addressing format. See the module docs for the
 /// preimage definitions and the migration story.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum HashFormat {
     /// Bare BLAKE3 over raw bytes; `\n`-joined commit fields, files excluded.
     /// The format of every existing repository.
@@ -105,6 +105,20 @@ impl HashFormat {
             HashFormat::V1 => "v1",
             HashFormat::V2 => "v2",
         }
+    }
+
+    pub fn is_v1(self) -> bool {
+        matches!(self, HashFormat::V1)
+    }
+
+    pub fn is_v2(self) -> bool {
+        matches!(self, HashFormat::V2)
+    }
+}
+
+impl std::fmt::Display for HashFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 

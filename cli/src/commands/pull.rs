@@ -2053,9 +2053,15 @@ async fn run_once(
         // Phase 3: sync parent into current branch. The branch may have no
         // parent (e.g. detached or a freshly-init'd repo with no remote yet);
         // surface those as success — there's nothing to sync.
+        let branch_open_for_sync =
+            if branch_open_at_pull_start.is_some() && after_fetch.branch != before.branch {
+                current_open_branch_name(path)?
+            } else {
+                branch_open_at_pull_start.clone()
+            };
         let state = match super::sync::sync_from_parent_for_pull(
             path,
-            branch_open_at_pull_start.as_deref(),
+            branch_open_for_sync.as_deref(),
             Some(remote_url),
         )
         .await
@@ -2340,19 +2346,35 @@ fn stage_pull_objects_with_output(
     pull_resp: &PullResponse,
     emit_human_output: bool,
 ) -> Result<std::collections::HashMap<String, Hash>> {
+    let remote_format = oak_core::HashFormat::from_metadata(pull_resp.hash_format.as_deref())?;
+    let local_format = repo.hash_format()?;
+    if remote_format != local_format {
+        let local_empty = repo.get_all_commits()?.is_empty() && repo.get_head()?.is_none();
+        if local_empty {
+            repo.set_metadata(MetadataKey::HashFormat, remote_format.as_str())?;
+        } else {
+            return Err(OakError::Config(format!(
+                "remote repository uses hash format {remote_format}, but local repository uses {local_format}; mixed-format pull is not supported"
+            )));
+        }
+    }
+
     repo.set_foreign_keys(false)?;
     let _fk_guard = super::FkGuard { repo };
     let bulk = super::BulkTxn::begin(repo)?;
 
     for tree_data in &pull_resp.trees {
-        let tree = wire_to_core_tree(tree_data)?;
+        let tree = oak_core::protocol::tree_data_to_core_with_format(remote_format, tree_data)
+            .map_err(|e| OakError::Server(format!("invalid tree object from server: {e}")))?;
         repo.store_tree(&tree)?;
     }
 
     let mut branch_heads_seen: std::collections::HashMap<String, Hash> =
         std::collections::HashMap::new();
     for commit_data in &pull_resp.commits {
-        let commit = commit_from_pull_data(commit_data)?;
+        let commit =
+            oak_core::protocol::commit_data_to_core_with_format(remote_format, commit_data)
+                .map_err(|e| OakError::Server(format!("invalid commit object from server: {e}")))?;
         repo.store_commit(&commit)?;
         branch_heads_seen.insert(commit.branch_name.clone(), commit.hash.clone());
 
@@ -2690,15 +2712,59 @@ fn publish_pull_refs_at_generation(
 
     // `branch_heads_seen` is only "the last shipped commit labelled with
     // this branch" — servers order by timestamp, so it can be a stray
-    // (force-pushed-away tip, clock-skewed ancestor). For the REQUESTED
-    // branch the authoritative candidate is `new_head` (the response head
-    // when present), already containment-checked before materialization.
-    // Only an explicitly requested branch is "selected": a detached-HEAD pull
-    // still gets a response head labelled with some branch, but that
-    // branch's local head was never checked, so it is judged like any other.
+    // (force-pushed-away tip, clock-skewed ancestor), and after a branch
+    // rename commits retain their immutable origin `branch_name` rather than
+    // the branch's current name. When the server sends authoritative branch
+    // heads in `BranchPullData.head`, prefer those and do not invent phantom
+    // heads for old renamed names absent from the response's branch list.
     let selected = branch_name;
+    let mut authoritative_heads: std::collections::BTreeMap<String, Hash> =
+        std::collections::BTreeMap::new();
+    let mut listed_branches: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for br_data in pull_resp.branch.iter().chain(pull_resp.branches.iter()) {
+        listed_branches.insert(br_data.name.as_str());
+        if let Some(head_str) = br_data.head.as_deref() {
+            let status = BranchStatus::from_db_str(&br_data.status);
+            // Match the closed-branch tombstone policy above: skip closed
+            // branches we chose not to materialize locally.
+            if status == BranchStatus::Closed && repo.get_branch(&br_data.name)?.is_none() {
+                continue;
+            }
+            let head = Hash::from_hex(head_str).map_err(|e| {
+                OakError::Server(format!(
+                    "invalid branch head {head_str:?} for branch '{}': {e}",
+                    br_data.name
+                ))
+            })?;
+            authoritative_heads.insert(br_data.name.clone(), head);
+        }
+    }
+
+    for (br_name, br_head) in &authoritative_heads {
+        ensure_commit_present(repo, br_head, &format!("branch '{br_name}' head"))?;
+        if Some(br_name.as_str()) == selected {
+            continue;
+        }
+        if response_head.is_some_and(|(name, _)| name == br_name) {
+            continue;
+        }
+        if other_ref_move_allowed(repo, br_name, br_head)? {
+            repo.set_branch_head(br_name, br_head)?;
+        }
+    }
+
+    let has_authoritative_heads = !authoritative_heads.is_empty();
     for (br_name, br_head) in branch_heads_seen {
         ensure_commit_present(repo, br_head, &format!("branch '{br_name}' head"))?;
+        if authoritative_heads.contains_key(br_name) {
+            continue;
+        }
+        if has_authoritative_heads && !listed_branches.contains(br_name.as_str()) {
+            // Do not create a phantom branch_head for a commit's immutable
+            // pre-rename origin `branch_name` when the server gave authoritative
+            // branch heads.
+            continue;
+        }
         if Some(br_name.as_str()) == selected {
             continue;
         }
@@ -3055,6 +3121,38 @@ pub(crate) async fn pull_async_with_stats(
                 "Applied {} branch rename(s)",
                 published.renames_applied
             ));
+        }
+        // If the branch we just asked the server to pull was renamed remotely,
+        // the server had no commits under the old name and sent the rename
+        // log instead. Now that the rename has been applied locally, follow
+        // up immediately under the new name so a single `oak pull` advances
+        // to any commits pushed after the rename.
+        if published.renames_applied > 0 {
+            if let Some(requested) = branch_name {
+                let mut resolved = requested;
+                for rn in &pull_resp.renames {
+                    if rn.old_name == resolved {
+                        resolved = rn.new_name.as_str();
+                    }
+                }
+                if resolved != requested && repo.get_branch(resolved)?.is_some() {
+                    let renamed_head = repo.get_branch_head(resolved)?;
+                    return Box::pin(pull_async_with_stats(
+                        lock,
+                        repo,
+                        remote,
+                        endpoint_pull_path,
+                        Some(resolved),
+                        renamed_head.as_ref().or(local_head),
+                        force,
+                        work_tree,
+                        api_key,
+                        emit_human_output,
+                        worktree_mode,
+                    ))
+                    .await;
+                }
+            }
         }
         if !known_lost_hashes.is_empty() {
             output::warning(&super::known_loss::warning(known_lost_hashes.len()));
@@ -4159,6 +4257,7 @@ mod pull_ingest_publish_tests {
             status: "open".to_string(),
             created_at: "2026-06-16T00:00:00Z".to_string(),
             close_reason: None,
+            head: None,
         }
     }
 
@@ -4246,6 +4345,7 @@ mod pull_ingest_publish_tests {
                 tags: None,
                 view: None,
                 encrypted_paths: None,
+                hash_format: None,
             },
             commit_hash,
         )
@@ -4288,6 +4388,7 @@ mod pull_ingest_publish_tests {
             tags: None,
             view: None,
             encrypted_paths: None,
+            hash_format: None,
         };
 
         validate_known_loss_absent_from_selected_head(
@@ -4344,6 +4445,7 @@ mod pull_ingest_publish_tests {
             tags: None,
             view: None,
             encrypted_paths: None,
+            hash_format: None,
         };
         pull.branches[0].created_at = "not a timestamp".to_string();
         let known_lost = vec!["ab".repeat(32)];
@@ -4395,6 +4497,7 @@ mod pull_ingest_publish_tests {
             tags: None,
             view: None,
             encrypted_paths: None,
+            hash_format: None,
         };
         let branch_heads_seen =
             std::collections::HashMap::from([("feature".to_string(), missing_hash.clone())]);
@@ -4507,6 +4610,7 @@ mod pull_ingest_publish_tests {
             tags: None,
             view: None,
             encrypted_paths: None,
+            hash_format: None,
         };
 
         let heads = stage_pull_objects(&repo, &pull).unwrap();
@@ -4565,6 +4669,61 @@ mod pull_ingest_publish_tests {
         )
         .unwrap();
         assert_eq!(resolved, Some(("feature".to_string(), shipped)));
+    }
+
+    #[test]
+    fn publish_refs_uses_authoritative_branch_head_without_phantom_old_name() {
+        let (_temp, repo) = repo();
+        let (main_commit, main_hash) = wire_commit("main", None, "2026-06-16T00:00:00Z");
+        // Commit was created on `old`, which was later renamed to `new`.
+        let (old_commit, old_hash) =
+            wire_commit("old", Some(main_hash.clone()), "2026-06-16T00:01:00Z");
+
+        let mut main_br = branch("main");
+        main_br.parent_branch = None;
+        main_br.head = Some(main_hash.to_string());
+        let mut renamed_br = branch("new");
+        renamed_br.head = Some(old_hash.to_string());
+
+        let pull = PullResponse {
+            head: Some(main_hash.to_string()),
+            branch: Some(main_br),
+            branches: vec![renamed_br],
+            commits: vec![main_commit, old_commit],
+            blobs: Vec::<BlobData>::new(),
+            trees: Vec::new(),
+            renames: Vec::new(),
+            restricted_blobs: Vec::new(),
+            missing_content: Vec::new(),
+            tags: None,
+            view: None,
+            encrypted_paths: None,
+            hash_format: None,
+        };
+
+        let heads = stage_pull_objects(&repo, &pull).unwrap();
+        let response_head = ("main".to_string(), main_hash.clone());
+        publish_pull_refs(
+            &repo,
+            &pull,
+            None,
+            None,
+            false,
+            &heads,
+            Some(&response_head),
+            Some(&main_hash),
+            &[],
+            0,
+        )
+        .unwrap();
+
+        assert_eq!(repo.get_branch_head("main").unwrap(), Some(main_hash));
+        assert_eq!(repo.get_branch_head("new").unwrap(), Some(old_hash));
+        assert_eq!(
+            repo.get_branch_head("old").unwrap(),
+            None,
+            "immutable pre-rename commit.branch_name must not create a phantom branch head"
+        );
     }
 }
 
