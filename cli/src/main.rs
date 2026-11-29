@@ -99,6 +99,7 @@ fn imply_json(command: &mut Commands) -> bool {
             action:
                 Some(
                     BranchCommands::List { remote: true, .. }
+                    | BranchCommands::List { ready: true, .. }
                     | BranchCommands::Show { remote: true, .. }
                     | BranchCommands::Review { .. }
                     | BranchCommands::Triage { .. },
@@ -590,6 +591,12 @@ fn main() {
         Commands::Merge(args) => run::branches::merge(&cwd, &rt, args),
         Commands::Switch(args) => run::branches::switch(&cwd, args),
         Commands::Close(args) => run::branches::close(&cwd, &rt, args),
+        Commands::Ready(args) => rt.block_on(commands::ready::run(
+            &cwd,
+            args.name.as_deref(),
+            args.off,
+            args.json,
+        )),
         Commands::Desc(args) => run::branches::desc(&cwd, &rt, args),
         Commands::Finish(args) => run::branches::finish(&cwd, &rt, args),
         Commands::Branch(args) => run::branches::branch(&cwd, &rt, args),

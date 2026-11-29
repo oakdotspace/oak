@@ -101,6 +101,14 @@ pub(super) enum Commands {
     /// not run. Exit 0 only when every branch is confirmed closed at its pin.
     Close(CloseArgs),
 
+    /// Mark a branch ready to merge, or clear it with --off
+    ///
+    /// Ready says the work is done. It holds for the head it was set on:
+    /// the next push clears it, and so do closing and merging. `oak finish`
+    /// sets it. Merging never asks for it. `oak branch list --ready` lists
+    /// ready branches.
+    Ready(ReadyArgs),
+
     /// Set the current branch description
     Desc(DescArgs),
 
@@ -588,6 +596,20 @@ pub(super) struct CloseArgs {
     /// Explicit audit reason for closing the branch
     #[arg(long, value_name = "REASON")]
     pub(super) reason: Option<String>,
+
+    /// Emit machine-readable JSON
+    #[arg(long)]
+    pub(super) json: bool,
+}
+
+#[derive(Args)]
+pub(super) struct ReadyArgs {
+    /// Branch name (default: the current branch)
+    pub(super) name: Option<String>,
+
+    /// Clear the mark instead
+    #[arg(long)]
+    pub(super) off: bool,
 
     /// Emit machine-readable JSON
     #[arg(long)]
@@ -1469,6 +1491,11 @@ pub(super) enum BranchCommands {
         /// With --remote: list every branch, however many pages that takes
         #[arg(long, requires = "remote")]
         all: bool,
+
+        /// Only branches marked ready (`oak ready`, `oak finish`). Reads the
+        /// remote, like --remote
+        #[arg(long)]
+        ready: bool,
     },
 
     /// Show one branch

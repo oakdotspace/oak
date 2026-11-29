@@ -250,20 +250,30 @@ pub async fn list_remote_branches_json(
     path: &Path,
     status: Option<&str>,
     page: RemoteListPage,
+    ready: bool,
 ) -> Result<()> {
     let remote = RemoteWorkspace::open(path)?.remote;
     let status = status.unwrap_or("open");
-    let (branches, next_cursor) = match page.limit {
+    let (mut branches, next_cursor) = match page.limit {
         None => (
-            fetch_remote_branches_with_status(&remote, status).await?,
+            fetch_remote_branches_filtered(&remote, status, ready).await?,
             None,
         ),
-        Some(limit) => fetch_remote_branches_page(&remote, status, limit, page.after).await?,
+        Some(limit) => {
+            fetch_remote_branches_page(&remote, status, limit, page.after, ready).await?
+        }
     };
+    // An older server ignores `ready` and lists every branch.
+    if ready {
+        branches.retain(|branch| branch.ready);
+    }
     let recommended_next_commands = next_cursor
         .iter()
         .map(|cursor| {
             let mut command = String::from("oak branch list --remote");
+            if ready {
+                command.push_str(" --ready");
+            }
             if status != "open" {
                 command.push_str(&format!(" --status {status}"));
             }
@@ -694,6 +704,9 @@ pub(crate) struct RemoteBranchData {
     pub created_at: Option<String>,
     #[serde(default)]
     pub close_reason: Option<String>,
+    /// Marked ready at its current head. Absent from older servers.
+    #[serde(default)]
+    pub ready: bool,
 }
 
 fn default_branch_status() -> String {
@@ -721,6 +734,8 @@ struct RemoteBranchJson {
     #[serde(skip_serializing_if = "Option::is_none")]
     close_reason: Option<String>,
     created_at: Option<String>,
+    /// Marked ready to merge at its current head (`oak ready`, `oak finish`).
+    ready: bool,
     current: bool,
     remote: bool,
 }
@@ -736,6 +751,7 @@ impl From<RemoteBranchData> for RemoteBranchJson {
             status: branch.status,
             close_reason: branch.close_reason,
             created_at: branch.created_at,
+            ready: branch.ready,
             current: false,
             remote: true,
         }
@@ -755,10 +771,23 @@ pub(crate) async fn fetch_remote_branches_with_status(
     remote: &RemoteIdentity,
     status: &str,
 ) -> Result<Vec<RemoteBranchData>> {
+    fetch_remote_branches_filtered(remote, status, false).await
+}
+
+/// The remote's branches with this status, only ready ones when `ready`
+/// (an older server ignores that and answers them all).
+async fn fetch_remote_branches_filtered(
+    remote: &RemoteIdentity,
+    status: &str,
+    ready: bool,
+) -> Result<Vec<RemoteBranchData>> {
     let mut branches = Vec::new();
     let mut after: Option<String> = None;
     loop {
         let mut params = vec![("status", status.to_string())];
+        if ready {
+            params.push(("ready", "true".to_string()));
+        }
         if let Some(cursor) = after.take() {
             params.push(("after", cursor));
         }
@@ -778,16 +807,21 @@ pub(crate) async fn fetch_remote_branches_with_status(
 
 /// Up to `limit` branches with this status, most recently active first,
 /// from `after`, and the cursor of what follows them, if anything does.
-pub(crate) async fn fetch_remote_branches_page(
+/// Only ready ones when `ready`.
+async fn fetch_remote_branches_page(
     remote: &RemoteIdentity,
     status: &str,
     limit: usize,
     mut after: Option<String>,
+    ready: bool,
 ) -> Result<(Vec<RemoteBranchData>, Option<String>)> {
     let mut branches = Vec::new();
     loop {
         let want = limit.saturating_sub(branches.len()).clamp(1, 1000);
         let mut params = vec![("status", status.to_string()), ("limit", want.to_string())];
+        if ready {
+            params.push(("ready", "true".to_string()));
+        }
         if let Some(cursor) = after.take() {
             params.push(("after", cursor));
         }
@@ -1969,6 +2003,7 @@ mod tests {
                 status: "open".to_string(),
                 created_at: Some("2026-01-01T00:00:00Z".to_string()),
                 close_reason: None,
+                ready: false,
             },
             RemoteBranchData {
                 name: "remote-feature".to_string(),
@@ -1978,6 +2013,7 @@ mod tests {
                 status: "open".to_string(),
                 created_at: Some("2026-01-02T00:00:00Z".to_string()),
                 close_reason: None,
+                ready: false,
             },
         ];
 

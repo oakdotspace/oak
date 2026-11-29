@@ -73,7 +73,7 @@ Exit codes: `3` repo locked (retry), `4` dirty tree, `5` conflicts, `6` network/
 oak finish --desc-file /tmp/desc.md --json
 ```
 
-Preflights, saves the description, checkpoints dirty files, and pushes. A failed preflight changes nothing; a failed later phase reports what completed and the next command. In a worktree created by `oak start`, a completed finish deletes the worktree.
+Preflights, saves the description, checkpoints dirty files, pushes, and marks the branch [ready](branches.md) (`ready` in the JSON). A failed preflight changes nothing; a failed later phase reports what completed and the next command. In a worktree created by `oak start`, a completed finish deletes the worktree.
 
 ### Unconfirmed publications
 

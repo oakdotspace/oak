@@ -46,7 +46,7 @@ oak diff --branch --stat                  # verify only your files changed
 oak finish --desc-file /tmp/oak-desc.txt --json
 ```
 
-`oak finish` preflights, saves the description, checkpoints, publishes, and deletes the worktree (kept on conflict or `--keep-worktree`), recommending `cd` back. On failure, run the command named in its JSON.
+`oak finish` preflights, saves the description, checkpoints, publishes, marks the branch ready (`oak ready`; the next push clears it, `--off` clears it by hand; never required to merge), and deletes the worktree (kept on conflict or `--keep-worktree`), recommending `cd` back. On failure, run the command named in its JSON.
 
 **Do not `oak merge` your own branch unless explicitly asked.**
 

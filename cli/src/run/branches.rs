@@ -97,8 +97,9 @@ pub(crate) fn branch(cwd: &Path, rt: &Runtime, args: BranchArgs) -> oak_core::Re
                 limit,
                 after,
                 all,
+                ready,
             }) => {
-                if remote {
+                if remote || ready {
                     // `--remote` implies `--json` (see `imply_json`).
                     rt.block_on(commands::branch::list_remote_branches_json(
                         cwd,
@@ -111,6 +112,7 @@ pub(crate) fn branch(cwd: &Path, rt: &Runtime, args: BranchArgs) -> oak_core::Re
                             },
                             after,
                         },
+                        ready,
                     ))
                 } else if json || list_json {
                     commands::branch::list_branches_json(cwd, status.as_deref())

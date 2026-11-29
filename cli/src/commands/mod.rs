@@ -442,6 +442,7 @@ pub mod merge_tree;
 pub mod open;
 pub mod pull;
 pub mod push;
+pub mod ready;
 pub mod remote_read;
 pub mod repo;
 // Full-screen repository picker for bare `oak clone`.

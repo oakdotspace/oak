@@ -62,6 +62,18 @@ oak status --json               # repo, branch, parent, remote, and linked-repo 
 
 Each takes `--json`. To compare or review branches without switching to them, see [reviewing](reviewing.md).
 
+## Ready
+
+A branch can be marked ready: its author says the work is done and it can be merged. `oak finish` marks it once everything is published.
+
+```bash
+oak ready                       # mark the current branch ready, at the head you pushed
+oak ready --off                 # clear it
+oak branch list --ready         # ready branches on the server, as JSON
+```
+
+Ready holds for the head it was set on. The next push clears it, and so do closing and merging. The Branches tab shows the word next to ready branches. Merging never asks for it.
+
 ## Close and reopen
 
 ```bash

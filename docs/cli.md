@@ -233,12 +233,12 @@ Set the current branch's description, the commit message it will merge with. `--
 
 ```text
 oak branch [--show-current] [--json]
-oak branch list [--remote] [--status open|closed|all] [--json]
+oak branch list [--remote] [--ready] [--status open|closed|all] [--json]
 oak branch show <NAME> [--remote] [--json]
 oak branch rename <OLD> <NEW>
 ```
 
-List branches, print the current one, or show one branch's details. `--remote` reads the server and prints JSON; `oak branch list --remote` lists open branches unless you pass `--status closed` or `--status all`, the 1,000 most recently active by default: `--limit N` changes how many, and when more follow the JSON has a `next_cursor` to pass to `--after` (and the command for the next page in `recommended_next_commands`). `--all` reads every page. `oak branch rename <old> <new>` renames a branch without altering commit hashes. To close a branch, use `oak close`. Other `oak branch` subcommands: `triage`, `review` and `diff`.
+List branches, print the current one, or show one branch's details. `--remote` reads the server and prints JSON; `oak branch list --remote` lists open branches unless you pass `--status closed` or `--status all`, the 1,000 most recently active by default: `--limit N` changes how many, and when more follow the JSON has a `next_cursor` to pass to `--after` (and the command for the next page in `recommended_next_commands`). `--all` reads every page. `--ready` lists only branches marked ready (see `oak ready`), and reads the server like `--remote`. `oak branch rename <old> <new>` renames a branch without altering commit hashes. To close a branch, use `oak close`. Other `oak branch` subcommands: `triage`, `review` and `diff`.
 
 ### oak close
 
@@ -257,6 +257,14 @@ oak close --remote --json --reason superseded \
 
 The pin is a check, not a lock. The CLI reads each branch's remote head and refuses to close one that differs from its pin, but the server's close has no expected-head condition. A push that lands between that read and the close is not prevented; the CLI re-checks afterwards and reports `closed_after_head_moved` (exit 5), or `fence_verified: "unchecked"` (exit 6) if it couldn't re-check. Exit 0 means every branch was confirmed closed at its pin. Branches are closed independently, so some may succeed while others fail. Each branch's row says `closed`, `already_closed`, `refused_head_moved` (nothing was sent), `closed_after_head_moved`, `unknown_outcome` and so on. After any non-zero exit, read the final open-branch list (`oak branch list --remote --json`) before doing anything else, and don't retry an `unknown_outcome` blindly.
 
+### oak ready
+
+```text
+oak ready [NAME] [--off] [--json]
+```
+
+Mark a branch (default: the current one) ready to merge, at the head this checkout has. The server refuses if that isn't the branch's head there, so push first. The next push clears it, and so do closing and merging. `oak finish` marks the branch ready once everything is published. `--off` clears it. It is a signal for whoever reads the branch list (`oak branch list --ready`, the Branches tab); merging never asks for it.
+
 ### oak split
 
 ```text
@@ -271,7 +279,7 @@ Reorder or drop a branch's commits, or split them into separate branches as `--p
 oak finish (--desc TEXT | --desc-file FILE) [--keep-worktree] [--json]
 ```
 
-Check that the branch can publish, then set the description, checkpoint, and push. If the check (the preflight) refuses, finish changes nothing. In a worktree made by `oak start`, finish then removes the worktree and says where to `cd` back to; it keeps it when the branch conflicts with `main`, or with `--keep-worktree`.
+Check that the branch can publish, then set the description, checkpoint, push, and mark the branch ready (see `oak ready`). If the check (the preflight) refuses, finish changes nothing. In a worktree made by `oak start`, finish then removes the worktree and says where to `cd` back to; it keeps it when the branch conflicts with `main`, or with `--keep-worktree`.
 
 The JSON names the phase that completed. A step that was clearly rejected may name a next command. A publication whose outcome is unconfirmed (the request may have landed but the reply was lost) names no retry command: it points at read-only checks instead. Run those, don't push again until you know. See [Working with agents](agents.md) and [Unconfirmed publications](agents.md).
 

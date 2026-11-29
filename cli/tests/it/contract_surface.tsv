@@ -102,6 +102,7 @@ page set	json
 page show	json	
 pull	json	
 push	json	
+ready	json	
 repo list	json	
 repo visibility	json	
 reset	json	

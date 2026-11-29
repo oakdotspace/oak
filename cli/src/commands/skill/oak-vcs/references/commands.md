@@ -102,13 +102,16 @@ Start a task in a new sibling worktree (`../<checkout>-<branch>` or `--dir`; lea
 Set branch description (`-` for stdin; becomes squash-merge message). `--append` appends after a blank line and refuses (`description_stale`) if local description is pending/stale vs remote. JSON: `branch`, `description`, `local_saved`, `remote_synced` (`true|false|"unknown"|"not_linked"`).
 
 ### oak finish [--desc TEXT | --desc-file FILE] [--keep-worktree] [--json]
-Preflight → save description → checkpoint dirty work → publish. JSON names completed phase (explicit rejections name a retry; unconfirmed publications give read-only reconciliation commands; retained branch-head ops block push/finish advice until retired). In a worktree from `oak start`/`worktree add`, removes the worktree on completion (`worktree: {path, removed, home, reopen_command}`, recommending `cd` to `home`; kept with `kept_reason` on `--keep-worktree`, conflicts, or risk of losing work).
+Preflight → save description → checkpoint dirty work → publish → mark ready (`ready`, `ready_error`; an older server leaves it false silently). JSON names completed phase (explicit rejections name a retry; unconfirmed publications give read-only reconciliation commands; retained branch-head ops block push/finish advice until retired). In a worktree from `oak start`/`worktree add`, removes the worktree on completion (`worktree: {path, removed, home, reopen_command}`, recommending `cd` to `home`; kept with `kept_reason` on `--keep-worktree`, conflicts, or risk of losing work).
 
 ### oak close [NAME]
 Close a branch.
 - `--remote --reason R --json` — close remote branch without switching; never moves a local head ahead of/diverged from remote (`local_head.relation`: `same|fast_forwarded|local_ahead|diverged|untracked`, `local_ahead`, `local_only_commits`).
 - `NAME@HEX`: short hex is treated as literal branch name if local branch exists, else refused as malformed pin.
 - `--remote A@FULL_HEAD B@FULL_HEAD ... --json` — batch close; every target requires exact full-head pin. Per-row statuses: `closed`, `already_closed`, `refused_head_moved`, `not_found`, `rejected`, `read_failed`, `closed_after_head_moved`, `unknown_outcome` (reconcile via `oak branch list --remote --json`), plus `fence_verified` (`true|false|"unchecked"`). Read-then-close fence (a racing push shows as `closed_after_head_moved`). Exit `0` if all closed/already_closed at pin, `5` on refusals/rejections/lost races, `6` if any outcome/fence is unconfirmed.
+
+### oak ready [NAME] [--off] [--json]
+Mark a branch (default: current) ready to merge at this checkout's head; refused (exit 6) if the server's head differs, so push first. The next push, close or merge clears it; `--off` clears it by hand. A signal only: merging never asks for it. JSON: `branch`, `ready`, `ready_at`, `head`. List ready branches with `oak branch list --ready` (reads the remote; rows carry `ready`).
 
 ### oak split --plan FILE|- [--from BRANCH] [--dry-run] [--json]
 Reorder/drop/split commits (`kind: split`, `written`, `branches: [{name, head}]`). Every commit appears once (`pick <hash>`, `drop <hash>`, `split <branch>`). Picks before first `split` rewrite source branch; each `split` starts a new branch off `main` and must stand alone (atomic: conflicts write nothing). Preview with `--dry-run`.

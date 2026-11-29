@@ -24,6 +24,12 @@ pub struct FinishJson {
     pub description_synced: bool,
     pub unpushed_before: usize,
     pub unpushed_after: usize,
+    /// Whether the branch is now marked ready to merge at `head_after`
+    /// (`oak ready`). False when the server couldn't mark it; the reason is
+    /// in `ready_error` and `oak ready` retries.
+    pub ready: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ready_error: Option<String>,
     /// The ownership boundaries the branch touches. Absent when the repo has no boundaries.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub impact: Option<super::access::ImpactJson>,
@@ -384,6 +390,30 @@ async fn run_inner(path: &Path, description: &str) -> Result<FinishJson> {
 
     let head_after = crate::commands::commit::resolve_effective_head(repo.as_ref(), &branch_name)?
         .map(|h| h.to_string());
+    // Everything is published: say the branch is ready, at the head just
+    // published. Best effort: the work is safe either way, and `oak ready`
+    // retries.
+    let mut recommended_next_commands = Vec::new();
+    let (ready, ready_error) = match head_after.as_deref() {
+        Some(head) => {
+            let remote = super::branch::RemoteIdentity {
+                remote_url: remote_preflight.remote.trim_end_matches('/').to_string(),
+                owner: remote_preflight.owner.clone(),
+                repo_name: remote_preflight.repo_name.clone(),
+                token: finish_auth_token(repo.as_ref(), &remote_preflight.remote),
+            };
+            match super::ready::mark_remote(&remote, &branch_name, true, Some(head)).await {
+                Ok(Some(receipt)) => (receipt.ready, None),
+                // An older server has no ready marks: nothing to say.
+                Ok(None) => (false, None),
+                Err(e) => {
+                    recommended_next_commands.push("oak ready --json".to_string());
+                    (false, Some(e.to_string()))
+                }
+            }
+        }
+        None => (false, None),
+    };
     let branch_url = branch_web_url(repo.as_ref(), &branch_name)?;
     let impact = match super::access::branch_changed_paths(repo.as_ref(), &ctx.work_tree) {
         Ok(paths) => super::access::impact_for(repo.as_ref(), &paths).await,
@@ -404,6 +434,13 @@ async fn run_inner(path: &Path, description: &str) -> Result<FinishJson> {
         None => None,
     };
     output::success(&format!("Finished branch '{branch_name}'"));
+    if ready {
+        output::item("Marked it ready to merge");
+    } else if let Some(error) = &ready_error {
+        output::item(&format!(
+            "Couldn't mark it ready ({error}); run `oak ready` to retry"
+        ));
+    }
     Ok(FinishJson {
         schema_version: crate::work_state::SCHEMA_VERSION,
         context: "checkout".to_string(),
@@ -422,10 +459,12 @@ async fn run_inner(path: &Path, description: &str) -> Result<FinishJson> {
         description_synced,
         unpushed_before,
         unpushed_after,
+        ready,
+        ready_error,
         impact,
         merge_check,
         worktree: None,
-        recommended_next_commands: Vec::new(),
+        recommended_next_commands,
     })
 }
 
