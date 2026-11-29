@@ -67,7 +67,7 @@ For someone who can read the repository, a path no rule restricts is readable, a
 
 ### If you can't read some directories
 
-A commit's hash covers its message, author and files, so a commit can't be served with part of it removed. When a directory is hidden from you, Oak serves `main` as a view: the same commits rebuilt without the directories you can't read. A commit that also changed one of them keeps its author and date, but its message reads "(also changes paths outside your view)". A file renamed out of a hidden directory reads as added, and one renamed into it as deleted. The History tab and the commit's page show such a commit the same way, without the branch it came from. A commit that changed only hidden directories doesn't appear.
+A commit's hash covers its message, author and files, so a commit can't be served with part of it removed. When a directory is hidden from you, Oak serves `main` as a view: the same commits rebuilt without the directories you can't read. A commit that also changed one of them keeps its author and date, but its message reads "(also changes paths outside your view)". A file renamed out of a hidden directory reads as added, and one renamed into it as deleted. The History tab names such a commit by the files you can read (`docs/install.md, cli/src/diff.rs and 4 more`) instead of its message, and its page lists those files without a description. Neither shows the branch it came from. A commit that changed only hidden directories doesn't appear.
 
 The CLI does this for you:
 
