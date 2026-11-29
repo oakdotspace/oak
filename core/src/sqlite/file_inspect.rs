@@ -771,7 +771,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("oak.db");
-        let mut repo = SqliteRepository::open(&db_path).unwrap();
+        let repo = SqliteRepository::open(&db_path).unwrap();
 
         let mut entries = Vec::new();
         for (path, content) in files {
