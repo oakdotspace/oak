@@ -169,7 +169,7 @@ pub fn run_reporting(path: &Path, interactive: bool, git: GitHistory) -> Result<
         let imported = (|| -> Result<crate::commands::git_clone::ImportReport> {
             let main_branch = Branch::new("main".to_string(), None, None);
             repo.store_branch(&main_branch)?;
-            let mut report = crate::commands::git_clone::convert_history(path, &repo)?;
+            let mut report = crate::commands::git_clone::convert_history(path, &repo, None)?;
             if let Some(tip) = repo.get_branch_head("main")? {
                 repo.set_branch_head(&branch_name, &tip)?;
                 repo.set_head(&tip)?;

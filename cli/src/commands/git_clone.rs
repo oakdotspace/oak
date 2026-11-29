@@ -44,175 +44,138 @@ pub(crate) fn derive_dest_dir_from_git_url(url: &str) -> String {
 /// Clone a git repository, then convert its full history into an oak repository.
 ///
 /// Steps:
-///   1. Run `git clone <url> <dest>` via the system git binary.
-///   2. Initialize an oak repo at `<dest>` (.oak directory + main branch).
+///   1. Run `git clone --no-checkout <url> <dest>` via the system git binary.
+///      Only the history is needed: step 4 writes the working tree from what
+///      Oak stored, so a git checkout would only take the space twice.
+///   2. Initialize an oak repo at `<dest>` (.oak directory + main branch) and
+///      start its checkpoint, `.oak/git-import` ([`ImportCheckpoint`]).
 ///   3. Walk the git commit graph (parents-before-children) and replay every
 ///      commit as an oak commit on `main`, copying blob contents into oak's
 ///      content-addressed storage. Merge commits keep their two parents.
-///   4. Prompt the user to remove the .git directory.
+///   4. Write the working tree from the imported tip, and offer to remove the
+///      .git directory.
+///
+/// From step 2 on, a failure or an interruption (Ctrl-C, a full disk) leaves
+/// the destination as it is, and running the same command again picks up
+/// after the last batch of commits stored instead of starting over.
 pub fn run(url: &str, dest: Option<PathBuf>, cwd: &Path) -> Result<()> {
+    let resume_command = match &dest {
+        Some(dest) => format!("oak clone {url} {}", dest.display()),
+        None => format!("oak clone {url}"),
+    };
     let dest = dest.unwrap_or_else(|| PathBuf::from(derive_dest_dir_from_git_url(url)));
     let full_dest = if dest.is_absolute() {
         dest
     } else {
         cwd.join(dest)
     };
+    let oak_dir = full_dest.join(".oak");
+    let state_path = oak_dir.join(IMPORT_STATE_FILE);
 
-    if full_dest.exists()
-        && full_dest
-            .read_dir()
-            .map(|mut d| d.next().is_some())
-            .unwrap_or(false)
-    {
-        return Err(OakError::Server(format!(
-            "Destination '{}' already exists and is not empty",
-            full_dest.display()
-        )));
-    }
-
-    // 1. git clone
-    let dest_existed = full_dest.exists();
-    output::info(&format!("Cloning git repository '{url}'..."));
-    let status = Command::new("git")
-        .arg("clone")
-        // `--`: a URL starting with `-` must never be read as an option.
-        .arg("--")
-        .arg(url)
-        .arg(&full_dest)
-        .status()
-        .map_err(|e| {
-            OakError::Server(format!(
-                "Failed to invoke `git clone` (is git installed and on PATH?): {e}"
-            ))
-        })?;
-    if !status.success() {
-        return Err(OakError::Server(format!(
-            "`git clone` failed with status {status}"
-        )));
-    }
-
-    // 2–3. Turn the checkout into an Oak repository. On failure, remove what
-    // this command created, so a retry starts from an empty destination.
-    let converted: Result<()> = (|| {
-        // 2. Initialize an empty oak repo. Reproduce the relevant init steps
-        //    inline rather than calling `init::run` so we don't trigger the
-        //    interactive `.oakignore` prompt — the user just answered an
-        //    interactive `git clone` and another prompt mid-flow is jarring.
-        // The destination was empty before `git clone`, so any `.oak/` here came
-        // from the git tree itself, e.g. a tracked `.oak/attributes`. Apply the
-        // same rule as `oak init` instead of refusing every such repository.
-        let oak_dir = full_dest.join(".oak");
-        if crate::commands::init::oak_dir_holds_repository(&oak_dir) {
-            return Err(OakError::RepoAlreadyExists);
-        }
-        // `git clone` already wrote such entries to disk, where Oak trusts
-        // them (`.oak/hooks/*` runs on `oak commit`), so refuse the repository
-        // outright rather than leave them in a working Oak checkout.
-        let untrusted = untrusted_oak_entries(&full_dest)?;
-        if !untrusted.is_empty() {
-            return Err(OakError::InvalidPath(format!(
-                "refusing to import a git repository that tracks {}: only .oak/attributes and .oak/PERMISSIONS may come from a repository (.oak/hooks would run on `oak commit`).",
-                untrusted.join(", ")
+    let mut checkpoint = if state_path.is_file() {
+        let checkpoint = ImportCheckpoint::open(&state_path)?;
+        if checkpoint.url != url {
+            return Err(OakError::InvalidArgument(format!(
+                "'{}' holds an unfinished conversion of {}. Run `oak clone {} {}` to finish it, or remove the folder.",
+                full_dest.display(),
+                checkpoint.url,
+                checkpoint.url,
+                full_dest.display()
             )));
         }
-        fs::create_dir_all(&oak_dir)?;
-        let db_path = oak_dir.join("oak.db");
-        let oak_repo = SqliteRepository::open(&db_path)?;
-        let repo_name = full_dest
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "unnamed".to_string());
-        oak_repo.set_metadata(MetadataKey::RepoName, &repo_name)?;
+        output::info(&format!(
+            "Resuming the conversion in '{}' ({} commit(s) already converted)...",
+            full_dest.display(),
+            checkpoint.done.len()
+        ));
+        checkpoint
+    } else {
+        if full_dest.exists()
+            && full_dest
+                .read_dir()
+                .map(|mut d| d.next().is_some())
+                .unwrap_or(false)
+        {
+            return Err(OakError::Server(format!(
+                "Destination '{}' already exists and is not empty",
+                full_dest.display()
+            )));
+        }
+        let dest_existed = full_dest.exists();
+        ensure_free_space(&full_dest)?;
 
-        // `main` is the import target — `convert_history` writes every imported
-        // commit with `branch_name = "main"`. It's a transient local artifact
-        // (main is conceptually server-only); push knows to bootstrap-push
-        // these commits when the user runs `oak push` from their personal
-        // branch.
-        let main_branch = Branch::new("main".to_string(), None, None);
-        oak_repo.store_branch(&main_branch)?;
+        // 1. git clone
+        output::info(&format!("Cloning git repository '{url}'..."));
+        let status = Command::new("git")
+            .arg("clone")
+            .arg("--no-checkout")
+            // `--`: a URL starting with `-` must never be read as an option.
+            .arg("--")
+            .arg(url)
+            .arg(&full_dest)
+            .status()
+            .map_err(|e| {
+                OakError::Server(format!(
+                    "Failed to invoke `git clone` (is git installed and on PATH?): {e}"
+                ))
+            })?;
+        if !status.success() {
+            // git removes what it fetched, so nothing is left to resume.
+            ensure_free_space(&full_dest)?;
+            return Err(OakError::Server(format!(
+                "`git clone` failed with status {status}"
+            )));
+        }
 
-        // 3. Convert the git history. If the repo has no commits we end up with
-        //    an empty oak repo, which is a valid state.
-        let report = convert_history(&full_dest, &oak_repo)?;
-        let converted = report.commits;
-
-        // 4. Create the user's personal branch parented onto main, fast-forward
-        //    it to main's tip, and switch to it. Matches `oak init`'s import
-        //    flow so both git-import entry points leave the user in the same
-        //    state.
-        let branch_name = crate::commands::init::default_local_branch_name();
-        let personal_branch = Branch::new(branch_name.clone(), None, Some("main".to_string()));
-        oak_repo.store_branch(&personal_branch)?;
-        if converted > 0 {
-            if let Some(tip) = oak_repo.get_branch_head("main")? {
-                oak_repo.set_branch_head(&branch_name, &tip)?;
-                oak_repo.set_head(&tip)?;
-
-                // Materialize the working tree from oak's manifest so it matches
-                // what we actually stored. `git clone` left the tree as git
-                // *checked it out* — with `.gitattributes` smudge filters applied
-                // (e.g. `*.bat eol=crlf` writes CRLF while the object/our blob is
-                // LF) and submodule directories populated — but `convert_history`
-                // builds the manifest from git's raw blobs and drops gitlinks.
-                // Without this pass those differences show up as a fully dirty
-                // working tree on the very first `oak status`. `update_working_dir`
-                // rewrites every tracked file from our blob and prunes untracked
-                // leftovers (submodule dirs, empty dirs), leaving status clean.
-                if let Some(commit) = oak_repo.get_commit(&tip)? {
-                    if let Some(manifest) = oak_repo.get_manifest(&commit.manifest_hash)? {
-                        let lock = crate::workdir_lock::WorkdirLock::acquire(&oak_dir)?;
-                        crate::commands::switch::update_working_dir(
-                            &lock, &full_dest, &oak_repo, &manifest,
-                        )?;
-                    }
-                }
+        // 2. Initialize an empty oak repo, after refusing a history that
+        //    can't become one. Reproduce the relevant init steps inline rather
+        //    than calling `init::run` so we don't trigger its prompts.
+        let started = refuse_untrusted_oak_tree(&full_dest).and_then(|()| {
+            fs::create_dir_all(&oak_dir)?;
+            ImportCheckpoint::create(
+                &state_path,
+                url,
+                &crate::commands::init::default_local_branch_name(),
+            )
+        });
+        match started {
+            Ok(checkpoint) => checkpoint,
+            Err(e) => {
+                remove_clone(&full_dest, dest_existed);
+                return Err(e);
             }
         }
-        oak_repo.set_current_branch(&branch_name)?;
+    };
 
-        if converted == 0 {
-            output::info("Git repository has no commits; oak repo initialized empty.");
-        } else {
-            output::success(&format!("Imported {converted} commit(s) from git into oak"));
-        }
-        output::item(&format!(
-            "Working on branch {}{}{} (parented onto main)",
-            output::colors::CYAN,
-            branch_name,
-            output::colors::RESET,
+    // 2–4. Turn the clone into an Oak repository. On failure, keep it all:
+    // the checkpoint lets the same command carry on from here.
+    let report = match convert_clone(&full_dest, &oak_dir, &mut checkpoint) {
+        Ok(report) => report,
+        Err(e) => return Err(stopped_import_error(e, &full_dest, &resume_command)),
+    };
+    let branch_name = checkpoint.branch.clone();
+    drop(checkpoint);
+    fs::remove_file(&state_path)?;
+
+    if report.commits == 0 {
+        output::info("Git repository has no commits; oak repo initialized empty.");
+    } else {
+        output::success(&format!(
+            "Imported {} commit(s) from git into oak",
+            report.commits
         ));
-        report.warn_about_skips();
-        Ok(())
-    })();
-    if let Err(e) = converted {
-        let cleanup = if dest_existed {
-            fs::read_dir(&full_dest).and_then(|entries| {
-                for entry in entries {
-                    let path = entry?.path();
-                    if path.is_dir() && !path.is_symlink() {
-                        fs::remove_dir_all(&path)?;
-                    } else {
-                        fs::remove_file(&path)?;
-                    }
-                }
-                Ok(())
-            })
-        } else {
-            fs::remove_dir_all(&full_dest)
-        };
-        if let Err(cleanup_err) = cleanup {
-            output::warning(&format!(
-                "Couldn't clean up {}: {cleanup_err}",
-                full_dest.display()
-            ));
-        }
-        return Err(e);
     }
+    output::item(&format!(
+        "Working on branch {}{}{} (parented onto main)",
+        output::colors::CYAN,
+        branch_name,
+        output::colors::RESET,
+    ));
+    report.warn_about_skips();
 
-    // 4. Offer to remove the .git directory now that the history lives in oak.
-    //    Skip the prompt entirely when stdin isn't a terminal (CI, scripts);
-    //    leaving .git in place is the safe default.
+    // Offer to remove the .git directory now that the history lives in oak.
+    // Skip the prompt entirely when stdin isn't a terminal (CI, scripts);
+    // leaving .git in place is the safe default.
     let git_dir = full_dest.join(".git");
     if git_dir.exists() {
         output::blank();
@@ -248,33 +211,360 @@ pub fn run(url: &str, dest: Option<PathBuf>, cwd: &Path) -> Result<()> {
     Ok(())
 }
 
-/// What a freshly cloned git tree put under `.oak/` besides the files Oak
-/// tracks there (`attributes`, `PERMISSIONS`). The rest of that directory is
-/// local state Oak trusts — notably `.oak/hooks/<event>`, which `oak commit`
-/// executes — and git, unlike Oak, checks out whatever the remote repository
-/// tracks. `workflows/` (Oak CI's old workflow files, which a git export of
-/// older history carries) is left alone: nothing reads it, and the import
-/// leaves its files out like any other path Oak can't track.
-pub(crate) fn untrusted_oak_entries(work_tree: &Path) -> Result<Vec<String>> {
-    let Ok(entries) = fs::read_dir(work_tree.join(".oak")) else {
-        return Ok(Vec::new());
+/// Steps 2–4 of [`run`], each safe to run again: the repository and its
+/// branches are created only if missing, commits the checkpoint holds are
+/// skipped, and the working tree is rewritten whole.
+fn convert_clone(
+    full_dest: &Path,
+    oak_dir: &Path,
+    checkpoint: &mut ImportCheckpoint,
+) -> Result<ImportReport> {
+    let oak_repo = SqliteRepository::open(&oak_dir.join("oak.db"))?;
+    let repo_name = full_dest
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "unnamed".to_string());
+    oak_repo.set_metadata(MetadataKey::RepoName, &repo_name)?;
+
+    // `main` is the import target — `convert_history` writes every imported
+    // commit with `branch_name = "main"`. It's a transient local artifact
+    // (main is conceptually server-only); push knows to bootstrap-push
+    // these commits when the user runs `oak push` from their personal
+    // branch. `store_branch` leaves an existing branch as it is.
+    oak_repo.store_branch(&Branch::new("main".to_string(), None, None))?;
+
+    // 3. Convert the git history. If the repo has no commits we end up with
+    //    an empty oak repo, which is a valid state.
+    let report = convert_history(full_dest, &oak_repo, Some(checkpoint))?;
+
+    // 4. Create the user's personal branch parented onto main, fast-forward
+    //    it to main's tip, and switch to it. Matches `oak init`'s import
+    //    flow so both git-import entry points leave the user in the same
+    //    state.
+    let branch_name = checkpoint.branch.clone();
+    let personal_branch = Branch::new(branch_name.clone(), None, Some("main".to_string()));
+    oak_repo.store_branch(&personal_branch)?;
+    if let Some(tip) = oak_repo.get_branch_head("main")? {
+        oak_repo.set_branch_head(&branch_name, &tip)?;
+        oak_repo.set_head(&tip)?;
+
+        // Write the working tree from oak's manifest: the clone has no
+        // checkout, and what git would have checked out differs from what
+        // Oak stores anyway (`.gitattributes` smudge filters such as
+        // `*.bat eol=crlf`, populated submodules), which would show up as a
+        // dirty tree on the first `oak status`. `update_working_dir` writes
+        // every tracked file from our blob and prunes untracked leftovers,
+        // including whatever an interrupted earlier attempt left behind.
+        if let Some(commit) = oak_repo.get_commit(&tip)? {
+            if let Some(manifest) = oak_repo.get_manifest(&commit.manifest_hash)? {
+                let lock = crate::workdir_lock::WorkdirLock::acquire(oak_dir)?;
+                crate::commands::switch::update_working_dir(
+                    &lock, full_dest, &oak_repo, &manifest,
+                )?;
+            }
+        }
+    }
+    oak_repo.set_current_branch(&branch_name)?;
+    Ok(report)
+}
+
+/// Remove what `git clone` created at `full_dest`, so a retry starts from an
+/// empty destination.
+fn remove_clone(full_dest: &Path, dest_existed: bool) {
+    let cleanup = if dest_existed {
+        fs::read_dir(full_dest).and_then(|entries| {
+            for entry in entries {
+                let path = entry?.path();
+                if path.is_dir() && !path.is_symlink() {
+                    fs::remove_dir_all(&path)?;
+                } else {
+                    fs::remove_file(&path)?;
+                }
+            }
+            Ok(())
+        })
+    } else {
+        fs::remove_dir_all(full_dest)
     };
+    if let Err(cleanup_err) = cleanup {
+        output::warning(&format!(
+            "Couldn't clean up {}: {cleanup_err}",
+            full_dest.display()
+        ));
+    }
+}
+
+/// Refuse a git history whose tip can't become an Oak checkout: one that
+/// tracks an Oak repository (`.oak/oak.db`), or anything else under `.oak/`
+/// that Oak would trust as local state (`.oak/hooks/*` runs on `oak commit`).
+/// Only `attributes` and `PERMISSIONS` are tracked there; `workflows/` (Oak
+/// CI's old workflow files, which a git export of older history carries) is
+/// let through, and the import leaves its files out like any other path Oak
+/// can't track. The clone has no checkout, so the tip's tree is what's read.
+fn refuse_untrusted_oak_tree(work_tree: &Path) -> Result<()> {
+    let git = open_git(work_tree)?;
+    let Ok(head) = git.head_commit() else {
+        // An empty repository: nothing is tracked.
+        return Ok(());
+    };
+    let tree = head.tree().map_err(|e| OakError::Git(e.to_string()))?;
+    let mut oak_entry = None;
+    for entry in tree.iter() {
+        let entry = entry.map_err(|e| OakError::Git(e.to_string()))?;
+        if entry.filename() == ".oak" {
+            oak_entry = Some((entry.mode(), entry.id().detach()));
+        }
+    }
+    let Some((mode, id)) = oak_entry else {
+        return Ok(());
+    };
+    if !mode.is_tree() {
+        return Err(OakError::RepoAlreadyExists);
+    }
+    let oak_tree = git
+        .find_object(id)
+        .map_err(|e| OakError::Git(e.to_string()))?
+        .try_into_tree()
+        .map_err(|e| OakError::Git(e.to_string()))?;
     let mut untrusted = Vec::new();
-    for entry in entries {
-        let entry = entry?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let file_type = entry.file_type()?;
+    for entry in oak_tree.iter() {
+        let entry = entry.map_err(|e| OakError::Git(e.to_string()))?;
+        let name = String::from_utf8_lossy(entry.filename()).into_owned();
+        if matches!(name.as_str(), "oak.db" | "CLONE_IN_PROGRESS") {
+            return Err(OakError::RepoAlreadyExists);
+        }
+        let mode = entry.mode();
         let tracked = match name.as_str() {
-            "attributes" | "PERMISSIONS" => file_type.is_file(),
-            "workflows" => file_type.is_dir(),
+            "attributes" | "PERMISSIONS" => !mode.is_tree() && !mode.is_commit(),
+            "workflows" => mode.is_tree(),
             _ => false,
         };
         if !tracked {
             untrusted.push(format!(".oak/{name}"));
         }
     }
+    if untrusted.is_empty() {
+        return Ok(());
+    }
     untrusted.sort();
-    Ok(untrusted)
+    Err(OakError::InvalidPath(format!(
+        "refusing to import a git repository that tracks {}: only .oak/attributes and .oak/PERMISSIONS may come from a repository (.oak/hooks would run on `oak commit`).",
+        untrusted.join(", ")
+    )))
+}
+
+/// The file in `.oak/` that records an unfinished `oak clone <git-url>`.
+const IMPORT_STATE_FILE: &str = "git-import";
+
+/// First line of [`IMPORT_STATE_FILE`].
+const IMPORT_STATE_HEADER: &str = "git-import 1";
+
+/// Where an `oak clone <git-url>` conversion has got to, kept in
+/// `.oak/git-import` until the clone is finished, so an interrupted
+/// conversion carries on instead of starting over.
+///
+/// The file is plain text: a header, the git URL, the personal branch the
+/// clone will leave the user on, then one `<git commit id> <oak commit hash>`
+/// line per converted commit. Lines are appended only after the batch that
+/// stored those commits is committed to the database, so every commit listed
+/// is in it. A commit stored but not yet listed (an interruption between the
+/// two) is converted again, which stores nothing new: Oak hashes are
+/// derived from content, so it comes out the same.
+pub(crate) struct ImportCheckpoint {
+    url: String,
+    branch: String,
+    done: HashMap<ObjectId, Hash>,
+    file: fs::File,
+}
+
+impl ImportCheckpoint {
+    fn create(path: &Path, url: &str, branch: &str) -> Result<Self> {
+        if url.contains('\n') || branch.contains('\n') {
+            return Err(OakError::InvalidArgument(
+                "a git URL can't contain a line break".to_string(),
+            ));
+        }
+        let mut file = fs::OpenOptions::new()
+            .create_new(true)
+            .append(true)
+            .open(path)?;
+        std::io::Write::write_all(
+            &mut file,
+            format!("{IMPORT_STATE_HEADER}\nurl {url}\nbranch {branch}\n").as_bytes(),
+        )?;
+        file.sync_all()?;
+        Ok(ImportCheckpoint {
+            url: url.to_string(),
+            branch: branch.to_string(),
+            done: HashMap::new(),
+            file,
+        })
+    }
+
+    fn open(path: &Path) -> Result<Self> {
+        let text = fs::read_to_string(path)?;
+        let unreadable = || {
+            OakError::InvalidArgument(format!(
+                "can't read the clone's checkpoint at {}; remove the folder and clone again",
+                path.display()
+            ))
+        };
+        // Only whole lines count: an interruption can leave the last one cut
+        // short, and that one commit is simply converted again.
+        let mut lines = text
+            .split_inclusive('\n')
+            .filter_map(|l| l.strip_suffix('\n'));
+        if lines.next() != Some(IMPORT_STATE_HEADER) {
+            return Err(unreadable());
+        }
+        let url = lines
+            .next()
+            .and_then(|l| l.strip_prefix("url "))
+            .ok_or_else(unreadable)?
+            .to_string();
+        let branch = lines
+            .next()
+            .and_then(|l| l.strip_prefix("branch "))
+            .ok_or_else(unreadable)?
+            .to_string();
+        let mut done = HashMap::new();
+        for line in lines {
+            let Some((git_id, oak_hash)) = line.split_once(' ') else {
+                continue;
+            };
+            let (Ok(git_id), Ok(oak_hash)) = (
+                ObjectId::from_hex(git_id.as_bytes()),
+                Hash::from_hex(oak_hash),
+            ) else {
+                continue;
+            };
+            if oak_hash.as_str().len() == 64 {
+                done.insert(git_id, oak_hash);
+            }
+        }
+        let mut file = fs::OpenOptions::new().append(true).open(path)?;
+        if !text.is_empty() && !text.ends_with('\n') {
+            // End the cut-short line, so the next one starts on its own.
+            std::io::Write::write_all(&mut file, b"\n")?;
+        }
+        Ok(ImportCheckpoint {
+            url,
+            branch,
+            done,
+            file,
+        })
+    }
+
+    /// Record commits whose batch is committed to the database.
+    fn record<'a>(
+        &mut self,
+        commits: impl Iterator<Item = (&'a ObjectId, &'a Hash)>,
+    ) -> Result<()> {
+        let mut lines = String::new();
+        for (git_id, oak_hash) in commits {
+            lines.push_str(&format!("{git_id} {oak_hash}\n"));
+            self.done.insert(*git_id, oak_hash.clone());
+        }
+        std::io::Write::write_all(&mut self.file, lines.as_bytes())?;
+        self.file.sync_data()?;
+        Ok(())
+    }
+}
+
+/// Space a conversion leaves free: it stops before the disk fills, keeping
+/// its place, rather than leave the machine with no room at all.
+const MIN_FREE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Bytes available to this user on the filesystem holding `path` (or its
+/// nearest existing ancestor), or `None` when that can't be told.
+fn free_bytes(path: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let existing = path.ancestors().find(|p| p.exists())?;
+        let c_path = std::ffi::CString::new(existing.as_os_str().as_bytes()).ok()?;
+        let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+        // SAFETY: c_path is NUL-terminated and stats is written on success.
+        if unsafe { libc::statvfs(c_path.as_ptr(), stats.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        // SAFETY: statvfs returned 0, so it filled stats.
+        let stats = unsafe { stats.assume_init() };
+        #[allow(clippy::unnecessary_cast)]
+        Some((stats.f_bavail as u64).saturating_mul(stats.f_frsize as u64))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Fail with a plain disk-full error when less than [`MIN_FREE_BYTES`] is
+/// free where `path` lives.
+fn ensure_free_space(path: &Path) -> Result<()> {
+    match free_bytes(path) {
+        Some(free) if free < MIN_FREE_BYTES => Err(disk_full_error(path, free)),
+        _ => Ok(()),
+    }
+}
+
+fn disk_full_error(path: &Path, free: u64) -> OakError {
+    OakError::Io(std::io::Error::new(
+        std::io::ErrorKind::StorageFull,
+        format!(
+            "the disk is full: {} free where '{}' is, and a conversion keeps at least {} free",
+            human_bytes(free),
+            path.display(),
+            human_bytes(MIN_FREE_BYTES)
+        ),
+    ))
+}
+
+fn human_bytes(bytes: u64) -> String {
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.1} GB", b / GB)
+    } else {
+        format!("{:.0} MB", b / MB)
+    }
+}
+
+/// Whether `error` comes from running out of disk space, whichever layer
+/// noticed: SQLite, a file write, or git.
+fn is_disk_full(error: &OakError) -> bool {
+    match error {
+        OakError::DiskFull { .. } => true,
+        OakError::Io(e) => {
+            e.kind() == std::io::ErrorKind::StorageFull || e.raw_os_error() == Some(libc::ENOSPC)
+        }
+        OakError::Database(message) => message.contains("database or disk is full"),
+        OakError::Git(message) => message.contains("No space left on device"),
+        _ => false,
+    }
+}
+
+/// The error a stopped conversion reports: what went wrong, and the command
+/// that carries on from the checkpoint.
+fn stopped_import_error(error: OakError, full_dest: &Path, resume_command: &str) -> OakError {
+    if is_disk_full(&error) {
+        let free = free_bytes(full_dest).unwrap_or(0);
+        return OakError::Io(std::io::Error::new(
+            std::io::ErrorKind::StorageFull,
+            format!(
+                "the disk is full ({} free where '{}' is). The conversion kept its place: free up space, then run `{resume_command}` to pick up where it stopped.",
+                human_bytes(free),
+                full_dest.display()
+            ),
+        ));
+    }
+    output::warning(&format!(
+        "The conversion stopped and kept its place in '{}'. Run `{resume_command}` to pick up where it stopped.",
+        full_dest.display()
+    ));
+    error
 }
 
 /// What an import brought across, and what it had to leave behind. Every
@@ -478,9 +768,14 @@ pub(crate) fn open_git(work_tree: &Path) -> Result<gix::Repository> {
 /// two parents. Paths Oak can't track and submodules are left out of every
 /// commit (the returned report lists them), so whatever the history holds,
 /// each imported tree is one Oak can check out and push.
+///
+/// With a `checkpoint` (`oak clone <git-url>`), commits it already holds are
+/// skipped, each batch is recorded in it once stored, and the conversion
+/// stops with a disk-full error before less than [`MIN_FREE_BYTES`] is left.
 pub(crate) fn convert_history(
     work_tree: &Path,
     oak_repo: &SqliteRepository,
+    mut checkpoint: Option<&mut ImportCheckpoint>,
 ) -> Result<ImportReport> {
     let mut git = open_git(work_tree)?;
     git.object_cache_size_if_unset(OBJECT_CACHE_BYTES);
@@ -505,6 +800,17 @@ pub(crate) fn convert_history(
 
     let ordered = topological_walk(&git, head_id, &shallow)?;
 
+    // git_oid -> oak_hash, so subsequent commits can wire up parent links.
+    let mut commit_map: HashMap<ObjectId, Hash> = checkpoint
+        .as_deref()
+        .map(|checkpoint| checkpoint.done.clone())
+        .unwrap_or_default();
+    let pending: Vec<ObjectId> = ordered
+        .iter()
+        .filter(|oid| !commit_map.contains_key(*oid))
+        .copied()
+        .collect();
+
     let pb = indicatif::ProgressBar::new(ordered.len() as u64);
     pb.set_style(
         indicatif::ProgressStyle::default_bar()
@@ -512,12 +818,10 @@ pub(crate) fn convert_history(
             .unwrap()
             .progress_chars("━╸─"),
     );
+    pb.set_position((ordered.len() - pending.len()) as u64);
 
-    // git_oid -> oak_hash, so subsequent commits can wire up parent links.
-    let mut commit_map: HashMap<ObjectId, Hash> = HashMap::new();
     let sync = git.clone().into_sync();
     let mut ctx = TreeConversion::new(&git, &mut report, false);
-    let mut tip: Option<Hash> = None;
 
     // Bulk-write through a dedicated importer: amortizes WAL fsyncs over a
     // ~1000-commit batch and caches inserted tree hashes in memory so deeply
@@ -530,11 +834,14 @@ pub(crate) fn convert_history(
     // instead, so a long import doesn't look hung.
     let plain_progress = !std::io::IsTerminal::is_terminal(&std::io::stderr());
     let mut last_report = std::time::Instant::now();
-    let mut converted = 0usize;
-    for batch in ordered.chunks(IMPORT_PREFETCH_COMMITS) {
+    let mut converted = ordered.len() - pending.len();
+    for batch in pending.chunks(IMPORT_PREFETCH_COMMITS) {
         if plain_progress && last_report.elapsed() >= PLAIN_PROGRESS_EVERY {
             output::info(&format!("Converted {converted}/{} commits", ordered.len()));
             last_report = std::time::Instant::now();
+        }
+        if checkpoint.is_some() {
+            ensure_free_space(work_tree)?;
         }
         converted += batch.len();
         let roots = commit_tree_ids(&git, batch)?;
@@ -542,18 +849,20 @@ pub(crate) fn convert_history(
         for git_oid in batch {
             let commit_obj =
                 convert_commit(&mut ctx, *git_oid, &shallow, &commit_map, &mut importer)?;
-            let oak_hash = commit_obj.hash.clone();
-            commit_map.insert(*git_oid, oak_hash.clone());
-            tip = Some(oak_hash);
+            commit_map.insert(*git_oid, commit_obj.hash);
             pb.inc(1);
+        }
+        if let Some(checkpoint) = checkpoint.as_deref_mut() {
+            importer.flush()?;
+            checkpoint.record(batch.iter().map(|oid| (oid, &commit_map[oid])))?;
         }
     }
     importer.finish()?;
     pb.finish_and_clear();
 
-    if let Some(ref h) = tip {
-        oak_repo.set_branch_head("main", h)?;
-        oak_repo.set_head(h)?;
+    if let Some(tip) = commit_map.get(&head_id) {
+        oak_repo.set_branch_head("main", tip)?;
+        oak_repo.set_head(tip)?;
     }
 
     report.commits = ordered.len();
@@ -1341,6 +1650,94 @@ mod tests {
         .expect_err("a tracked .oak/hooks must be refused");
         assert!(error.to_string().contains(".oak/hooks"), "{error}");
         assert!(!tmp.path().join("dest/.oak/oak.db").exists());
+    }
+
+    fn main_tip(dest: &Path) -> Hash {
+        SqliteRepository::open(&dest.join(".oak/oak.db"))
+            .unwrap()
+            .get_branch_head("main")
+            .unwrap()
+            .expect("imported main")
+    }
+
+    #[test]
+    fn an_interrupted_clone_resumes_from_its_checkpoint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        git(tmp.path(), &["init", "-q", source.to_str().unwrap()]);
+        for n in 0..3 {
+            fs::write(source.join(format!("f{n}.txt")), format!("{n}\n")).unwrap();
+            git(&source, &["add", "-A"]);
+            git(&source, &["commit", "-q", "-m", &format!("commit {n}")]);
+        }
+        let url = source.to_str().unwrap();
+
+        let whole = tmp.path().join("whole");
+        run(url, Some(whole.clone()), tmp.path()).unwrap();
+        assert!(!whole.join(".oak").join(IMPORT_STATE_FILE).exists());
+
+        // A conversion that stopped after its first commit was recorded,
+        // part-way through writing the second line.
+        let dest = tmp.path().join("dest");
+        git(
+            tmp.path(),
+            &["clone", "-q", "--no-checkout", url, dest.to_str().unwrap()],
+        );
+        let state = dest.join(".oak").join(IMPORT_STATE_FILE);
+        fs::create_dir_all(dest.join(".oak")).unwrap();
+        let mut checkpoint = ImportCheckpoint::create(&state, url, "work-test").unwrap();
+        convert_clone(&dest, &dest.join(".oak"), &mut checkpoint).unwrap();
+        drop(checkpoint);
+        let text = fs::read_to_string(&state).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 6, "{text}");
+        fs::write(
+            &state,
+            format!("{}\n{}", lines[..4].join("\n"), &lines[4][..30]),
+        )
+        .unwrap();
+        fs::remove_file(dest.join("f0.txt")).unwrap();
+
+        // Another URL is refused, naming the one to finish.
+        let error = run(
+            "https://example.invalid/other.git",
+            Some(dest.clone()),
+            tmp.path(),
+        )
+        .expect_err("a different URL must not adopt the checkpoint");
+        assert!(error.to_string().contains(url), "{error}");
+
+        run(url, Some(dest.clone()), tmp.path()).unwrap();
+        assert!(!state.exists(), "a finished clone drops its checkpoint");
+        assert_eq!(main_tip(&dest), main_tip(&whole));
+        assert_eq!(fs::read_to_string(dest.join("f0.txt")).unwrap(), "0\n");
+        let repo = SqliteRepository::open(&dest.join(".oak/oak.db")).unwrap();
+        assert_eq!(
+            repo.get_current_branch_name().unwrap().as_deref(),
+            Some("work-test")
+        );
+    }
+
+    #[test]
+    fn disk_full_errors_are_recognized_at_every_layer() {
+        assert!(is_disk_full(&OakError::Database(
+            "database or disk is full".to_string()
+        )));
+        assert!(is_disk_full(&OakError::Io(
+            std::io::Error::from_raw_os_error(libc::ENOSPC)
+        )));
+        assert!(!is_disk_full(&OakError::Database("locked".to_string())));
+        let stopped = stopped_import_error(
+            OakError::Database("database or disk is full".to_string()),
+            Path::new("/x"),
+            "oak clone git@example.com:a/b.git",
+        );
+        assert!(
+            stopped
+                .to_string()
+                .contains("run `oak clone git@example.com:a/b.git` to pick up where it stopped"),
+            "{stopped}"
+        );
     }
 
     #[test]

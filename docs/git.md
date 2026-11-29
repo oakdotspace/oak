@@ -58,7 +58,9 @@ oak clone git@github.com:acme/web.git
 oak clone https://git.example.com/acme/web.git my-dir    # choose the directory
 ```
 
-Oak runs `git clone` (your git credentials apply), creates an Oak repository, replays the history onto `main`, and leaves you on a branch of your own at the tip. It then offers to delete the `.git` directory, and keeps it if you decline or there's no terminal. If the import fails, the destination is removed so you can run the command again.
+Oak runs `git clone --no-checkout` (your git credentials apply), creates an Oak repository, replays the history onto `main`, writes the files of the tip, and leaves you on a branch of your own there. It then offers to delete the `.git` directory, and keeps it if you decline or there's no terminal.
+
+A large history takes a while to convert. If the conversion stops part-way (Ctrl-C, a crash, a full disk), run the same command again: it picks up after the last commits it stored instead of starting over. It keeps its place in `.oak/git-import` until it finishes. The conversion stops on its own, keeping its place, when less than 2 GB of disk is left; free up space and run the command again. If `git clone` itself fails, git removes what it downloaded, and the next run starts from the beginning.
 
 **What counts as a Git URL:** anything starting with `git@`, `ssh://`, or `git://`; anything ending in `.git`; and github.com, gitlab.com, and bitbucket.org URLs. For a self-hosted server over HTTPS, make sure the URL ends in `.git` so Oak doesn't read it as an Oak `org/repo`.
 
@@ -127,7 +129,7 @@ When it's done, get a checkout with `oak clone acme/linux --shallow`. The same t
 - **Tags.** Oak has no tags; refer to commits by hash.
 - **Git LFS content.** Files tracked by LFS come across as their pointer files.
 
-`oak clone <git-url>` refuses a repository whose checkout puts files under `.oak/hooks` (or anything else under `.oak/` besides what Oak tracks), because Oak runs `.oak/hooks` on commit.
+`oak clone <git-url>` refuses a repository whose tip tracks files under `.oak/hooks` (or anything else under `.oak/` besides what Oak tracks), because Oak runs `.oak/hooks` on commit.
 
 Your `.gitignore` keeps working: Oak reads it when there's no `.oakignore`.
 
