@@ -34,6 +34,10 @@ const CODEC_ZSTD: u8 = 1;
 const PREFIX: usize = 1 + 8;
 /// Fixed, so every client compresses a file the same way.
 const ZSTD_LEVEL: i32 = 3;
+/// Maximum decompressed size accepted for a single format-1 sealed blob (256 MiB).
+/// Files >= `CHUNKED_MIN` (2 MiB) use format 2; this generous cap accommodates
+/// legacy format-1 blobs while blocking multi-GB zstd decompression bombs.
+const MAX_SEALED_DECODED_BYTES: usize = 256 * 1024 * 1024;
 
 /// What a [`ContentKey`] is for. Each use has its own keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,7 +165,7 @@ impl ContentKey {
         if self.file_id(&body) != header.file_id {
             return Err(tampered(what));
         }
-        read_body(&body).ok_or_else(|| tampered(what))
+        read_body(&body, MAX_SEALED_DECODED_BYTES).ok_or_else(|| tampered(what))
     }
 }
 
@@ -189,14 +193,32 @@ pub(super) fn build_body(content: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     Ok(body)
 }
 
-pub(super) fn read_body(body: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn read_body(body: &[u8], max_decoded: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+
     let codec = *body.first()?;
     let len = u64::from_be_bytes(body.get(1..PREFIX)?.try_into().ok()?);
     let end = PREFIX.checked_add(usize::try_from(len).ok()?)?;
     let payload = body.get(PREFIX..end)?;
     match codec {
-        CODEC_RAW => Some(payload.to_vec()),
-        CODEC_ZSTD => zstd::stream::decode_all(payload).ok(),
+        CODEC_RAW => {
+            if payload.len() > max_decoded {
+                return None;
+            }
+            Some(payload.to_vec())
+        }
+        CODEC_ZSTD => {
+            let decoder = zstd::stream::read::Decoder::new(payload).ok()?;
+            let mut out = Vec::new();
+            decoder
+                .take((max_decoded as u64).saturating_add(1))
+                .read_to_end(&mut out)
+                .ok()?;
+            if out.len() > max_decoded {
+                return None;
+            }
+            Some(out)
+        }
         _ => None,
     }
 }
@@ -324,5 +346,22 @@ mod tests {
             hash,
             "86e9f419c32cbfdbe204dc8a7a0279a3713fb56d251a85597d8fce636b87cd98"
         );
+    }
+
+    #[test]
+    fn read_body_rejects_oversized_payloads() {
+        let zeros = vec![0u8; 64 * 1024];
+        let body = build_body(&zeros).unwrap();
+        assert_eq!(body[0], CODEC_ZSTD);
+        assert_eq!(read_body(&body, zeros.len()).unwrap(), zeros);
+        assert!(read_body(&body, zeros.len() - 1).is_none());
+
+        // Incompressible raw payload is also bounded.
+        let mut noise = vec![0u8; 1024];
+        blake3::Hasher::new().finalize_xof().fill(&mut noise);
+        let raw_body = build_body(&noise).unwrap();
+        assert_eq!(raw_body[0], CODEC_RAW);
+        assert_eq!(read_body(&raw_body, noise.len()).unwrap(), noise);
+        assert!(read_body(&raw_body, noise.len() - 1).is_none());
     }
 }

@@ -42,6 +42,10 @@ pub const CHUNKED_MIN: usize = 2 * 1024 * 1024;
 
 const MIN_CHUNK: usize = 64 * 1024;
 const MAX_CHUNK: usize = 1024 * 1024;
+/// Maximum cumulative decoded bytes accepted by `ChunkKeys::open` (1 GiB) so a
+/// crafted blob repeating many valid compressed chunks cannot OOM the client
+/// before `file_id` verification runs.
+const MAX_CHUNKED_DECODED_BYTES: usize = 1024 * 1024 * 1024;
 /// Bits of the rolling hash that are zero at a boundary: chunks average
 /// [`MIN_CHUNK`] + 256 KB.
 const BOUNDARY_BITS: u32 = 18;
@@ -207,7 +211,9 @@ impl ChunkKeys {
             if self.chunk_id(&body) != id {
                 return Err(refuse());
             }
-            content.extend_from_slice(&read_body(&body).ok_or_else(refuse)?);
+            let remaining = MAX_CHUNKED_DECODED_BYTES.saturating_sub(content.len());
+            let decoded = read_body(&body, MAX_CHUNK.min(remaining)).ok_or_else(refuse)?;
+            content.extend_from_slice(&decoded);
             ids.push(id);
         }
         if self.file_id(content.len(), &ids) != header.file_id {
