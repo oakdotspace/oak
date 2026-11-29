@@ -1299,11 +1299,10 @@ fn test_switch_branch_updates_working_directory() {
         temp.path().join("main_only.txt").exists(),
         "main_only.txt should be restored when switching back"
     );
-    // Note: switch_branch currently only writes target manifest files without cleaning
-    // up files from the source branch. This means feature_only.txt may still exist.
-    // If this is a bug, the assertion below will catch it once fixed:
-    // assert!(!temp.path().join("feature_only.txt").exists(),
-    //     "feature_only.txt should be removed when switching to main");
+    assert!(
+        !temp.path().join("feature_only.txt").exists(),
+        "feature_only.txt should be removed when switching to main"
+    );
 }
 
 #[test]

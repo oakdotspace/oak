@@ -186,3 +186,155 @@ impl age::Callbacks for Ask {
         (PROMPTS.get()?.secret)(description).map(SecretString::from)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read as _, Write as _};
+
+    use age::secrecy::ExposeSecret as _;
+
+    use super::*;
+
+    fn write_x25519_key(dir: &Path, name: &str) -> (PathBuf, String) {
+        let identity = age::x25519::Identity::generate();
+        let pub_str = identity.to_public().to_string();
+        let secret = identity.to_string();
+        let path = dir.join(name);
+        std::fs::write(
+            &path,
+            format!("# created: 2026-11-28\n# public key: {pub_str}\n{}\n", secret.expose_secret()),
+        )
+        .unwrap();
+        (path, pub_str)
+    }
+
+    #[test]
+    fn key_file_open_x25519_extracts_recipient_and_roundtrips_age_encryption() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, expected_pub) = write_x25519_key(dir.path(), "key.txt");
+
+        let kf = KeyFile::open(&path).unwrap();
+        assert_eq!(kf.path, path);
+        assert_eq!(kf.recipient, expected_pub);
+        assert_eq!(kf.id(), recipient_id(&expected_pub));
+
+        // Encrypt to the parsed recipient and decrypt with KeyFile::identities()
+        let rec = recipient(&kf.recipient).unwrap();
+        let encryptor =
+            age::Encryptor::with_recipients(std::iter::once(rec.as_ref() as &dyn age::Recipient))
+                .unwrap();
+        let mut ciphertext = Vec::new();
+        let mut writer = encryptor.wrap_output(&mut ciphertext).unwrap();
+        writer.write_all(b"top secret folder key").unwrap();
+        writer.finish().unwrap();
+
+        let ids = kf.identities().unwrap();
+        assert_eq!(ids.len(), 1);
+        let decryptor = age::Decryptor::new(ciphertext.as_slice()).unwrap();
+        let mut plaintext = Vec::new();
+        decryptor
+            .decrypt(ids.iter().map(|id| id.as_ref()))
+            .unwrap()
+            .read_to_end(&mut plaintext)
+            .unwrap();
+        assert_eq!(plaintext, b"top secret folder key");
+    }
+
+    #[test]
+    fn key_file_open_reads_plugin_recipient_comment_case_insensitively() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = age::x25519::Identity::generate();
+        let pub_str = identity.to_public().to_string();
+
+        for label in ["Recipient", "public key", "PUBLIC KEY"] {
+            let path = dir.path().join(format!("{}.txt", label.replace(' ', "_")));
+            std::fs::write(
+                &path,
+                format!("# {label}: {pub_str}\nAGE-PLUGIN-YUBIKEY-1FAKEPLUGINKEY\n"),
+            )
+            .unwrap();
+            let kf = KeyFile::open(&path).unwrap();
+            assert_eq!(kf.recipient, pub_str);
+        }
+    }
+
+    #[test]
+    fn key_file_open_rejects_missing_recipient_or_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let missing = dir.path().join("does-not-exist.txt");
+        assert!(matches!(
+            KeyFile::open(&missing),
+            Err(OakError::EncryptedPath(_))
+        ));
+
+        let no_recipient = dir.path().join("no-recipient.txt");
+        std::fs::write(&no_recipient, "# just a comment\nnot-a-key\n").unwrap();
+        assert!(matches!(
+            KeyFile::open(&no_recipient),
+            Err(OakError::EncryptedPath(_))
+        ));
+
+        // Non-age1 recipient comment must also be refused
+        let wrong_prefix = dir.path().join("wrong-prefix.txt");
+        std::fs::write(&wrong_prefix, "# recipient: ssh-ed25519 AAAA\n").unwrap();
+        assert!(matches!(
+            KeyFile::open(&wrong_prefix),
+            Err(OakError::EncryptedPath(_))
+        ));
+    }
+
+    #[test]
+    fn key_file_open_ssh_uses_normalized_pub_and_fails_when_pub_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let priv_path = dir.path().join("id_ed25519");
+        std::fs::write(
+            &priv_path,
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nfake\n-----END OPENSSH PRIVATE KEY-----\n",
+        )
+        .unwrap();
+
+        // Missing .pub companion file fails clearly
+        let err = KeyFile::open(&priv_path).unwrap_err();
+        assert!(matches!(err, OakError::EncryptedPath(_)));
+        assert!(err.to_string().contains(".pub"));
+
+        // With .pub companion, SSH comment is stripped by normalize_recipient
+        let pub_path = dir.path().join("id_ed25519.pub");
+        std::fs::write(
+            &pub_path,
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyData user@laptop\n",
+        )
+        .unwrap();
+        let kf = KeyFile::open(&priv_path).unwrap();
+        assert_eq!(
+            kf.recipient,
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyData"
+        );
+    }
+
+    #[test]
+    fn key_file_identities_rejects_garbage_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = age::x25519::Identity::generate();
+        let pub_str = identity.to_public().to_string();
+        let path = dir.path().join("bad-body.txt");
+        std::fs::write(&path, format!("# recipient: {pub_str}\nnot-an-age-key\n")).unwrap();
+
+        let kf = KeyFile::open(&path).unwrap();
+        let err = kf.identities().err().expect("garbage line must fail");
+        assert!(matches!(err, OakError::EncryptedPath(_)));
+        assert!(err.to_string().contains("isn't an age or SSH private key"));
+    }
+
+    #[test]
+    fn recipient_rejects_invalid_strings() {
+        for bad in ["", "not-a-recipient", "age1invalid", "ssh-ed25519 bad"] {
+            let err = recipient(bad).err().expect("invalid recipient must fail");
+            assert!(
+                matches!(err, OakError::InvalidArgument(_)),
+                "unexpected error for {bad:?}: {err:?}"
+            );
+        }
+    }
+}

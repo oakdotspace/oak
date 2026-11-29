@@ -763,4 +763,173 @@ mod tests {
             InspectionStatus::Corrupt
         );
     }
+
+    fn seed_repo_with_files(files: &[(&str, &[u8])]) -> (tempfile::TempDir, std::path::PathBuf, Hash) {
+        use crate::{Blob, Branch, Manifest, ManifestEntry, Repository};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("oak.db");
+        let mut repo = SqliteRepository::open(&db_path).unwrap();
+
+        let mut entries = Vec::new();
+        for (path, content) in files {
+            let blob = Blob::new(content.to_vec());
+            repo.store_blob(&blob).unwrap();
+            entries.push(ManifestEntry {
+                path: (*path).to_string(),
+                blob_hash: blob.hash,
+                mode: FileMode::Regular,
+            });
+        }
+        let manifest = Manifest::new(entries);
+        repo.store_manifest(&manifest).unwrap();
+
+        let commit = Commit::new(
+            "main".to_string(),
+            None,
+            None,
+            manifest.hash.clone(),
+            "tester@example.com".to_string(),
+            None,
+            vec![],
+        )
+        .unwrap();
+        repo.store_commit(&commit).unwrap();
+        let branch = Branch::new("main".to_string(), None, None);
+        let _ = repo.store_branch(&branch);
+        repo.set_branch_head("main", &commit.hash).unwrap();
+        repo.set_current_branch("main").unwrap();
+        drop(repo);
+
+        (dir, db_path, commit.hash)
+    }
+
+    #[test]
+    fn inspect_pinned_file_validates_inputs_and_requires_read_only() {
+        let (_dir, db_path, commit_hash) = seed_repo_with_files(&[("a.txt", b"hello")]);
+
+        // Writable connection must be refused
+        let rw = SqliteRepository::open(&db_path).unwrap();
+        let err = rw.inspect_pinned_file("HEAD", "a.txt", 1024).unwrap_err();
+        assert!(matches!(err, OakError::InvalidArgument(_)));
+        drop(rw);
+
+        let ro = SqliteRepository::open_read_only(&db_path).unwrap();
+
+        // max_bytes bounds
+        assert!(matches!(
+            ro.inspect_pinned_file("HEAD", "a.txt", 0),
+            Err(OakError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            ro.inspect_pinned_file("HEAD", "a.txt", MAX_FILE_INSPECTION_BYTES + 1),
+            Err(OakError::InvalidArgument(_))
+        ));
+
+        // Invalid paths
+        for bad_path in ["", "../a.txt", "./a.txt", "a//b", "a\\b", "C:foo", "a\x00b"] {
+            assert!(
+                matches!(
+                    ro.inspect_pinned_file("HEAD", bad_path, 1024),
+                    Err(OakError::InvalidPath(_))
+                ),
+                "expected InvalidPath for {bad_path:?}"
+            );
+        }
+
+        // >128 path components
+        let deep_path = vec!["d"; 129].join("/");
+        assert!(matches!(
+            ro.inspect_pinned_file("HEAD", &deep_path, 1024),
+            Err(OakError::InvalidArgument(_))
+        ));
+
+        // Invalid revision
+        assert!(matches!(
+            ro.inspect_pinned_file("not-a-hash", "a.txt", 1024),
+            Err(OakError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            ro.inspect_pinned_file(&commit_hash.0[..16], "a.txt", 1024),
+            Err(OakError::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn inspect_pinned_file_verifies_content_streams_bytes_and_handles_empty_blob() {
+        let content = b"verified logical bytes for inspection\n".repeat(64);
+        let (_dir, db_path, commit_hash) =
+            seed_repo_with_files(&[("dir/file.txt", &content), ("empty.txt", b"")]);
+        let ro = SqliteRepository::open_read_only(&db_path).unwrap();
+
+        let mut streamed = Vec::new();
+        let ev = ro
+            .inspect_pinned_file_into("HEAD", "dir/file.txt", 1024 * 1024, &mut streamed)
+            .unwrap();
+        assert_eq!(ev.status, InspectionStatus::Verified);
+        assert_eq!(ev.commit.as_deref(), Some(commit_hash.as_str()));
+        assert_eq!(ev.commit_verification, "verified_v1_header");
+        assert_eq!(ev.verified_size, Some(content.len() as u64));
+        assert_eq!(ev.verified_trees, 2);
+        assert_eq!(streamed, content);
+        assert!(ev.content_sha256.is_some());
+        assert_eq!(
+            ev.storage.as_ref().map(|s| s.representation),
+            Some("sqlite_blob_row")
+        );
+
+        // Explicit commit hash & empty file
+        let empty_ev = ro
+            .inspect_pinned_file(commit_hash.as_str(), "empty.txt", 1024)
+            .unwrap();
+        assert_eq!(empty_ev.status, InspectionStatus::Verified);
+        assert_eq!(empty_ev.verified_size, Some(0));
+        assert_eq!(
+            empty_ev.content_sha256.as_deref(),
+            Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+        );
+    }
+
+    #[test]
+    fn inspect_pinned_file_reports_missing_directory_budget_and_corruption() {
+        let (_dir, db_path, _) =
+            seed_repo_with_files(&[("sub/data.bin", b"0123456789abcdef")]);
+        let ro = SqliteRepository::open_read_only(&db_path).unwrap();
+
+        // Missing file
+        let missing = ro.inspect_pinned_file("HEAD", "sub/absent.bin", 1024).unwrap();
+        assert_eq!(missing.status, InspectionStatus::PathMissing);
+
+        // File used as parent directory
+        let bad_parent = ro
+            .inspect_pinned_file("HEAD", "sub/data.bin/child", 1024)
+            .unwrap();
+        assert_eq!(bad_parent.status, InspectionStatus::PathMissing);
+
+        // Directory path instead of file
+        let dir_ev = ro.inspect_pinned_file("HEAD", "sub", 1024).unwrap();
+        assert_eq!(dir_ev.status, InspectionStatus::Unsupported);
+
+        // Budget exceeded
+        let budget_ev = ro.inspect_pinned_file("HEAD", "sub/data.bin", 4).unwrap();
+        assert_eq!(budget_ev.status, InspectionStatus::BudgetExceeded);
+        drop(ro);
+
+        // Tamper stored blob bytes directly in SQLite -> must report Corrupt
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute("UPDATE blobs SET content = X'deadbeef' WHERE size = 16", [])
+            .unwrap();
+        drop(conn);
+
+        let ro_corrupt = SqliteRepository::open_read_only(&db_path).unwrap();
+        let corrupt_ev = ro_corrupt
+            .inspect_pinned_file("HEAD", "sub/data.bin", 1024)
+            .unwrap();
+        assert_eq!(corrupt_ev.status, InspectionStatus::Corrupt);
+    }
+
+    #[test]
+    fn hex_lower_encodes_bytes() {
+        assert_eq!(hex_lower(&[0x00, 0x0a, 0xfe, 0xff]), "000afeff");
+    }
 }
