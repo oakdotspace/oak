@@ -1,977 +1,334 @@
 # Oak command reference
 
-`oak <command> --help` on your installed version is authoritative. Global: `oak [--timings] <command>`.
+`oak <command> --help` on your installed binary is authoritative. Global: `oak [--timings] <command>`.
 
 ## Contents
 
 - [Create or get a repo](#create-or-get-a-repo): init, clone
 - [Working tree](#working-tree): status, diff, commit, restore, reset, conflict
-- [Branches & tasks](#branches--tasks): branch, start, switch, desc, finish, close, split
+- [Branches & tasks](#branches--tasks): branch, start, worktree, switch, desc, finish, close, split
 - [Review & merge](#review--merge): merge
 - [History & inspection](#history--inspection): log, blame, hash, agent state, doctor file
 - [Sparse checkouts](#sparse-checkouts): sparse, restricted content
 - [Sync with the server](#sync-with-the-server): push, pull, fetch
-- [Account & repos](#account--repos): key, login/logout/whoami, auth status, repo list, repo visibility
+- [Account & repos](#account--repos): login/logout/whoami, auth status, repo list, repo visibility
 - [Groups and path rules](#groups-and-path-rules): groups, group, access, owners, encrypted paths (crypt, device), partial checkouts
-- [Marks](#marks): mark list, show, create, move, rollback, moves, log, follow (what has passed what; deploys)
+- [Marks](#marks): mark list, show, create, move, rollback, moves, log, follow, watch
 - [Sites](#sites): Oak Pages
-- [Retention](#retention): retention list, set, remove; expired history versions
+- [Retention](#retention): retention list, set, remove; expired versions
 - [Repo health](#repo-health): doctor, doctor blob, doctor compact
 - [More](#more): import, export, environment, open, feedback, completions, upgrade, skill
-- Elsewhere: merging, marks and branch review in [merging.md](merging.md)
+- Elsewhere: merging, marks, and branch review in [merging.md](merging.md)
 
 ## Create or get a repo
 
 ### oak init [PATH] [--json] [--import-git | --no-import-git]
-Initialize a repository in the current (or given) directory. Inside a git
-checkout, `--import-git` imports the git history (files on disk are left as
-they are; what differs from the last git commit shows in `oak status`) and
-`--no-import-git` starts empty beside it. On a terminal it asks; without one
-it refuses (exit 2) until you pick. `--json` never prompts and prints one
-receipt (`kind: init`, `path`, `branch`, `imported_commit_count`, and
-`git_import` with `skipped_paths`, `skipped_submodules`, `octopus_merge_count`,
-`shallow_git_history`). Oak does not open a plain git checkout (`.git` with no
-`.oak/`) as a repository; run `oak init --import-git` there to import it.
+Initialize a repo in the current (or given) directory. In a git checkout, `--import-git` imports history (working files stay untouched; diffs vs last git commit appear in `oak status`), `--no-import-git` starts empty beside it. Prompts on a TTY; exits `2` unattended until chosen. `--json` never prompts (`kind: init`, `path`, `branch`, `imported_commit_count`, `git_import: {skipped_paths, skipped_submodules, octopus_merge_count, shallow_git_history}`). Oak does not open plain `.git` repos directly — run `oak init --import-git`.
 
 ### oak clone [ORG/REPO] [DEST]
-Clone from the server. Bare `repo` defaults to your personal org. Omitting
-the repo opens an interactive picker — always pass it when unattended.
-- `--branch NAME` — select that open remote branch; capable servers bind it to
-  the pull and materialize it directly, while legacy servers retain the
-  clone-then-fetch behavior
-- `--expected-head FULL` — with `--branch` (or with `--detached`, which pins
-  the default branch `main`), require the server to prove that
-  exact open branch/head before creating the destination, bind it to the pull,
-  and materialize that branch directly. The pin never falls back or retries at
-  a different head. It does not narrow history; add `--shallow` independently.
-- `--shallow` — only the newest commit on the selected branch (the default
-  branch when `--branch` is omitted). Its working tree remains complete, but
-  local history plus integrity-proof and recovery scope are narrower.
-- `--path PREFIX` — sparse clone: check out only files under these prefixes
-  (repeatable or comma-separated); manage later with `oak sparse`.
-  `--path /` checks out everything.
-- `--from LOCAL_CHECKOUT` — seed content from an existing local checkout of
-  the same repository (same owner/name and remote origin; refused otherwise
-  before anything is created). Only content chunks are reused, each re-hashed
-  against the server's descriptors; commits, trees, refs and the head still
-  come from the server, and no credentials, locks, refs, metadata or dirty
-  files are copied. A source that becomes unreadable mid-clone only forfeits
-  reuse (`seed.skipped_reason`); one whose identity changes stops the clone.
-  The `--json` receipt adds a `seed` block whose chunk counters partition the
-  considered chunks, and `observed.chunks.seeded_from_local_unique`.
-- Clone first negotiates a bounded metadata proof. Authentication grants repo
-  access but never silently upgrades this to physical object probing; pull
-  independently verifies every transferred hash.
-- `--allow-unverified-integrity` — proceed only when that bounded proof stops
-  on its typed history/tree/path/wall budget. It never overrides corruption.
-  Without it, such an inconclusive proof exits `8` and recommends the exact
-  `--shallow` retry (clone never narrows on its own). The waiver needs the
-  snapshot pin current servers issue with an inconclusive report; older
-  servers issue none, so use `--shallow` there. A busy server (HTTP 429) is
-  retried per its Retry-After for up to 60s, then fails with exit `6`.
-- `--allow-legacy-scope` — when an accessible legacy server lacks proof
-  capabilities, waive only the pre-download proof for `--shallow`, `--branch`,
-  or `--path`; the pull request still carries the scope and verifies hashes.
-- `--json` — require an explicit Oak `ORG/REPO` and emit one acquisition
-  receipt on stdout. The receipt separates requested history/materialization
-  from the proof profile, counts observed pull entries and unique verified
-  chunks, and names transport/disk facts that remain unknown. Legacy fallback
-  phases are listed separately, and initial-pull versus final selected-head
-  snapshot binding is explicit; no credential value is emitted.
-- `--detached` — read-only acquisition: land on a detached HEAD at the default
-  branch's head without creating a personal branch (`result.local_branch:
-  null`, `result.detached: true`). `oak commit` refuses until `oak switch -c`.
-  With `--expected-head FULL` the default branch must be open at that exact
-  head (stale pin: refused before any file is created) and HEAD lands there;
-  the receipt reports `request.selected_branch: "main"` with
-  `selected_branch_snapshot_bound: true`. `--detached` still cannot be
-  combined with `--branch`, and `--branch main` stays refused.
-- `--server URL` — server URL
-- A git URL instead of `ORG/REPO` imports that repository's history into Oak
+Clone from the server (bare `repo` defaults to personal org; omitting repo opens an interactive picker — always pass it unattended). A git URL imports git history into Oak.
+- `--branch NAME` — select open remote branch (bound directly on capable servers; legacy servers clone then fetch).
+- `--expected-head FULL` — with `--branch` or `--detached` (pins `main`), server must prove exact open head before creating DEST; never falls back/retries at another head. Combine with `--shallow` independently.
+- `--shallow` — newest commit only on selected branch; complete working tree, narrower local history/proof/recovery scope.
+- `--path PREFIX` — sparse/view clone (repeatable or comma-separated; `/` for everything); manage later with `oak sparse`.
+- `--from LOCAL_CHECKOUT` — seed chunks from an existing checkout of the same repo & origin (refused otherwise). Re-hashes every chunk against server descriptors; commits/trees/refs/head come from server; no credentials/locks/metadata/dirty files copied. Unreadable source forfeits reuse (`seed.skipped_reason`); identity change aborts. JSON adds `seed` counters and `observed.chunks.seeded_from_local_unique`.
+- `--detached` — read-only acquisition on detached HEAD at `main` (`result.local_branch: null`, `result.detached: true`; `oak commit` refused until `oak switch -c`). Cannot combine with `--branch`; `--branch main` is refused.
+- `--allow-unverified-integrity` — proceed when the pre-download bounded metadata proof stops on budget (never overrides corruption; requires server snapshot pin). Without it, inconclusive proof exits `8` and recommends `--shallow` (never narrows automatically). HTTP 429 retries per `Retry-After` up to 60s, then exits `6`.
+- `--allow-legacy-scope` — waive pre-download proof on legacy servers for `--shallow`/`--branch`/`--path`; pull still enforces scope and verifies hashes.
+- `--json` — requires explicit `ORG/REPO`; emits one acquisition receipt separating requested scope, proof profile, verified chunk counts, legacy fallback phases, snapshot bindings, and unknown facts (never emits credentials).
+- `--server URL` — server URL.
 
 ## Working tree
 
 ### oak status
-- `--json` — machine-readable; `--compact` — bounded JSON with recall metadata
-- `--porcelain` / `-s, --short` — stable compact changed-path rows (like
-  `git status --short`)
-- `--reconcile` — apply pending remote-merge branch reconciliation first
-
-Full JSON separates `working_changes` (uncommitted, relative to current
-HEAD) from `branch_changes` (committed contribution, exact fork base to
-branch head).
+- `--json`, `--compact` (bounded JSON with recall metadata), `--porcelain` / `-s, --short` (compact rows), `--reconcile` (apply pending remote-merge reconciliation first).
+- Full JSON separates `working_changes` (uncommitted vs HEAD) from `branch_changes` (committed contribution, fork base to head).
 
 ### oak diff [REVS] [PATHS]
-Up to two leading args naming a branch/commit (unique hash prefix ≥ 4 hex
-chars) select endpoints; remaining args (or after `--`) filter paths.
-- Bare `oak diff` = working tree vs HEAD, **interactive browser** — use
-  `--print`, `--stat`, `--name-only`, or `--json` when unattended
-- `oak diff <branch>` — branch contribution vs fork point, checkout-free
-- `oak diff <rev> <rev>` — two revisions (default mode `tree`)
-- `--branch` — whole current branch (commits + dirty files) vs fork point
-- `oak diff --branch --json` — the same contribution plus local changes,
-  not the named-branch snapshot. Add `--hunks`, `--max-bytes`, and
-  `--changed-files-limit` for progressive disclosure; generated continuations
-  retain branch scope, path quoting, and rendering choices.
-- `--mode contribution|tree|net-merge`; `--against BASE` for branch endpoints
-- `--json` with `--hunks` adds patches; `--max-bytes N` bounds them
-  (truncation is flagged: `hunks_truncated`, per-file `patch_omitted`);
-  `--changed-files-limit/-offset` page the summaries
-- `--exit-code` — exit 1 when differences exist (predicted conflicts count)
-- `-U N` context lines; `--word-diff`; `-a/--text` for oversized text files
-- `--name-only` combines with `--print` (paths only, non-interactive)
-- `--check [--json]` — trailing whitespace, space before tab, new blank
-  lines at EOF, and leftover conflict markers on added lines, as
-  `path:line: problem` or `{path,line,kind}` rows; exit 1 when found
-- Printed patches name `/dev/null` (plus `new file mode` / `deleted file
-  mode`) for added/deleted files, so non-empty adds/deletes and edits
-  round-trip through `git apply`. The header is `diff --oak`, not
-  `diff --git`, so `git apply` ignores the mode lines: mode changes,
-  empty-file creates/deletes, and renames do not carry over
-
-Current-branch JSON uses `kind: current_branch_diff`, `diff_mode: contribution`,
-and local fork/head lineage evidence. Missing ancestry remains an error, never
-a fallback to tree mode. Sparse/path-permission exclusions remain outside the
-visible comparison; excluded files are not deletions. `branch_head` and the
-locally recorded commit count do not identify the dirty result, prove current
-remote state, or authorize merging. The worktree is scanned without persisting
-dirty blobs; this is not an atomic filesystem snapshot. Existing ordinary
-`oak diff --json` and named/two-revision diff shapes are unchanged. `--branch`
-still cannot be combined with revision endpoints.
+Up to two leading revision args (branch or unique ≥4-hex prefix); remaining args (or after `--`) filter paths.
+- Bare `oak diff` opens an **interactive browser** — use `--print`, `--stat`, `--name-only`, or `--json` unattended.
+- `oak diff <branch>` — checkout-free branch contribution vs fork point. `oak diff <rev> <rev>` — two revisions (default mode `tree`).
+- `--branch` — current branch (commits + dirty files) vs fork point (cannot combine with revision args). `--branch --json` emits `kind: current_branch_diff`, `diff_mode: contribution`, with local lineage evidence (missing ancestry errors, never falls back to `tree`; sparse/permission exclusions are omitted, not deletions; worktree scan is not atomic and does not persist dirty blobs).
+- `--mode contribution|tree|net-merge`, `--against BASE`.
+- `--json --hunks [--max-bytes N]` — bounded patches (`hunks_truncated`, `patch_omitted`); `--changed-files-limit/-offset` page summaries; continuations preserve scope/quoting/rendering.
+- `--exit-code` (exit `1` on diffs or predicted conflicts), `-U N`, `--word-diff`, `-a/--text`, `--name-only` (combines with `--print`).
+- `--check [--json]` — flags trailing whitespace, space-before-tab, trailing blank lines at EOF, and conflict markers on added lines (`path:line: problem` or `{path, line, kind}`; exit `1` if found).
+- Printed patches use `/dev/null` and `diff --oak` headers (`git apply` applies non-empty edits/adds/deletes, but ignores mode changes, empty-file creates/deletes, and renames).
 
 ### oak commit [PATHS]
-Local checkpoint of the whole tree, or only the given paths. Never pushes by
-itself.
-- No `-m` — commits are messageless; the branch description is the narrative
-- `--push` — checkpoint, then publish pending branch commits
-- `--push` uses the same credentials and server authorization as `oak push`.
-  The local checkpoint survives a publication error. An explicit rejection may
-  report a retry command; an unconfirmed acknowledgement reports no retry and
-  supplies read-only reconciliation commands instead. Covered branch-head publications persist a
-  bounded local operation record; inspect it after restart with `oak agent
-  state --refresh --json --compact`.
-- `--no-verify` — skip pre-/post-commit hooks
-- `--json --quiet` — machine-readable, no human text
-
-Oak's canonical tree paths cannot represent literal backslashes in Unix
-filenames. Working-tree scans reject those paths with `InvalidPath` (exit 2)
-before committing; rename the file or directory first. Windows directory
-separators still normalize to `/`. Ignored paths are not scanned.
+Local checkpoint of the whole tree or given paths (never pushes by itself; no `-m`).
+- `--push` — checkpoint then publish (same auth/reconciliation as `oak push`; local checkpoint survives publish error; unconfirmed replies persist a local operation record inspectable via `oak agent state --refresh --json --compact`).
+- `--no-verify` — skip pre-/post-commit hooks. `--json --quiet` — silent no-op JSON.
+- Literal backslashes in Unix paths are rejected with `InvalidPath` (exit `2`); ignored paths are not scanned.
 
 ### oak restore [PATHS] [-s COMMIT] [-f] [--json]
-Restore files to HEAD (or `--source` commit) state. `-f` skips confirmation.
-`-f --json` prints one receipt (`kind: restore`: `changed`, the paths
-actually `reverted` and `deleted`); `--json` without `-f` is a usage error,
-since it cannot prompt.
+Restore files to HEAD (or `-s` commit). `-f` skips prompt (required with `--json`; emits `kind: restore`, `changed`, `reverted`, `deleted`).
 
 ### oak reset [PATH] [-f] [--json]
-Discard uncommitted changes (whole tree, or one path). `-f` skips
-confirmation. `-f --json` prints one receipt (`kind: reset`: `changed`, the
-paths actually `reverted` and `deleted`).
+Discard uncommitted changes (whole tree or path). `-f` skips prompt (required with `--json`; emits `kind: reset`, `changed`, `reverted`, `deleted`).
 
 ### oak conflict status|show|take
-Inspect or mechanically resolve an in-progress merge/pull conflict:
-`status [--json]` summarizes it, `show --json` gives per-path facts, and
-`take PATH --ours|--theirs [--json]` resolves one file by taking a side. See
-[conflicts-and-recovery.md](conflicts-and-recovery.md).
+Inspect/resolve in-progress merge/pull conflicts: `status [--json]`, `show --json`, `take PATH --ours|--theirs [--json]`. See [conflicts-and-recovery.md](conflicts-and-recovery.md).
 
 ## Branches & tasks
 
 ### oak branch [list|show|diff|review|wait|triage|rename] [--json]
-- bare / `list` — list branches; `--show-current` prints the current name
-- `show NAME` — one branch
-- `diff NAME` — checkout-free diff summary of a branch in this checkout;
-  `--json --hunks` adds patches. Per-file `patch_omitted_reason` says why a
-  patch is missing
-- `review NAME` — checkout-free review evidence; `--merge-preview` adds local
-  conflict prediction
-- `triage` — batch analysis over the open branches (`--against`,
-  `--status closed|all`, `--only BUCKET`, `--limit`, `--analysis-depth`);
-  output is always JSON
-- `rename OLD NEW` — turned off for now (the server answers 503)
-
-Remote review and triage prepare source/target trees and the exact verified
-merge-base tree closure through the existing commit-info endpoint. Shared bases
-are deduplicated within a triage request. Each fetch accepts at most 256 commit
-identities. Source/target and base preparation share 128 MiB of response bytes
-and a 30-second cooperative deadline. A memoized structural check runs on cached
-and fetched trees before any manifest expansion: distinct prepared roots share
-a budget of one million expanded entries and 64 MiB expanded file-path bytes,
-with maximum tree depth 256 and 100,000 unique trees. Missing trees are fetched;
-budget exhaustion is incomplete evidence, not corruption. Cached complete
-manifests need no network fetch. Deadline checks surround parsing and occur in
-validation/storage loops; the async timer does not preempt synchronous work or
-promise a hard wall-clock limit for the entire review command. These are review
-bounds, not new push/pull caps.
-Preparation may cache verified objects and refresh remote metadata, but does not
-switch branches, move the checkout, or scan/store dirty file bytes. It does not
-fetch arbitrary ancestry or all base blob contents: missing ancestry, denied or
-missing objects, budget exhaustion, and missing merge-content bytes remain
-explicit failures/unavailable evidence, never a clean merge certification.
+- bare / `list` (`--show-current` prints current name), `show NAME`.
+- `diff NAME [--json --hunks]` — checkout-free branch diff (`patch_omitted_reason` explains omissions).
+- `review NAME [--merge-preview] [--json]` — checkout-free review evidence (`--merge-preview` adds local uncertified prediction).
+- `triage [--against main] [--status closed|all] [--only BUCKET] [--limit N] [--analysis-depth D]` — batch analysis (always JSON).
+- `rename OLD NEW` — disabled (server returns 503).
+- **Remote review/triage bounds:** deduplicates shared bases; max 256 commit IDs/fetch; 128 MiB response bytes + 30s cooperative deadline across prep; tree expansion budget 1M entries / 64 MiB path bytes / depth 256 / 100k unique trees. Exhaustion or missing objects yield explicit unavailable evidence, never a clean merge certification. Read-only (no branch switch or dirty-file scan).
 
 ### oak start "SUMMARY" [--name NAME] [--dir DIR] [--private PATH] [--unlock PATH]... [--no-push] [--no-build-cache] [--json]
-Begin a task in one step, always in a new worktree: make a checkout beside
-this one (`../<checkout>-<branch>`, or `--dir`; run inside a worktree, it
-still goes beside the ordinary checkout) and create a branch there from
-main's head (main verified
-against the remote on every start; the receipt's `base_branch`, `base_head`,
-`base_head_source`, `base_head_observed_at` say what it started from —
-`base_head_source: "verified_remote"`, or `"unverified"` with
-`base_head_error` when the remote was unreachable and local main was used)
-named after SUMMARY (slugified, `-2`/`-3` when taken locally, on the remote or
-in another worktree; or `--name`), set its description to SUMMARY, and publish
-it. There is no in-place mode: this checkout's branch and files, dirty ones
-included, are left alone. The receipt's first field is `worktree`, the folder,
-and the first recommended command is `cd` there: run every later command for
-the task in it. `build_caches` lists the ignored build folders (`target/`,
-`node_modules/`, up to three levels down) copied in from this checkout as
-reflinks, so the first build reuses compiled dependencies. They are copied
-only where the file system shares blocks (APFS, btrfs, XFS); elsewhere the
-list is empty. `--no-build-cache` skips them.
-Push is skipped by `--no-push` (and when the checkout is not linked yet). A
-push failure keeps the branch; the receipt (`metadata_synced`, `pushed`,
-`pushed_head`, `push_error`, `branch_url`) separates metadata visibility from exact head
-publication. `pushed: true` includes the verified remote head. An unchanged
-branch needs server capability `branch_seed_protocol=parent_head_cas_v1`; an older
-server can sync metadata while `pushed` remains false. An unconfirmed reply
-names read-only reconciliation commands: inspect before retrying. Ordinary
-`oak push` can publish the inherited head without a synthetic checkpoint.
-After an empty task follows its parent, the same protocol uses an explicit
-`expected_head` CAS and a bounded published-ancestry proof to fast-forward its
-remote head. It refuses branch-owned work and never rewinds an advanced target.
-Initial-only `parent_head_v1` and unknown versions are refused before a head
-publication request; they cannot silently ignore the expected-head fence.
-Older scripts' `--worktree [DIR]` and `--clean` are still accepted.
+Start a task in a new sibling worktree (`../<checkout>-<branch>` or `--dir`; leaves current checkout untouched), branching from `main` (verified online; receipt reports `base_branch`, `base_head`, `base_head_source: "verified_remote"|"unverified"`, `base_head_observed_at`, `base_head_error`), slugifying SUMMARY (suffixing `-2`/`-3` on collision, or `--name`), setting description, and pushing.
+- Receipt's first field is `worktree`; `cd` there for all task commands.
+- `build_caches` lists ignored `target/`/`node_modules/` (up to 3 levels deep) reflinked on CoW filesystems (APFS, btrfs, XFS); `--no-build-cache` skips.
+- `--no-push` (or unlinked repo) skips push. Receipt separates `metadata_synced` from `pushed` / `pushed_head` / `push_error` / `branch_url`. Unchanged branch seed requires server `branch_seed_protocol=parent_head_cas_v1` (explicit `expected_head` CAS + ancestry proof; refuses `parent_head_v1`/unknown versions and never rewinds). Unconfirmed replies give read-only reconciliation commands. Legacy `--worktree [DIR]` and `--clean` remain accepted.
 
 ### oak worktree add|list|remove|prune
-Parallel checkouts made from this one. `add DIR [--branch NAME]` copies the
-local store (copy-on-write where the file system can; receipt `copy`:
-`reflink` or `full`) and creates a branch named after DIR's folder from
-latest main, or checks out `--branch` if it exists, and copies build caches
-like `oak start` (`build_caches`; `--no-build-cache`). Nothing is pushed. One
-branch, one checkout: `add --branch`, `oak switch` and `oak switch -c` refuse
-(exit 2) a branch another worktree of the repo has checked out, naming the
-folder. `list --json` gives `checkouts[]` (`path`, `branch`, `current`,
-`worktree`, `missing`). `remove DIR` refuses (exit 4) on uncommitted changes
-or commits the server doesn't have (or can't be asked about); `--force`
-skips that. It never removes the source checkout or the one you're in.
-`prune` forgets worktrees whose folder is gone. Registry:
-`~/.config/oak/worktrees.json`.
+- `add DIR [--branch NAME] [--no-build-cache]` — CoW-copies local store (`copy: reflink|full`), creates branch named after DIR off `main` (or checks out `--branch`), copies build caches, does not push.
+- One branch per checkout: `add --branch`, `switch`, and `switch -c` exit `2` if another worktree holds that branch.
+- `list --json` → `checkouts[]` (`path`, `branch`, `current`, `worktree`, `missing`).
+- `remove DIR [--force]` — refuses (exit `4`) on dirty files or unpushed/unverified commits; never removes source or current checkout. `prune` drops missing folders. Registry: `~/.config/oak/worktrees.json`.
 
 ### oak switch [NAME]
-- `NAME` — switch to a branch (fetched from remote when not local), or with
-  `-d/--detach`, detach HEAD at a commit (full hash or unique prefix of at
-  least 4 hex characters)
-- `-c, --create [NAME]` — create off latest main, verified against the remote
-  each time (generated name if omitted); keeps dirty files that main didn't
-  change and refuses (exit 4, `local_changes_would_be_overwritten`) when main
-  changed one; falls back to
-  local main, with a warning, if the remote is unreachable
-- `--clean` — discard working-tree changes and start from fresh main
-- `--json` — one receipt (`kind: switch`, `branch`, `head`,
-  `previous_branch`, `previous_head`); needs NAME or `-c`
-- Bare `oak switch` is an interactive picker — avoid unattended
+- `NAME` — switch branch (fetches if remote-only), or `-d/--detach HASH` (≥4-hex prefix).
+- `-c, --create [NAME]` — create off online-verified `main` (warns and uses local `main` if offline); carries non-colliding dirty files, exits `4` (`local_changes_would_be_overwritten`) on collision. `--clean` discards dirty files.
+- `--json` — requires `NAME` or `-c` (`kind: switch`, `branch`, `head`, `previous_branch`, `previous_head`). Bare `oak switch` is interactive.
+- **Interrupted switch recovery:** switch journals intent to `.oak/switch-journal.json`. If killed mid-write, status/writes report the exact `oak switch TARGET` to re-run (do not commit or delete the journal). Recovery stops if an affected path was edited post-crash (move it aside and retry); unrelated new files are preserved; a prior `--clean` deletes only originally recorded untracked files.
 
-### Recovering an interrupted switch
-
-A switch records durable recovery intent before changing files and updates
-branch references after materialization. If the process is killed, status and
-repository writes report the interrupted switch and name the exact
-`oak switch TARGET` command to resume it. Re-run that command; do not commit the
-partial working tree or delete `.oak/switch-journal.json`.
-
-Recovery checks affected paths against their original and intended contents
-before writing. If an affected path was edited after the interruption, recovery
-stops without changing files. Move that edited path outside the checkout to
-preserve it, then retry. Newly created files outside the recorded switch paths
-are preserved. A prior `--clean` request still authorizes deleting the original
-untracked files recorded by that switch; it does not authorize deleting new
-unrelated files created after the interruption.
 ### oak desc [TEXT] | --file FILE [--append] [--json]
-Set the current branch description (`-` for stdin). This becomes the
-squash-merge message. `--append` adds the text after a blank line instead
-of replacing it, and refuses (`description_stale`) when the local
-description is pending or stale against the remote. `--json` prints a
-receipt: `branch`, `description`, `local_saved`, `remote_synced` (`true`,
-`false`, `"unknown"` or `"not_linked"`).
+Set branch description (`-` for stdin; becomes squash-merge message). `--append` appends after a blank line and refuses (`description_stale`) if local description is pending/stale vs remote. JSON: `branch`, `description`, `local_saved`, `remote_synced` (`true|false|"unknown"|"not_linked"`).
 
 ### oak finish [--desc TEXT | --desc-file FILE] [--keep-worktree] [--json]
-Finalize the branch: preflight, save description, checkpoint dirty work,
-publish. The JSON names the completed phase. Explicitly rejected legs may name
-a next manual command; unconfirmed publication reports no retry command and
-supplies read-only reconciliation commands instead. A retained branch-head
-operation blocks further push/finish advice until it is reconciled and
-explicitly retired.
-In a worktree made by `oak start` or `oak worktree add`, a finish that
-completes then deletes the worktree. `worktree` reports it: `path`,
-`removed`, `home` (the checkout it came from; `recommended_next_commands`
-starts with `cd` there) and `reopen_command` (`oak worktree add … --branch …`,
-run from `home`, to keep working on the branch). It is kept, with
-`kept_reason`, under `--keep-worktree`, when `merge_check` reports conflicts
-(resolve them there: `oak pull`), or when deleting it would lose work.
+Preflight → save description → checkpoint dirty work → publish. JSON names completed phase (explicit rejections name a retry; unconfirmed publications give read-only reconciliation commands; retained branch-head ops block push/finish advice until retired). In a worktree from `oak start`/`worktree add`, removes the worktree on completion (`worktree: {path, removed, home, reopen_command}`, recommending `cd` to `home`; kept with `kept_reason` on `--keep-worktree`, conflicts, or risk of losing work).
 
 ### oak close [NAME]
 Close a branch.
-- `--remote --reason R --json` — close a remote branch without switching to it.
-  A remote close (single or many) only updates branch metadata locally; it
-  never moves a local head that is ahead of or diverged from the remote. The
-  receipt reports `local_head.relation` (`same`, `fast_forwarded`,
-  `local_ahead`, `diverged`, `untracked`), `local_ahead: N`, and
-  `local_only_commits: true` when this checkout holds commits the remote lacks.
-- `NAME@HEX` with a short hex suffix is a branch name when a local branch has
-  that literal name; otherwise it is treated as a malformed pin and refused.
-- `--remote A@FULL_HEAD B@FULL_HEAD ... --json` — close several remote branches
-  checkout-free. Every target must pin its exact head; each branch is closed
-  independently and refused (`refused_head_moved`, nothing sent) when its
-  remote head differs from the pin. Rows are `closed`, `already_closed`,
-  `refused_head_moved`, `not_found`, `rejected`, `read_failed`,
-  `closed_after_head_moved`, or `unknown_outcome` (reconcile with `oak branch
-  list --remote --json`; never retry blindly). The receipt ends with the final
-  open-branch list. The fence is read-then-close (the server close has no
-  expected-head precondition): a push racing the close is not prevented; the
-  final listing reports it as `closed_after_head_moved` (inspect, reopen if
-  needed). Closed rows carry `fence_verified` (`true`, `false`, or
-  `"unchecked"` when the final listing was unavailable). Exit 0 only when every
-  branch is confirmed closed at its pin (or was already closed), 5 on
-  refusals/rejections/lost races, 6 when any outcome or fence re-check is
-  unconfirmed.
+- `--remote --reason R --json` — close remote branch without switching; never moves a local head ahead of/diverged from remote (`local_head.relation`: `same|fast_forwarded|local_ahead|diverged|untracked`, `local_ahead`, `local_only_commits`).
+- `NAME@HEX`: short hex is treated as literal branch name if local branch exists, else refused as malformed pin.
+- `--remote A@FULL_HEAD B@FULL_HEAD ... --json` — batch close; every target requires exact full-head pin. Per-row statuses: `closed`, `already_closed`, `refused_head_moved`, `not_found`, `rejected`, `read_failed`, `closed_after_head_moved`, `unknown_outcome` (reconcile via `oak branch list --remote --json`), plus `fence_verified` (`true|false|"unchecked"`). Read-then-close fence (a racing push shows as `closed_after_head_moved`). Exit `0` if all closed/already_closed at pin, `5` on refusals/rejections/lost races, `6` if any outcome/fence is unconfirmed.
 
 ### oak split --plan FILE|- [--from BRANCH] [--dry-run] [--json]
-Reorder/drop/split a branch's commits (git rebase -i plus a
-split step) as `--plan` says. `--json` prints one receipt (`kind: split`, `written`, `branches` with each
-`name` and new `head`). Plan directives,
-one per line (`#` comments); every commit appears exactly once:
-
-```
-pick <hash>      # replay (unique prefix ok)
-drop <hash>      # omit
-split <branch>   # start a new branch off main; later picks go there
-```
-
-Picks before the first `split` rewrite the source branch in place. Split
-segments are parented on main, so each must stand alone on main — a dependent
-segment conflicts and **nothing is written**. Preview with `--dry-run`.
+Reorder/drop/split commits (`kind: split`, `written`, `branches: [{name, head}]`). Every commit appears once (`pick <hash>`, `drop <hash>`, `split <branch>`). Picks before first `split` rewrite source branch; each `split` starts a new branch off `main` and must stand alone (atomic: conflicts write nothing). Preview with `--dry-run`.
 
 ### oak branch wait [BRANCH] [--timeout SECONDS] [--on-main-move] [--json]
-Wait on a pushed branch until it is merged or closed, or until main moves
-and it no longer merges cleanly (exit 5, `event: conflicts`, with the files
-and the commands that fix it). Says `unpublished` instead of waiting when
-the checkout has commits the server doesn't. See
-[merging.md](merging.md#waiting-until-a-branch-lands).
+Wait until pushed branch is `merged`, `closed`, or `conflicts` (exit `5`). Reports `unpublished` if local commits aren't pushed. See [merging.md](merging.md#waiting-until-a-branch-lands).
 
 ## Review & merge
 
-Nothing on the server gates a merge: Oak runs none of your code there; see
-[merging.md](merging.md).
-
 ### oak merge [BRANCH]
-Squash-merge into `main`, server-side. Test locally first: nothing runs on
-the server before or after the merge. See
-[merging.md](merging.md) for
-`--dry-run --json`, and `--continue`/`--abort`.
+Server-side squash-merge into `main` (nothing runs on the server — test locally first). See [merging.md](merging.md) for `--dry-run --json`, `--continue`, `--abort`.
 
 ## History & inspection
 
 ### oak log [PATHS]
-- `-n N`, `--oneline`, `-v` (changed files), `--json` (`--oneline` can't be
-  combined with `-v` or `--json`)
-- `-S TERM` — commits changing occurrence count of a literal (git log -S)
-- `-G PATTERN` — commits whose changed lines match a regex (git log -G);
-  not together with `-S`
-- `--remote --json` — a remote branch's first-parent history without
-  fetching it (hash-verified; `merge_source_branch`; `-n`
-  defaults to 20, max 200). `--branch NAME` walks another branch (default
-  `main`); `--from FULL_HASH` continues from a commit (the page's
-  `recommended_next_commands`). Output is JSON; no paths, `-v`, `--oneline`, `-S`/`-G`
+- `-n N`, `--oneline`, `-v` (changed files), `--json` (`--oneline` conflicts with `-v`/`--json`).
+- `-S TERM` (literal count change), `-G PATTERN` (regex match on changed lines; mutually exclusive with `-S`).
+- `--remote --json [--branch NAME] [--from FULL_HASH] [-n N]` — hash-verified first-parent remote history (default `main`, `-n 20`, max `200`, `merge_source_branch`). Always JSON; no paths, `-v`, `--oneline`, `-S`/`-G`.
 
-### oak blame FILE
-- The commit, author (on `main`; a branch's own commits name nobody) and date of each line. Default: the working tree's
-  version, uncommitted lines marked (`commit: null`); `--rev HASH` (or unique
-  prefix, or branch) for a commit's
-- `-L START,END` (`START,+COUNT`; either end may be left out, 1-based)
-- `--json` — `kind: blame`; `hunks[]` (`start_line`, `line_count`, `commit`,
-  `boundary`, `source_path`, `source_line`, `lines`) over `commits[]`. At most
-  2000 lines or 512 KiB; `truncated` with the next `-L` command in
-  `recommended_next_commands`
-- Squash merges keep their lines, renames are followed. Local only, never
-  fetches: `boundary` (`^` in text; `history_incomplete`) means that commit or
-  an older one not stored here (shallow clone). Binary and missing files exit 2
+### oak blame FILE [--rev HASH] [-L START,END|START,+COUNT] [--json]
+Line-level commit/author/date (working tree by default, uncommitted lines have `commit: null`; `main` carries author, branch commits don't). Follows renames and squash merges. Local only (`boundary` / `^` / `history_incomplete` on shallow clones). JSON: `kind: blame`, `hunks[]`, `commits[]` (capped at 2000 lines or 512 KiB; `truncated` + next `-L` in `recommended_next_commands`). Binary/missing exits `2`.
 
 ### oak hash
-Print the current HEAD commit hash.
+Print current HEAD commit hash.
 
 ### oak agent state [--json] [--compact] [--refresh] [--publication-after ID]
-One compact JSON document with current state and the next useful agent
-actions. `--refresh` also refreshes remote freshness fields and read-only
-observations for displayed interrupted branch-head publications. Continue a
-bounded publication page with `--publication-after ID`. After separately
-accepting an exact operation's unknown outcome, `oak agent publication forget
-ID --acknowledge-unknown --json` removes only that local record without network
-access; it refuses a record owned by a live process.
+Single JSON preflight of repo state and next actions. `--refresh` updates remote freshness and interrupted publication observations (`--publication-after ID` pages). Retire an accepted unknown publication locally with `oak agent publication forget ID --acknowledge-unknown --json` (offline; refuses if owned by live process).
 
-### Pinned local file evidence
+### oak doctor file --at HEAD|FULL_HASH --json PATH [--max-bytes N] [--output FILE]
+Read-only hash-verified inspection of one committed file in local SQLite (no ref/DB/tree mutation; `PATH` is repo-relative, slash-separated, no `..`/`.`/empty/control chars; tracked `.oak/` files supported; `--at` requires `HEAD` or 64 lowercase hex).
+- `status`: `verified` (exit `0`), or `path_missing`, `object_missing`, `corrupt`, `budget_exceeded`, `unsupported`, `unavailable` (exit `1`).
+- Verifies V1 commit header → canonical trees → decoded blob bytes + `content_sha256` + `storage.{representation, codec, stored_bytes}`. Excludes unhashed V1 change list, ancestor closure, unrelated files, and remote durability (`evidence.proof_scope`). Symlinks hash recorded target bytes.
+- `--output FILE`: stages verified bytes to a private temp file and no-clobber renames (refuses existing paths or paths inside `.oak`; writes nothing unless verified).
+- **Budgets:** logical blob 16 MiB default (1 B–256 MiB), stored blob +1 MiB; trees 16 MiB each / 64 MiB path total; commit/ref headers 64 KiB; HEAD walk 128 branches; paths 4096 B / 128 components; zstd window 8 MiB. Exhaustion is inconclusive, not corruption.
 
-#### oak doctor file --at HEAD|FULL_HASH --json PATH [--max-bytes N]
-
-Inspect one committed file in a native local SQLite checkout without changing
-refs, database contents, or the working tree. `PATH` is repository-relative
-(even from a subdirectory), slash-separated, and cannot contain `..`, dot,
-empty or control components. Tracked `.oak/` files such as `.oak/attributes` are supported;
-paths are looked up only in committed trees, never read from the filesystem.
-`--at` is required: `HEAD` resolves once
-inside a pinned read snapshot; an explicit revision must be 64 lowercase hex
-characters. Branch names and prefixes are unsupported
-locally; remote repositories use `--remote` (below). No hydration or working-copy fallback occurs.
-
-The metadata-only JSON binds the local repository root, resolved commit, root
-tree, containing tree, path, blob hash, file mode and declared/verified logical
-size. `verified` means the V1 commit header binds the root, visited tree objects
-are canonical and hash-verified, and the decoded file bytes match their hash
-and declared size. It does **not** verify the unhashed V1 change list, ancestor
-closure, unrelated files, or remote durability. Symlink content means its
-recorded target bytes; no target is followed. Binary bytes are hashed normally.
-The canonical empty blob requires no stored payload.
-`evidence.proof_scope` repeats the local snapshot source and the `commit_files`,
-ancestor-closure, and remote-durability exclusions for machine consumers.
-
-`status` distinguishes `verified`, `path_missing` (proven against visited trees),
-`object_missing`, `corrupt`, `budget_exceeded`, `unsupported` and `unavailable`
-(e.g. database I/O). Only verified exits 0; reported non-verified evidence exits
-1. Usage/backend/open errors use the standard JSON error envelope/exit contract.
-No file content is emitted unless `--output` is given.
-
-Verified evidence also carries `content_sha256` (SHA-256 of the logical bytes)
-and a separate `storage` object describing the local stored representation
-(`representation`, `codec`: `none`/`zstd`/`unknown`, `stored_bytes`). Sizes and
-`blob` always describe decoded logical bytes, never codec bytes.
-
-`--output FILE` also writes the verified logical bytes to a NEW file (owner-only
-permissions). Bytes are staged in a private temp file beside it and published
-with a no-clobber rename only after hash verification; `..` is resolved
-lexically against the current directory, and an existing path or a path inside
-`.oak` is refused, and nothing is created when the
-file does not verify. The JSON `output` object reports `written` and `bytes`.
-
-#### oak doctor file --remote --at BRANCH|FULL_HASH PATH [--json] [--max-bytes N]
-
-Read one committed file from the configured remote without a clone or checkout.
-A branch name is pinned once from the remote branch list; a full 64-hex hash is
-used as-is (abbreviations are rejected). Only that commit's metadata is fetched,
-then the file's bytes come from the permission-checked raw route and are
-admitted only when they hash to the pinned manifest entry (cached verified
-bytes are reused). Local refs never change. Without `--json` it prints the exact
-bytes; `--json` binds `commit`, `head_source`, `blob`, `mode`, `status`
-(`verified`, `path_missing`, `not_a_file`, `access_denied`, `not_found`,
-`budget_exceeded`, `hash_mismatch`, `invalid_path`, `unavailable`), UTF-8
-`content` (or `content_omitted_reason: "binary"`) and an `acquisition` receipt.
-Only verified exits 0.
-
-The logical blob budget defaults to 16 MiB and accepts 1 byte through 256 MiB;
-stored blob bytes are capped at that budget plus 1 MiB. Trees are capped at
-16 MiB each / 64 MiB total along the selected path, commit headers at 64 KiB,
-reference fields at 64 KiB, HEAD parent walks at 128 branches, paths at 4096
-bytes / 128 components, and zstd decoder windows at 8 MiB.
-Exhaustion is inconclusive, never proof of corruption. SQLite raw and zstd blob
-codecs are handled explicitly; unknown codecs/formats are not skipped. Existing
-legacy tree-entry rows are supported; a schema without codec/content columns is
-reported unsupported, never auto-migrated. SQLite may use WAL coordination
-sidecars while keeping its normal locking and read-snapshot semantics.
+### oak doctor file --remote --at BRANCH|FULL_HASH PATH [--json] [--max-bytes N]
+Hash-verified remote single-file read without cloning (full 64-hex hash or branch name pinned once; no local ref mutation). Plain mode prints exact bytes; `--json` emits `commit`, `head_source`, `blob`, `mode`, `status` (`verified`, `path_missing`, `not_a_file`, `access_denied`, `not_found`, `budget_exceeded`, `hash_mismatch`, `invalid_path`, `unavailable`), UTF-8 `content` (or `content_omitted_reason: "binary"`), and `acquisition`. Only `verified` exits `0`.
 
 ## Sparse checkouts
 
-A partial checkout of some directories. In a clone made with `--path` against
-a current server it is a view, and [Partial checkouts](#partial-checkouts-views)
-says how a change works there; the rest of this section is the cone an
-ordinary checkout gets from `oak sparse set`.
+For `--path` clones against boundary-enabled servers, see [Partial checkouts (views)](#partial-checkouts-views). Below is the local sparse cone:
 
 ```bash
-oak sparse add docs/api        # widen: downloads + writes docs/api, then re-syncs
-oak sparse set services/billing # narrow: removes the other paths from disk
-oak sparse remove docs/api     # drop one prefix from the cone
-oak sparse disable             # full checkout (downloads everything)
-oak sparse list --json         # {"sparse":true,"paths":[...]}
+oak sparse add docs/api          # widen (downloads + writes)
+oak sparse set services/billing  # replace cone
+oak sparse remove docs/api       # drop prefix
+oak sparse disable               # full checkout
+oak sparse list --json           # {"sparse":true,"paths":[...]}
 ```
 
-### oak sparse [list|show|set|add|remove|disable] [--json]
-Scope the working tree to path prefixes (the "cone"). Out-of-cone files stay
-in the repo and are carried forward verbatim by commits, but aren't
-downloaded or written. `set` replaces the cone, `add` extends it, `disable`
-returns to a full checkout; each re-syncs the working tree in place.
-
-- A cone change **refuses** (and changes nothing) while uncommitted or
-  untracked files sit in the old *or* new cone — the re-sync would overwrite
-  or delete them. Commit, `oak reset`, or move them first.
-- Content entering the cone is downloaded during the command. If it can't be
-  (offline, no remote), the command refuses and the cone stays as it was.
-- Work only inside the cone: `oak status`/`oak commit` ignore out-of-cone
-  files (both warn when such files exist on disk), and `oak commit <path>`
-  outside the cone is an error — `oak sparse add <path>` first.
-- `oak restore`/`oak reset` stay inside the cone. A merge/sync conflict on an
-  out-of-cone path stops with "widen the cone with `oak sparse add <path>`".
+- Refuses (changes nothing) if uncommitted/untracked files exist in old or new cone, or if incoming content cannot be downloaded.
+- Out-of-cone files are carried verbatim by commits, ignored by `status`/`commit` (with warnings if on disk), and cannot be passed to `oak commit <path>` (`oak sparse add` first). Conflicts outside cone tell you to widen.
 
 ### Restricted (server-withheld) content
-Clones of a repo with directories you can't read leave those directories out
-(a view). In an older full checkout, files under such a path keep their names and hashes but their content is
-withheld, and `oak pull` turns the checkout into a partial one once your work
-is pushed. Pull and switch skip them with `N file(s) are under restricted paths — content withheld by
-the server (ask an org admin for access)`; status and commit never treat
-them as deleted, and commits carry them forward unchanged. Restoring one, or
-a merge conflict on one, fails with the same access message. Changes you
-make under a restricted path warn at commit time — the server will likely
-refuse the push.
-
-Recovery is an access grant, not a repair: once an admin grants access,
-plain `oak pull` (even with nothing new upstream) downloads and writes the
-newly readable files. Never `oak pull --force` or `oak reset` to "fix"
-withheld files.
+Unreadable directories are omitted in view clones. In older full checkouts, withheld files keep names/hashes but skip content (`status`/`commit` carry them forward; restoring/conflicting fails with access error; editing warns). Once granted access, plain `oak pull` downloads them — never use `oak pull -f` or `oak reset`.
 
 ## Sync with the server
 
-### oak push
-- `-f` — force: overwrite diverged remote history
-- `--json` — publish and emit the exact branch, pushed head, remote, review
-  URL, transfer counts (`chunks_required`, `chunks_already_present`,
-  `chunks_uploaded`, `bytes_uploaded`) and next commands as one append-only
-  result (regular checkouts)
-- `--repo ORG/REPO` (env `OAK_REPO`) — link a fresh repo on first push
-  without the interactive org picker (repo is created if missing)
-- `--plan --json` — read-only: what push would send (outgoing commits, blobs
-  the server already has, `transport`, `publication_blocked`); never mutates
-- `-r URL` remote override (env `OAK_REMOTE`)
+### oak push [-f] [--json] [--repo ORG/REPO] [--plan --json] [-r URL]
+- `-f` overwrites diverged remote history.
+- `--json`: branch, pushed head, remote, review URL, transfer counts (`chunks_required`, `chunks_already_present`, `chunks_uploaded`, `bytes_uploaded`), next commands.
+- `--repo ORG/REPO` (env `OAK_REPO`): links unlinked repo non-interactively (creates repo if missing).
+- `--plan --json`: read-only preview (`transport`, `publication_blocked`).
 
-### oak pull
-Pull refreshes remote branch descriptions while retaining unsynced local edits.
-Existing checkouts upgraded from versions without description tracking preserve
-their old text when it differs from the remote and print a warning. Inspect
-`oak branch list --remote --json`, then run `oak desc` on the affected branch
-with the chosen description. Successful publication or a matching remote pull
-establishes a baseline; subsequent remote edits refresh automatically.
-Responses that started before a newer local metadata update cannot overwrite
-or acknowledge that update. Retry `oak pull` for a fresh description snapshot.
-
-Fetch the current branch, then merge in `main`.
-- `-f` — discard local commits not on remote; sync to remote HEAD
-- `--continue` / `--abort` — resume/abandon a conflicted parent-sync
-- `--json` — one receipt: heads before/after, parent heads, description,
-  convergence (conflicts carry `error`, exit 5)
-- `--branch-only` — refresh only this branch and its description; the parent
-  is not merged in (status shows `parent_sync_deferred`)
-- `-r URL` remote override
+### oak pull [-f] [--continue|--abort] [--branch-only] [--json] [-r URL]
+Fetch current branch, refresh remote descriptions (preserving unsynced local edits; upgraded checkouts warn on mismatch — resolve via `oak branch list --remote --json` + `oak desc`), then merge `main`.
+- `-f` discards unpushed local commits and syncs to remote HEAD.
+- `--branch-only` skips merging `main` (`parent_sync_deferred`).
+- `--json` receipt (conflicts exit `5` with `error`).
 
 ### oak fetch [--json]
-Refresh local `main` only; never touches the working tree or merges.
-`--json` prints one receipt (`kind: fetch`, `head_before`, `head_after`,
-`updated`); progress goes to stderr.
+Refresh local `main` only; never touches working tree (`kind: fetch`, `head_before`, `head_after`, `updated`).
 
 ## Account & repos
 
-### oak login / logout / whoami [-r URL]
-Authenticate against an Oak server; `whoami` prints the logged-in username
-(`--json`: `remote`, `username`, and `device` when this machine has a device
-key). `oak login` signs in through a browser, by password or GitHub.
-
-### oak auth status [-r URL] [--json]
-Which credential is in use (its source, never the secret) and who you are.
-
-### oak repo list [--org ORG] [--limit N] [-r URL] [--json]
-Repositories visible to you on the remote (`owner`, `name`, `full_name`).
-
-### oak repo visibility [public|private] [--repo ORG/REPO] [-r URL] [--json]
-With no argument, print whether the repo is public or private. `public` or
-`private` changes it; only owners and admins of the owning organization may.
-The repo defaults to the current checkout's. Setting the current value is a
-no-op (`"changed": false` in JSON). Exit `6` when the repo is not found, the
-caller isn't allowed, or the server is unreachable.
+- `oak login` / `logout` / `whoami [-r URL] [--json]` (`remote`, `username`, `device`).
+- `oak auth status [-r URL] [--json]` — active credential source (never secret) and identity.
+- `oak repo list [--org ORG] [--limit N] [-r URL] [--json]` — visible repos (`owner`, `name`, `full_name`).
+- `oak repo visibility [public|private] [--repo ORG/REPO] [-r URL] [--json]` — inspect or change visibility (org owners/admins; no-op returns `changed: false`; exit `6` on error).
 
 ## Groups and path rules
 
-**Groups** decide who can reach a repo. An org gives a group `read` or
-`write` on a repo, and everyone in the group gets that, along with the agent
-keys made for it. Every org has two built-in groups: `public` (anyone,
-signed in or not; giving it read is what makes a repo public) and `members`
-(everyone in the org: adding someone to it is how they join the org, and
-removing them takes them out). Org owners and admins can always read and
-write everything, and run `members`. Groups nest: a member of a sub-group counts as a member of every
-group above it, and a group's maintainers run it and every group below it.
+**Groups** control repo access (`read`/`write`), inherited by sub-groups and org agents on the group. Built-ins: `public` (anyone; granting read makes repo public) and `members` (org membership; managed by org owners/admins). Org owners/admins always have full access; group maintainers manage their group and sub-groups. (`oak team` is a legacy alias; `oak group --json` is `schema_version: 2`.)
 
 ```bash
-oak groups [--org ORG] --json             # the groups you're in
-oak group list --json                     # the org's groups (--org ORG outside a checkout)
-oak group show web --json                 # members, maintainers, repos, parent chain (`ancestors`)
-oak group create design --parent eng      # a sub-group (a maintainer of eng may)
-oak group add web alice [--maintainer]    # someone already in the org
-oak group add members alice               # add someone to the org itself (owners/admins)
-oak group remove members alice            # take them out of the org and every group
-oak group invite web alice                # adds them to the org first (org owners/admins)
-oak group remove web alice
-oak group grant web mono --role write     # org owners/admins; `grant public REPO` makes it public
-oak group revoke web mono                 # `revoke public REPO` makes it private
-oak group agent list --json               # the org's agents and their groups
-oak group agent add web deploy-bot        # the agent reaches what web reaches (maintainers of web may)
-oak group agent remove web deploy-bot
+oak groups [--org ORG] --json
+oak group list|show NAME [--org ORG] --json
+oak group create CHILD --parent PARENT
+oak group add|remove GROUP USER [--maintainer]  # GROUP=members adds/removes org membership
+oak group invite GROUP USER                     # adds to org + group (owners/admins)
+oak group grant|revoke GROUP REPO [--role write] # grant/revoke public REPO toggles visibility
+oak group agent list --json
+oak group agent add|remove GROUP AGENT          # org agents reach only their groups (never built-ins)
 ```
 
-An org's **agents** (its own non-human accounts, created under the org's
-Settings → Agents) reach what the groups they're on reach, never their creator's
-access. A new agent is on no group, so it reaches only public repos until
-`oak group agent add` puts it on one. Built-in groups don't take agents.
-
-`oak team` is the old name of `oak group` and still works; JSON from
-`oak group` is `schema_version` 2 (`group`/`groups` keys).
-
-A repo's **path rules** live on the server as ownership boundaries: a
-directory or a single file, the group that owns it, and who
-may read and write it (`readers`/`writers`; `null` means everyone who can
-read the repo, or the path). A path belongs to the deepest boundary
-covering it. Access only narrows going down: you read a path only if every
-boundary above it lets you. These commands always ask the server, with your
-credentials, and a boundary over a path you can't read isn't listed:
+**Path rules** (edited in Settings → Access or API, never in commits) set ownership and `readers`/`writers` on a directory/file (deepest matching rule owns; access only narrows downward; unreadable rules are hidden). Principals: `@group/name` (legacy `@team/name`), `@user`, `*` (repo readers), `@public`.
 
 ```bash
-oak access --json                         # `path_rules`: every rule you can see (--repo OWNER/NAME: no checkout)
-oak owners apps/web/src/app.ts --json     # `path_rule`: the deepest rule covering a path
-oak owners --branch --json                # what the current branch touches
+oak access [--repo OWNER/NAME] --json     # visible path_rules
+oak owners PATH --json                    # deepest path_rule
+oak owners --branch --json                # touched_boundaries ({path, owner_team, changed_files})
 ```
 
-Path rules are edited in the repo's Settings → Access on the web, or over the
-API, never in a commit. Principals are `@group/name`, `@name` for one person, `*` for every
-repo reader and `@public` for anyone; `@team/name` still reads as
-`@group/name`.
+`oak finish --json` and `oak merge --json` include the same `impact` block when boundaries exist.
 
 ### Encrypted paths
-
-A rule can be **encrypted**: its files and their names are encrypted on this
-machine before they are sent. Rows and entries in an encrypted path carry
-`"encrypted": true`; `oak status --json` lists the paths in
-`encrypted_paths`.
+Client-encrypted files and names (`"encrypted": true`, `status --json` lists `encrypted_paths`):
 
 ```bash
-oak crypt status --json                   # each path: unlocked here? key version, key holders
-oak crypt add DIR --owner GROUP --json    # make a path encrypted (before it is on main)
-oak crypt grant DIR --json                # who is waiting, with fingerprints (grants nobody)
-oak crypt grant DIR --fingerprint FP      # the key, to a device a person has checked
-oak crypt revoke DIR @user --json         # take it back; new key version
-oak crypt rotate DIR [--rewrite] --json   # new key version; --rewrite recommits every file
-oak device init                           # this machine's key (also `oak crypt init`)
-oak device list|new|use|forget|remove     # your devices; a key for an agent; SSH or hardware keys
-oak crypt recovery show|set|clear --org ORG   # the organization's offline recovery key
-oak start "..." --unlock DIR              # a task in there: check it out in the worktree
-oak desc --private DIR "..."              # the note only key holders read
-oak start "..." --private DIR             # the summary as a note, with a generated branch name
-oak export DEST --decrypt DIR             # an export leaves encrypted paths out otherwise
+oak crypt status --json
+oak crypt add DIR --owner GROUP --json        # before DIR exists on main
+oak crypt grant DIR [--fingerprint FP] --json # list waiting devices, or grant checked FP
+oak crypt revoke DIR @user --json             # revokes + new key version
+oak crypt rotate DIR [--rewrite] --json
+oak device init|list|new|use|forget|remove    # also `oak crypt init`
+oak crypt recovery show|set|clear --org ORG
+oak start "..." --unlock DIR                  # check out encrypted DIR in worktree
+oak start "..." --private DIR                 # summary as encrypted note + generated branch name
+oak desc --private DIR "..."                  # encrypted note (only key holders read)
+oak export DEST --decrypt DIR                 # otherwise encrypted paths are omitted
 ```
 
-- Never copy anything from an encrypted path (contents, file names) into a
-  public place: another path, a branch name, the public description,
-  feedback. `oak commit` stops when a file leaves an encrypted path
-  (code `leaves_encrypted_path`); `--allow-decrypt` is for a person to decide.
-- A branch that changes only one encrypted path: `oak desc` keeps the whole
-  text as that path's note. A branch that also changes other files: the
-  description is public, so put the private part in `oak desc --private`.
-- `oak start` leaves encrypted paths out of the worktree (`left_out` in the
-  receipt). Pass `--unlock DIR` only when the task you were given is in there.
-- A key of your own comes in `OAK_DEVICE_KEY` or `OAK_DEVICE_KEY_FILE`; never
-  print either. `oak device init` registers it; a person then grants it.
-- Never grant, and never pass `--yes`, unless the person you work for told
-  you to and checked the fingerprint. Holding a key is their decision.
-- A locked folder is left out of the checkout; don't recreate it. `oak pull`
-  brings it in once it is granted.
-- `encrypted_path_locked` means this machine doesn't hold the key. Ask a key
-  holder; there is no way around it.
-
-### Impact: what a branch touches
-
-`oak owners --branch --json` is read-only. From the branch's changes
-(committed since the fork point, plus uncommitted work) it reports
-`touched_boundaries` (`path`, `owner_team` (the owner group), `changed_files`). The same `impact` block rides on `oak finish --json` and
-`oak merge --json`. It is absent in repos
-without boundaries.
+Rules:
+- **Never leak** encrypted contents or filenames into public paths, branch names, public descriptions, or feedback (`oak commit` blocks moves out with `leaves_encrypted_path`; `--allow-decrypt` is human-only).
+- Branches touching only one encrypted path store `oak desc` as that path's note; mixed branches have public descriptions (use `oak desc --private`).
+- `oak start` leaves encrypted paths out (`left_out`) unless `--unlock DIR` is passed for a task inside `DIR`.
+- Agent device keys come via `OAK_DEVICE_KEY` / `OAK_DEVICE_KEY_FILE` (never print); register with `oak device init`, then a human grants it. Never grant or pass `--yes` without explicit human instruction and fingerprint verification.
+- Locked folders are omitted; don't recreate them (`oak pull` fetches once granted). `encrypted_path_locked` has no workaround — ask a key holder.
 
 ### Partial checkouts (views)
-
-`oak clone ORG/REPO --path DIR` (repeatable or comma-separated) against a
-server with boundaries for the repo gives a **view**: those directories plus
-the spine `AGENTS.md`/`CLAUDE.md` files, and nothing else on disk or on the
-wire. The checkout records the view and every later command (pull, push,
-merge, `oak ls --remote`, …) sends it, so commits stay view commits locally
-while the server lands full commits that keep everything outside the view
-intact. Elsewhere `--path` makes an ordinary sparse cone (see below).
+`oak clone ORG/REPO --path DIR` against a boundary-enabled server creates a **view** (requested dirs + spine `AGENTS.md`/`CLAUDE.md` only). Commits stay view-scoped locally; server lands full commits preserving everything outside the view. Prefer one checkout holding all directories a task touches.
 
 ```bash
 oak clone acme/mono --path apps/web --path libs/ui
-oak sparse show --json            # in a view: include/exclude prefixes, spine files
-oak sparse add libs/shared        # widen
-oak sparse remove apps/web/legacy # narrow; part of an included dir becomes an exclude
+oak sparse show --json               # include/exclude prefixes, spine files
+oak sparse add libs/shared           # widen (re-acquires checkout)
+oak sparse remove apps/web/legacy    # narrow (adds exclude)
 ```
 
-Prefer **one checkout holding every directory the task touches** (one
-checkout, one branch, one merge) over several.
-
-Changing a view's directories changes every commit hash, so it re-acquires
-the checkout (a clone of the same repo and branch next to it, at the same
-history depth; the server leaves out the directories the checkout already
-holds and they're copied locally) and moves over only the files that differ;
-files already in place are left alone. It **refuses** while there are
-uncommitted or untracked files (exit 4) or commits the server doesn't have —
-commit and `oak push` first. `oak sparse disable` refuses in a view: clone the
-repo without `--path` for a full checkout.
+Changing a view re-acquires the checkout (reusing unchanged local files); refuses (exit `4`) on dirty/untracked files or unpushed commits. `oak sparse disable` is refused in a view (re-clone without `--path`).
 
 ### path_outside_view
+Writing outside a view causes `oak commit` to exit `4` with `path_outside_view`, `outside_view.paths`, and `recommended_next_commands` (e.g. `oak sparse add libs/ui`). Run those instead of recreating files elsewhere.
 
-A file written outside a view can't be committed: `oak commit` exits 4 with error code `path_outside_view`,
-an `outside_view` block (`paths`) and `recommended_next_commands` such as
-`oak sparse add libs/ui`. Run those; don't work around it by recreating
-files elsewhere. Build errors about a missing sibling directory are the same
-signal.
-
-### Peeking at the remote without widening your checkout
-
-To decide whether you need another directory at all, read it on the server.
-These are read-only, permission-filtered (a path you can't read is simply
-absent) and never change refs, the cone or the working tree:
-
+### Peeking at the remote without widening
+Read-only, permission-filtered (unreadable paths absent), no checkout mutation:
 ```bash
-oak ls --remote libs/auth --json            # a directory at main (--rev BRANCH|HASH)
-oak cat --remote libs/auth/README.md        # one file, hash-verified against the pinned commit
+oak ls --remote libs/auth [--rev BRANCH|HASH] --json  # verified: false (redacted by server)
+oak cat --remote libs/auth/README.md                  # hash-verified bytes
 ```
-
-Listings are redacted by the server, not hash-verified (`verified: false`);
-`oak cat --remote` bytes are verified. There is no server-side search: to
-search code, grep a clone.
+No server-side search — grep a clone instead.
 
 ## Marks
 
 ### oak mark SUBCOMMAND [--repo ORG/REPO] [-r URL] [--json]
-A mark is a named pointer to a commit on `main`, one per thing that deploys or
-releases (`server-prod`, `cli`). A machine follows it: it checks each change
-under the mark's paths, moves the mark when the check passes, and deploys
-the move. Marks live on the server.
+Named server-side pointer on `main` per deployable/release:
 
 ```bash
-oak mark list --json                       # name, commit, behind, owner_group, paths, can_move
-oak mark show server-prod --json           # + current_move (mover, note)
-oak mark create web --path services/web,libs/ui --owner-group web   # org owners/admins
-oak mark move web main --note "redeploy" --json
-oak mark rollback web 1d9e0c77 --json      # admins, or owners with --allow-group-rollback
-oak mark moves web -n 20 --json            # moves, newest first, with its log at each
-oak mark log web --json                    # its logs, newest first: what was done with it
-oak mark log web 3f2a8b1c                  # its log at one commit, in full
-oak mark log web --body "held: migration first"   # write one (at the mark's commit by default)
-oak mark list --changed --json             # marks whose folders changed at main's head
-oak mark pause web --note "bad config"     # stop change events; `oak mark resume web`
-oak mark follow web --check test.sh --run deploy.sh [--dir DIR] [--once] [-- ARGS]
-oak mark follow --match 'web-*' --jobs 8 --check test.sh --run deploy.sh   # many marks
-oak mark watch web [--log] [--timeout S] [--json]   # follow its run; exit 0 passed/live, 1 failed
+oak mark list [--changed] --json           # name, commit, behind, owner_group, paths, can_move
+oak mark show MARK --json                  # + current_move + in-progress run
+oak mark create MARK --path DIRS --owner-group G  # org owners/admins
+oak mark paths MARK PATH...                # update watched paths (admins)
+oak mark move MARK COMMIT [--note TEXT] --json    # forward along main only (same commit = redeploy)
+oak mark rollback MARK COMMIT --json       # admins, or owners with --allow-group-rollback (pauses if paths set)
+oak mark pause|resume MARK [--note TEXT]   # stop/restart change events (owners)
+oak mark moves MARK [-n 20] --json         # move history with logs
+oak mark log MARK [COMMIT] [-n N] [--body TEXT|--body-file F] [--url U] [--move-id ID] --json
+oak mark follow MARK|--match 'PAT' [--jobs N] [--check S] [--run S] [--dir D] [--once] [-- ARGS]
+oak mark watch MARK [--log] [--timeout S] [--json] # exit 0 pass/live, 1 fail/timeout
 ```
 
-- `move` is forward only along `main`'s first parents (the same commit again
-  is allowed, to redeploy); a commit off `main` is refused. Commits: `main`,
-  a full hash, or a unique prefix (7+).
-- Moving takes the owner group (org agents on it count), or any writer
-  for a mark with no owner group. An API key needs the `write` or the
-  `release` scope (a deploy machine's org agent key: `read,release`).
-- `--follower AGENT` lists who follows it: only followers get
-  `OAK_REPO_ID`, and write its logs with a read-only key; they can't move
-  it. A create move is never deployed.
-- `follow --run` deploys each move: it checks the commit out into the work
-  dir (a clone made the first time), runs the script with `OAK_COMMIT`, `OAK_MARK`,
-  `OAK_MOVE_ID`, `OAK_MOVE_KIND`, `OAK_LINE` and `OAK_REPO_ID`, and files the
-  mark's log there: "deploying (move #N …)", then "live (move #N)" or
-  "failed (move #N)" followed by the output's tail. Newest move
-  wins; the state file makes restarts safe. `--once` exits after one event (0
-  when none came). Under `--json` the script's stdout goes to stderr.
-- Scripts mark steps with `::step <name>` lines. While one runs, the
-  follower replaces its log every ~5 s and at each step:
-  `checking 3f2a8b1c: test, 6m of ~13m` (estimate from the last passing
-  run), the steps with their times, and the last 200 lines. Final logs
-  keep the words above. `oak mark watch MARK` prints each step as it starts
-  (or why a change waits: follower offline, queued behind a commit) and
-  exits 0 when the run passes or goes live, 1 when it fails or `--timeout`
-  passes; under `--json`, events are JSON lines on stderr and one document
-  goes to stdout. `oak mark show` includes the run in progress.
-- A mark with paths (`--path`, `oak mark paths MARK PATH...`, admins) sends
-  **change events** when main's head holds something different under them
-  (`changed: true` in `list`/`show`). `follow --check SCRIPT` then checks the
-  head out, runs the check with `OAK_EVENT=change`, `OAK_COMMIT`,
-  `OAK_INPUTS` and `OAK_MARK_PATHS`, and moves the mark there when it exits 0
-  (then `--run` deploys that move), or logs "failed (change)" and leaves
-  the mark on its last good commit. Each change runs once; the next change
-  tries again. The follower's credential must be allowed to move the mark.
-  When the deploy of its own move fails, it rolls the mark back (pausing it)
-  or, without rollback rights, pauses it. Without `--check` changes are
-  ignored; without `--run` a pass only moves the mark.
-- `pause` (owners) stops change events, `resume` restarts them; a rollback of
-  a mark with paths pauses it. `--match PATTERN` (`*` wildcard) follows every
-  matching mark in one long-poll, each in `<DIR>/<MARK>` (default
-  `./oak-marks`), up to `--jobs` scripts at once; `--once` handles one round
-  and prints `handled[]` and `failed[]`.
-
-- **Mark logs** (`oak mark log MARK [COMMIT]`) are what was done with a
-  mark at a commit: one per mark and commit, free text whose first line is
-  the headline; the next one there replaces it, and over 64 KiB its start and
-  end are kept. With `--body`/`--body-file` (`-` for stdin) it writes one
-  (`--url`, `--move-id` go with a body); with only COMMIT it shows that one
-  (`log` is null when there is none); with neither it lists the mark's logs
-  (`logs[]` with `mark`, `commit`, `headline`, `body`, `url`, `move_id`,
-  `author`, `updated_at`; `-n` for how many). Whether a commit passed is the
-  mark's move, not a log: read logs, move marks. `oak mark moves MARK` lists
-  the moves (what `oak mark log` listed before); `oak report` and `oak mark
-  report` are gone and point here.
+- Commits: `main`, full hash, or unique ≥7-hex prefix. Moving needs owner group (or any writer if unowned) and `write`/`release` API scope. `--follower AGENT` grants `OAK_REPO_ID` and log-writing on a read-only key (cannot move). Create moves are never deployed.
+- `follow --run` checks out each move, runs script with `OAK_COMMIT`, `OAK_MARK`, `OAK_MOVE_ID`, `OAK_MOVE_KIND`, `OAK_LINE`, `OAK_REPO_ID`, and logs `"deploying (move #N …)"` → `"live (move #N)"` / `"failed (move #N)"` + output tail (`--once` handles one event; `--json` sends script stdout to stderr). Scripts emit `::step <name>` for live ~5s progress updates (last 200 lines).
+- `follow --check` handles **change events** on path-scoped marks (`OAK_EVENT=change`, `OAK_COMMIT`, `OAK_INPUTS`, `OAK_MARK_PATHS`), moving the mark on exit `0` (then `--run` deploys) or logging `"failed (change)"`. Failed self-move deploys roll back + pause (or pause if no rollback rights). `--match` runs up to `--jobs` marks in `<DIR>/<MARK>` (default `./oak-marks`).
+- **Mark logs:** one per `(mark, commit)`, first line = headline, replaced on rewrite, >64 KiB keeps start + end. Passing is recorded by moving the mark, not by a log (`oak report` / `oak mark report` were removed).
 
 ## Sites
 
 ### oak page SUBCOMMAND [--repo ORG/REPO] [-r URL] [--json]
-Oak Pages: static sites served at `https://NAME.oak.page/` from a folder of a
-repo's `main` branch. Names are globally unique DNS labels (lowercase letters,
-digits, inner `-`, max 63, no `--` at characters 3-4); one repo can have many
-sites. The repo defaults to the current checkout's. `--json` prints the
-server's JSON unchanged.
+Static sites at `https://NAME.oak.page/` from a folder on `main` (globally unique DNS label: lowercase/digits/inner `-`, ≤63 chars, no `--` at chars 3–4; `--json` passes server JSON through; bad name exits `2`, server error exits `6`):
 
 ```bash
-oak page check docs                       # is the name free? (exit 1 when taken)
-oak page create docs --dir public --spa   # prints https://docs.oak.page/
-oak page list [--org ORG]                 # this repo's sites, or an organization's
-oak page show docs
-oak page set docs --dir site --no-spa
-oak page set docs --password-user ann --password-file pw.txt   # or --no-password
-oak page rename docs handbook
-oak page deploys docs
-oak page redeploy docs                    # exit 1 if the deploy fails
+oak page check|create|show|set|rename|deploys|redeploy|rollback|rm NAME ...
+oak page list [--org ORG]
+oak page create docs --dir public --spa
+oak page set docs --password-user ann --password-file pw.txt  # or --no-password
 oak page rollback docs [--to ID]
-oak page rm docs --yes
-oak open --page docs                      # open https://docs.oak.page/
+oak open --page docs
+oak page domain add|verify|list|primary|rm SITE DOMAIN [--off] [--yes]
 ```
 
-Custom domains: a site can also answer on domains the org owns. `add` prints
-two DNS records: a TXT record at `_oak-pages.DOMAIN` that proves ownership
-(keep it; the server re-checks daily and drops a domain whose record has been
-gone a week) and a CNAME to `domains.oak.page` (ALIAS/flattened CNAME for an
-apex). `verify` exits `1` until the TXT record is visible. Making a domain
-primary redirects the site's other addresses to it. Org owner/admin only; up
-to 5 per site.
-
-```bash
-oak page domain add docs docs.example.com      # prints the TXT + CNAME records
-oak page domain verify docs docs.example.com   # exit 1 while the TXT record is missing
-oak page domain list docs [--json]             # state, records, live DNS
-oak page domain primary docs docs.example.com  # --off to stop redirecting
-oak page domain rm docs docs.example.com --yes
-```
-
-Server errors exit `6` with the server's message; bad names exit `2`.
+Custom domains (org owners/admins, ≤5/site): `add` prints TXT (`_oak-pages.DOMAIN`, re-checked daily, dropped if absent 7 days) + CNAME (`domains.oak.page`; ALIAS/flattened for apex). `verify` exits `1` until TXT is live; `primary` redirects other addresses.
 
 ## Retention
 
-A repo can keep only the newest versions of the files under a directory.
-Older versions keep their commits, trees
-and history, so every hash still verifies, but the server stops serving
-their content and later reclaims the storage. Content that an open branch
-head or a file outside the rule still uses is always kept, so the current
-tree is never affected.
+Keeps only the newest N versions of files under a directory (commits/trees stay intact so hashes verify; open branch heads and non-matching files are never expired).
 
-### oak retention [list|set|remove] [--repo ORG/REPO] [-r URL] [--json]
 ```bash
-oak retention --json                       # the rules, what they expired, can_edit
-oak retention set build/out --keep 3       # newest 3 versions of each file under build/out/
-oak retention set / --keep 50              # a whole-repo rule; the deepest matching rule wins
-oak retention remove build/out             # expired versions come back unless already reclaimed
+oak retention [--repo ORG/REPO] --json
+oak retention set build/out --keep 3       # org owners/admins; deepest rule wins (/ for whole repo)
+oak retention remove build/out             # restores expired versions unless reclaimed
 ```
-Changing a rule needs an owner or admin of the repo's organization. Rules
-take effect on the server's next retention run (a change queues one).
 
-### Expired versions in clone, pull and diff
-Pull and clone send `retention_protocol=expired_v1`, and the server lists
-expired versions in `missing_content` with reason `retention_expired`. Oak
-records them with the known-lost content: clone and pull skip them and warn
-`N historical file version(s) are no longer stored on the server ...`,
-`oak switch`/`oak restore --source` to an old commit skip those files, and
-`oak diff` against such a version says the server no longer stores it.
-This is policy, not damage: don't `oak pull --force`, `oak doctor` or
-re-clone to "fix" it. Older Oak versions get an HTTP 409 asking them to
-upgrade (or to clone `--shallow`) when history they need has expired.
+- **Expired versions:** clone/pull send `retention_protocol=expired_v1`, skip `retention_expired` blobs with a warning; `switch`/`restore -s` skip them; `diff` notes they're unstored. Policy, not corruption — never `oak pull -f` or re-clone. Legacy clients get HTTP 409 (upgrade or `--shallow`).
 
 ## Repo health
 
-### oak doctor --repo ORG/REPO [-r URL] --verify metadata [--json]
-Inspect remote commit/tree/blob/mapping integrity. `--verify metadata` is the
-cheap structural mode. Physical `existence`/`bytes` modes require login;
-`--verify bytes` additionally requires `--depth` and an explicit
-`--max-chunks` or `--max-bytes`. JSON may include non-fatal operator
-`advisories` for safely readable legacy trees above current write policy.
-JSON adds `outcome`: `verified` (exit 0), `failed` (exit 6), or `inconclusive`
-(exit 8 — the proof ran out of budget; narrow it with `--depth N`).
-
-### oak doctor blob HASH --repo ORG/REPO [-r URL] [--depth N [--branch NAME]] [--json]
-Platform-admin, target-only byte evidence. It is deliberately bounded at
-100,000 chunks / 256 MiB and reports truncation instead of adding an unbounded
-bypass; unrelated reachable blobs do not consume the target byte budget.
-Target history is bounded by the server's advertised profile (modern servers
-cover up to 100,000 reachable commits). If an older server's smaller history
-window is the only truncation, the command succeeds and prints the proven
-scope; pass `--depth N` (and optionally `--branch NAME`) to choose an explicit
-bounded primary-chain scope.
-
-### oak doctor compact
-Compact the local database: convert a database made by an older CLI to the
-compact storage format and reclaim space.
+- `oak doctor --repo ORG/REPO [-r URL] --verify metadata|existence|bytes [--depth N] [--max-chunks N|--max-bytes N] [--json]` — remote integrity check (`existence`/`bytes` require login; `bytes` requires `--depth` + cap). `outcome`: `verified` (`0`), `failed` (`6`), `inconclusive` (`8`, narrow `--depth`). May include non-fatal `advisories`.
+- `oak doctor blob HASH --repo ORG/REPO [-r URL] [--depth N [--branch NAME]] [--json]` — platform-admin target byte evidence (bounded at 100k chunks / 256 MiB; up to 100k reachable commits on modern servers).
+- `oak doctor compact` — compact/upgrade local SQLite database.
 
 ## More
 
-### oak import PATH --repo ORG/REPO [-r REMOTE] [--scratch DIR] [--window-commits N] [--window-mb N] [--dry-run] [--json]
-Publish a git repository's history to a new server repository one window at
-a time, with no local Oak copy (disk stays around one window). Re-run the same
-command to resume after an interruption. The repo must have no history of its
-own. Then `oak clone ORG/REPO --shallow`. `--dry-run` converts and reports
-what would be sent, with per-phase timings, without contacting the server.
-When it finishes, the git-to-Oak commit map (`GIT_OID OAK_HASH` per line) is
-kept beside the scratch directory (`commit_map` in the receipt). Oak keeps a
-merge's first two parents, so commits reachable only through an octopus
-merge's later parents are left out (`octopus_only_commit_count`). Large
-uploads are sent zstd-compressed (`OAK_PUSH_COMPRESSION=off` to disable);
-servers that can't read that get them uncompressed.
+- `oak import PATH --repo ORG/REPO [-r REMOTE] [--scratch DIR] [--window-commits N] [--window-mb N] [--dry-run] [--json]` — windowed git→Oak server import with no local Oak copy (re-run to resume; target repo must be empty; writes `commit_map` beside scratch dir; keeps first two merge parents, reporting `octopus_only_commit_count`; zstd-compressed unless `OAK_PUSH_COMPRESSION=off`).
+- `oak export DEST [-b BRANCH] [--git-branch NAME] [-f]` — replay branch into git via `git fast-import` (deterministic IDs, preserves author/message/timestamp/same-branch merge parents, ignores `.gitignore`/hooks/signing).
+- `oak environment [--json]` (alias `oak env`) — binary's env-var registry (secrets as presence only, URLs sanitized) + update-check config.
+- `oak open [--page NAME] [--print|--json]` — open repo or Oak Pages site.
+- `oak feedback [-m TEXT|--file FILE]` — send feedback (`-m`/`--file` required unattended, else exit `2`; JSON `{"status":"ok"}`).
+- `oak completions [--install] [SHELL]` — print or install bash/zsh/fish completions.
+- `oak upgrade [-f]` — signature-verified self-upgrade from `OAK_URL` (single release line).
+- `oak skill install [--global]` / `status` / `show [FILE]` — manage bundled agent skill.
 
-### oak export DEST [-b BRANCH] [--git-branch NAME] [-f]
-Write the branch's history into a new **git** repo (via `git fast-import`)
-and check it out, preserving author, message and timestamp; same-branch
-merges keep both parents, so an imported git history exports back to the same
-commit ids. Every tracked file is written regardless of `.gitignore`, hooks or
-signing config. `-f` writes into a non-empty DEST; in an existing git repo it
-overwrites that branch and leaves the working tree alone. The documented
-escape hatch off Oak.
-
-### oak environment [--json]  (alias: oak env)
-Every environment variable Oak itself reads plus the known dependency-honored
-ones (`read_by: "dependency"`: `HTTP(S)_PROXY`, `ALL_PROXY`, `NO_PROXY` and
-lowercase forms, `HOME`, `TMPDIR`), whether each is set, and its effective
-value (secrets such as `OAK_API_KEY` as presence only; URLs and URL lists with
-userinfo/query stripped), plus background network behaviour: the once-per-24h update check
-(endpoint, 2 s timeout, when it is skipped, last check). Local only.
-
-### oak open [--page NAME] [--print|--json]
-Open the repo on the server in a browser, or with `--page NAME` the Oak
-Pages site at `https://NAME.oak.page/` (JSON `target: "pages_site"`).
-
-### oak feedback [-m TEXT|--file FILE]
-Send feedback to the Oak team. Non-interactive callers must pass `-m` or
-`--file` (`-` for stdin); otherwise the command exits 2. JSON: `{"status": "ok"}`.
-
-### oak completions SHELL / oak completions --install [SHELL] / oak upgrade [-f]
-Shell completions: print the script, or `--install` it into the shell's
-completions directory (bash, zsh, fish; shell from `$SHELL` if not named),
-printing any startup-file line still needed without editing the file.
-Self-upgrade: `oak upgrade` installs the latest release from oak.space
-(`OAK_URL`), after checking its signature. There is one release line;
-`-f` skips the confirmation.
-
-### oak skill install [--global]
-Install this agent skill into the repo's `.claude/skills/` (or
-`~/.claude/skills/` with `--global`). Re-run after `oak upgrade` to refresh it.
-
-`oak ci` and `oak workflow` were removed with Oak CI: they print one line
-saying so and exit non-zero. Marks replaced them ([Marks](#marks)).
-
-Removed duplicates print the replacement and exit 2: `oak checkout` (use
-`oak switch -d`), `oak rev-parse` (`oak hash`), `oak info` (`oak status
---json`), `oak archive` (`oak export`), `oak branch close` (`oak close`).
-`oak file inspect`, `oak blob info` and `oak maintenance compact` moved under
-`oak doctor`.
+Removed commands: `oak ci`/`oak workflow` (replaced by [Marks](#marks)), `oak checkout` (`oak switch -d`), `oak rev-parse` (`oak hash`), `oak info` (`oak status --json`), `oak archive` (`oak export`), `oak branch close` (`oak close`), `oak file inspect`/`oak blob info`/`oak maintenance compact` (moved under `oak doctor`).

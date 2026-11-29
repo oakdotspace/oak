@@ -1,321 +1,118 @@
 # Machine-readable output and automation
 
-Oak's `--json` output is a stable surface agents may build durable habits on.
+Oak's `--json` output is a stable contract for agents and scripts.
 
-## The contract
+## Contract
 
-- **Schemas are append-only within a `schema_version`.** New fields may
-  appear at any time; existing fields are never removed, renamed, or changed
-  in meaning without a `schema_version` bump. Parse leniently: ignore fields
-  you don't recognize.
-- **Absent means default.** Optional fields are omitted at their default
-  value (e.g. missing `category` means `"source"`, missing
-  `binary_or_large` means `false`).
-- **Every payload is self-describing.** `recommended_next_commands` contains
-  exact invocations for the natural next step — prefer running one of those
-  over guessing flags. Paged payloads carry a `changed_files_page` block with
-  `next_offset` and a ready-to-run `next_page_command`.
-- **Budgets are explicit.** Hunk-emitting output honors `--max-bytes`; when
-  truncated the payload says so (`hunks_truncated: true`, per-file
-  `patch_omitted: true`) and names the command that fetches the rest.
-  `patch_omitted_reason` separates `byte_budget` (rerun that path without the
-  cap) from `missing_blob` (local bytes absent; use the `--remote` variant),
-  `remote_content_budget`, `remote_content_unavailable`, `fork_unavailable`
-  and `merge_prediction_unavailable`. Only omissions a rerun can fix get a
-  per-file command; one missing file never hides later patches.
-- **Unavailable content is explicit.** A file summary with
-  `content_unavailable_reason: "missing_blob"` and `stats_available: false`
-  has unreadable object bytes. It does not imply binary or large content.
-  Branch hunks use historical objects; missing bytes never come from the
-  current checkout as a substitute.
-- **Kept spellings are explicit.** Where a volume treats two spellings as
-  one name but will not respell a file in place (NFC/NFD on case-sensitive
-  APFS), an update leaves the tracked file under its old spelling. Any JSON
-  document of a command that updated the tree then carries
-  `kept_spellings: [{"on_disk", "tracked"}]`, listing only the pairs that
-  update kept; `oak status --json` lists the complete set while they last
-  (those `renamed`, or, once edited, `added` + `deleted`, entries are not your
-  renames). Absent means none, for `status --json` only: an update receipt
-  omits pairs kept by earlier updates. A plain `oak commit` and
-  `oak commit --push` refuse (`dirty_worktree`, with `kept_spellings`) rather
-  than record the old spelling back; `oak finish` reports
-  `error.code: "finish_phase_failed"` with `kept_spellings` at top level.
-  First respell with two `mv`s via a temporary name (the refusal and
-  `oak status` print one per kept entry, up to 20). `oak commit <paths>` is
-  safe only for paths outside the kept spelling.
-- **Comparison identity matters.** Unknown `--against` branches error.
-  Missing or disconnected ancestry produces `contribution_unavailable`
-  lineage evidence (or an incomplete-data error), never invented additions
-  against an empty tree. Use explicit tree mode for a snapshot comparison
-  without a contribution claim. A complete initial local history against
-  unborn main can legitimately use an empty baseline.
+- **Append-only schemas:** within a `schema_version`, fields are only added, never removed/renamed/redefined. Ignore unknown fields.
+- **Absent means default:** e.g. omitted `category` = `"source"`, omitted `binary_or_large` = `false`.
+- **Self-describing:** follow `recommended_next_commands` rather than guessing flags. Paged payloads include `changed_files_page` (`next_offset`, `next_page_command`).
+- **Explicit budgets:** hunk commands honor `--max-bytes`, flagging truncation (`hunks_truncated: true`, per-file `patch_omitted: true`) and `patch_omitted_reason` (`byte_budget`, `missing_blob`, `remote_content_budget`, `remote_content_unavailable`, `fork_unavailable`, `merge_prediction_unavailable`). Only rerunnable omissions emit a per-file command; one missing file never hides later patches.
+- **Unavailable content:** `content_unavailable_reason: "missing_blob"` + `stats_available: false` means unreadable object bytes (not binary/large). Branch hunks use historical objects, never the working tree as a substitute.
+- **Kept spellings (e.g. NFC/NFD on case-sensitive APFS):** when a volume won't respell in place, update receipts list `kept_spellings: [{"on_disk", "tracked"}]` for that update; `oak status --json` lists all current kept spellings (omitted only in `status --json` when empty). `oak commit` / `oak commit --push` refuse (`dirty_worktree` + `kept_spellings`), and `oak finish` fails with `error.code: "finish_phase_failed"` + top-level `kept_spellings`. Fix via two `mv`s through a temp name (up to 20 printed). `oak commit <paths>` is safe only for unaffected paths.
+- **Comparison identity:** unknown `--against` errors; missing/disconnected ancestry yields `contribution_unavailable` (or incomplete-data error), never fabricated additions against an empty tree (only an initial local history vs unborn `main` uses an empty baseline). Use `--mode tree` for snapshot comparisons.
 
 ## JSON-only commands
 
-These print one JSON document whether or not you pass `--json` (passing it
-is fine): `oak agent state`, `oak status --compact`, `oak log --remote`,
-`oak branch list|show --remote`, `oak branch review`, `oak branch triage`,
-`oak merge --dry-run`, `oak close --remote` and `oak push --plan`. Their
-failures are JSON documents too.
+Always emit one JSON document (with or without `--json`), including on failure: `oak agent state`, `oak status --compact`, `oak log --remote`, `oak branch list|show --remote`, `oak branch review`, `oak branch triage`, `oak merge --dry-run`, `oak close --remote`, `oak push --plan`.
 
-`oak branch list --remote` and `oak branch triage` cover open branches;
-pass `--status closed` or `--status all` for the others. The remote list is
-the 1,000 most recently active (`--limit N`); when more follow it carries
-`next_cursor` and the next page's command in `recommended_next_commands`
-(`--after CURSOR`), and `--all` reads every page.
-
-List commands print one object, never a bare array: `oak log --json` is
-`{"schema_version":2,"kind":"log","commits":[…]}` and `oak branch list
---json` (local or `--remote`) is `{"schema_version":2,"kind":"branch_list",
-"remote":…,"branches":[…]}`. Commit rows carry `description` (the branch
-description for a merge on main, else the first message line, else a file
-count).
+- `oak branch list --remote` and `oak branch triage` default to open branches (`--status closed|all` for others). Remote list caps at 1,000 most recently active (`--limit N`), with `next_cursor` + `--after CURSOR` in `recommended_next_commands`, or `--all` for every page.
+- List commands emit an object, never a bare array: `oak log --json` → `{"schema_version":2,"kind":"log","commits":[…]}`; `oak branch list --json` → `{"schema_version":2,"kind":"branch_list","remote":…,"branches":[…]}`. Commit `description` is the merge branch description on `main`, else first message line, else file count.
 
 ## Failures under --json
 
-`--json` is a property of the invocation. Whatever goes wrong — including a
-usage error the argument parser rejects before the command runs, and
-including commands that have no `--json` flag of their own — a failing
-`--json` invocation leaves **exactly one JSON document on stdout** and exits
-non-zero. (The error is not repeated on stderr; progress and warnings may
-still appear there.)
+Any failing `--json` invocation (including CLI parse errors and commands without `--json`) writes **exactly one JSON document on stdout** and exits non-zero (not repeated on stderr; progress/warnings may still appear on stderr):
 
 ```json
 {"schema_version":1,"error":{"code":"branch_not_found","message":"Branch not found: nope","conflict_paths":[],"recommended_next_commands":["oak branch list --json"]}}
 ```
 
-- `error.code` is one of a closed, append-only set of specific codes — never
-  `error`, `generic` or `unknown`. Key on it, not on `message`.
-  `remote_error` is the one coarse code: a remote/transport failure that has
-  not been classified further.
-- Usage errors (unknown flag, missing argument, conflicting flags,
-  `--json=true`) are `invalid_argument`, exit 2, `retryable: false`;
-  `message` is the parser's explanation.
-- `error.retryable` is present only where the answer follows from what the
-  failure is: `true` for `repo_locked`, `integrity_admission_busy`,
-  `worktree_capture_raced` and `description_stale` with state
-  `remote_unverified`; `false` for parser-rejected usage errors
-  and the other `description_stale` states. Absent means not known — in particular an `invalid_argument`
-  raised by a command (not the parser) says nothing about retrying.
-- `error.recommended_next_commands` are exact invocations that parse; ones
-  that need a checkout are only offered inside one.
-- **A document that reports a failing outcome carries the failure in it.**
-  When the command's own document is the evidence for the failure, the same
-  `error` object is its trailing top-level field and no second document is
-  printed:
-  - `oak merge --dry-run --json` exit 7 (`merge_prediction_uncertified`) or
-    5 (`merge_invariant_violation`): the full preview plus `error`. The
-    preview's `recommended_next_commands` and
-    `error.recommended_next_commands` are the same list.
-  - `oak pull --json` exit 5 (`conflict_detected`, with
-    the receipt's `conflict_paths`) or any other parent-sync failure: the
-    receipt plus `error`.
-  In both cases the document has one advice list: `error.
-  recommended_next_commands` repeats the document's top-level list.
-- So for the commands above and every envelope, a non-zero exit has
-  `error.code`. Two kinds of document are deliberately different:
-  - commands that answer through the exit code (`oak diff --exit-code`,
-    `--check`, `oak doctor file`, `oak close --remote`
-    with several branches): the document has no `error`; the code is the
-    answer;
-  - `oak doctor --json` exit 6/8: the report's `outcome` is the answer.
-- `oak feedback` keeps its own exit codes (usage 2, failed request 1).
+- **Key on `error.code`**, never `message`. Closed append-only set (never `error`/`generic`/`unknown`; `remote_error` is the only coarse transport code).
+- **Usage errors** (unknown/conflicting flags, missing args, `--json=true`): `invalid_argument`, exit `2`, `retryable: false`.
+- **`error.retryable`:** present only when known — `true` for `repo_locked`, `integrity_admission_busy`, `worktree_capture_raced`, `description_stale` (`remote_unverified`); `false` for parser usage errors and other `description_stale` states; absent otherwise.
+- **`error.recommended_next_commands`:** always parseable; checkout-requiring commands are only offered inside a checkout.
+- **Embedded errors:** when a command's own document is the evidence, `error` is its trailing top-level field (no second document) and `error.recommended_next_commands` mirrors the top-level list:
+  - `oak merge --dry-run --json` exit `7` (`merge_prediction_uncertified`) or `5` (`merge_invariant_violation`).
+  - `oak pull --json` exit `5` (`conflict_detected` + `conflict_paths`) or any parent-sync failure.
+- **Exceptions without `error`:** exit-code-answering commands (`oak diff --exit-code`, `--check`, `oak doctor file`, multi-branch `oak close --remote`), `oak doctor --json` exit `6`/`8` (`outcome` is the answer), and `oak feedback` (usage `2`, failed request `1`).
 
-Other codes:
-`branch_not_found`, `branch_already_exists`, `branch_closed`,
-`branch_is_server_only` (`oak switch main`), `commit_not_found`,
-`blob_not_found`, `manifest_not_found`, `group_not_found`, `no_commits`,
-`no_edits`, `repo_already_exists`, `invalid_hash`, `merge_failed`,
-`no_merge_in_progress`, `no_sync_in_progress` (`oak pull --continue|--abort`
-with nothing paused), `merge_invariant_violation` (5),
-`merge_prediction_uncertified` (7), `local_commits_not_in_remote_history`
-(5), `remote_commits_not_in_local_history` (5), `remote_moved`,
-`restricted_content`, `io_error`, `database_error`, `serialization_error`,
-`git_error`, `remote_repo_not_found` and `remote_repo_already_exists`
-(exit 6). `oak whoami` with no credential is `auth_required` (exit 6); with
-`OAK_API_KEY` set it asks the server whose key it is.
+Common `error.code` values: `branch_not_found`, `branch_already_exists`, `branch_closed`, `branch_is_server_only` (`oak switch main`), `commit_not_found`, `blob_not_found`, `manifest_not_found`, `group_not_found`, `no_commits`, `no_edits`, `repo_already_exists`, `invalid_hash`, `merge_failed`, `no_merge_in_progress`, `no_sync_in_progress`, `merge_invariant_violation` (5), `merge_prediction_uncertified` (7), `local_commits_not_in_remote_history` (5), `remote_commits_not_in_local_history` (5), `remote_moved`, `restricted_content`, `io_error`, `database_error`, `serialization_error`, `git_error`, `remote_repo_not_found` (6), `remote_repo_already_exists` (6), `auth_required` (6; `oak whoami` with `OAK_API_KEY` queries the server).
 
-Small receipts (`schema_version`, `kind`, the operation's own result,
-`recommended_next_commands`; progress goes to stderr):
+### Small receipts
+
+All carry `schema_version`, `kind`, operation fields, and `recommended_next_commands` (progress on stderr):
 
 | command | `kind` | fields |
 |---|---|---|
 | `oak init [PATH] --json` | `init` | `path`, `branch`, `imported_commit_count` (never prompts) |
-| `oak switch NAME --json` / `oak switch -c [NAME] --json` | `switch` | `branch`, `head`, `previous_branch`, `previous_head` (read back after the switch) |
-| `oak fetch --json` | `fetch` | `branch` (`main`), `head_before`, `head_after`, `updated`, `checkout_branch` (read back after the fetch) |
-| `oak pull --continue --json` | `pull_continue` | `branch` (whose paused sync was completed), `parent`, `head` (that branch's head after the sync commit), `checkout_branch` |
-| `oak reset [PATH] --force --json` | `reset` | `changed`, `reverted`, `deleted` (paths actually written back / removed; up to 200 each), `reverted_count`, `deleted_count`, `paths_truncated` |
-| `oak restore [PATHS] --force --json` | `restore` | same as `reset` |
+| `oak switch NAME\|-c [NAME] --json` | `switch` | `branch`, `head`, `previous_branch`, `previous_head` |
+| `oak fetch --json` | `fetch` | `branch` (`main`), `head_before`, `head_after`, `updated`, `checkout_branch` |
+| `oak pull --continue --json` | `pull_continue` | `branch`, `parent`, `head`, `checkout_branch` |
+| `oak reset [PATH] -f --json` | `reset` | `changed`, `reverted`, `deleted` (≤200 each), `reverted_count`, `deleted_count`, `paths_truncated` |
+| `oak restore [PATHS] -f --json` | `restore` | same as `reset` |
 | `oak split --plan FILE --json` | `split` | `branch`, `dry_run`, `written`, `branches` (`name`, `head`) |
-| `oak whoami --json` | `whoami` | `remote`, `username`, `device` (`name`, `fingerprint`, when there is one) |
-| `oak sparse set\|add\|remove\|disable --json` | `sparse` | `sparse`, `paths` (the stored scope, as `oak sparse list --json`) |
+| `oak whoami --json` | `whoami` | `remote`, `username`, `device` (`name`, `fingerprint`) |
+| `oak sparse set\|add\|remove\|disable --json` | `sparse` | `sparse`, `paths` |
 
-`oak status --reconcile --json` reconciles, then prints the ordinary status
-document. `oak reset`/`oak restore` cannot prompt under `--json` and refuse
-without `--force`; a reset or restore with nothing to do reports
-`changed: false` and empty lists. `oak switch --json` needs a name or `-c`.
+`oak status --reconcile --json` reconciles then prints status. `oak reset`/`restore` require `-f` under `--json` (no-op reports `changed: false`). `oak switch --json` requires `NAME` or `-c`.
 
 ## oak agent state
-
-A branch with no work and no description recommends `oak start "<summary>"`
-(`recommended_action.kind: start`).
 
 ```bash
 oak agent state --json --compact [--refresh]
 ```
 
-One document with the repo's current situation and the next useful agent
-actions — the "where am I, what now?" preflight. `--compact` omits
-null/default fields and redundant aliases; `--refresh` updates remote
-freshness fields first. Run it when entering an unfamiliar repo, after an
-error, or when resuming interrupted work.
+Preflight "where am I, what next?" document. `--compact` omits null/default fields; `--refresh` re-checks remote state. On an empty undescribed branch, `recommended_action.kind` is `start` (`oak start "<summary>"`).
 
 ## Non-interactive discipline
 
-These are interactive without flags and will hang or fail unattended:
-
-| command | non-interactive form |
+| interactive command | non-interactive form |
 |---|---|
 | `oak diff` (browser UI) | `oak diff --print` / `--stat` / `--name-only` / `--json` |
-| `oak switch` (picker) | `oak switch NAME` / `oak switch -c [NAME]` (`--json` for a receipt) |
-| `oak clone` (picker) | `oak clone ORG/REPO` (`--json` for one acquisition receipt) |
-| `oak reset` / `oak restore` (confirm) | add `-f` (`-f --json` for a receipt) |
-| first `oak push` of a new repo (org picker) | `oak push --repo ORG/REPO` |
+| `oak switch` (picker) | `oak switch NAME` / `oak switch -c [NAME]` |
+| `oak clone` (picker) | `oak clone ORG/REPO` |
+| `oak reset` / `oak restore` (confirm) | add `-f` |
+| first `oak push` of new repo (org picker) | `oak push --repo ORG/REPO` |
 
-## Scripting without parsing
+## Scripting & exit codes
 
-- `oak diff --exit-code` — exit 1 when differences exist, 0 when none (like
-  `git diff --exit-code`); predicted conflicts count as differences.
-- `oak diff --check` — exit 1 when added lines carry whitespace errors or
-  leftover conflict markers, 0 when clean.
-- Global exit codes: 0 success; 1 generic; 2 usage; 3 locked; 4 dirty tree;
-  5 conflicts; 6 network/server/auth; 7 merge prediction uncertified
-  (`merge_prediction_uncertified`, embedded in the dry-run document);
-  8 integrity proof inconclusive (a remote proof ran out of budget — not
-  evidence of missing content; JSON error code `integrity_inconclusive`, with
-  exact `recommended_next_commands`). An integrity proof the server would not
-  admit within the bounded wait is exit 6, code `integrity_admission_busy`.
-  A full clone whose server-issued admission token cannot fit the pull URL
-  (an older server with many branches) is exit 6, code
-  `clone_admission_token_too_large`; nothing is downloaded and the token is
-  never echoed. Its `recommended_next_commands` is the same invocation plus
-  `--shallow`, which is NOT an equivalent retry: it yields the newest commit
-  only, with no history. Run it only when a clone without history is
-  acceptable; a full clone needs the server upgraded. Never applied
-  automatically.
-- `oak status --porcelain` (alias `-s`) — stable compact changed-path rows.
-- `oak commit --json --quiet` — machine-readable checkpoint, silent no-op.
-- After a publish, `oak push`, `oak commit --push` and `oak finish` ask the
-  server whether the branch still merges into its parent.
-  Receipts carry `merge_check.status`: `clean`, `conflicts` (with
-  `conflict_files` and `recommended_next_commands`) or `unknown` (with
-  `reason`). Human output warns on stderr. The check is advisory: conflicts
-  do not change the exit code, because the push itself succeeded.
-- `oak push --json` on a commit with more than 128 new files or 64 MiB of new
-  content, against a server that has not activated `staged_v1`, first uploads
-  the new blobs in bounded requests (no branch or head changes) and then
-  publishes once. When the server offers neither, it exits 6 with
-  `error.code: push_capability_unavailable` before mutating anything; the
-  message names each measured total and its limit, and
-  `oak push --plan --json` reports the same under `publication_blocked` with
-  `transport: "unavailable"`. The commits stay local and publish unchanged
-  later; nothing needs to be discarded.
-- `oak push --json` receipts report what was transferred, from server
-  acknowledgements: `chunks_required` (unique chunks), `chunks_already_present`,
-  `chunks_uploaded`, `bytes_uploaded` (content bytes of the uploaded chunks).
-  A file under 10 MiB is one chunk; larger files are content-defined chunks,
-  identical on every transport, so an edit uploads only the chunks it
-  touched and an interrupted push resumes with only what the server never
-  acknowledged. On an interactive terminal a long transfer prints a progress
-  line to stderr every few seconds; like the spinner it is off for `--json`,
-  pipes and CI unless `OAK_PROGRESS=always`, and `OAK_PROGRESS=never`
-  silences it.
-- `oak push --json` — machine-readable publication receipt; the next offline
-  `oak agent state --json` uses its repository-bound local pushed-head receipt.
-  `--refresh` remains authoritative and durably replaces contradicted receipt
-  evidence, including when the remote branch was deleted. Exit 6 with
-  `publication_unconfirmed` means the request may have landed. Covered
-  branch-head publications also retain a local operation ID across restarts;
-  run `oak agent state --refresh --json --compact`. Observation never proves
-  actor causality or acknowledges the operation automatically.
+- `oak diff --exit-code` — exit `1` if diffs or predicted conflicts exist, `0` otherwise.
+- `oak diff --check` — exit `1` on whitespace errors or conflict markers in added lines, `0` if clean.
+- `oak status --porcelain` (`-s`) — stable compact rows; `oak commit --json --quiet` — silent no-op.
+- **Exit codes:** `0` ok · `1` generic · `2` usage · `3` locked · `4` dirty tree / interrupted update · `5` conflicts · `6` network/server/auth · `7` `merge_prediction_uncertified` · `8` `integrity_inconclusive` (budget exhausted, not corruption; follow `recommended_next_commands`).
+  - `integrity_admission_busy` (exit `6`): server did not admit integrity proof within bounded wait.
+  - `clone_admission_token_too_large` (exit `6`): full clone token exceeded pull URL on older server (nothing downloaded, token never echoed). Recommends `--shallow` (no history — NOT an equivalent retry; full clone needs server upgrade).
+- **Post-push merge check:** `oak push`, `oak commit --push`, and `oak finish` include advisory `merge_check.status` (`clean`, `conflicts` + `conflict_files` + `recommended_next_commands`, or `unknown` + `reason`); conflicts do not fail the exit code.
+- **Large pushes:** commits with >128 new files or >64 MiB new content against servers without `staged_v1` preload blobs in bounded requests then publish once. If neither is supported, exits `6` with `push_capability_unavailable` before mutating (`oak push --plan --json` reports `publication_blocked`, `transport: "unavailable"`).
+- **Transfer counts (`oak push --json`):** `chunks_required`, `chunks_already_present`, `chunks_uploaded`, `bytes_uploaded`. Files <10 MiB are one chunk; larger files use content-defined chunks so edits/resumes upload only unacknowledged chunks. Progress on stderr is off for `--json`/pipes/CI unless `OAK_PROGRESS=always` (`never` silences).
+- **Publication receipts:** offline `oak agent state --json` uses the local pushed-head receipt; `--refresh` authoritatively replaces contradicted evidence. Exit `6` with `publication_unconfirmed` retains a local operation ID across restarts — inspect via `oak agent state --refresh --json --compact` (observation never auto-acknowledges).
 
 ## Environment variables
 
-- `OAK_REMOTE` — override the stored remote URL for one invocation (same as
-  `-r`). A checkout's stored repository key is only sent to the origin
-  (scheme, host, port) that issued it; any other remote gets `OAK_API_KEY`
-  or that remote's own `oak login`, never this checkout's key. Oak API
-  requests never follow redirects. A key from an older client whose stored
-  remote is missing or unparseable is pinned as unbound on the first retarget
-  and never sent again; recover with `oak login --server <remote>` or a fresh
-  `oak clone`.
-- `OAK_API_KEY` — explicit credential for this invocation. It takes
-  precedence over every stored credential and is sent to **whatever server
-  the command targets**, including `-r` / `--remote` / `OAK_REMOTE`
-  overrides. Only set it for the server you intend to authenticate to.
-- `OAK_REPO` — `ORG/REPO` for `oak push --repo` (first-push linking without
-  a TTY).
-- `OAK_DIFF_TOOL` — replace the interactive diff browser with your own tool
-  over two materialized trees. The tool must block until done (the trees are
-  temporary), e.g. `OAK_DIFF_TOOL="code --wait --diff"`.
-- `OAK_BROWSER` — command `oak login` runs as `$OAK_BROWSER <url>` instead of
-  the system browser; a failing command (e.g. `OAK_BROWSER=false`) switches to
-  the manual `username:token` paste flow.
-- `OAK_NO_UPDATE_CHECK` — any value disables the update check. Otherwise, at
-  most once per 24 h and only after a command succeeds without structured
-  output, Oak synchronously asks `<OAK_URL or https://oak.space>` for the
-  latest release (`/api/releases/latest`; 2 s timeout) and may print an
-  upgrade hint on stderr. `--json` commands never run it, and it never
-  installs anything. This is Oak's only background network activity.
-- `OAK_PROBE_TIMEOUT_SECS` — per-request bound (1..=300) for read-only
-  diagnostics (`oak auth status`, `oak repo list`; default 20) and for the
-  main-head check in `oak start`, `oak switch -c`, `oak merge --dry-run`,
-  `oak agent state --refresh` (default 5). An invalid value is ignored and
-  each keeps its own default.
-- `OAK_UPLOAD_CONCURRENCY` / `OAK_DOWNLOAD_CONCURRENCY` — chunk transfer
-  concurrency for push / clone and pull. `OAK_PRELOAD_CONCURRENCY` — blob
-  preload requests in flight at once (default 3).
-- `OAK_ALLOW_PARTIAL_CLONE` — recovery only: skip blobs a broken server failed
-  to ship instead of erroring.
-- `OAK_DEVICE_KEY` / `OAK_DEVICE_KEY_FILE` — a device key (`oak device new`)
-  to open encrypted paths with. Secret: never print it.
-- `OAK_EMAIL` — `oak feedback` contact.
-- `OAK_TIMINGS` (timings), `OAK_LOG` (tracing filter), `OAK_PROGRESS`
-  (`always`/`never`/auto), `OAK_SPINNER`, `NO_COLOR`, `CLICOLOR_FORCE`, `CI`.
-- `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` / `NO_PROXY` (and lowercase
-  forms) are honored by Oak's HTTP client for every remote request.
-- `OAK_URL` (release API base for `oak upgrade` and the update check),
-  `OAK_TRUSTED_REMOTES` (tests).
+Prefer `oak environment --json` for the live binary registry (secrets as presence only).
 
-`oak environment --json` prints this registry from the binary itself, with
-each variable's current state (secrets as presence only) and the update-check
-state — prefer it over this list when versions differ.
+- `OAK_REMOTE` — override remote URL (`-r`). Stored repo keys are only sent to their issuing origin; redirects are never followed. Unbound legacy keys are pinned unbound on retarget (recover with `oak login --server <remote>` or re-clone).
+- `OAK_API_KEY` — explicit credential; overrides stored credentials and is sent to **whichever server is targeted** (including `-r`/`OAK_REMOTE`).
+- `OAK_REPO` — `ORG/REPO` for non-interactive first push.
+- `OAK_DIFF_TOOL` — blocking external diff tool over two temp trees (e.g. `"code --wait --diff"`).
+- `OAK_BROWSER` — `$OAK_BROWSER <url>` for `oak login`; failure (e.g. `false`) falls back to manual `username:token` paste.
+- `OAK_NO_UPDATE_CHECK` — disables the once-per-24h post-success update check (`<OAK_URL or https://oak.space>/api/releases/latest`, 2s timeout; never runs on `--json`; never auto-installs).
+- `OAK_PROBE_TIMEOUT_SECS` — per-request bound (`1..=300`) for diagnostics (default `20`) and main-head checks (default `5`).
+- `OAK_UPLOAD_CONCURRENCY`, `OAK_DOWNLOAD_CONCURRENCY`, `OAK_PRELOAD_CONCURRENCY` (default `3`).
+- `OAK_ALLOW_PARTIAL_CLONE` — recovery only: skip missing blobs on a broken server.
+- `OAK_DEVICE_KEY` / `OAK_DEVICE_KEY_FILE` — device key for encrypted paths (secret; never print).
+- `OAK_EMAIL` (`oak feedback`), `OAK_TIMINGS`, `OAK_LOG`, `OAK_PROGRESS` (`always`/`never`/auto), `OAK_SPINNER`, `NO_COLOR`, `CLICOLOR_FORCE`, `CI`, `OAK_URL`, `OAK_TRUSTED_REMOTES` (tests).
+- `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY` (and lowercase) are honored on all remote requests.
 
 ## Paging large diffs
 
-Progressive disclosure — summary first, then hunks, scoped as needed:
-
 ```bash
-oak diff <branch> --json                          # per-file summary
-oak diff <branch> --json --hunks --max-bytes 60000  # bounded patches
-oak diff <branch> --json --hunks -- path/to/file    # one file's full patch
-oak diff --json --changed-files-limit 50 --changed-files-offset 50  # page summaries
+oak diff <branch> --json                                          # per-file summary
+oak diff <branch> --json --hunks --max-bytes 60000                # bounded patches
+oak diff <branch> --json --hunks -- path/to/file                  # single file full patch
+oak diff --json --changed-files-limit 50 --changed-files-offset 50 # page summaries
 ```
 
 ## Large staged pushes
 
-`oak push` automatically batches a large outgoing closure under one staged
-session and publishes its head with one final compare-and-swap. On servers
-advertising `staged_budget_protocol: "window_v1"` along with the complete
-staged capability set, larger cumulative root-validation and blob budgets are
-available; each request still obeys the original bounded admission limits.
-The planner includes directory placements and parent-root validation when
-splitting commit windows. All other cumulative limits still apply.
-
-Older servers retain the original operation limits. An unsupported window
-endpoint fails without advancing the branch; the client does not switch
-protocols midway, rotate session IDs, or publish a partial history. A single
-snapshot that exceeds a request budget must be reduced; splitting it into
-another branch does not reduce that snapshot. An unconfirmed final publication
-still requires inspection using the receipt's reconciliation commands before
-retrying.
+`oak push` batches large outgoing closures under one staged session with a final compare-and-swap. Servers advertising `staged_budget_protocol: "window_v1"` allow larger cumulative root-validation and blob budgets while keeping per-request admission bounds; splitting commit windows accounts for directory placements and parent-root validation. Unsupported window endpoints fail without advancing the branch (no mid-flight protocol switch, session rotation, or partial publish). A single snapshot exceeding a request budget must be reduced (splitting branches does not shrink it). Unconfirmed final publications require reconciliation before retrying.

@@ -1,133 +1,102 @@
 # Working with agents
 
-Oak doesn't run agents; you bring your own, such as Claude Code, Codex, Cursor or a script. The CLI is made to be driven by a program as well as a person.
+Oak doesn't run agents; bring your own (Claude Code, Codex, Cursor, or a script). The CLI is built for programs as well as people.
 
 ## The model
 
-- **One branch per session.** Begin each agent run with `oak start "<summary>"`, which makes a worktree on a new branch. A session you don't like gets closed, and `main` never sees it.
-- **The agent writes the description.** Commits carry no message, so the agent's account of what it did goes in `oak desc`, and becomes the commit message on `main`.
-- **The agent publishes; you merge.** The agent ends with `oak finish`, which leaves its branch pushed. You [review](reviewing.md) and [merge](merging.md), or ask the agent to.
+- **One branch per session:** `oak start "<summary>"` creates a worktree on a new branch. Unused sessions can be closed without touching `main`.
+- **Branch descriptions as history:** commits have no message; the agent records what it did in `oak desc`, which becomes the squash-merge message on `main`.
+- **Agent publishes, human merges:** `oak finish` pushes the branch for you to [review](reviewing.md) and [merge](merging.md) (or ask the agent to merge).
 
 ## Install the agent skill
 
 ```bash
-oak skill install            # writes .claude/skills/oak-vcs/; commit it
-oak skill install --global   # or ~/.claude/ for every project on this machine
+oak skill install            # .claude/skills/oak-vcs/ (commit to share with collaborators)
+oak skill install --global   # ~/.claude/skills/oak-vcs/ (every project on this machine)
+oak skill status --json      # check whether installed copies are current or stale
+oak skill show [FILE]        # print SKILL.md (or e.g. commands.md) to stdout
 ```
 
-The `oak-vcs` skill is a `SKILL.md` plus reference files in the Agent Skills format. It teaches an agent to recognize an Oak repository (a `.oak/` directory and no `.git`), to use `oak` instead of `git`, and the workflow in these docs, including which commands need a terminal unless given a name or flag. Committed to the repository, every collaborator's agent picks it up.
+The `oak-vcs` skill (Agent Skills format) is bundled in the CLI, so it matches the installed version. It teaches agents to recognize `.oak/` repos, use `oak` instead of `git`, and pass non-interactive flags. After `oak upgrade`, check `oak skill status`.
 
-The skill is built into the CLI, so it matches the version that wrote it. After `oak upgrade`, `oak skill status` says whether each installed copy is `current` or `stale`.
-
-```bash
-oak skill status --json      # each copy (this repo, user-wide) and whether it matches this CLI
-oak skill show               # print SKILL.md to stdout; `oak skill show commands.md` for a reference file
-```
-
-For agents that read `AGENTS.md` rather than skills, `oak init` offers to write an `AGENTS.md` explaining Oak and a one-line `CLAUDE.md` that points at it. Any agent can run `oak skill show` to read the guide, and `oak docs PAGE` to read these docs.
+For agents that read `AGENTS.md` instead of skills, `oak init` offers to write `AGENTS.md` plus a one-line `CLAUDE.md` (`@AGENTS.md`). Any agent can run `oak skill show` and `oak docs PAGE`.
 
 ## Rules to give an agent
 
-If you'd rather put it in your own prompt or `AGENTS.md`, this is the core:
+Core rules for a system prompt or `AGENTS.md`:
 
 ```text
-This repo uses Oak (the `oak` CLI), not git. Never run git commands here.
-- Begin every task with `oak start "<summary>" --json`: a new worktree on a
-  branch from the latest main, described and pushed. Work in the worktree.
-- main lives on the server; never try to push to it.
-- `oak commit` takes no message. Describe the branch once with `oak desc "..."`;
-  it becomes the commit message on main, so write it for a reviewer.
-- Finish every task with `oak finish --desc-file <file> --json`.
-- If `oak pull` reports a conflict, resolving it is your next action:
-  `oak conflict status`, edit the listed files, `oak pull --continue`.
-- Don't run `oak merge` unless you were asked to land the branch.
-- Prefer --json output. Commands that open a UI or prompt (bare `oak diff`,
-  `oak switch` with no name, `oak clone` with no repo) need a terminal; use `oak diff --print`/`--stat`/`--json` and pass names.
-- `oak reset` / `oak restore` ask for confirmation; pass -f only after
-  `oak status` shows what you'd discard.
-- First push of a brand-new repo: `oak push --repo <org>/<name>`. Never guess the
-  org; ask if you don't know it.
+This repo uses Oak (`oak` CLI), not git. Never run git commands here.
+- Start every task with `oak start "<summary>" --json` (new worktree + branch from main, described and pushed). Run all task commands in that worktree.
+- `main` lives on the server; never push to it.
+- `oak commit` takes no message. Describe the branch with `oak desc "..."` (becomes the squash-merge message on main).
+- Finish with `oak finish --desc-file <file> --json`.
+- On `oak pull` conflicts: `oak conflict status`, edit listed files, `oak pull --continue`.
+- Don't run `oak merge` unless asked to land the branch.
+- Prefer `--json`. Avoid interactive commands: use `oak diff --print`/`--stat`/`--json`, and pass names to `oak switch` and `oak clone`.
+- `oak reset` / `oak restore` prompt; pass `-f` only after `oak status` confirms what will be discarded.
+- First push of a new repo: `oak push --repo <org>/<name>` (ask for the org if unknown).
 - Lost? Run `oak agent state --json --compact`.
 ```
 
-## Starting a task
+## Starting and syncing
 
 ```bash
-oak start "fix the auth redirect" --json   # --name BRANCH to choose the branch name
+oak start "fix the auth redirect" --json   # --name BRANCH to pick the branch name
 ```
 
-It makes a worktree beside your checkout, creates a branch there from `main`'s head named after the summary, sets the summary as the description, and pushes the branch. The receipt's first field, `worktree`, is where to work; `oak finish` there removes it. In a new repository the push waits until the [first push](quickstart.md) links it.
+Creates a sibling worktree on a new branch off `main`, sets the description, and pushes (in a new unlinked repo, push waits for the [first push](quickstart.md)). Work in the receipt's `worktree` path; `oak finish` removes it when done. Run `oak pull` to merge in updates from `main`.
 
-`oak pull` picks up changes on `main` while you work.
-
-## JSON
-
-Every command an agent needs takes `--json`:
+## JSON commands
 
 | Command | Use |
 |---|---|
-| `oak start "<summary>" --json` | Begin a task. The receipt names the worktree, the branch, and whether the push went through (`pushed`, `push_error`). |
-| `oak agent state --json --compact` | The repository, branch, what's changed, what's unpushed, and `recommended_next_commands`. |
+| `oak start "<summary>" --json` | Begin a task (`worktree`, `branch`, `pushed`, `push_error`). |
+| `oak agent state --json --compact` | Repo, branch, changes, unpushed state, `recommended_next_commands`. |
 | `oak status --json --compact` | Bounded working-tree status. |
-| `oak diff --json --hunks --max-bytes N` | The diff, with a byte budget. |
-| `oak commit --json`, `oak push --json`, `oak pull --json` | Receipts with what happened and what to do next. |
-| `oak finish --desc-file <file> --json` | Describe, checkpoint and publish in one step (below). |
-| `oak conflict status`, `oak conflict show --json` | Conflict state, file by file. |
-| `oak mark list --json` | Every [mark](marks.md), such as `server-prod`, and how far behind `main` it is. |
-| `oak ls`, `oak cat` with `--remote` | Read a path on the server without cloning ([remote-inspection](remote-inspection.md)). |
-| `oak branch triage --remote` | Score every open branch, for review. |
-| `oak docs --search WORDS --json` | Find the docs page that covers something. |
+| `oak diff --json --hunks --max-bytes N` | Diff with a byte budget. |
+| `oak commit --json`, `oak push --json`, `oak pull --json` | Receipts with next commands. |
+| `oak finish --desc-file <file> --json` | Describe, checkpoint, and publish in one step. |
+| `oak conflict status`, `oak conflict show --json` | Per-file conflict state. |
+| `oak mark list --json` | All [marks](marks.md) (e.g. `server-prod`) and how far behind `main` they are. |
+| `oak ls`, `oak cat` with `--remote` | Read remote paths without cloning ([remote-inspection](remote-inspection.md)). |
+| `oak branch triage --remote` | Score open branches for review. |
+| `oak docs --search WORDS --json` | Search docs pages. |
 
-Many results include `recommended_next_commands`, exact commands for the next step. Run one of those rather than guessing flags.
+Follow `recommended_next_commands` instead of guessing flags.
 
-Exit codes: `3` repository locked (retry), `4` working tree has changes, `5` conflicts, `6` network, server or sign-in. The table is in [cli](cli.md).
+Exit codes: `3` repo locked (retry), `4` dirty tree, `5` conflicts, `6` network/server/auth. Full table in [cli](cli.md).
 
-## Finishing a task in one command
+## Finishing a task
 
 ```bash
 oak finish --desc-file /tmp/desc.md --json
 ```
 
-`oak finish` first checks that it can publish, then sets the description, checkpoints uncommitted changes and pushes. If the check refuses, nothing has changed. If a later step fails, the JSON names the step that completed and the command to run next. In a worktree made by `oak start`, a finish that publishes everything then removes the worktree.
+Preflights, saves the description, checkpoints dirty files, and pushes. A failed preflight changes nothing; a failed later phase reports what completed and the next command. In a worktree created by `oak start`, a completed finish deletes the worktree.
 
 ### Unconfirmed publications
 
-Sometimes a push was sent but the reply never came, so nobody can tell whether it landed. `oak finish` and `oak push` report this as exit 6 with `publication_unconfirmed`, and give no command to retry, since a second push on a guess can duplicate or overwrite work. Check first:
+If a push reply is lost, `oak finish` / `oak push` exit `6` with `publication_unconfirmed` and no retry command (retrying blindly can duplicate or overwrite work). Inspect first:
 
 ```bash
-oak agent state --refresh --json --compact  # re-reads the server; shows interrupted publications
-oak branch show BRANCH --remote --json      # the head the server holds
+oak agent state --refresh --json --compact  # re-reads server; lists interrupted publications
+oak branch show BRANCH --remote --json      # head currently on the server
 ```
 
-If the server holds your commit, it landed. If it holds the old head, it didn't, and you can push again. The local record of the interrupted push stays, and holds back push and finish advice, until you remove it with `oak agent publication forget OPERATION_ID --acknowledge-unknown --json`, which accepts that its outcome stays unknown. Checking the server never removes it.
+If the server holds your commit, it landed; if it holds the old head, push again. The local interrupted-publication record blocks push/finish advice until cleared with `oak agent publication forget OPERATION_ID --acknowledge-unknown --json` (checking the server does not clear it).
 
 ## Keeping a branch mergeable
-
-An agent that should keep its pushed branch mergeable until someone merges it can wait on it:
 
 ```bash
 oak branch wait --json
 ```
 
-It returns when the branch is merged or closed, or when `main` moves and the branch no longer merges cleanly. On a conflict (exit 5, `"event": "conflicts"`), its `recommended_next_commands` are the fix: `oak pull`, resolve, `oak pull --continue`, test, `oak push`, and wait again. A move of `main` that merges cleanly needs nothing; `--on-main-move` reports those too. `--timeout SECONDS` returns `"event": "timeout"` for agents whose commands have a time limit.
+Holds until the branch is merged, closed, or conflicts with `main` (exit `5`, `"event": "conflicts"`). On conflict, run its `recommended_next_commands`: `oak pull`, resolve, `oak pull --continue`, test, `oak push`, and wait again. Clean moves of `main` keep waiting unless `--on-main-move` is passed. Use `--timeout SECONDS` (`"event": "timeout"`) when commands have time limits.
 
-## Other ways to work
+## Parallel agents
 
-- [MCP server](mcp.md) when your agent connects to a URL instead of running commands.
-
-## Credentials for unattended agents
-
-An agent on a server, in CI or in a container should use an API key instead of `oak login`:
-
-```bash
-export OAK_API_KEY=oak_...
-```
-
-Give an agent a key that can do no more than its job. A key for an agent works in one organization, reads and writes as a member of the groups you choose, and can push but never merge. An organization agent has a name of its own and reaches what its groups reach. See [api-keys](api-keys.md).
-
-## Running many agents at once
-
-Give each agent its own branch and its own working tree. Clone once, then start each task in a worktree beside the clone. A worktree is another checkout on its own branch, made without downloading what the clone already holds:
+Give each agent its own worktree (shares local objects without re-downloading):
 
 ```bash
 oak clone acme/web --shallow && cd web
@@ -139,20 +108,14 @@ wait
 oak branch triage --remote
 ```
 
-`oak worktree add DIR` makes one on a new branch named after the folder, `oak worktree list` shows them all, and `oak worktree remove DIR` deletes one once its work is pushed. A branch is checked out in only one worktree at a time; `oak switch` refuses a branch another worktree has.
+Manage worktrees with `oak worktree add DIR`, `oak worktree list`, and `oak worktree remove DIR`. A branch can be checked out in only one worktree at a time. See the [example session](example-session.md).
 
-The [example session](example-session.md) walks through this end to end.
+## Credentials, MCP, and feedback
 
-## Feedback from agents
-
-`oak feedback` sends us a bug or feature request from the terminal:
-
-```bash
-oak feedback -m "oak pull --json omits parent_head_after on fast-forward" --json
-```
-
-Without `-m` or `--file` it opens your editor, or fails when there's no terminal.
+- **Unattended credentials:** export `OAK_API_KEY=oak_...` instead of `oak login`. Scope agent keys to one org and only the needed groups; agent keys can push but never merge. See [api-keys](api-keys.md).
+- **MCP:** connect URL-based agents via the [MCP server](mcp.md).
+- **Feedback:** `oak feedback -m "message" --json` (or `--file`; fails without `-m`/`--file` when non-interactive).
 
 ## Privacy
 
-Oak makes no AI calls on your behalf and doesn't train on your code. Whatever agent you bring is its own integration, with its own data policy.
+Oak makes no AI calls on your behalf and does not train on your code. Any agent you bring uses its own integration and data policy.

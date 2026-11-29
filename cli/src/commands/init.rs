@@ -299,51 +299,45 @@ fn oak_agents_md_contents(branch_name: &str) -> String {
     format!(
         r#"# Oak repository
 
-This project uses [Oak](https://oak.space) for version control, not Git.
-Do not run `git` commands here. Use `oak`.
+This project uses [Oak](https://oak.space), not Git. Do not run `git` commands here; use `oak`.
+Full guide: `oak skill install` or `oak skill show`.
 
-For the full guide, install the agent skill (`oak skill install`) or read it
-with `oak skill show`.
-
-## Every task
+## Task workflow
 
 ```bash
-oak start "<one-line task summary>"   # new branch from latest main, described and pushed
-# ...work, `oak commit` as you go...
-oak pull                              # merge in the latest main; on a CONFLICT: `oak conflict status`, fix, `oak pull --continue`
-oak diff --branch --stat              # confirm the branch changes only your files
-oak finish --desc-file <file> --json  # describe, checkpoint, publish
+oak start "<one-line task summary>" --json  # new sibling worktree + branch from main, described & pushed
+cd <worktree>                               # run all task commands inside the worktree
+oak commit                                  # local checkpoint (no -m)
+oak pull                                    # merge latest main; on CONFLICT: oak conflict status, fix, oak pull --continue
+oak diff --branch --stat                    # verify only your files changed
+oak finish --desc-file <file> --json        # describe, checkpoint, publish, remove worktree
 ```
 
-## How it differs from Git
+## Key differences from Git
 
-- No staging area: `oak commit` checkpoints every change (or the paths given).
-- Commits have no message (`-m` is refused). The branch description
-  (`oak desc "..."`) is the narrative and becomes the squash-merge message.
-- Commits stay local until `oak push`, `oak commit --push` or `oak finish`.
-- No stash: `oak switch -c NAME` carries uncommitted files to the new branch,
-  and `oak switch -c --clean` starts from fresh main without them.
-- Prefer `--json`: every payload lists `recommended_next_commands`.
-- Use the non-interactive forms: `oak diff --print` (bare `oak diff` opens a
-  browser UI), and always give `oak switch` a branch name.
+- **No staging area:** `oak commit [PATHS]` checkpoints everything (or given paths).
+- **No commit messages:** `-m` is refused; `oak desc "..."` is the branch narrative and squash-merge message.
+- **Local until published:** use `oak push`, `oak commit --push`, or `oak finish`.
+- **No stash:** `oak switch -c NAME` carries dirty files; `oak switch -c --clean` discards them from fresh `main`.
+- **Prefer `--json`:** responses include `recommended_next_commands`.
+- **Non-interactive forms:** use `oak diff --print`/`--stat`/`--json` (bare `oak diff` opens a browser UI) and always pass a name to `oak switch`.
 
-## Key commands
+## Common commands
 
 ```bash
 oak status --json --compact # what changed
-oak diff --print            # changes vs HEAD as text
+oak diff --print            # changes vs HEAD
 oak log -n 10               # history
-oak switch my-feature       # switch to an existing branch
-oak agent state --json      # where am I, and what next
+oak switch my-feature       # switch branch
+oak agent state --json      # current state and next commands
 ```
 
 Don't land your own work unless asked:
 ```bash
-oak merge                   # squash-merge this branch into main, on the server
+oak merge                   # squash-merge into main on the server
 ```
 
-You are on branch **{branch_name}** (parented onto `main`). Run
-`oak --help` for every command.
+Current branch: **{branch_name}** (parent: `main`). Run `oak --help` for all commands.
 "#,
         branch_name = branch_name,
     )

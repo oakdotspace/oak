@@ -1,213 +1,116 @@
 # Merging and marks
 
-Merging in Oak is a server-side squash of the current branch into `main`. The
-branch description becomes the merge message.
+Merging is a server-side squash of the branch into `main`; the branch description becomes the merge message. **Oak runs no code on the server before or after a merge:**
 
-**Oak runs none of your code on the server, before or after a merge.** The
-flow:
+1. Test locally.
+2. Sync and merge (`oak pull`, then `oak merge`).
+3. Deployables use **marks** followed by machines (`oak mark follow --check ... --run ...`) that test changes on `main`, move the mark on pass, and deploy the move.
+4. Fix breakages on `main` via a new `oak start "..."` branch.
 
-1. Test locally (the project's own test commands).
-2. Merge as soon as the branch is up to date with main (`oak pull`, then
-   `oak merge`).
-3. Each deployable thing has a mark that a machine follows
-   (`oak mark follow --check ... --run ...`): it tests each change on main,
-   moves the mark when the tests pass and deploys the move. See "Marks"
-   below.
-4. If something breaks on main, fix it on main: start a new task
-   (`oak start "..."`, which branches from main's head), fix, test locally,
-   merge.
-
-`oak ci` and `oak workflow` were removed with Oak CI; they print one line
-saying so and exit non-zero.
+`oak ci` and `oak workflow` were removed (print a notice and exit non-zero).
 
 ## oak merge
 
 ```bash
-oak merge [BRANCH]        # merge (defaults to current branch) into main
-oak merge --dry-run --json  # merge prediction certified against remote main; no push or file changes
-                            # (one head request; fetches main only if it moved; --offline: no request, exit 7)
-oak merge --json          # machine-readable server merge result
-oak merge --continue      # after resolving conflicts
-oak merge --abort         # abandon an in-progress merge
+oak merge [BRANCH]           # squash-merge into main (default: current branch)
+oak merge --dry-run --json   # certified merge prediction vs remote main (no push/writes; --offline skips check, exit 7)
+oak merge --json             # machine-readable server merge result
+oak merge --continue|--abort # resume or abandon a conflicted merge
 ```
 
-`--wait` is still accepted so older scripts keep
-working, but it does nothing: nothing on the server holds a merge back.
+`--wait` is accepted as a no-op for legacy scripts.
 
-**Agent norm: don't merge your own branch unless the user explicitly asked
-you to land it.** `oak push` / `oak finish` make work reviewable; `oak merge`
-changes main.
+**Agent norm:** never run `oak merge` unless explicitly asked. `oak push` / `oak finish` publish for review; `oak merge` mutates `main`.
 
 ## Marks
 
-A mark is a named pointer to a commit on `main` (or a root), one per thing
-that deploys or releases (`server-prod`, `cli`). Its follower checks each
-change under the mark's paths and moves it when the check passes. It moves
-forward along main only; rolling back takes a repo admin (or the owners,
-with `allow_group_rollback`). Its owner group's members move it; org agents
-on that group count.
+A mark is a named pointer on `main` per deployable/release (`server-prod`, `cli`). Moves forward along `main` only; rollback requires a repo admin (or owner group with `allow_group_rollback`). Owner-group members (including org agents on that group) may move it.
 
 ```bash
-oak mark list --json                          # each mark, its commit, how far behind main
+oak mark list --json                  # mark, commit, behind count
 oak mark show server-prod --json
-oak mark log server-prod -n 20 --json         # its logs: what was checked and deployed
-oak mark moves server-prod --json             # its moves, each with its log there
+oak mark log server-prod -n 20 --json # check/deploy logs
+oak mark moves server-prod --json     # move history with logs
 ```
 
-**Agent norm: never move, pause, resume or roll back a mark that deploys or
-releases (`server-prod`, `cli`) unless the user explicitly asked for that.**
-Its follower moves it when the checks pass.
+**Agent norm:** never move, pause, resume, or roll back a deploy/release mark unless explicitly asked.
 
-## Typical landing sequence (when asked to land)
+## Landing sequence (when asked to land)
 
 ```bash
-# test locally first: nothing runs on the server
-oak finish --desc-file /tmp/desc.txt --json   # describe + publish
-oak pull                                       # up to date with main
-oak merge --json                               # land it
+# test locally first
+oak finish --desc-file /tmp/desc.txt --json
+oak pull
+oak merge --json
 ```
 
-If push or merge reports an unconfirmed publication, inspect the exact remote
-branch with the emitted read-only command before deciding whether to retry.
+On an unconfirmed publication, inspect the remote branch with the emitted read-only command before retrying.
 
 ## Waiting until a branch lands
 
-`oak branch wait [BRANCH] [--timeout SECONDS] [--on-main-move] [--json]`
-holds a pushed branch (default: the current one) until it needs you or is
-finished, then prints one result. It long-polls the server, and each time
-main or the branch moves it asks the server's merge preview whether the
-branch still merges.
+`oak branch wait [BRANCH] [--timeout SECONDS] [--on-main-move] [--json]` long-polls the server until the pushed branch needs action or finishes:
 
 | `event` | exit | meaning |
 |---|---|---|
-| `merged` | 0 | squash-merged; `merge_commit` is the commit on main |
+| `merged` | 0 | squash-merged (`merge_commit` on `main`) |
 | `closed` | 0 | closed without merging |
-| `conflicts` | 5 | main moved and the branch no longer merges; `merge_check.conflict_files` lists the paths |
-| `unpublished` | 0 | this checkout has commits the server doesn't (or never pushed): push first |
-| `main_moved` | 0 | only with `--on-main-move`: main moved, the branch still merges |
-| `timeout` | 0 | only with `--timeout`: still open and clean |
+| `conflicts` | 5 | `main` moved and branch conflicts (`merge_check.conflict_files`) |
+| `unpublished` | 0 | local commits not on server; push first |
+| `main_moved` | 0 | (`--on-main-move` only) `main` moved, branch still merges |
+| `timeout` | 0 | (`--timeout` only) still open and clean |
 
-A clean move of main needs nothing (the server's three-way squash merge
-doesn't need the branch up to date), so by default it keeps waiting. The loop
-for an agent keeping its branch mergeable until someone lands it:
+Clean `main` moves keep waiting by default. Conflict loop:
 
 ```bash
 oak push --json
-oak branch wait --json          # exit 5 → conflicts
-oak pull --json                 # merges the latest main; resolve what it reports
+oak branch wait --json     # exit 5 → conflicts
+oak pull --json            # fetch branch + merge main; resolve conflicts
 oak conflict status --json
 oak pull --continue
-# run the tests
+# run tests
 oak push --json
-oak branch wait --json          # again, until merged or closed
+oak branch wait --json     # repeat until merged or closed
 ```
 
-The fix is always `oak pull` in the branch's own checkout: it fetches the
-branch and merges the newest main, however far behind the checkout was.
-Against a server without the wait endpoint it re-reads the branch every 15
-seconds and can't tell `merged` from `closed`.
+Always run `oak pull` in the branch's checkout. Against legacy servers without wait support, it polls every 15s and cannot distinguish `merged` from `closed`.
 
 ## Did this branch land?
 
-A server merge closes the remote branch and creates a new squash commit on its
-parent. Its hash normally differs from the branch head. A checkout can still
-show the old branch as open until refreshed; local `oak branch list` is not
-proof of the remote state. `needs_pull` means the cached parent moved, which
-can include this branch landing; it does not mean "unmerged".
+A server squash-merge closes the remote branch and creates a new commit on `main` (different hash). Local `oak branch list` is stale until refreshed, and `needs_pull` only means `main` moved (not "unmerged").
 
-For a read-only answer, retain the branch name and published head, then read:
+Check read-only using the branch name and published head:
 
 ```bash
 oak branch show BRANCH --remote --json
 oak log --remote --branch main --json -n 20
 ```
 
-The remote branch's `closed` status confirms closure, not why it closed. Look
-for the parent log's `merge_parent` matching the exact published branch head and its
-`merge_source_branch` matching the branch. This is squash provenance even
-though the new commit hash differs. If the record is outside the page, follow
-`recommended_next_commands` until found or `complete` is true. A truncated page without a
-match leaves the answer unconfirmed; a later parent commit does not undo an
-earlier landing.
-
-`oak diff BRANCH_HEAD SQUASH_HEAD --json` can additionally verify equal trees.
-Tree equality or a dry-run with zero changed files establishes matching
-content, not who merged it; changes can arrive independently. Conversely,
-current main may have advanced, so a nonempty diff against today's main does
-not disprove landing. Prefer the merge provenance for the historical answer.
-Do not run `oak close`, repeat the merge, or change the checkout merely to
-answer whether an earlier merge happened.
-
-`oak log HASH` treats HASH as a path; use the remote log's pagination command
-or `oak log --remote --json --from FULL_HASH` for history from a specific
-commit (`--from` works only with `--remote`).
+- Remote `closed` status confirms closure, not why.
+- Provenance proof: a `main` log entry whose `merge_parent` equals the exact published branch head and `merge_source_branch` equals the branch name.
+- If outside the page, follow `recommended_next_commands` until found or `complete: true` (truncated without match = unconfirmed). Later `main` commits don't undo an earlier landing.
+- `oak diff BRANCH_HEAD SQUASH_HEAD --json` verifies equal trees (content match only, not provenance; a non-empty diff against current `main` doesn't disprove landing).
+- Do not run `oak close`, re-merge, or switch branches just to check landing.
+- Note: `oak log HASH` treats `HASH` as a path; use `oak log --remote --json --from FULL_HASH` (requires `--remote`).
 
 ## Reviewing branches without switching
 
 ```bash
 oak branch review NAME [--merge-preview] [--json]
-oak branch diff NAME            # checkout-free diff summary
-oak diff NAME [--json --hunks]  # full contribution diff, checkout-free
+oak branch diff NAME                 # checkout-free diff summary
+oak diff NAME [--json --hunks]       # full contribution diff, checkout-free
 oak branch triage [--against main] [--only BUCKET] [--json]
 ```
 
-`--merge-preview` adds local conflict prediction (no request, so never
-certified against `main`); `oak merge --dry-run --json` verifies `main`'s head
-against the remote and gives the certified prediction for the current branch.
-
-Oak runs no checks on the server, so `merge_allowed` rests on the VCS gates
-alone: a clean, certified merge prediction that recommends
-merging, from a clean worktree. Run the project's tests yourself before you
-merge.
-
-Both carry a four-tree `merge_safety` verdict:
-`invariant_violations` lists paths whose target-side state the predicted
-merge would destroy — a violation makes the dry-run exit 5 and review
-recommend `do_not_merge`. That list is complete (no cap, no filtering), so
-`[]` really does mean "checked and clean"; absent means the classification
-could not run.
-`verdict: "uncertified"` means no authoritative
-target head backed the check (local `main` that this command did not verify
-against the remote — `--offline`, an unreachable remote, or a local review —
-or a fetch that covered a different target); the dry-run then exits 7 and
-review fails closed (`vcs_merge_safe: false`, no merge recommendation) — run
-`oak merge --dry-run --json` online.
-`merge_safety.target_head_observed_at` says when the target head was last
-verified.
-
-`merge_would_succeed` is the plain answer in the dry-run (and
-`merge_preview`) payload: `false` when the prediction found conflicts
-(`conflict_files`) or invariant violations — `recommended_next_commands` then
-leads with the command that resolves it (`oak pull`) — `true` only when the
-prediction is clean and certified against a verified target head, and absent
-when no prediction ran or it is clean but uncertified. A conflicted dry-run
-still exits 0 (the prediction ran and is certified); read
-`merge_would_succeed`, not the exit code, to decide whether to merge.
-
-The head check has a short deadline (5 s; `OAK_PROBE_TIMEOUT_SECS`
-overrides): a stalled or unreachable remote yields the uncertified result
-(exit 7) instead of hanging. `oak branch review` and local `oak branch triage`
-stay read-only: no request for `main`, no ref moved, never
-certified; their recommendation is `oak merge --dry-run BRANCH --json`. So
-local `oak branch triage --only mergeable` no longer lists branches parented
-on `main` — use `oak branch triage --remote --only mergeable --json` (the
-local output says so). A conflict the local prediction already found is
-still reported as such (`merge_conflicts` / `target_risk_unknown`), ahead of
-"uncertified". Every recommended merge command names its branch
-(`oak merge BRANCH`; `oak switch BRANCH` before `oak pull`), so running the
-advice for a branch you are not on never lands the current one.
+- `merge_allowed` depends only on VCS gates (clean, certified merge prediction + clean worktree); run tests locally before merging.
+- `--merge-preview` and local `oak branch review`/`triage` are read-only and never verify `main` online (uncertified); they recommend `oak merge --dry-run BRANCH --json`. Use `oak branch triage --remote --only mergeable --json` to list mergeable branches.
+- **`merge_safety` (four-tree verdict):**
+  - `invariant_violations`: complete (uncapped) list of target-side paths the predicted merge would destroy (`[]` = checked clean; absent = could not run). Any violation → dry-run exits `5`, review recommends `do_not_merge`.
+  - `verdict: "uncertified"`: target head was not verified online (`--offline`, unreachable, local review, or mismatched fetch) → dry-run exits `7`, review sets `vcs_merge_safe: false`. Run `oak merge --dry-run --json` online. `target_head_observed_at` records last verification time.
+  - `merge_would_succeed`: `false` on conflicts (`conflict_files`) or invariant violations (`recommended_next_commands` leads with `oak pull`); `true` only when clean and certified; absent if unrun or clean-but-uncertified. A conflicted dry-run exits `0` — always check `merge_would_succeed`, not exit code.
+  - Head check timeout: 5s (`OAK_PROBE_TIMEOUT_SECS`); timeout yields exit `7` instead of hanging. Known local conflicts (`merge_conflicts` / `target_risk_unknown`) report ahead of "uncertified". Recommended merge commands always name the branch (`oak merge BRANCH`, `oak switch BRANCH`).
 
 ### Reading review evidence
 
-`--json --hunks --line-numbers` adds structured `hunks` (`old_line`/`new_line`
-per line), and `--print --line-numbers` numbers the patch. Branch diff and
-review JSON says what its rows prove with `evidence_kind` (`snapshot`,
-`contribution`, `predicted_merge`). In snapshot rows,
-`basis: "snapshot_absence"` means "absent on the branch", not "the branch
-deleted it". `ancestry_diagnostic` names missing ancestry edges and whether
-they can matter for the merge base (`below_proven_base: true|"unknown"`).
-When a verified straight ancestry path proves one compared tip is the base,
-older ancestry diagnostics are bounded. `residual_scan_complete: false` with
-`truncated: true` means gap counts cover only the inspected sample; it does
-not mean all old history is present. The merge-base proof itself is complete.
-Divergent or uncertain ancestry still requires the full certification walk.
+- `--json --hunks --line-numbers` adds `old_line`/`new_line`; `--print --line-numbers` numbers text patches.
+- `evidence_kind`: `snapshot`, `contribution`, or `predicted_merge`. In snapshot rows, `basis: "snapshot_absence"` means absent on the branch (not necessarily deleted by it).
+- `ancestry_diagnostic`: names missing ancestry edges and whether they affect the merge base (`below_proven_base: true|"unknown"`). With a verified straight path, older diagnostics are bounded; `residual_scan_complete: false` + `truncated: true` means gap counts cover only the sample (merge-base proof itself is still complete). Divergent/uncertain ancestry requires a full certification walk.
