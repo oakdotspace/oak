@@ -372,6 +372,7 @@ async fn ensure_commits_local_impl(
     mut review_budget: Option<&mut ReviewPreparationBudget>,
 ) -> Result<()> {
     let mut missing: Vec<String> = Vec::new();
+    let mut verified_trees: std::collections::HashSet<Hash> = std::collections::HashSet::new();
     for hash in commit_hashes {
         if let Some(budget) = review_budget.as_deref_mut() {
             if let Some(commit) = repo.get_commit(hash)? {
@@ -391,10 +392,10 @@ async fn ensure_commits_local_impl(
             continue;
         }
         match repo.get_commit(hash)? {
-            Some(commit) if repo.get_manifest(&commit.manifest_hash)?.is_some() => {}
             Some(commit) if commit.manifest_hash == Manifest::empty().hash => {
                 repo.store_manifest(&Manifest::empty())?;
             }
+            Some(commit) if repo.has_tree_closure(&commit.manifest_hash, &mut verified_trees)? => {}
             _ => missing.push(hash.as_str().to_string()),
         }
     }
@@ -568,8 +569,8 @@ async fn ensure_commits_local_impl(
     }
     for commit in &commits {
         if review_budget.is_none()
-            && repo.get_manifest(&commit.manifest_hash)?.is_none()
             && commit.manifest_hash != empty_tree_hash
+            && !repo.has_tree_closure(&commit.manifest_hash, &mut verified_trees)?
         {
             return Err(OakError::IncompleteManifestData {
                 left: "remote commit fetch".to_string(),

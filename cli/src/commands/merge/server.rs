@@ -783,7 +783,7 @@ pub(super) async fn try_ingest_merged_main(
         return Ok(None);
     };
     let manifest_hash = Hash(manifest_hash.clone());
-    if repo.get_manifest(&manifest_hash)?.is_none() {
+    if !repo.has_manifest(&manifest_hash)? {
         return Ok(None);
     }
 

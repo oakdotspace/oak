@@ -440,7 +440,7 @@ fn fetch_remote_branch(
             }
         }
         let materializable = match repo.get_commit(&head)? {
-            Some(c) => repo.get_manifest(&c.manifest_hash)?.is_some(),
+            Some(c) => repo.has_manifest(&c.manifest_hash)?,
             None => false,
         };
         if !materializable {

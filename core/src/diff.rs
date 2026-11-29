@@ -59,7 +59,19 @@ pub fn binary_or_oversize_notice(
 /// Byte ranges of intra-line changes, one list per side of a paired line.
 pub type InlineRanges = Vec<std::ops::Range<usize>>;
 
+/// Maximum byte length of either side of a paired line eligible for word-level
+/// inline diffing. Minified bundles and generated data files can carry
+/// multi-megabyte single lines where word-level Myers diffing is quadratic and
+/// unreadable; callers fall back to plain whole-line coloring.
+pub const MAX_INLINE_DIFF_LINE_BYTES: usize = 4096;
+
 pub fn inline_diff_ranges(old: &str, new: &str) -> Option<(InlineRanges, InlineRanges)> {
+    if old.len() > MAX_INLINE_DIFF_LINE_BYTES || new.len() > MAX_INLINE_DIFF_LINE_BYTES {
+        return None;
+    }
+    if old.is_empty() || new.is_empty() {
+        return None;
+    }
     // Word tokens (whitespace runs are their own tokens, so values
     // concatenate back to the exact input and byte offsets stay honest).
     let diff = TextDiff::from_words(old, new);
@@ -281,10 +293,31 @@ impl FileDiff {
         }
 
         // Group changes into hunks - changes are in the same hunk if they're
-        // within 2*context lines of each other
+        // within 2*context lines of each other. Track `(cursor, old_line, new_line)`
+        // monotonically across hunks so line-number calculation is O(L) total
+        // rather than O(H * L).
         let mut hunks = Vec::new();
         let mut hunk_start = change_indices[0];
         let mut hunk_end = change_indices[0];
+        let mut cursor = 0usize;
+        let mut old_line = 1usize;
+        let mut new_line = 1usize;
+
+        let mut push_hunk = |first_change: usize, last_change: usize| {
+            let start = first_change.saturating_sub(context);
+            for line in &self.lines[cursor..start] {
+                match line {
+                    DiffLine::Context(_) => {
+                        old_line += 1;
+                        new_line += 1;
+                    }
+                    DiffLine::Removed(_) => old_line += 1,
+                    DiffLine::Added(_) => new_line += 1,
+                }
+            }
+            cursor = start;
+            hunks.push(self.create_hunk(start, last_change, context, old_line, new_line));
+        };
 
         for &idx in &change_indices[1..] {
             // If this change is close enough to the previous one, extend the hunk
@@ -292,21 +325,27 @@ impl FileDiff {
                 hunk_end = idx;
             } else {
                 // Start a new hunk
-                hunks.push(self.create_hunk(hunk_start, hunk_end, context));
+                push_hunk(hunk_start, hunk_end);
                 hunk_start = idx;
                 hunk_end = idx;
             }
         }
         // Don't forget the last hunk
-        hunks.push(self.create_hunk(hunk_start, hunk_end, context));
+        push_hunk(hunk_start, hunk_end);
 
         hunks
     }
 
-    /// Create a hunk from a range of change indices
-    fn create_hunk(&self, first_change: usize, last_change: usize, context: usize) -> Hunk {
-        // Calculate the actual range including context
-        let start = first_change.saturating_sub(context);
+    /// Create a hunk from a context-adjusted start index and last change index,
+    /// using precomputed 1-based `(old_start, new_start)` line numbers at `start`.
+    fn create_hunk(
+        &self,
+        start: usize,
+        last_change: usize,
+        context: usize,
+        old_start: usize,
+        new_start: usize,
+    ) -> Hunk {
         let end = (last_change + context + 1).min(self.lines.len());
 
         // Collect the lines for this hunk
@@ -320,30 +359,6 @@ impl FileDiff {
             .filter(|&&idx| idx >= start && idx < end)
             .map(|&idx| idx - start)
             .collect();
-
-        // Calculate line numbers for the hunk header
-        // We need to track old line number and new line number
-        let mut old_line = 1;
-        let mut new_line = 1;
-
-        // Count lines up to the start of the hunk
-        for line in &self.lines[..start] {
-            match line {
-                DiffLine::Context(_) => {
-                    old_line += 1;
-                    new_line += 1;
-                }
-                DiffLine::Removed(_) => {
-                    old_line += 1;
-                }
-                DiffLine::Added(_) => {
-                    new_line += 1;
-                }
-            }
-        }
-
-        let old_start = old_line;
-        let new_start = new_line;
 
         // Count lines in the hunk
         let mut old_count = 0;
@@ -987,5 +1002,42 @@ mod tests {
             added,
             "diff --oak a/n.txt b/n.txt\n--- /dev/null\n+++ b/n.txt\n@@ -0,0 +1,1 @@\n+hi\n"
         );
+    }
+
+    #[test]
+    fn inline_diff_skips_oversized_lines() {
+        let big_old = format!("{}a", "x ".repeat(MAX_INLINE_DIFF_LINE_BYTES));
+        let big_new = format!("{}b", "x ".repeat(MAX_INLINE_DIFF_LINE_BYTES));
+        assert!(inline_diff_ranges(&big_old, &big_new).is_none());
+        assert!(inline_diff_ranges("", "hello").is_none());
+    }
+
+    #[test]
+    fn incremental_hunk_line_numbers_stay_accurate_across_many_hunks() {
+        let old = (1..=200)
+            .map(|i| format!("line{i}\n"))
+            .collect::<String>();
+        let mut new = String::new();
+        for i in 1..=200 {
+            if i % 20 == 5 {
+                new.push_str(&format!("line{i}_a\nline{i}_b\n"));
+            } else if i % 20 == 15 {
+                // delete line
+            } else {
+                new.push_str(&format!("line{i}\n"));
+            }
+        }
+        let hunks = FileDiff::new("big.txt", &old, &new).hunks(2);
+        assert_eq!(hunks.len(), 20);
+        // After each 20-line block (+1 net line from replace-with-2, -1 from delete),
+        // old_start and new_start stay aligned at every even-indexed hunk.
+        for block in 0..10 {
+            let add_hunk = &hunks[block * 2];
+            assert_eq!(add_hunk.old_start, block * 20 + 3);
+            assert_eq!(add_hunk.new_start, block * 20 + 3);
+            let del_hunk = &hunks[block * 2 + 1];
+            assert_eq!(del_hunk.old_start, block * 20 + 13);
+            assert_eq!(del_hunk.new_start, block * 20 + 14);
+        }
     }
 }

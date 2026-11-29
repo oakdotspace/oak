@@ -143,6 +143,51 @@ pub trait Repository: Send + Sync {
         Ok(self.get_tree(hash)?.is_some())
     }
 
+    /// Return `true` iff `root` and every subtree reachable from it are stored
+    /// locally, without allocating flat `ManifestEntry` paths.
+    ///
+    /// `verified` caches tree hashes already proven complete during the same
+    /// batch (e.g. checking multiple commits), so shared subtrees are visited
+    /// at most once. Only hashes whose entire subtree closure is present are
+    /// inserted into `verified`.
+    fn has_tree_closure(
+        &self,
+        root: &Hash,
+        verified: &mut std::collections::HashSet<Hash>,
+    ) -> Result<bool> {
+        let empty = Tree::empty_hash();
+        if *root == empty || verified.contains(root) {
+            return Ok(true);
+        }
+        let mut local_seen = std::collections::HashSet::new();
+        let mut stack = vec![root.clone()];
+        while let Some(hash) = stack.pop() {
+            if hash == empty || verified.contains(&hash) || !local_seen.insert(hash.clone()) {
+                continue;
+            }
+            let Some(tree) = self.get_tree(&hash)? else {
+                return Ok(false);
+            };
+            for entry in tree.entries {
+                if entry.kind == crate::TreeEntryKind::Tree
+                    && entry.hash != empty
+                    && !verified.contains(&entry.hash)
+                    && !local_seen.contains(&entry.hash)
+                {
+                    stack.push(entry.hash);
+                }
+            }
+        }
+        verified.extend(local_seen);
+        Ok(true)
+    }
+
+    /// Return `true` iff the manifest tree rooted at `hash` is completely
+    /// stored locally, without flattening it into a `Manifest`.
+    fn has_manifest(&self, hash: &Hash) -> Result<bool> {
+        self.has_tree_closure(hash, &mut std::collections::HashSet::new())
+    }
+
     /// Build a nested tree from a flat list of entries and store every tree
     /// object produced. Returns the root tree hash. Default impl uses
     /// [`crate::build_tree`] and the per-tree `store_tree`.

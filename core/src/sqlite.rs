@@ -148,6 +148,9 @@ impl ReaderPool {
                 let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
                 let conn = Connection::open_with_flags(path, flags).ok()?;
                 conn.busy_timeout(std::time::Duration::from_secs(5)).ok()?;
+                let _ = conn.execute_batch(
+                    "PRAGMA cache_size = -32768; PRAGMA mmap_size = 268435456;",
+                );
                 conn
             }
         };
@@ -414,19 +417,42 @@ fn read_hash_format(conn: &Connection) -> Result<HashFormat> {
 /// savepoint (all deref to `Connection`).
 fn insert_tree_row(conn: &Connection, tree: &Tree) -> Result<()> {
     let format = read_hash_format(conn)?;
-    let canonical = Tree::new_with_format(format, tree.entries.clone())?;
-    if canonical.hash != tree.hash {
+    for e in &tree.entries {
+        crate::validate_entry_name(&e.name)?;
+    }
+    let bytes = if tree.entries.windows(2).all(|pair| pair[0].name < pair[1].name) {
+        tree.canonical_bytes()
+    } else {
+        let mut sorted = tree.entries.clone();
+        sorted.sort_by(|a, b| a.name.cmp(&b.name));
+        if let Some(duplicate) = sorted
+            .windows(2)
+            .find(|pair| pair[0].name == pair[1].name)
+            .map(|pair| pair[0].name.as_str())
+        {
+            return Err(OakError::InvalidPath(format!(
+                "duplicate tree entry name {duplicate:?}"
+            )));
+        }
+        Tree {
+            hash: tree.hash.clone(),
+            entries: sorted,
+        }
+        .canonical_bytes()
+    };
+    let actual_hash = crate::hash_format::hash_tree(format, &bytes);
+    if actual_hash != tree.hash {
         return Err(OakError::InvalidHash(format!(
             "tree {} does not match content hash {}",
-            tree.hash, canonical.hash
+            tree.hash, actual_hash
         )));
     }
-    let content = zstd_compress(&canonical.canonical_bytes())?;
-    conn.execute(
-        "INSERT OR IGNORE INTO trees (hash, content) VALUES (?1, ?2)",
-        params![canonical.hash.as_str(), content],
-    )
-    .map_err(|e| OakError::Database(e.to_string()))?;
+    let content = zstd_compress(&bytes)?;
+    let mut stmt = conn
+        .prepare_cached("INSERT OR IGNORE INTO trees (hash, content) VALUES (?1, ?2)")
+        .map_err(|e| OakError::Database(e.to_string()))?;
+    stmt.execute(params![actual_hash.as_str(), content])
+        .map_err(|e| OakError::Database(e.to_string()))?;
     Ok(())
 }
 
@@ -1112,6 +1138,8 @@ impl StoredBlobRows {
             Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
                 .map_err(|e| OakError::Database(e.to_string()))?,
         );
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(|e| OakError::Database(e.to_string()))?;
         let blob = conn
             .blob_open(rusqlite::MAIN_DB, "blobs", "content", rowid, true)
             .map_err(|e| OakError::Database(e.to_string()))?;
@@ -1379,9 +1407,16 @@ impl SqliteRepository {
                 .map_err(|e| sqlite_open_error(db_path, e))?;
             harden_db_file_permissions(db_path);
 
-            // Enable WAL mode for concurrent multi-process access
-            conn.execute_batch("PRAGMA journal_mode=WAL;")
-                .map_err(|e| sqlite_open_error(db_path, e))?;
+            // Enable WAL mode for concurrent multi-process access, and tune
+            // page cache / temp storage / mmap for large-repo workloads while
+            // preserving default `PRAGMA synchronous=FULL` durability.
+            conn.execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 PRAGMA cache_size=-32768;
+                 PRAGMA temp_store=MEMORY;
+                 PRAGMA mmap_size=268435456;",
+            )
+            .map_err(|e| sqlite_open_error(db_path, e))?;
 
             run_migrations(&conn)?;
 
@@ -2019,6 +2054,8 @@ pub struct BulkImporter {
 impl BulkImporter {
     fn open(db_path: &Path, batch_size: usize) -> Result<Self> {
         let conn = Connection::open(db_path).map_err(|e| OakError::Database(e.to_string()))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(|e| OakError::Database(e.to_string()))?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
@@ -2053,9 +2090,10 @@ impl BulkImporter {
         Ok(())
     }
 
-    /// Skip fsync on this connection's commits, for a scratch store whose
-    /// contents can be rebuilt (a crash may lose recent batches, never
-    /// corrupt earlier ones in WAL mode).
+    /// Skip fsync on this connection's commits, for a disposable scratch store
+    /// whose contents can be rebuilt from scratch. Under `PRAGMA synchronous=OFF`,
+    /// an OS crash or power loss (as opposed to an application crash) can corrupt
+    /// the database even in WAL mode, so never enable this on a durable repo.
     pub fn skip_fsync(&mut self) -> Result<()> {
         self.conn
             .execute_batch("COMMIT; PRAGMA synchronous=OFF; BEGIN;")
