@@ -764,7 +764,9 @@ mod tests {
         );
     }
 
-    fn seed_repo_with_files(files: &[(&str, &[u8])]) -> (tempfile::TempDir, std::path::PathBuf, Hash) {
+    fn seed_repo_with_files(
+        files: &[(&str, &[u8])],
+    ) -> (tempfile::TempDir, std::path::PathBuf, Hash) {
         use crate::{Blob, Branch, Manifest, ManifestEntry, Repository};
 
         let dir = tempfile::tempdir().unwrap();
@@ -892,12 +894,13 @@ mod tests {
 
     #[test]
     fn inspect_pinned_file_reports_missing_directory_budget_and_corruption() {
-        let (_dir, db_path, _) =
-            seed_repo_with_files(&[("sub/data.bin", b"0123456789abcdef")]);
+        let (_dir, db_path, _) = seed_repo_with_files(&[("sub/data.bin", b"0123456789abcdef")]);
         let ro = SqliteRepository::open_read_only(&db_path).unwrap();
 
         // Missing file
-        let missing = ro.inspect_pinned_file("HEAD", "sub/absent.bin", 1024).unwrap();
+        let missing = ro
+            .inspect_pinned_file("HEAD", "sub/absent.bin", 1024)
+            .unwrap();
         assert_eq!(missing.status, InspectionStatus::PathMissing);
 
         // File used as parent directory

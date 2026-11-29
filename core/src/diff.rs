@@ -1014,9 +1014,7 @@ mod tests {
 
     #[test]
     fn incremental_hunk_line_numbers_stay_accurate_across_many_hunks() {
-        let old = (1..=200)
-            .map(|i| format!("line{i}\n"))
-            .collect::<String>();
+        let old = (1..=200).map(|i| format!("line{i}\n")).collect::<String>();
         let mut new = String::new();
         for i in 1..=200 {
             if i % 20 == 5 {

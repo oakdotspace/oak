@@ -3362,7 +3362,7 @@ dependencies = [
 
 [[package]]
 name = "oakvcs-cli"
-version = "0.130.0"
+version = "0.131.0"
 dependencies = [
  "blake3",
  "chrono",
@@ -3404,7 +3404,7 @@ dependencies = [
 
 [[package]]
 name = "oakvcs-core"
-version = "0.130.0"
+version = "0.131.0"
 dependencies = [
  "aes-siv",
  "age",

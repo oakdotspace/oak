@@ -148,9 +148,8 @@ impl ReaderPool {
                 let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
                 let conn = Connection::open_with_flags(path, flags).ok()?;
                 conn.busy_timeout(std::time::Duration::from_secs(5)).ok()?;
-                let _ = conn.execute_batch(
-                    "PRAGMA cache_size = -32768; PRAGMA mmap_size = 268435456;",
-                );
+                let _ =
+                    conn.execute_batch("PRAGMA cache_size = -32768; PRAGMA mmap_size = 268435456;");
                 conn
             }
         };
@@ -420,7 +419,11 @@ fn insert_tree_row(conn: &Connection, tree: &Tree) -> Result<()> {
     for e in &tree.entries {
         crate::validate_entry_name(&e.name)?;
     }
-    let bytes = if tree.entries.windows(2).all(|pair| pair[0].name < pair[1].name) {
+    let bytes = if tree
+        .entries
+        .windows(2)
+        .all(|pair| pair[0].name < pair[1].name)
+    {
         tree.canonical_bytes()
     } else {
         let mut sorted = tree.entries.clone();

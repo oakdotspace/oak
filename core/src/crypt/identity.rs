@@ -202,7 +202,10 @@ mod tests {
         let path = dir.join(name);
         std::fs::write(
             &path,
-            format!("# created: 2026-11-28\n# public key: {pub_str}\n{}\n", secret.expose_secret()),
+            format!(
+                "# created: 2026-11-28\n# public key: {pub_str}\n{}\n",
+                secret.expose_secret()
+            ),
         )
         .unwrap();
         (path, pub_str)

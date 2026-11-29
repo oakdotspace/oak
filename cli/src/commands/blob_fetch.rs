@@ -395,7 +395,8 @@ async fn ensure_commits_local_impl(
             Some(commit) if commit.manifest_hash == Manifest::empty().hash => {
                 repo.store_manifest(&Manifest::empty())?;
             }
-            Some(commit) if repo.has_tree_closure(&commit.manifest_hash, &mut verified_trees)? => {}
+            Some(commit)
+                if repo.has_tree_closure(&commit.manifest_hash, &mut verified_trees)? => {}
             _ => missing.push(hash.as_str().to_string()),
         }
     }
