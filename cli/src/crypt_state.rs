@@ -496,10 +496,7 @@ impl Seen {
             }
         }
         if let Ok(text) = serde_json::to_string(self) {
-            let temp = file.with_extension(format!("tmp{}", std::process::id()));
-            if std::fs::write(&temp, text).is_ok() {
-                let _ = std::fs::rename(temp, file);
-            }
+            let _ = crate::atomic_file::write_atomic_private(&file, text);
         }
     }
 }

@@ -1346,8 +1346,11 @@ async fn get_single_repo(
         }
     };
 
+    // Cap initial preallocation so an untrusted or corrupted Content-Length
+    // header cannot OOM-abort the process before bytes arrive.
+    const MAX_PREALLOC_BYTES: u64 = 64 * 1024 * 1024;
     let mut body_buf: Vec<u8> = match total_bytes {
-        Some(t) => Vec::with_capacity(t as usize),
+        Some(t) => Vec::with_capacity(t.min(MAX_PREALLOC_BYTES) as usize),
         None => Vec::new(),
     };
     loop {
