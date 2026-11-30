@@ -36,15 +36,23 @@ const BATCH_MAX_CHUNKS: usize = 256;
 /// page is still running — whichever comes first — with at most
 /// [`CONFIRMS_IN_FLIGHT`] requests open.
 ///
+/// A page's last acknowledgements (at most [`CONFIRMS_IN_FLIGHT`] groups) are
+/// still in flight while the next page is negotiated and uploaded: the server
+/// reads back and moves each confirmed chunk, which costs about as long as
+/// uploading it, and waiting for that at every page boundary left the uplink
+/// idle. They hold only hashes, so memory is unaffected; `upload` returns
+/// only once every acknowledgement has returned.
+///
 /// The bound on work an interruption can lose: uploads still in flight, plus
 /// finished uploads that waited less than the linger (2 s) or whose
 /// acknowledgement request had not returned — never more than one
-/// negotiation page (32 chunks, at most 128 MiB) *per uploader*. Pages of one
-/// uploader run one after another, but headless preload runs up to three
-/// uploaders at once, so a push interrupted during preload fan-out can lose
-/// up to three pages (96 chunks, 384 MiB). Peak memory is bounded the same
-/// way: about one page of chunk bytes per concurrent uploader (≈3 × 128 MiB
-/// under preload) plus encoded request bodies, independent of blob size.
+/// negotiation page (32 chunks, at most 128 MiB) plus the previous page's
+/// last [`CONFIRMS_IN_FLIGHT`] groups *per uploader*. Pages of one uploader
+/// run one after another, but headless preload runs up to three uploaders at
+/// once, so a push interrupted during preload fan-out loses up to three times
+/// that. Peak memory is about one page of chunk bytes per concurrent uploader
+/// (≈3 × 128 MiB under preload) plus encoded request bodies, independent of
+/// blob size.
 const CONFIRM_GROUP_CHUNKS: usize = 16;
 const CONFIRM_LINGER: std::time::Duration = if cfg!(test) {
     std::time::Duration::from_millis(200)
@@ -52,6 +60,10 @@ const CONFIRM_LINGER: std::time::Duration = if cfg!(test) {
     std::time::Duration::from_secs(2)
 };
 const CONFIRMS_IN_FLIGHT: usize = 2;
+
+/// Acknowledgement requests in flight: each answers with the group it
+/// confirmed.
+type Confirms = JoinSet<Result<Vec<(String, u64)>>>;
 
 /// `chunks/uploaded` is idempotent. The server answers 409 when a receipt it
 /// is proving changed underneath it (another client confirming the same
@@ -407,6 +419,7 @@ impl ChunkUploader<'_> {
             open: HashSet::new(),
         };
         let mut elsewhere: Vec<String> = Vec::new();
+        let mut confirms: Confirms = JoinSet::new();
         let mut page: HashMap<String, Vec<u8>> = HashMap::new();
         let mut page_bytes = 0usize;
         for chunk in chunks {
@@ -422,15 +435,57 @@ impl ChunkUploader<'_> {
             page_bytes += data.len();
             page.insert(hash, data);
             if page.len() >= NEGOTIATION_PAGE_CHUNKS || page_bytes >= NEGOTIATION_PAGE_BYTES {
-                self.upload_page(std::mem::take(&mut page), &mut claims)
+                self.upload_page(std::mem::take(&mut page), &mut claims, &mut confirms)
                     .await?;
                 page_bytes = 0;
             }
         }
         if !page.is_empty() {
-            self.upload_page(page, &mut claims).await?;
+            self.upload_page(page, &mut claims, &mut confirms).await?;
+        }
+        if let Some(error) = self.drain_confirms(&mut confirms, &mut claims).await {
+            return Err(error);
         }
         self.session.wait_for(&elsewhere).await
+    }
+
+    /// Record one finished acknowledgement; the error, if it failed.
+    fn confirmed(
+        &self,
+        joined: std::result::Result<Result<Vec<(String, u64)>>, tokio::task::JoinError>,
+        claims: &mut Claims<'_>,
+    ) -> Option<OakError> {
+        match joined {
+            Ok(Ok(group)) => {
+                for (hash, _) in &group {
+                    claims.held(hash);
+                }
+                self.session.record_uploaded(
+                    group.len() as u64,
+                    group.iter().map(|(_, size)| *size).sum(),
+                );
+                None
+            }
+            Ok(Err(error)) => Some(error),
+            Err(join_error) => Some(OakError::Http(format!(
+                "chunk confirmation task failed: {join_error}"
+            ))),
+        }
+    }
+
+    /// Wait for every acknowledgement in flight; the first failure, if any.
+    async fn drain_confirms(
+        &self,
+        confirms: &mut Confirms,
+        claims: &mut Claims<'_>,
+    ) -> Option<OakError> {
+        let mut failure = None;
+        while let Some(joined) = confirms.join_next().await {
+            if let Some(error) = self.confirmed(joined, claims) {
+                failure.get_or_insert(error);
+            }
+        }
+        failure
     }
 
     /// `/chunks/check`, then presigned direct-to-storage PUTs for large
@@ -441,6 +496,7 @@ impl ChunkUploader<'_> {
         &self,
         mut page: HashMap<String, Vec<u8>>,
         claims: &mut Claims<'_>,
+        confirms: &mut Confirms,
     ) -> Result<()> {
         let hashes: Vec<String> = page.keys().cloned().collect();
         // Sizes parallel to the hashes — sent so the server can enforce the
@@ -569,8 +625,10 @@ impl ChunkUploader<'_> {
         }
 
         // Acknowledge presigned uploads in groups while the page uploads
-        // (see `CONFIRM_GROUP_CHUNKS`), not once after the whole page.
-        let mut confirms: JoinSet<Result<Vec<(String, u64)>>> = JoinSet::new();
+        // (see `CONFIRM_GROUP_CHUNKS`), not once after the whole page. The
+        // page is done once every upload has finished and every finished
+        // upload's acknowledgement is sent; the last ones may still be in
+        // flight when the next page starts.
         let mut unconfirmed: Vec<(String, u64)> = Vec::new();
         let mut oldest_unconfirmed: Option<tokio::time::Instant> = None;
         let mut failure: Option<OakError> = None;
@@ -591,6 +649,9 @@ impl ChunkUploader<'_> {
                     self.api_key.map(str::to_string),
                     group,
                 ));
+            }
+            if uploads.is_empty() && unconfirmed.is_empty() {
+                break;
             }
             let linger_due = oldest_unconfirmed.map(|since| since + CONFIRM_LINGER);
             tokio::select! {
@@ -617,24 +678,9 @@ impl ChunkUploader<'_> {
                         stop.store(true, Ordering::Relaxed);
                     }
                 },
-                Some(joined) = confirms.join_next() => match joined {
-                    Ok(Ok(group)) => {
-                        for (hash, _) in &group {
-                            claims.held(hash);
-                        }
-                        self.session.record_uploaded(
-                            group.len() as u64,
-                            group.iter().map(|(_, size)| *size).sum(),
-                        );
-                    }
-                    Ok(Err(error)) => {
+                Some(joined) = confirms.join_next() => {
+                    if let Some(error) = self.confirmed(joined, claims) {
                         failure.get_or_insert(error);
-                        stop.store(true, Ordering::Relaxed);
-                    }
-                    Err(join_error) => {
-                        failure.get_or_insert(OakError::Http(format!(
-                            "chunk confirmation task failed: {join_error}"
-                        )));
                         stop.store(true, Ordering::Relaxed);
                     }
                 },
@@ -648,6 +694,8 @@ impl ChunkUploader<'_> {
             }
         }
         if let Some(error) = failure {
+            // Let what's in flight land, so a retry skips it.
+            self.drain_confirms(confirms, claims).await;
             return Err(error);
         }
         output::vlog(&format!(
@@ -859,13 +907,19 @@ mod tests {
         confirm_conflicts: usize,
         /// Objects in storage when each confirmation arrived.
         stored_at_confirm: Vec<usize>,
+        /// Answer every confirmation this much later.
+        confirm_delay_ms: u64,
+        /// When each check arrived, and when each confirmation was answered.
+        check_times: Vec<std::time::Instant>,
+        confirm_answered: Vec<std::time::Instant>,
     }
 
     struct Check(FakeChunkServer);
     impl Respond for Check {
         fn respond(&self, request: &Request) -> ResponseTemplate {
             let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
-            let state = self.0.state.lock().unwrap();
+            let mut state = self.0.state.lock().unwrap();
+            state.check_times.push(std::time::Instant::now());
             let missing: Vec<serde_json::Value> = body["hashes"]
                 .as_array()
                 .unwrap()
@@ -925,7 +979,13 @@ mod tests {
             }
             state.confirmed.extend(group.iter().cloned());
             state.confirm_groups.push(group);
-            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "ok": true }))
+            let delay = std::time::Duration::from_millis(state.confirm_delay_ms);
+            state
+                .confirm_answered
+                .push(std::time::Instant::now() + delay);
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "ok": true }))
+                .set_delay(delay)
         }
     }
 
@@ -1003,6 +1063,41 @@ mod tests {
             session: session.clone(),
         };
         uploader.upload(chunks.iter().cloned().map(Ok)).await
+    }
+
+    /// The next page is negotiated and uploaded while the previous page's
+    /// last acknowledgements are still in flight, and `upload` returns only
+    /// once they have all been answered.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_next_page_uploads_while_the_last_acknowledgements_are_in_flight() {
+        let (server, fake) = fake_server().await;
+        fake.state.lock().unwrap().confirm_delay_ms = 1500;
+        let chunks: Vec<(String, Vec<u8>)> = (0..NEGOTIATION_PAGE_CHUNKS as u8 * 2)
+            .map(|i| chunk(i, SMALL_CHUNK_THRESHOLD + i as usize))
+            .collect();
+
+        let (result, counts) = upload(&server, &chunks).await;
+        result.unwrap();
+        let returned = std::time::Instant::now();
+
+        let state = fake.state.lock().unwrap();
+        assert_eq!(state.check_times.len(), 2, "two negotiation pages");
+        assert_eq!(state.confirmed.len(), chunks.len());
+        assert_eq!(counts.chunks_uploaded, chunks.len() as u64);
+        // A confirmation sent before the second check was answered after it.
+        let check = state.check_times[1];
+        let delay = std::time::Duration::from_millis(state.confirm_delay_ms);
+        assert!(
+            state
+                .confirm_answered
+                .iter()
+                .any(|answered| *answered - delay < check && *answered > check),
+            "the second page waited for the first page's acknowledgements"
+        );
+        assert!(state
+            .confirm_answered
+            .iter()
+            .all(|answered| *answered <= returned));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
