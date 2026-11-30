@@ -316,6 +316,13 @@ pub(crate) async fn fetch_parent_with_bounds(
     //    The directories of the last head verified hydrated are local, so
     //    only the ones that differ are asked for: a small change to a large
     //    repository is a small answer.
+    // A checkout that has never recorded one (a fresh clone, or one made
+    // by an older binary) checks its local head once, which records it.
+    if hydrated_base(repo)?.is_none() {
+        if let Some(local) = local_head.as_ref() {
+            parent_snapshot_is_hydrated(repo, local)?;
+        }
+    }
     let base = hydrated_base(repo)?.filter(|(commit, _)| *commit != head_hash);
     let fetch_meta = |base: Option<Hash>| {
         let (client, remote) = (&client, &remote);
@@ -620,18 +627,23 @@ pub(super) async fn backfill_parent_ancestor_chain(
 
         // Ancestor rows never store trees, so don't ask the server to walk
         // them (servers that predate `metadata_only` ignore the field).
+        // The walk follows the main line only while it is missing here. When
+        // the first parent is already local (an incremental pull), what's
+        // missing is usually a merged branch's tip, whose first parents are
+        // local too: a walk from it would bring back commits this repository
+        // has, with their file lists, so it is asked for by hash.
         let spine_at = next_spine
             .take()
-            .and_then(|next| wanted.iter().position(|hash| *hash == next))
-            .unwrap_or(0);
-        let spine = wanted.remove(spine_at);
+            .and_then(|next| wanted.iter().position(|hash| *hash == next));
+        let walk = spine_at.is_some() && !walk_refused;
+        let spine = wanted.remove(spine_at.unwrap_or(0));
         let spine_request = fetch_ancestor_metadata(
             client,
             remote,
             owner,
             repo_name,
             vec![spine.clone()],
-            (!walk_refused).then_some(spine_walk),
+            walk.then_some(spine_walk),
             api_key,
         );
         let batch_requests = futures_util::stream::iter(
@@ -653,7 +665,7 @@ pub(super) async fn backfill_parent_ancestor_chain(
         .buffer_unordered(MAX_BATCHES_IN_FLIGHT)
         .collect::<Vec<_>>();
         let (mut spine_answer, batch_answers) = tokio::join!(spine_request, batch_requests);
-        if spine_answer.is_err() && !walk_refused {
+        if spine_answer.is_err() && walk {
             walk_refused = true;
             spine_answer = fetch_ancestor_metadata(
                 client,
@@ -666,9 +678,12 @@ pub(super) async fn backfill_parent_ancestor_chain(
             )
             .await;
         }
-        spine_walk = (spine_walk * 4).min(MAX_SPINE_WALK);
+        if walk {
+            spine_walk = (spine_walk * 4).min(MAX_SPINE_WALK);
+        }
         // Where the main line continues: the first parent of the oldest
-        // commit the walk returned (answers are newest first).
+        // commit returned (answers are newest first). If it's missing, the
+        // next round walks from it.
         if let Ok(walked) = &spine_answer {
             next_spine = walked
                 .last()

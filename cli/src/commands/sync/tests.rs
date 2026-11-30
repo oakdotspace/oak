@@ -1485,6 +1485,74 @@ async fn backfill_without_first_parent_walks_still_links_everything() {
     backfill_deep_history(20, true).await;
 }
 
+/// An incremental pull: the new head's first parent is local, and only the
+/// merged branch's tip is missing. It is asked for by hash, not walked, so
+/// the answer doesn't carry local commits (and their file lists) back.
+#[tokio::test(flavor = "current_thread")]
+async fn backfill_asks_for_a_merged_tip_by_hash_when_main_is_local() {
+    let temp = TempDir::new().unwrap();
+    let server = MockServer::start().await;
+    let repo = open_linked_repo(&temp, &server.uri());
+    let manifest = Manifest::empty().hash;
+    let local_main = main_chain(None, &manifest, 5, "local");
+    for commit in &local_main {
+        repo.store_commit(commit).unwrap();
+    }
+    let old_head = local_main.last().unwrap().hash.clone();
+    let tip = Commit::with_timestamp(
+        "topic".into(),
+        Some(old_head.clone()),
+        None,
+        manifest.clone(),
+        "tester".into(),
+        Some("work".into()),
+        Vec::new(),
+        chrono::DateTime::from_timestamp(1_700_000_100, 0).unwrap(),
+    )
+    .unwrap();
+    let mut all: Vec<Commit> = local_main.clone();
+    all.push(tip.clone());
+    Mock::given(method("POST"))
+        .and(urlpath("/api/oak/oak/commits/info"))
+        .respond_with(HonestCommitInfo {
+            commits: all
+                .iter()
+                .map(|commit| (commit.hash.to_string(), commit.clone()))
+                .collect(),
+            refuse_walk: false,
+        })
+        .mount(&server)
+        .await;
+
+    let report = backfill_parent_ancestor_chain(
+        &repo,
+        &crate::http::api_client(),
+        &server.uri(),
+        "oak",
+        "oak",
+        vec![Some(old_head), Some(tip.hash.clone())],
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert!(!report.incomplete);
+    assert_eq!(report.linked, 1);
+    assert!(repo.get_commit(&tip.hash).unwrap().is_some());
+    let requests = server.received_requests().await.unwrap();
+    let infos: Vec<serde_json::Value> = requests
+        .iter()
+        .filter(|request| request.url.path().ends_with("/commits/info"))
+        .map(|request| serde_json::from_slice(&request.body).unwrap())
+        .collect();
+    assert_eq!(infos.len(), 1, "{infos:?}");
+    assert!(infos[0].get("first_parent").is_none(), "{infos:?}");
+    assert_eq!(
+        infos[0]["hashes"],
+        serde_json::json!([tip.hash.to_string()])
+    );
+}
+
 /// Backfills `main_commits` squash merges of two-commit branches and
 /// returns how many `commits/info` requests it took.
 async fn backfill_deep_history(main_commits: i64, refuse_walk: bool) -> usize {
