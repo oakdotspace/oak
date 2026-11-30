@@ -1488,10 +1488,15 @@ pub(super) async fn push_async_with_endpoint_outcome(
             } else {
                 std::mem::take(&mut body)
             };
-            // The attempt journal above recorded the JSON itself; only the
+            // The attempt journal above recorded the body itself; only the
             // wire form is compressed, and only for a server that has
-            // already read a compressed push body in this process.
-            let compressed = (content_type == JSON_CONTENT_TYPE)
+            // already read a compressed push body in this process (every
+            // server that reads framed bodies does). A framed body's files
+            // are compressed already, but its JSON (the trees above all:
+            // 46,868 entries, 7.1 MB, for 1,000 edited files in a 65k-file
+            // repo) shrinks to about a third.
+            let compressed = (content_type == JSON_CONTENT_TYPE
+                || content_type == oak_core::push_body::CONTENT_TYPE)
                 .then(|| crate::http::compress_publication_body(remote, &sent))
                 .flatten();
             let sent = match compressed {
