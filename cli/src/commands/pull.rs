@@ -4351,6 +4351,8 @@ mod pull_ingest_publish_tests {
                 view: None,
                 encrypted_paths: None,
                 hash_format: None,
+                single_chunk_blobs: Vec::new(),
+                files_from_trees: Vec::new(),
             },
             commit_hash,
         )
@@ -4394,6 +4396,8 @@ mod pull_ingest_publish_tests {
             view: None,
             encrypted_paths: None,
             hash_format: None,
+            single_chunk_blobs: Vec::new(),
+            files_from_trees: Vec::new(),
         };
 
         validate_known_loss_absent_from_selected_head(
@@ -4451,6 +4455,8 @@ mod pull_ingest_publish_tests {
             view: None,
             encrypted_paths: None,
             hash_format: None,
+            single_chunk_blobs: Vec::new(),
+            files_from_trees: Vec::new(),
         };
         pull.branches[0].created_at = "not a timestamp".to_string();
         let known_lost = vec!["ab".repeat(32)];
@@ -4503,6 +4509,8 @@ mod pull_ingest_publish_tests {
             view: None,
             encrypted_paths: None,
             hash_format: None,
+            single_chunk_blobs: Vec::new(),
+            files_from_trees: Vec::new(),
         };
         let branch_heads_seen =
             std::collections::HashMap::from([("feature".to_string(), missing_hash.clone())]);
@@ -4616,6 +4624,8 @@ mod pull_ingest_publish_tests {
             view: None,
             encrypted_paths: None,
             hash_format: None,
+            single_chunk_blobs: Vec::new(),
+            files_from_trees: Vec::new(),
         };
 
         let heads = stage_pull_objects(&repo, &pull).unwrap();
@@ -4704,6 +4714,8 @@ mod pull_ingest_publish_tests {
             view: None,
             encrypted_paths: None,
             hash_format: None,
+            single_chunk_blobs: Vec::new(),
+            files_from_trees: Vec::new(),
         };
 
         let heads = stage_pull_objects(&repo, &pull).unwrap();

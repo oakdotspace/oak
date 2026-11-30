@@ -981,6 +981,8 @@ async fn request_clone_pull(
     // Retention-expired history is reported, not refused; older servers
     // ignore the parameter.
     req = req.query(&[("retention_protocol", oak_core::protocol::RETENTION_PROTOCOL)]);
+    // What the client can rebuild is left out; older servers ignore it.
+    req = req.query(&[("compact", oak_core::protocol::PULL_COMPACT_V1)]);
     // The request URL carries the server-issued admission token, so it is
     // never echoed: not when it is too large to send, and not in a transport
     // error (the HTTP client would otherwise name the whole URL).
@@ -1370,8 +1372,11 @@ async fn get_single_repo(
     download_pb.finish_and_clear();
 
     let pull_response_body_bytes = body_buf.len() as u64;
-    let pull_resp: PullResponse = serde_json::from_slice(&body_buf)
+    let mut pull_resp: PullResponse = serde_json::from_slice(&body_buf)
         .map_err(|e| OakError::Http(format!("Failed to parse server response: {e}")))
+        .inspect_err(|_| cleanup())?;
+    oak_core::protocol::expand_compact_pull(&mut pull_resp)
+        .map_err(|e| OakError::Server(format!("invalid compact pull response: {e}")))
         .inspect_err(|_| cleanup())?;
     drop(body_buf);
     if let Some(target) = super::access::RepoTarget::for_endpoint(

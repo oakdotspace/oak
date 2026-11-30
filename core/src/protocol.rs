@@ -46,6 +46,10 @@ pub const KNOWN_LOSS_PROTOCOL: &str = "report_v1";
 /// whose content the server's retention rules expired. Servers without
 /// retention ignore the parameter.
 pub const RETENTION_PROTOCOL: &str = "expired_v1";
+/// `/pull?compact=v1`: the client rebuilds what the response can leave out
+/// ([`expand_compact_pull`]). Servers that predate it ignore the parameter
+/// and send everything.
+pub const PULL_COMPACT_V1: &str = "v1";
 /// `missing_content[].reason_code` for content operator adjudication declared
 /// permanently unavailable.
 pub const OPERATOR_LOSS_REASON: &str = "operator_adjudicated_loss";
@@ -403,6 +407,109 @@ pub struct PullResponse {
     /// omitted for `"v1"` repos).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hash_format: Option<String>,
+    /// `compact=v1` only: files that are their own single chunk, as
+    /// `[hash, size]`, left out of `blobs`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub single_chunk_blobs: Vec<(String, u64)>,
+    /// `compact=v1` only: commits sent with an empty `files` because the list
+    /// is every file of their tree, added ([`files_added_from_trees`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files_from_trees: Vec<String>,
+}
+
+/// Every file of the tree `root`, as added, in path order: the file list of
+/// a commit that starts from nothing. `None` when a tree under `root` isn't
+/// in `trees`.
+pub fn files_added_from_trees(root: &str, trees: &[TreeData]) -> Option<Vec<FileChangeData>> {
+    let by_hash: std::collections::HashMap<&str, &TreeData> = trees
+        .iter()
+        .map(|tree| (tree.hash.as_str(), tree))
+        .collect();
+    let mut files = Vec::new();
+    let mut stack = vec![(by_hash.get(root)?, String::new())];
+    while let Some((tree, prefix)) = stack.pop() {
+        for entry in &tree.entries {
+            let path = if prefix.is_empty() {
+                entry.name.clone()
+            } else {
+                format!("{prefix}/{}", entry.name)
+            };
+            if entry.kind == "tree" {
+                stack.push((by_hash.get(entry.hash.as_str())?, path));
+            } else {
+                files.push(FileChangeData {
+                    path,
+                    change_type: "added".to_string(),
+                    old_blob_hash: None,
+                    new_blob_hash: Some(entry.hash.clone()),
+                    old_path: None,
+                    old_mode: None,
+                    new_mode: None,
+                });
+            }
+        }
+    }
+    files.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+    Some(files)
+}
+
+/// Whether `files` is exactly what [`files_added_from_trees`] rebuilds.
+pub fn files_are_added_tree(files: &[FileChangeData], rebuilt: &[FileChangeData]) -> bool {
+    files.len() == rebuilt.len()
+        && files.iter().zip(rebuilt).all(|(file, built)| {
+            file.path == built.path
+                && file.change_type == built.change_type
+                && file.old_blob_hash.is_none()
+                && file.new_blob_hash == built.new_blob_hash
+                && file.old_path.is_none()
+                && file.old_mode.is_none()
+                && file.new_mode.is_none()
+        })
+}
+
+/// Undo what `compact=v1` left out of a pull response: single-chunk files
+/// back into `blobs`, and the file lists of `files_from_trees` commits from
+/// their trees. Commit hashes cover the file lists, so a wrong rebuild fails
+/// when the commits are checked.
+pub fn expand_compact_pull(response: &mut PullResponse) -> Result<(), String> {
+    for (hash, size) in std::mem::take(&mut response.single_chunk_blobs) {
+        let length =
+            u32::try_from(size).map_err(|_| format!("single-chunk file {hash} is too large"))?;
+        response.blobs.push(BlobData {
+            chunks: vec![ChunkRefData {
+                hash: hash.clone(),
+                offset: 0,
+                size: length,
+            }],
+            hash,
+            content: Vec::new(),
+            size,
+        });
+    }
+    let derived = std::mem::take(&mut response.files_from_trees);
+    if derived.is_empty() {
+        return Ok(());
+    }
+    let derived: std::collections::HashSet<String> = derived.into_iter().collect();
+    for commit in &mut response.commits {
+        if !derived.contains(&commit.hash) {
+            continue;
+        }
+        if !commit.files.is_empty() {
+            return Err(format!(
+                "commit {} has a file list and is also marked as rebuilt from its tree",
+                commit.hash
+            ));
+        }
+        commit.files =
+            files_added_from_trees(&commit.manifest_hash, &response.trees).ok_or_else(|| {
+                format!(
+                    "the trees of commit {} needed to rebuild its file list are missing",
+                    commit.hash
+                )
+            })?;
+    }
+    Ok(())
 }
 
 /// Query value for `/pull?tags=` and the `release_protocol` capability.
@@ -902,6 +1009,116 @@ pub fn tree_to_wire(tree: &Tree) -> TreeData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn entry(name: &str, kind: &str, hash: &str) -> TreeEntryData {
+        TreeEntryData {
+            name: name.to_string(),
+            kind: kind.to_string(),
+            hash: hash.to_string(),
+            mode: if kind == "tree" { "tree" } else { "regular" }.to_string(),
+            size: (kind == "blob").then_some(3),
+        }
+    }
+
+    /// `a/` sorts after `a-b` by path though it comes first in the tree.
+    fn compact_trees() -> Vec<TreeData> {
+        vec![
+            TreeData {
+                hash: "root".into(),
+                entries: vec![
+                    entry("a", "tree", "sub"),
+                    entry("a-b", "blob", "b2"),
+                    entry("z", "blob", "b3"),
+                ],
+            },
+            TreeData {
+                hash: "sub".into(),
+                entries: vec![entry("x", "blob", "b1")],
+            },
+        ]
+    }
+
+    #[test]
+    fn files_added_from_trees_lists_every_file_in_path_order() {
+        let files = files_added_from_trees("root", &compact_trees()).unwrap();
+        let paths: Vec<&str> = files.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(paths, ["a-b", "a/x", "z"]);
+        assert!(files.iter().all(|file| file.change_type == "added"));
+        assert_eq!(files[1].new_blob_hash.as_deref(), Some("b1"));
+        assert!(files_are_added_tree(&files, &files));
+        assert!(files_added_from_trees("missing", &compact_trees()).is_none());
+        let mut trees = compact_trees();
+        trees.pop();
+        assert!(files_added_from_trees("root", &trees).is_none());
+    }
+
+    fn compact_response() -> PullResponse {
+        PullResponse {
+            head: None,
+            branch: None,
+            branches: Vec::new(),
+            commits: vec![CommitData {
+                hash: "c1".into(),
+                branch_name: "main".into(),
+                parent_hash: None,
+                merge_parent_hash: None,
+                manifest_hash: "root".into(),
+                author: "a".into(),
+                message: None,
+                timestamp: "2026-01-01T00:00:00Z".into(),
+                files: Vec::new(),
+                account: None,
+                merged_by: None,
+            }],
+            blobs: Vec::new(),
+            trees: compact_trees(),
+            renames: Vec::new(),
+            restricted_blobs: Vec::new(),
+            missing_content: Vec::new(),
+            tags: None,
+            view: None,
+            encrypted_paths: None,
+            hash_format: None,
+            single_chunk_blobs: vec![("b1".into(), 3)],
+            files_from_trees: vec!["c1".into()],
+        }
+    }
+
+    #[test]
+    fn expand_compact_pull_restores_blobs_and_root_file_lists() {
+        let mut response = compact_response();
+        expand_compact_pull(&mut response).unwrap();
+        assert!(response.single_chunk_blobs.is_empty());
+        assert!(response.files_from_trees.is_empty());
+        assert_eq!(response.blobs.len(), 1);
+        let blob = &response.blobs[0];
+        assert_eq!((blob.hash.as_str(), blob.size), ("b1", 3));
+        assert_eq!(blob.chunks.len(), 1);
+        assert_eq!(
+            (
+                blob.chunks[0].hash.as_str(),
+                blob.chunks[0].offset,
+                blob.chunks[0].size
+            ),
+            ("b1", 0, 3)
+        );
+        assert_eq!(response.commits[0].files.len(), 3);
+    }
+
+    #[test]
+    fn expand_compact_pull_refuses_what_it_cannot_rebuild() {
+        let mut response = compact_response();
+        response.trees.pop();
+        assert!(expand_compact_pull(&mut response).is_err());
+
+        let mut response = compact_response();
+        response.commits[0].files = files_added_from_trees("root", &compact_trees()).unwrap();
+        assert!(expand_compact_pull(&mut response).is_err());
+
+        let mut response = compact_response();
+        response.single_chunk_blobs = vec![("big".into(), u64::from(u32::MAX) + 1)];
+        assert!(expand_compact_pull(&mut response).is_err());
+    }
 
     #[test]
     fn view_query_is_opt_in_and_url_encodable() {
