@@ -171,4 +171,38 @@ mod tests {
         let parent = enc.split('/').next().unwrap();
         assert_eq!(key.encrypt_path(&format!("{parent}/db.env")).unwrap(), enc);
     }
+
+    /// Arbitrary names in the encrypted form, and changed real ones, never
+    /// decrypt and never panic; a name decrypts only below its own parent.
+    #[test]
+    fn random_and_changed_names_never_decrypt() {
+        use crate::crypt::seal::tests::Rng;
+        let key = key();
+        let mut rng = Rng(0xdead_beef_cafe_f00d);
+        for _ in 0..2000 {
+            let len = 32 + 16 * rng.below(4);
+            let bytes: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
+            let name = crate::crypt::encode_name_form(&bytes);
+            assert_eq!(key.decrypt("", &name), None);
+        }
+        let real = key.encrypt("prod", "db.env").unwrap();
+        let mut bytes = crate::crypt::decode_name_form(&real).unwrap();
+        for at in 0..bytes.len() {
+            for bit in 0..8 {
+                bytes[at] ^= 1 << bit;
+                let changed = crate::crypt::encode_name_form(&bytes);
+                assert_eq!(key.decrypt("prod", &changed), None, "byte {at} bit {bit}");
+                bytes[at] ^= 1 << bit;
+            }
+        }
+        for parent in ["", "prod/", "Prod", "prod/x", "dev"] {
+            assert_eq!(key.decrypt(parent, &real), None, "{parent:?}");
+        }
+        // A name that would decrypt to an invalid entry is refused.
+        for bad in ["..", ".", "a/b", "a\0b"] {
+            if let Ok(enc) = key.encrypt("", bad) {
+                assert_eq!(key.decrypt("", &enc), None, "{bad:?}");
+            }
+        }
+    }
 }

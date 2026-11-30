@@ -351,6 +351,25 @@ mod tests {
         ChunkKeys::derive(&[5; 32], FolderId([7; 16]), 1)
     }
 
+    /// Random changes to a chunked blob, including records spliced in from
+    /// another file of the same path, never open.
+    #[test]
+    fn random_changes_never_open() {
+        use crate::crypt::seal::tests::{mutate, Rng};
+        let keys = keys(1);
+        let content = noise(4, 3 * 1024 * 1024 + 17);
+        let blob = keys.seal(&content).unwrap();
+        let other = keys.seal(&noise(5, 3 * 1024 * 1024 + 17)).unwrap();
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        for round in 0..300 {
+            let bad = mutate(&mut rng, &blob, &other);
+            if bad == blob {
+                continue;
+            }
+            assert!(keys.open(&bad).is_err(), "round {round} opened");
+        }
+    }
+
     /// The format is frozen: these bytes must never change.
     #[test]
     fn known_answer() {

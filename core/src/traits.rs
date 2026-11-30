@@ -426,7 +426,8 @@ pub trait Repository: Send + Sync {
             return Ok(None);
         };
         if let Some(codec) = self.codec()? {
-            if codec.covering(path).is_some() {
+            if let Some(state) = codec.covering(path) {
+                crate::crypt::require_own_folder(&state, path, &blob.content)?;
                 if let Some(content) = codec.open(&blob.content)? {
                     return Ok(Some(content));
                 }

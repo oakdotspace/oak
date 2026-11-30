@@ -304,6 +304,20 @@ pub(crate) fn codec_for(
     }
 }
 
+/// Refuse an encrypted blob of another encrypted path found at `path`, which
+/// `state` covers. Only a blob of the path's own key may be decrypted into its
+/// working tree: one of another path would land readable to this path's
+/// readers, and be sealed under this path's key on the next commit. An honest
+/// server refuses such a push; this holds the line when the server doesn't.
+pub fn require_own_folder(state: &PathState, path: &str, blob: &[u8]) -> Result<()> {
+    match BlobHeader::parse(blob) {
+        Some(header) if header.folder.to_hex() != state.folder_id => {
+            Err(tampered(format!("the file at {path}")))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// A blob or message that should have decrypted and didn't.
 pub fn tampered(what: impl std::fmt::Display) -> OakError {
     OakError::EncryptedPath(format!(
@@ -329,6 +343,38 @@ mod tests {
             .encode(&[7u8; 33])
             .to_ascii_lowercase();
         assert!(!is_encrypted_name(&odd));
+    }
+
+    #[test]
+    fn a_blob_of_another_path_is_refused_at_this_one() {
+        let state = |folder: [u8; 16]| PathState {
+            path: "secrets".into(),
+            folder_id: FolderId(folder).to_hex(),
+            unlocked: true,
+            key_version: 1,
+            key_holders: 1,
+            owner_group: None,
+        };
+        let blob = |folder: [u8; 16]| {
+            let mut bytes = BlobHeader {
+                format: BLOB_FORMAT_V1,
+                folder: FolderId(folder),
+                key_version: 1,
+                file_id: [1; 32],
+            }
+            .to_bytes()
+            .to_vec();
+            bytes.extend_from_slice(&[0; 32]);
+            bytes
+        };
+        assert!(require_own_folder(&state([1; 16]), "secrets/a", &blob([1; 16])).is_ok());
+        let refused = require_own_folder(&state([1; 16]), "secrets/a", &blob([2; 16]));
+        assert!(
+            matches!(refused, Err(OakError::EncryptedPath(_))),
+            "{refused:?}"
+        );
+        // Not an encrypted blob at all: left to the caller, as before.
+        assert!(require_own_folder(&state([1; 16]), "secrets/a", b"plain").is_ok());
     }
 
     #[test]

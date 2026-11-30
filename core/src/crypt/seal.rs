@@ -236,7 +236,7 @@ pub fn padme(len: u64) -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn key(version: u32) -> ContentKey {
@@ -334,6 +334,93 @@ mod tests {
             .len()
         };
         assert_eq!(len(100), len(101));
+    }
+
+    /// A deterministic stand-in for random numbers, so a failure reproduces.
+    pub(crate) struct Rng(pub u64);
+
+    impl Rng {
+        pub fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        pub fn below(&mut self, n: usize) -> usize {
+            (self.next() % n.max(1) as u64) as usize
+        }
+    }
+
+    /// One random change to a blob: flip bits, cut, grow, splice in another
+    /// blob's bytes, or swap two spans.
+    pub(crate) fn mutate(rng: &mut Rng, blob: &[u8], other: &[u8]) -> Vec<u8> {
+        let mut out = blob.to_vec();
+        match rng.below(5) {
+            0 => {
+                for _ in 0..=rng.below(3) {
+                    let at = rng.below(out.len());
+                    out[at] ^= 1 << rng.below(8);
+                }
+            }
+            1 => out.truncate(rng.below(out.len())),
+            2 => out.extend((0..=rng.below(64)).map(|_| rng.next() as u8)),
+            3 => {
+                let at = rng.below(out.len().min(other.len()));
+                let len = rng.below(other.len() - at).max(1);
+                let end = (at + len).min(out.len());
+                out.splice(at..end, other[at..at + len].iter().copied());
+            }
+            _ => {
+                let a = rng.below(out.len());
+                let b = rng.below(out.len());
+                out.swap(a, b);
+            }
+        }
+        out
+    }
+
+    /// Thousands of random changes to sealed files of several sizes: every one
+    /// that changes a byte is refused, none panics, and none opens to other
+    /// content. Splicing from a blob of another key or another file must
+    /// fail the same way.
+    #[test]
+    fn random_changes_never_open() {
+        let key = key(1);
+        let other_key = ContentKey::derive(&[8; 32], FolderId([6; 16]), 1, Purpose::File);
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        for len in [
+            0usize,
+            1,
+            100,
+            SEGMENT - PREFIX,
+            SEGMENT + 7,
+            2 * SEGMENT + 3,
+        ] {
+            let mut content = vec![0u8; len];
+            blake3::Hasher::new()
+                .update(&(len as u64).to_le_bytes())
+                .finalize_xof()
+                .fill(&mut content);
+            let blob = key.seal(&content).unwrap();
+            let others = [
+                other_key.seal(&content).unwrap(),
+                key.seal(&[content.as_slice(), b"x"].concat()).unwrap(),
+            ];
+            for round in 0..400 {
+                let bad = mutate(&mut rng, &blob, &others[round % 2]);
+                if bad == blob {
+                    continue;
+                }
+                match key.open(&bad) {
+                    Err(_) => {}
+                    Ok(opened) => panic!(
+                        "a changed blob opened (len {len}, round {round}): {} bytes",
+                        opened.len()
+                    ),
+                }
+            }
+        }
     }
 
     /// The format is frozen: these bytes must never change. Regenerating them
