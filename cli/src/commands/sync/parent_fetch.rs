@@ -391,14 +391,23 @@ pub(crate) async fn fetch_parent_with_bounds(
         .filter(|_| wanted.len() > RAW_FETCH_MAX_FILES);
     let report = if let Some(repo) = batched {
         let hashes: Vec<Hash> = wanted.iter().map(|entry| entry.blob_hash.clone()).collect();
+        // The trees the server sent carry each file's size.
+        let sizes: blob_fetch::BlobSizes = meta
+            .trees
+            .iter()
+            .flat_map(|tree| tree.entries.iter())
+            .filter(|entry| entry.kind == oak_core::TreeEntryKind::Blob)
+            .filter_map(|entry| Some((entry.hash.clone(), entry.size?)))
+            .collect();
         for page in hashes.chunks(BATCH_FETCH_PAGE_FILES) {
-            blob_fetch::ensure_blobs_local(
+            blob_fetch::ensure_blobs_local_sized(
                 repo,
                 &remote,
                 &owner,
                 &repo_name,
                 api_key.as_deref(),
                 page,
+                &sizes,
             )
             .await?;
         }

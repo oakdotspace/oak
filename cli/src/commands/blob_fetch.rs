@@ -47,7 +47,15 @@ pub(crate) use review_budget::{AcquisitionCounters, ReviewPreparationBudget};
 #[derive(Serialize)]
 struct BlobInfoRequest<'a> {
     hashes: &'a [String],
+    /// One per hash: the file's size from the tree that names it, when
+    /// known. Servers that read it skip reading small files to size them;
+    /// older servers ignore it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sizes: Option<Vec<Option<u64>>>,
 }
+
+/// Files' sizes by blob hash, from the trees that name them.
+pub type BlobSizes = std::collections::HashMap<Hash, u64>;
 
 #[derive(Deserialize, Clone)]
 struct ChunkRef {
@@ -616,6 +624,33 @@ pub async fn ensure_blobs_local(
         blob_hashes,
         None,
         false,
+        None,
+    )
+    .await
+    .map(|_| ())
+}
+
+/// [`ensure_blobs_local`] with the files' sizes from their trees, which
+/// spares the server reading small files to size them.
+pub async fn ensure_blobs_local_sized(
+    repo: &SqliteRepository,
+    remote_url: &str,
+    owner: &str,
+    repo_name: &str,
+    api_key: Option<&str>,
+    blob_hashes: &[Hash],
+    sizes: &BlobSizes,
+) -> Result<()> {
+    ensure_blobs_local_with_legacy_branch(
+        repo,
+        remote_url,
+        owner,
+        repo_name,
+        api_key,
+        blob_hashes,
+        None,
+        false,
+        Some(sizes),
     )
     .await
     .map(|_| ())
@@ -644,6 +679,7 @@ pub async fn ensure_blobs_local_allowing_restricted(
         blob_hashes,
         None,
         true,
+        None,
     )
     .await
 }
@@ -670,6 +706,7 @@ pub async fn ensure_blobs_local_for_legacy_push(
         blob_hashes,
         Some(branch_name),
         false,
+        None,
     )
     .await
     .map(|_| ())
@@ -685,6 +722,7 @@ async fn ensure_blobs_local_with_legacy_branch(
     blob_hashes: &[Hash],
     legacy_branch_name: Option<&str>,
     allow_restricted: bool,
+    sizes: Option<&BlobSizes>,
 ) -> Result<Vec<Hash>> {
     // Filter to blobs that aren't already present locally. The empty blob
     // never needs the network: its bytes are implied by its hash, so
@@ -746,9 +784,15 @@ async fn ensure_blobs_local_with_legacy_branch(
         let info_url = format!("{remote_url}/api/{owner}/{repo_name}/blobs/info");
         let info_resp = crate::http::send_idempotent_with_retry_until(
             with_auth(
-                client
-                    .post(&info_url)
-                    .json(&BlobInfoRequest { hashes: &need_info }),
+                client.post(&info_url).json(&BlobInfoRequest {
+                    hashes: &need_info,
+                    sizes: sizes.map(|sizes| {
+                        need_info
+                            .iter()
+                            .map(|hash| sizes.get(&Hash(hash.clone())).copied())
+                            .collect()
+                    }),
+                }),
                 api_key,
             ),
             "blob info",
@@ -1350,6 +1394,44 @@ mod tests {
             super::super::restricted::load_restricted_blobs(&repo).contains(withheld.as_str()),
             "withheld hash must be recorded for status/clone messaging"
         );
+    }
+
+    /// The sized variant sends each file's size beside its hash (`null` when
+    /// unknown); the plain one sends no sizes, as before.
+    #[tokio::test(flavor = "current_thread")]
+    async fn sized_fetch_sends_sizes_beside_hashes() {
+        let temp = TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        let server = MockServer::start().await;
+        let known = Hash("ab".repeat(32));
+        let unknown = Hash("cd".repeat(32));
+        Mock::given(method("POST"))
+            .and(urlpath("/api/oak/oak/blobs/info"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "blobs": [],
+                "restricted": [known.as_str(), unknown.as_str()],
+            })))
+            .mount(&server)
+            .await;
+        let sizes: BlobSizes = [(known.clone(), 42)].into_iter().collect();
+        let hashes = [known.clone(), unknown.clone()];
+        let _ = ensure_blobs_local_sized(&repo, &server.uri(), "oak", "oak", None, &hashes, &sizes)
+            .await;
+        let _ = ensure_blobs_local(&repo, &server.uri(), "oak", "oak", None, &hashes).await;
+        let bodies: Vec<serde_json::Value> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|request| serde_json::from_slice(&request.body).unwrap())
+            .collect();
+        assert_eq!(bodies.len(), 2, "{bodies:?}");
+        assert_eq!(
+            bodies[0]["hashes"],
+            serde_json::json!([known.as_str(), unknown.as_str()])
+        );
+        assert_eq!(bodies[0]["sizes"], serde_json::json!([42, null]));
+        assert!(bodies[1].get("sizes").is_none(), "{bodies:?}");
     }
 
     /// The tolerant variant stores every permitted blob and returns (and
