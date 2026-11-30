@@ -577,6 +577,7 @@ fn main() {
                 | Commands::Reset(_)
                 | Commands::Switch(_)
                 | Commands::Branch(_)
+                | Commands::Blame(_)
         );
         if usually_local {
             oak_cli::http::read_view_on_first_request(&cwd);

@@ -399,13 +399,14 @@ pub(crate) fn decode_blob_bytes(content: Vec<u8>, codec: i64) -> Result<Vec<u8>>
 
 /// Read the repository's configured content-addressing [`HashFormat`].
 fn read_hash_format(conn: &Connection) -> Result<HashFormat> {
+    // Asked before every tree lookup: parsing the statement each time cost
+    // more than the lookup itself.
     let value: Option<String> = conn
-        .query_row(
-            "SELECT value FROM metadata WHERE key = ?1",
-            params![MetadataKey::HashFormat.as_str()],
-            |row| row.get(0),
-        )
-        .optional()
+        .prepare_cached("SELECT value FROM metadata WHERE key = ?1")
+        .and_then(|mut stmt| {
+            stmt.query_row(params![MetadataKey::HashFormat.as_str()], |row| row.get(0))
+                .optional()
+        })
         .map_err(|e| OakError::Database(e.to_string()))?;
     HashFormat::from_metadata(value.as_deref())
 }
