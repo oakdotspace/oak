@@ -1154,7 +1154,7 @@ impl Recovered {
         if !self.preserved.is_empty() {
             message.push_str(&format!(
                 ". Left {} path(s) untouched because they hold content the update did not \
-                 write — check them:",
+                 write; check them:",
                 self.preserved.len()
             ));
             for kept in &self.preserved {

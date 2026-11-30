@@ -52,7 +52,7 @@ Write it for someone reading `main`'s history later: what changed and why. A fir
 
 ```bash
 oak branch                      # local branches
-oak branch --show-current       # just the current branch's name
+oak branch --show-current       # the current branch's name
 oak branch list --remote        # open branches on the server, as JSON (1,000 at a time)
 oak branch list --remote --all  # every open branch, however many pages
 oak branch list --remote --status all

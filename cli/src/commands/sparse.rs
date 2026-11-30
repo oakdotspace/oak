@@ -102,7 +102,7 @@ pub fn run(cwd: &Path, action: SparseAction) -> Result<()> {
         }
         SparseAction::Disable => {
             if current.is_none() {
-                output::info("Already a full checkout — nothing to disable.");
+                output::info("Already a full checkout; nothing to disable.");
                 return Ok(());
             }
             apply_cone(&ctx.oak_dir, &root, &repo, &current, None)
@@ -131,7 +131,7 @@ fn list(current: &Option<SparseCone>, json: bool) -> Result<()> {
     }
     match current {
         Some(cone) => {
-            output::info("Sparse checkout — scoped to:");
+            output::info("Sparse checkout, scoped to:");
             for p in cone.prefixes() {
                 output::print_line(&format!("  {p}"));
             }
@@ -304,7 +304,7 @@ fn apply_cone(
         }
         if !other.is_empty() {
             output::warning(&format!(
-                "{} file(s) in the cone have no local content (declared lost, or never downloaded — run `oak pull`):",
+                "{} file(s) in the cone have no local content (declared lost, or never downloaded; run `oak pull`):",
                 other.len()
             ));
             for p in &other {
@@ -431,7 +431,7 @@ fn report_change(current: &Option<SparseCone>, next: &Option<SparseCone>) {
         }
         None => {
             let _ = current;
-            output::success("Sparse checkout disabled — back to a full checkout.");
+            output::success("Sparse checkout disabled; back to a full checkout.");
         }
     }
 }

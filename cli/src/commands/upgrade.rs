@@ -308,7 +308,7 @@ pub async fn run(force: bool) -> Result<()> {
 
     output::print_line("");
     output::success(&format!(
-        "Successfully upgraded oak from {current_version} to {latest_version}!"
+        "Upgraded oak from {current_version} to {latest_version}"
     ));
     if let Some(hint) = crate::commands::skill::upgrade_hint() {
         output::info(&hint);

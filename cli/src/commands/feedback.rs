@@ -28,7 +28,7 @@ use super::credentials::{effective_token, preferred_user_name};
 use crate::output;
 
 const DEFAULT_REMOTE: &str = "https://oak.space";
-const EMAIL_UNSET_NOTE: &str = "(not set — pass --email or set OAK_EMAIL)";
+const EMAIL_UNSET_NOTE: &str = "(not set; pass --email or set OAK_EMAIL)";
 
 /// Flags for `oak feedback`, mirrored from the clap variant in `cli_args.rs`.
 pub struct FeedbackOptions {
@@ -108,7 +108,7 @@ pub async fn run(work_path: &Path, opts: FeedbackOptions) -> Result<()> {
 
     let status = resp.status();
     if status.as_u16() == 429 {
-        return fail_send("You're sending feedback too fast — try again in an hour.".to_string());
+        return fail_send("You're sending feedback too fast. Try again in an hour.".to_string());
     }
     if !status.is_success() {
         let text = resp.text().await.unwrap_or_default();
@@ -423,6 +423,6 @@ mod tests {
     fn render_template_notes_missing_email() {
         let t = render_template(None, None);
         assert!(t.contains("# Name: (not set)"));
-        assert!(t.contains("# Email: (not set — pass --email or set OAK_EMAIL)"));
+        assert!(t.contains("# Email: (not set; pass --email or set OAK_EMAIL)"));
     }
 }

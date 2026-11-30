@@ -62,7 +62,7 @@ On `event: conflicts` (exit `5`), run `recommended_next_commands` (reopen a work
 
 ## Conflicts and interrupted updates
 
-- **`oak pull` conflict (exit `5`):** resolve before continuing — `oak conflict status`, edit listed files to remove markers, `oak pull --continue` (or `--abort`).
+- **`oak pull` conflict (exit `5`):** resolve before continuing: `oak conflict status`, edit listed files to remove markers, `oak pull --continue` (or `--abort`).
 - **Exit `4` `local_changes_would_be_overwritten`:** uncommitted edit collides with incoming update; nothing was written. Follow `recommended_next_commands`.
 - **Exit `4` `interrupted_worktree_update`:** earlier update was killed mid-write. Run `oak pull --abort --json`; never commit around it. See [references/conflicts-and-recovery.md](references/conflicts-and-recovery.md).
 

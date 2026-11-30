@@ -612,7 +612,7 @@ pub fn run(json: bool) -> Result<()> {
     let check = &report.background_network.update_check;
     crate::output::print_line("");
     crate::output::print_line(&format!(
-        "Update check: {} — at most once per {} h after a successful command, {} s timeout, {}",
+        "Update check: {}, at most once per {} h after a successful command, {} s timeout, {}",
         if check.enabled {
             "enabled"
         } else {

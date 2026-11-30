@@ -109,7 +109,7 @@ pub enum OakError {
     ConflictDetected,
 
     #[error(
-        "This branch's local history isn't anchored on the remote's.\nRun 'oak pull' to converge: it re-parents the branch onto the remote and keeps your local commits (overlapping edits open the normal conflict flow).\nIf you want the remote's state instead, 'oak pull --force' re-syncs after parking local commits as '<branch>.orphaned-<timestamp>' — nothing is deleted."
+        "This branch's local history isn't anchored on the remote's.\nRun 'oak pull' to converge: it re-parents the branch onto the remote and keeps your local commits (overlapping edits open the normal conflict flow).\nIf you want the remote's state instead, 'oak pull --force' re-syncs after parking local commits as '<branch>.orphaned-<timestamp>'; nothing is deleted."
     )]
     LocalCommitsNotInRemoteHistory,
 
@@ -122,7 +122,7 @@ pub enum OakError {
     RemoteNotConfigured,
 
     #[error(
-        "remote has moved to {origin} — run `oak push --server {origin}` to update this repo's remote"
+        "remote has moved to {origin}; run `oak push --server {origin}` to update this repo's remote"
     )]
     RemoteMoved { origin: String },
 

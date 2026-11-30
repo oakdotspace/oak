@@ -533,7 +533,7 @@ pub(crate) fn assess(input: MergeSafetyInput<'_>) -> MergeSafetyAssessment {
         }
         None => {
             reasons.push(format!(
-                "fork point unavailable — the four-tree merge-safety classification cannot run \
+                "fork point unavailable: the four-tree merge-safety classification cannot run \
                  (evidence: {evidence})"
             ));
             (BTreeMap::new(), Vec::new(), Vec::new())
@@ -593,7 +593,7 @@ pub(crate) fn assess(input: MergeSafetyInput<'_>) -> MergeSafetyAssessment {
         };
         reasons.push(format!(
             "{how_known}; refusing to certify the merge prediction against a possibly stale \
-             target — `oak merge --dry-run --json` verifies it against the remote \
+             target; `oak merge --dry-run --json` verifies it against the remote \
              (evidence: {evidence})"
         ));
     }

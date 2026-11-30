@@ -297,7 +297,7 @@ async fn run_resolved_with_outcome(
                 super::follow_remote_move(path, remote_url, &origin)?;
             } else {
                 output::info(&format!(
-                    "Remote {remote_url} has moved to {origin} — retrying for this command"
+                    "Remote {remote_url} has moved to {origin}; retrying for this command"
                 ));
             }
             run_once(path, &origin, persist_remote, force, repo_spec).await

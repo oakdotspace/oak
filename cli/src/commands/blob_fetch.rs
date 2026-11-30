@@ -116,7 +116,7 @@ async fn legacy_pull_blob_info(
     .await?;
     if !response.status().is_success() {
         return Err(OakError::Server(format!(
-            "legacy blob hydration pull failed: {} — the server may not expose this content to you: check access to the repository and branch, and your credentials (`oak auth status --json`)",
+            "legacy blob hydration pull failed: {}. The server may not expose this content to you: check access to the repository and branch, and your credentials (`oak auth status --json`)",
             crate::http::error_text(response).await
         )));
     }
@@ -845,7 +845,7 @@ async fn ensure_blobs_local_with_legacy_branch(
             let mut restricted = info.restricted.clone();
             restricted.sort();
             return Err(OakError::RestrictedContent(format!(
-                "{} file(s) are under a restricted path — content withheld by the server; {}. \
+                "{} file(s) are under a restricted path; content withheld by the server; {}. \
                  First withheld blob: {}",
                 restricted.len(),
                 super::restricted::ACCESS_HINT,
@@ -997,7 +997,7 @@ async fn ensure_blobs_local_with_legacy_branch(
                 .retain(|chunk| !chunks.contains(chunk.hash.as_str()));
         } else if !dl.restricted.is_empty() {
             return Err(OakError::RestrictedContent(format!(
-                "{} chunk(s) belong to a file under a restricted path — content withheld by \
+                "{} chunk(s) belong to a file under a restricted path; content withheld by \
                  the server; {}",
                 dl.restricted.len(),
                 super::restricted::ACCESS_HINT,
@@ -1117,7 +1117,7 @@ async fn ensure_blobs_local_with_legacy_branch(
                 continue;
             }
             return Err(OakError::Server(format!(
-                "Server returned blob {} with no chunk refs — its bytes are unreachable. \
+                "Server returned blob {} with no chunk refs, so its bytes are unreachable. \
                  The server may need to run migrate-blobs-to-r2.",
                 blob_data.hash
             )));

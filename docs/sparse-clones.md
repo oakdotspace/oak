@@ -21,7 +21,7 @@ oak sparse add libs/shared       # brings in libs/shared
 
 ## How it behaves
 
-- **Other directories aren't there at all.** The server sends each commit rebuilt over just those directories (a *view*), so the rest are left out of the tree, not only out of your disk. `AGENTS.md` and `CLAUDE.md` in the directories on the way down are kept.
+- **Other directories aren't there at all.** The server sends each commit rebuilt over only those directories (a *view*), so the rest are left out of the tree, not only out of your disk. `AGENTS.md` and `CLAUDE.md` in the directories on the way down are kept.
 - **Your commits leave the rest alone.** When you push, the server puts your changes back into the full tree; everything outside your directories stays as it was.
 - **Everything else is the same.** Commit, push, pull and merge work as in a full clone.
 

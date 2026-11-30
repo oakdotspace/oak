@@ -478,7 +478,7 @@ pub async fn run(
             &head[..head.len().min(8)]
         )),
         (BranchBase::Main(_), Some(head)) => output::item(&format!(
-            "Based on local main {} — {base_description}",
+            "Based on local main {}: {base_description}",
             &head[..head.len().min(8)]
         )),
         (BranchBase::CurrentBranch { branch, .. }, Some(head)) => output::item(&format!(

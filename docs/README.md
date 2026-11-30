@@ -1,6 +1,6 @@
 # Oak
 
-Oak is version control built for you and your agents, along with the hosting around it. You and your agent (Claude Code, Codex, Cursor, or anything that can run a shell command) branch, commit and publish through the `oak` CLI, and oak.space holds the repositories.
+Oak is version control for agents. You and your agent (Claude Code, Codex, Cursor, or anything that can run a shell command) branch, commit and publish through the `oak` CLI, and oak.space holds the repositories.
 
 Oak doesn't run agents or make AI calls on your behalf, and it doesn't train on your code.
 

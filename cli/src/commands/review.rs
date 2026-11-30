@@ -2254,7 +2254,7 @@ fn merge_preview_from_evidence(
         // One bounded caveat; the canonical path list is in
         // invariant_violations and the evidence in merge_safety.reasons.
         caveats.push(format!(
-            "Merge invariant violation on {} path(s): {} — the predicted merge result destroys \
+            "Merge invariant violation on {} path(s): {}. The predicted merge result destroys \
              target-side state the branch never touched.",
             assessment.invariant_violations.len(),
             merge_safety::bounded_path_list(&assessment.invariant_violations)

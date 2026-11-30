@@ -128,7 +128,7 @@ async fn run_once(
     // tree hash, without flattening HEAD.
     if !super::commit::worktree_is_clean_without_storing_blobs(repo.as_ref(), root)? {
         return Err(OakError::DirtyWorkingTree(
-            "working tree has uncommitted changes — run `oak commit` to keep them \
+            "working tree has uncommitted changes. Run `oak commit` to keep them \
              (or `oak reset` to discard them) before merging"
                 .to_string(),
         ));

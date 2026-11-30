@@ -684,7 +684,7 @@ fn recommend_action(
         return (
             RecommendedAction::Review,
             format!(
-                "merge_safety_uncertified: {cause} — the prediction for '{branch}' could not be \
+                "merge_safety_uncertified: {cause}; the prediction for '{branch}' could not be \
                  certified against an authoritative target head; verify it against the remote \
                  (`oak merge --dry-run {branch} --json` or `oak branch review {branch} \
                  --remote`) before merging"

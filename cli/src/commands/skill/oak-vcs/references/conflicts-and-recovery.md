@@ -50,7 +50,7 @@ oak pull                  # after an interrupted pull only: recover, then pull a
 - **`cleared`** (`oak reset`, `oak restore`): clears record; re-run the command to finish.
 
 Preservation rules:
-- Post-kill edits/new files at affected paths are left untouched and listed in `recovered.preserved` (`{path, reason}`) — inspect them yourself.
+- Post-kill edits/new files at affected paths are left untouched and listed in `recovered.preserved` (`{path, reason}`); inspect them yourself.
 - Untouched paths are never modified.
 - Pre-kill uncommitted edits already overwritten before the crash are restored from the update's backup.
 - `oak pull` (second form) re-applies incoming paths after recovery, overwriting post-kill edits there.
@@ -93,7 +93,7 @@ oak pull -f                     # discard local commits not on remote
 oak push -f                     # overwrite diverged remote with local history
 ```
 
-`reset`/`restore` prompt without `-f`. Force `pull`/`push` discard real history — confirm which side wins before using them.
+`reset`/`restore` prompt without `-f`. Force `pull`/`push` discard real history; confirm which side wins before using them.
 
 ## Inspecting old states
 
@@ -118,7 +118,7 @@ pick 778899
 EOF
 ```
 
-Every commit on the branch must appear once (`pick` or `drop`). Picks before the first `split` rewrite the source branch; each `split NAME` starts a new branch off `main` for subsequent picks. Each segment must stand alone on `main` — a dependent segment conflicts and **nothing is written** (atomic). Always preview with `--dry-run`.
+Every commit on the branch must appear once (`pick` or `drop`). Picks before the first `split` rewrite the source branch; each `split NAME` starts a new branch off `main` for subsequent picks. Each segment must stand alone on `main`: a dependent segment conflicts and **nothing is written** (atomic). Always preview with `--dry-run`.
 
 ## Interrupted finish
 

@@ -567,7 +567,7 @@ async fn preflight_finish_remote_status(
                 crate::commands::follow_remote_move(path, &old_remote, &origin)?;
             } else {
                 output::info(&format!(
-                    "Remote {old_remote} has moved to {origin} — retrying for this command"
+                    "Remote {old_remote} has moved to {origin}; retrying for this command"
                 ));
             }
             remote_preflight.remote = origin.trim_end_matches('/').to_string();

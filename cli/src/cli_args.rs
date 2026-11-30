@@ -29,10 +29,10 @@ Exit codes:
     interrupted update to recover first (`oak status --json` names how)
   5 merge/sync conflicts or in-progress conflict state
   6 network, server, or auth failure
-  7 merge prediction uncertified (not certified safe — no authoritative target
-    head, or no prediction ran at all; run `oak fetch`)
+  7 merge prediction uncertified (no authoritative target head, or no
+    prediction ran at all; run `oak fetch`)
   8 integrity proof inconclusive (the server's proof ran out of budget; not
-    evidence of missing content — narrow the scope, e.g. `--shallow`/`--depth`)
+    evidence of missing content; narrow the scope, e.g. `--shallow`/`--depth`)
 
 Partial clones:
   oak clone <org>/<repo> --path <prefix>   clone only these directories
@@ -42,7 +42,7 @@ Partial clones:
 
 #[derive(Parser)]
 #[command(name = "oak")]
-#[command(about = "Oak: version control built for you and your agents")]
+#[command(about = "Oak: version control for agents")]
 #[command(version)]
 #[command(styles = help_styles())]
 // Wrap help to the terminal, but no wider than this: long lines are hard to
@@ -218,7 +218,7 @@ pub(super) enum Commands {
     ///
     /// With --repo, check remote content integrity, commits to bytes.
     /// Exits 0 when verified, 6 when the proof found a problem, and 8 when
-    /// the proof ran out of budget (inconclusive — narrow it with --depth).
+    /// the proof ran out of budget (inconclusive; narrow it with --depth).
     /// `--json` adds `outcome`: `verified`, `failed`, or `inconclusive`.
     ///
     /// The subcommands are narrower diagnostics: `file` reads one
@@ -387,7 +387,7 @@ pub(super) enum Commands {
     /// with a git-style commented template. Non-interactive callers must
     /// pass -m or --file ('-' for stdin); otherwise the command exits 2
     /// immediately instead of blocking on an editor. A contact email is
-    /// optional — pass --email, set OAK_EMAIL, or answer the one-time
+    /// optional: pass --email, set OAK_EMAIL, or answer the one-time
     /// interactive prompt (cached in ~/.config/oak/feedback.json).
     #[command(alias = "feature-request")]
     Feedback(FeedbackArgs),
@@ -428,7 +428,7 @@ pub(super) enum Commands {
     /// `main`; a segment that depends on another conflicts and nothing is
     /// written. Use `--dry-run` to preview the resulting structure.
     ///
-    /// Example — keep two commits, carve two off into a new branch:
+    /// Example: keep two commits, carve two off into a new branch:
     ///
     ///   oak split --plan - <<'EOF'
     ///   pick a1b2c3
@@ -1822,7 +1822,7 @@ pub(super) enum AuthCommands {
 pub(super) struct DiffArgs {
     /// Revisions and/or path filters. Up to two leading arguments that
     /// name a branch or commit (unique hash prefix, ≥ 4 hex chars)
-    /// select the diff endpoints — `oak diff <branch>` shows the
+    /// select the diff endpoints: `oak diff <branch>` shows the
     /// branch's contribution checkout-free, `oak diff <commit>` compares
     /// it to the working tree, `oak diff <rev> <rev>` diffs two
     /// revisions. Remaining arguments (or everything after `--`) limit
@@ -1835,7 +1835,7 @@ pub(super) struct DiffArgs {
     pub(super) against: Option<String>,
 
     /// Diff perspective for branch endpoints: contribution (fork point
-    /// vs branch — what the branch did; default for `oak diff
+    /// vs branch, what the branch did; default for `oak diff
     /// <branch>`), tree (base head vs branch head; default for two
     /// revisions), or net-merge (base vs predicted merge result)
     #[arg(long)]
@@ -1853,9 +1853,9 @@ pub(super) struct DiffArgs {
     #[arg(long, requires = "json", default_value_t = 0)]
     pub(super) changed_files_offset: usize,
 
-    /// Include unified hunks per file in --json output (progressive
-    /// disclosure: summary first, then hunks — scope with path filters
-    /// to fetch one file's patch)
+    /// Include unified hunks per file in --json output (summary
+    /// first, then hunks; scope with path filters to fetch one file's
+    /// patch)
     #[arg(long, requires = "json")]
     pub(super) hunks: bool,
 
@@ -1878,7 +1878,7 @@ pub(super) struct DiffArgs {
     #[arg(long, conflicts_with = "json")]
     pub(super) name_only: bool,
 
-    /// Diff the whole branch — its commits plus uncommitted changes —
+    /// Diff the whole branch (its commits plus uncommitted changes)
     /// against its fork point on the parent branch, instead of only
     /// uncommitted changes vs HEAD
     #[arg(long)]
@@ -1948,13 +1948,13 @@ pub(super) struct CloneArgs {
     pub(super) remote: Option<String>,
 
     /// Repository spec in `org/repo` form (e.g. `oak/oak`). A bare
-    /// `repo` is allowed when logged in — it defaults to your personal
+    /// `repo` is allowed when logged in and uses your personal
     /// organization (your username as org). Omit to search and pick.
     #[arg(value_name = "ORG/REPO")]
     pub(super) name: Option<String>,
 
     /// Destination directory. Defaults to the repo name in the current
-    /// directory (git-style — `oak clone oak/foo` clones into `./foo`).
+    /// directory (`oak clone oak/foo` clones into `./foo`).
     pub(super) dest: Option<PathBuf>,
 
     /// After cloning, switch to this remote branch.
@@ -2237,8 +2237,8 @@ pub(super) enum SkillCommands {
     /// Install the agent skill in this repo or globally
     ///
     /// Install the `oak-vcs` agent skill into the current repo's
-    /// `.claude/skills/` (project-level — commit it so every collaborator's
-    /// agent picks it up), or with `--global` into `~/.claude/skills/` for
+    /// `.claude/skills/` (commit it so every collaborator's agent picks
+    /// it up), or with `--global` into `~/.claude/skills/` for
     /// every project on this machine. Re-running refreshes stale files after an
     /// `oak upgrade`; up-to-date files are left untouched.
     Install {

@@ -113,7 +113,7 @@ pub async fn run(path: &Path, branch: Option<&str>, off: bool, json: bool) -> Re
         .await?
         .ok_or_else(|| {
             OakError::Server(
-                "this server doesn't support ready marks yet; please update it".to_string(),
+                "this server doesn't support ready marks yet; update it".to_string(),
             )
         })?;
     if json {

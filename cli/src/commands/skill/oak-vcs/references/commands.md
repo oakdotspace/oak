@@ -23,10 +23,10 @@
 ## Create or get a repo
 
 ### oak init [PATH] [--json] [--import-git | --no-import-git]
-Initialize a repo in the current (or given) directory. In a git checkout, `--import-git` imports history (working files stay untouched; diffs vs last git commit appear in `oak status`), `--no-import-git` starts empty beside it. Prompts on a TTY; exits `2` unattended until chosen. `--json` never prompts (`kind: init`, `path`, `branch`, `imported_commit_count`, `git_import: {skipped_paths, skipped_submodules, octopus_merge_count, shallow_git_history}`). Oak does not open plain `.git` repos directly — run `oak init --import-git`.
+Initialize a repo in the current (or given) directory. In a git checkout, `--import-git` imports history (working files stay untouched; diffs vs last git commit appear in `oak status`), `--no-import-git` starts empty beside it. Prompts on a TTY; exits `2` unattended until chosen. `--json` never prompts (`kind: init`, `path`, `branch`, `imported_commit_count`, `git_import: {skipped_paths, skipped_submodules, octopus_merge_count, shallow_git_history}`). Oak does not open plain `.git` repos directly; run `oak init --import-git`.
 
 ### oak clone [ORG/REPO] [DEST]
-Clone from the server (bare `repo` defaults to personal org; omitting repo opens an interactive picker — always pass it unattended). A git URL imports git history into Oak.
+Clone from the server (bare `repo` defaults to personal org; omitting repo opens an interactive picker, so always pass it unattended). A git URL imports git history into Oak.
 - `--branch NAME` — select open remote branch (bound directly on capable servers; legacy servers clone then fetch).
 - `--expected-head FULL` — with `--branch` or `--detached` (pins `main`), server must prove exact open head before creating DEST; never falls back/retries at another head. Combine with `--shallow` independently.
 - `--shallow` — newest commit only on selected branch; complete working tree, narrower local history/proof/recovery scope.
@@ -46,7 +46,7 @@ Clone from the server (bare `repo` defaults to personal org; omitting repo opens
 
 ### oak diff [REVS] [PATHS]
 Up to two leading revision args (branch or unique ≥4-hex prefix); remaining args (or after `--`) filter paths.
-- Bare `oak diff` opens an **interactive browser** — use `--print`, `--stat`, `--name-only`, or `--json` unattended.
+- Bare `oak diff` opens an **interactive browser**; use `--print`, `--stat`, `--name-only`, or `--json` unattended.
 - `oak diff <branch>` — checkout-free branch contribution vs fork point. `oak diff <rev> <rev>` — two revisions (default mode `tree`).
 - `--branch` — current branch (commits + dirty files) vs fork point (cannot combine with revision args). `--branch --json` emits `kind: current_branch_diff`, `diff_mode: contribution`, with local lineage evidence (missing ancestry errors, never falls back to `tree`; sparse/permission exclusions are omitted, not deletions; worktree scan is not atomic and does not persist dirty blobs).
 - `--mode contribution|tree|net-merge`, `--against BASE`.
@@ -122,7 +122,7 @@ Wait until pushed branch is `merged`, `closed`, or `conflicts` (exit `5`). Repor
 ## Review & merge
 
 ### oak merge [BRANCH]
-Server-side squash-merge into `main` (nothing runs on the server — test locally first). See [merging.md](merging.md) for `--dry-run --json`, `--continue`, `--abort`.
+Server-side squash-merge into `main` (nothing runs on the server; test locally first). See [merging.md](merging.md) for `--dry-run --json`, `--continue`, `--abort`.
 
 ## History & inspection
 
@@ -166,7 +166,7 @@ oak sparse list --json           # {"sparse":true,"paths":[...]}
 - Out-of-cone files are carried verbatim by commits, ignored by `status`/`commit` (with warnings if on disk), and cannot be passed to `oak commit <path>` (`oak sparse add` first). Conflicts outside cone tell you to widen.
 
 ### Restricted (server-withheld) content
-Unreadable directories are omitted in view clones. In older full checkouts, withheld files keep names/hashes but skip content (`status`/`commit` carry them forward; restoring/conflicting fails with access error; editing warns). Once granted access, plain `oak pull` downloads them — never use `oak pull -f` or `oak reset`.
+Unreadable directories are omitted in view clones. In older full checkouts, withheld files keep names/hashes but skip content (`status`/`commit` carry them forward; restoring/conflicting fails with access error; editing warns). Once granted access, plain `oak pull` downloads them; never use `oak pull -f` or `oak reset`.
 
 ## Sync with the server
 
@@ -177,7 +177,7 @@ Unreadable directories are omitted in view clones. In older full checkouts, with
 - `--plan --json`: read-only preview (`transport`, `publication_blocked`).
 
 ### oak pull [-f] [--continue|--abort] [--branch-only] [--json] [-r URL]
-Fetch current branch, refresh remote descriptions (preserving unsynced local edits; upgraded checkouts warn on mismatch — resolve via `oak branch list --remote --json` + `oak desc`), then merge `main`.
+Fetch current branch, refresh remote descriptions (preserving unsynced local edits; upgraded checkouts warn on mismatch, resolved via `oak branch list --remote --json` + `oak desc`), then merge `main`.
 - `-f` discards unpushed local commits and syncs to remote HEAD.
 - `--branch-only` skips merging `main` (`parent_sync_deferred`).
 - `--json` receipt (conflicts exit `5` with `error`).
@@ -239,7 +239,7 @@ Rules:
 - Branches touching only one encrypted path store `oak desc` as that path's note; mixed branches have public descriptions (use `oak desc --private`).
 - `oak start` leaves encrypted paths out (`left_out`) unless `--unlock DIR` is passed for a task inside `DIR`.
 - Agent device keys come via `OAK_DEVICE_KEY` / `OAK_DEVICE_KEY_FILE` (never print); register with `oak device init`, then a human grants it. Never grant or pass `--yes` without explicit human instruction and fingerprint verification.
-- Locked folders are omitted; don't recreate them (`oak pull` fetches once granted). `encrypted_path_locked` has no workaround — ask a key holder.
+- Locked folders are omitted; don't recreate them (`oak pull` fetches once granted). `encrypted_path_locked` has no workaround; ask a key holder.
 
 ### Partial checkouts (views)
 `oak clone ORG/REPO --path DIR` against a boundary-enabled server creates a **view** (requested dirs + spine `AGENTS.md`/`CLAUDE.md` only). Commits stay view-scoped locally; server lands full commits preserving everything outside the view. Prefer one checkout holding all directories a task touches.
@@ -262,7 +262,7 @@ Read-only, permission-filtered (unreadable paths absent), no checkout mutation:
 oak ls --remote libs/auth [--rev BRANCH|HASH] --json  # verified: false (redacted by server)
 oak cat --remote libs/auth/README.md                  # hash-verified bytes
 ```
-No server-side search — grep a clone instead.
+No server-side search; grep a clone instead.
 
 ## Marks
 
@@ -315,7 +315,7 @@ oak retention set build/out --keep 3       # org owners/admins; deepest rule win
 oak retention remove build/out             # restores expired versions unless reclaimed
 ```
 
-- **Expired versions:** clone/pull send `retention_protocol=expired_v1`, skip `retention_expired` blobs with a warning; `switch`/`restore -s` skip them; `diff` notes they're unstored. Policy, not corruption — never `oak pull -f` or re-clone. Legacy clients get HTTP 409 (upgrade or `--shallow`).
+- **Expired versions:** clone/pull send `retention_protocol=expired_v1`, skip `retention_expired` blobs with a warning; `switch`/`restore -s` skip them; `diff` notes they're unstored. Policy, not corruption: never `oak pull -f` or re-clone. Legacy clients get HTTP 409 (upgrade or `--shallow`).
 
 ## Repo health
 

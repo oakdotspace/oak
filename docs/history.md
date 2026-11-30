@@ -52,7 +52,7 @@ A bounded walk of the branch's history on the server, `main` by default. Each ro
 oak hash                       # current HEAD commit
 oak branch --show-current      # current branch name
 oak status --json              # repo, branch, parent, remote, and linked-repo details
-oak open                       # open this repo on oak.space (--print to just print the URL)
+oak open                       # open this repo on oak.space (--print prints the URL instead)
 ```
 
 ## Inspect a file at a commit

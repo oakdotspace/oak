@@ -1,14 +1,12 @@
 # Reviewing branches
 
-Reading and triaging branches without switching to them.
-
-Everything on this page reads the server or your local repository without touching your working tree, so you can look at many branches without switching between them.
+Reading and triaging branches without switching to them. Nothing on this page touches your working tree.
 
 ## Triage first
 
 ```bash
 oak branch triage --remote                    # every open branch, scored
-oak branch triage --remote --only mergeable   # just the ones ready to land
+oak branch triage --remote --only mergeable   # only the ones ready to land
 oak branch triage --remote --json             # for an agent doing the triage
 ```
 

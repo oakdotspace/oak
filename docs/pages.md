@@ -128,7 +128,7 @@ To keep a site private, set a password in **Settings → Pages** or with `oak pa
 | Bandwidth per site, per month | 50 GiB |
 | Bandwidth per organization, per month | 200 GiB |
 
-There's no limit on the number or size of files. Files are streamed, and a request for part of a file (an HTTP `Range` request, which browsers make to seek in a video or resume a download) gets just that part.
+There's no limit on the number or size of files. Files are streamed, and a request for part of a file (an HTTP `Range` request, which browsers make to seek in a video or resume a download) gets only that part.
 
 Bandwidth counts the bytes of your files that Oak sends. Copies a visitor's browser or the CDN in front of Oak already has don't count. Months run on UTC.
 

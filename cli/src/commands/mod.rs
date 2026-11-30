@@ -179,7 +179,7 @@ pub(crate) fn follow_remote_move(
     origin: &str,
 ) -> Result<()> {
     crate::output::info(&format!(
-        "Remote {old_remote} has moved to {origin} — updating this repo's remote and retrying"
+        "Remote {old_remote} has moved to {origin}; updating this repo's remote and retrying"
     ));
     let ctx = crate::resolve::resolve(path)?;
     let repo = SqliteRepository::open(&ctx.db_path()?)?;

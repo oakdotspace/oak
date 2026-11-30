@@ -24,7 +24,7 @@ A reader of the path's rule who has run `oak device init` but doesn't hold the k
 
 ```bash
 oak crypt grant secrets            # shows each waiting reader's fingerprint, and asks
-oak crypt grant secrets @bob       # just bob
+oak crypt grant secrets @bob       # only bob
 oak crypt grant secrets --fingerprint 91c2-…   # no prompt: the fingerprint you checked
 oak crypt grant secrets --recipient age1… --name "printed key"   # an offline recovery key
 ```

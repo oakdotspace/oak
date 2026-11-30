@@ -40,7 +40,7 @@ pub async fn run(path: &Path, remote_url: Option<&str>) -> Result<()> {
                     super::follow_remote_move(path, &remote.url, &origin)?;
                 } else {
                     output::info(&format!(
-                        "Remote {} has moved to {origin} — retrying for this command",
+                        "Remote {} has moved to {origin}; retrying for this command",
                         remote.url
                     ));
                 }

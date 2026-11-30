@@ -19,7 +19,7 @@ pub(crate) type HelpGroup = (
 );
 
 /// Print one help line. The `colors` constants render as nothing when stdout
-/// isn't a terminal (same gate as all command output — see `output`), so the
+/// isn't a terminal (same gate as all command output; see `output`), so the
 /// line arrives here already plain or already colored.
 pub(crate) fn help_line(s: &str) {
     output::print_line(s);
@@ -30,17 +30,15 @@ pub(crate) fn print_help() {
 
     let version = env!("CARGO_PKG_VERSION");
 
-    // Monochrome wordmark banner. The old green tree-glyph mark is retired
-    // — the oak symbol is now the compass mark used on oak.space, which a
-    // terminal can't render faithfully, so the banner leads with the
-    // wordmark instead.
-    help_line(&format!("{BOLD}Oak VCS{RESET}"));
+    // Plain wordmark banner: the Oak mark is an SVG a terminal can't
+    // render, so the banner leads with the name.
+    help_line(&format!("{BOLD}Oak{RESET}"));
     help_line(&format!("{DIM}v{version}{RESET}\n"));
     help_line(&format!(
         "{WHITE}{BOLD}Usage:{RESET} oak {DIM}[--timings]{RESET} <command> {DIM}[args]{RESET}\n"
     ));
 
-    // The baseline flow — what most people want on day one.
+    // The baseline flow.
     help_line(&format!("{BRIGHT_GREEN}{BOLD}Getting started{RESET}"));
     for (cmd, desc) in [
         ("oak init", "Create a repository in the current directory"),

@@ -1,7 +1,7 @@
 # Oak CLI
 
 `oak` is the command-line client for [Oak](https://oak.space), version
-control built for you and your agents. It has branch-per-session work, local
+control for agents. It has branch-per-session work, local
 checkpoints, explicit publishing, content-addressed storage, and large-file
 support.
 
@@ -39,7 +39,7 @@ Requires a Rust toolchain (see [`rust-toolchain.toml`](../rust-toolchain.toml)).
 cargo install --path .             # build and install the `oak` binary to ~/.cargo/bin
 ```
 
-Or just build it without installing:
+Or build it without installing:
 
 ```bash
 cargo build --release              # release binary at target/release/oak

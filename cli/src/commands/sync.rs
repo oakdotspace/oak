@@ -170,7 +170,7 @@ async fn sync_from(
     // would look like "the parent deleted every file" and spuriously rewrite
     // the working tree.
     if parent_head.is_none() {
-        output::info("Parent branch has no commits yet — nothing to sync.");
+        output::info("Parent branch has no commits yet; nothing to sync.");
         return Ok(None);
     }
 

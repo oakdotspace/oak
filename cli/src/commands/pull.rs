@@ -644,7 +644,7 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
                 continue;
             }
             return Err(OakError::Server(format!(
-                "Server returned blob {} with no chunk refs — its bytes are unreachable. \
+                "Server returned blob {} with no chunk refs, so its bytes are unreachable. \
                  The server may need to run migrate-blobs-to-r2.",
                 blob_data.hash
             )));
@@ -1139,7 +1139,7 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
             return Err(OakError::Server(format!(
                 "{} of {} chunk(s) could not be downloaded (e.g. {sample}…). The chunk \
                  CDN batch endpoint returned an incomplete response and the per-chunk \
-                 fallback also failed — this is usually transient, so retry the command. \
+                 fallback also failed. This is usually transient, so retry the command. \
                  (Run with OAK_TIMINGS=1 to see which chunks failed.)",
                 still_missing.len(),
                 all_missing_hashes.len(),
@@ -1252,7 +1252,7 @@ pub(crate) fn verify_blob_content(content: Vec<u8>, expected: &Hash) -> Result<V
         });
     }
     Err(OakError::Server(format!(
-        "downloaded blob {expected} does not match its hash — refusing to store \
+        "downloaded blob {expected} does not match its hash; refusing to store \
          corrupt content. Retry the command; if this persists, the server's \
          chunk data for this blob is corrupt.",
     )))
@@ -1448,7 +1448,7 @@ async fn run_resolving_remote(
                 super::follow_remote_move(path, &remote.url, &origin)?;
             } else {
                 output::info(&format!(
-                    "Remote {} has moved to {origin} — retrying for this command",
+                    "Remote {} has moved to {origin}; retrying for this command",
                     remote.url
                 ));
             }
@@ -3262,7 +3262,7 @@ pub(crate) async fn pull_async_with_stats(
         let clean = super::commit::worktree_is_clean_without_storing_blobs(repo, work_tree)?;
         if !clean {
             return Err(OakError::DirtyWorkingTree(
-                "working tree has uncommitted changes — run `oak commit` to keep them \
+                "working tree has uncommitted changes. Run `oak commit` to keep them \
                  (or `oak reset` to discard them) before pulling, or `oak pull --force` \
                  to overwrite them"
                     .to_string(),
@@ -3443,7 +3443,7 @@ async fn reparent_after_divergence(
         super::sync::ReparentCheck::RemoteContainsTip { seed } => {
             if !worktree_clean {
                 return Err(OakError::DirtyWorkingTree(
-                    "working tree has uncommitted changes — run `oak commit` to keep them \
+                    "working tree has uncommitted changes. Run `oak commit` to keep them \
                      (or `oak reset` to discard them) before pulling, or `oak pull --force` \
                      to overwrite them"
                         .to_string(),
@@ -3481,7 +3481,7 @@ async fn reparent_after_divergence(
             if !worktree_clean {
                 return Err(OakError::DirtyWorkingTree(format!(
                     "the remote branch diverged from your local commits and the working tree has \
-                     uncommitted changes — run `oak commit` (or `oak reset` to discard them), then \
+                     uncommitted changes. Run `oak commit` (or `oak reset` to discard them), then \
                      `oak pull` again to converge onto {}@{}; nothing was moved",
                     plan.seed_branch_name,
                     plan.seed.short()
@@ -3773,7 +3773,7 @@ pub(crate) fn update_working_dir(
             if !repo.has_blob(&entry.blob_hash)? {
                 return Err(OakError::Server(format!(
                     "pull is missing blob {} for '{}'. The server didn't ship \
-                     this blob's bytes — check `blob_chunks` / R2 state for \
+                     this blob's bytes; check `blob_chunks` / R2 state for \
                      this hash on the server. Set OAK_ALLOW_PARTIAL_CLONE=1 \
                      to skip missing files instead.",
                     entry.blob_hash, entry.path,

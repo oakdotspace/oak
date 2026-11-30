@@ -100,7 +100,7 @@ pub fn run_hook(ctx: &RepoContext, event: &str, blocking: bool) -> Result<()> {
     let work_tree = ctx.work_tree.as_path();
     if tracked_by_git(work_tree, &path) {
         output::warning(&format!(
-            "Not running {} — git tracks it, so it is repository content, not a local hook.",
+            "Not running {}: git tracks it, so it is repository content, not a local hook.",
             path.display()
         ));
         return Ok(());

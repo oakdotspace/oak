@@ -292,7 +292,7 @@ struct CloneChoice {
 /// URL — and let the caller retry against `origin`.
 fn note_clone_remote_move(old_remote: &str, origin: &str) -> Result<()> {
     output::info(&format!(
-        "Remote {old_remote} has moved to {origin} — retrying against the new origin"
+        "Remote {old_remote} has moved to {origin}; retrying against the new origin"
     ));
     if super::credentials::migrate_server_credential(old_remote, origin)? {
         output::info(&format!("Carried your {old_remote} login over to {origin}"));
@@ -531,7 +531,7 @@ pub async fn clone_repo_with_seed(
     // `--expected-head`, which selects main on the wire only.
     if branch == Some("main") {
         return Err(OakError::InvalidArgument(
-            "`main` only exists on the server — omit `--branch main` to clone its current tree onto a fresh personal branch"
+            "`main` only exists on the server. Omit `--branch main` to clone its current tree onto a fresh personal branch"
                 .to_string(),
         ));
     }
@@ -1918,7 +1918,7 @@ async fn get_single_repo(
             ),
         }
         if shallow {
-            output::item("Shallow clone (recent history only) — re-run without `--shallow` for the complete history");
+            output::item("Shallow clone (recent history only). Re-run without `--shallow` for the complete history");
         }
     }
 
@@ -2355,7 +2355,7 @@ fn write_working_directory(
             && !allow_partial
         {
             return Err(OakError::Server(format!(
-                "clone is missing blob {} for '{}'. The server's pull response didn't include this blob — its `blob_chunks` rows or R2 backing may be incomplete. Refusing to write a partial working tree. Set OAK_ALLOW_PARTIAL_CLONE=1 to skip missing files instead.",
+                "clone is missing blob {} for '{}'. The server's pull response didn't include this blob; its `blob_chunks` rows or R2 backing may be incomplete. Refusing to write a partial working tree. Set OAK_ALLOW_PARTIAL_CLONE=1 to skip missing files instead.",
                 entry.blob_hash, entry.path,
             )));
         }
@@ -2420,7 +2420,7 @@ fn write_working_directory(
                 None => {
                     return Err(OakError::Server(format!(
                         "clone is missing blob {} for '{}'. The server's pull \
-                         response didn't include this blob — its `blob_chunks` rows \
+                         response didn't include this blob; its `blob_chunks` rows \
                          or R2 backing may be incomplete. Refusing to write a \
                          partial working tree. Set OAK_ALLOW_PARTIAL_CLONE=1 to \
                          skip missing files instead.",

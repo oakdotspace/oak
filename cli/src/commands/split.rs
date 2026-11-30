@@ -222,14 +222,14 @@ fn parse_plan(text: &str, history: &BranchHistory) -> Result<Plan> {
     for c in &history.commits {
         if !seen.contains(&c.hash.to_string()) {
             return Err(OakError::InvalidArgument(format!(
-                "commit {} is missing from the plan — `pick` or `drop` it explicitly",
+                "commit {} is missing from the plan; `pick` or `drop` it explicitly",
                 c.hash.short()
             )));
         }
     }
     if segments.iter().all(|s| s.picks.is_empty()) {
         return Err(OakError::InvalidArgument(
-            "plan drops every commit — nothing left to keep".to_string(),
+            "plan drops every commit; nothing left to keep".to_string(),
         ));
     }
     Ok(Plan { segments })
@@ -366,7 +366,7 @@ fn apply_plan(
             replay_onto(&history.base_root, &patches, |h| repo.get_tree(h))?.map_err(|c| {
                 OakError::InvalidArgument(format!(
                     "branch '{target}' can't be built independently: replay conflicts on {}. \
-                     These commits depend on changes in another segment — keep dependent commits \
+                     These commits depend on changes in another segment. Keep dependent commits \
                      in the same branch, or order them so each builds on its own segment.",
                     c.paths.join(", ")
                 ))
@@ -534,7 +534,7 @@ pub fn run_reporting(
         Some(b) => b.to_string(),
         None => repo_ref.get_current_branch_name()?.ok_or_else(|| {
             OakError::InvalidArgument(
-                "not on a branch (detached HEAD) — pass --from <branch>".to_string(),
+                "not on a branch (detached HEAD); pass --from <branch>".to_string(),
             )
         })?,
     };
@@ -575,7 +575,7 @@ pub fn run_reporting(
 
     if dry_run {
         print_plan_summary(&branch, &history, &plan);
-        output::info("(dry run — nothing written)");
+        output::info("(dry run, nothing written)");
         return Ok(SplitOutcome {
             branch,
             written: false,
@@ -615,7 +615,7 @@ pub fn run_reporting(
         output::item(&format!("{name} → {}", tip.short()));
     }
     output::info(
-        "Review with `oak log`. The source branch was rewritten — push it with `oak push --force`.",
+        "Review with `oak log`. The source branch was rewritten; push it with `oak push --force`.",
     );
     Ok(SplitOutcome {
         branch,

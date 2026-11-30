@@ -29,7 +29,7 @@ Any failing `--json` invocation (including CLI parse errors and commands without
 
 - **Key on `error.code`**, never `message`. Closed append-only set (never `error`/`generic`/`unknown`; `remote_error` is the only coarse transport code).
 - **Usage errors** (unknown/conflicting flags, missing args, `--json=true`): `invalid_argument`, exit `2`, `retryable: false`.
-- **`error.retryable`:** present only when known — `true` for `repo_locked`, `integrity_admission_busy`, `worktree_capture_raced`, `description_stale` (`remote_unverified`); `false` for parser usage errors and other `description_stale` states; absent otherwise.
+- **`error.retryable`:** present only when known: `true` for `repo_locked`, `integrity_admission_busy`, `worktree_capture_raced`, `description_stale` (`remote_unverified`); `false` for parser usage errors and other `description_stale` states; absent otherwise.
 - **`error.recommended_next_commands`:** always parseable; checkout-requiring commands are only offered inside a checkout.
 - **Embedded errors:** when a command's own document is the evidence, `error` is its trailing top-level field (no second document) and `error.recommended_next_commands` mirrors the top-level list:
   - `oak merge --dry-run --json` exit `7` (`merge_prediction_uncertified`) or `5` (`merge_invariant_violation`).

@@ -15,7 +15,7 @@ oak diff                   # working tree vs. your last checkpoint
 oak diff src/ README.md    # only these paths
 oak diff --branch          # everything on this branch (commits + uncommitted) vs. where it forked from main
 oak diff --stat            # per-file +/- counts
-oak diff --name-only       # just the paths
+oak diff --name-only       # only the paths
 oak diff --print           # plain unified diff to stdout instead of the viewer
 oak diff --check           # whitespace errors and leftover conflict markers; exits 1 if any
 ```
@@ -74,7 +74,7 @@ oak pull
 oak restore path/to/file      # put a file back to your last checkpoint
 oak restore -s 3f9fab02 file  # …or to how it was at another commit
 oak reset                     # discard every uncommitted change (asks first; -f to skip)
-oak reset src/                # …or just under a path
+oak reset src/                # …or only under a path
 ```
 
 `oak switch -d <hash>` puts the working tree at an earlier checkpoint, and `oak switch -c` from there starts a new branch. `oak split` drops, reorders or splits a branch's commits into separate branches, like `git rebase -i`.

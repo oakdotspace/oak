@@ -481,7 +481,7 @@ pub(super) async fn offer_land_on_main_after_first_push(
         }
     } else if !is_interactive() {
         output::info(
-            "Run `oak merge` to land this on main — otherwise the repo will look empty in the web UI.",
+            "Run `oak merge` to land this on main, or the repo will look empty in the web UI.",
         );
     }
     Ok(())

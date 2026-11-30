@@ -98,7 +98,7 @@ pub fn run_with_policy(
     // feature/personal branch, so reject any attempt to switch to it.
     if !detach && name == "main" {
         return Err(OakError::TrunkIsServerOnly(
-            "`main` only exists on the server — work on a personal/feature branch and let the server squash-merge your branch description onto main".to_string(),
+            "`main` only exists on the server. Work on a personal/feature branch and let the server squash-merge your branch description onto main".to_string(),
         ));
     }
 
@@ -448,8 +448,8 @@ fn fetch_remote_branch(
             // treat it as an empty branch and wipe the working tree.
             let _ = repo.delete_branch(name);
             return Err(OakError::Server(format!(
-                "branch '{name}' is seeded at commit {} which isn't available locally — \
-                 commit on the branch from the machine that created it, then retry",
+                "branch '{name}' is seeded at commit {} which isn't available locally. \
+                 Commit on the branch from the machine that created it, then retry",
                 head.short()
             )));
         }
@@ -1147,7 +1147,7 @@ pub fn resolve_commit_ref(repo: &dyn Repository, reference: &str) -> Result<Hash
     // Short prefix: scan local commits for a unique match.
     if reference.len() < 4 {
         return Err(OakError::InvalidHash(format!(
-            "'{reference}' too short — use at least 4 hex chars"
+            "'{reference}' too short; use at least 4 hex chars"
         )));
     }
     if !reference.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -1160,7 +1160,7 @@ pub fn resolve_commit_ref(repo: &dyn Repository, reference: &str) -> Result<Hash
         0 => Err(OakError::CommitNotFound(reference.to_string())),
         1 => Ok(matches.pop().unwrap()),
         n => Err(OakError::InvalidHash(format!(
-            "'{reference}' matches {n} commits — use a longer prefix"
+            "'{reference}' matches {n} commits; use a longer prefix"
         ))),
     }
 }

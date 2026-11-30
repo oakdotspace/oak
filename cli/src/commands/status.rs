@@ -495,7 +495,7 @@ fn print_status(
         output::blank();
         for path in &restricted {
             output::item(&format!(
-                "{}{}{} (content withheld — {})",
+                "{}{}{} (content withheld: {})",
                 output::colors::DIM,
                 path,
                 output::colors::RESET,

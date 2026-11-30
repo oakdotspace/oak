@@ -622,7 +622,7 @@ pub(super) async fn recover_already_closed_branch(
             })?;
         } else {
             output::success(&format!(
-                "Branch '{branch_name}' is already merged onto main — nothing to do."
+                "Branch '{branch_name}' is already merged onto main; nothing to do."
             ));
         }
         return Ok(());

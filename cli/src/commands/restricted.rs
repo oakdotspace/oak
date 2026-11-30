@@ -99,9 +99,9 @@ pub fn restricted_paths_in_manifest(repo: &dyn Repository, manifest: &Manifest) 
 }
 
 /// One-line summary for clone/pull output, e.g.
-/// `2 file(s) are under restricted paths — content withheld by the server (ask an org admin for access)`.
+/// `2 file(s) are under restricted paths; content withheld by the server (ask an org admin for access)`.
 pub fn withheld_summary(count: usize) -> String {
-    format!("{count} file(s) are under restricted paths — content withheld by the server ({ACCESS_HINT})")
+    format!("{count} file(s) are under restricted paths; content withheld by the server ({ACCESS_HINT})")
 }
 
 #[cfg(test)]
