@@ -518,7 +518,7 @@ A branch's diff without checking it out. Default mode is `tree`. `--max-bytes` i
 ```text
 oak mark list [--changed] [--json]
 oak mark show MARK [--json]
-oak mark create NAME [--commit main|HASH] [--owner-group GROUP] [--allow-group-rollback] [--follower AGENT] [--path PATH,...] [--description TEXT] [--json]
+oak mark create NAME [--commit main|HASH] [--owner-group GROUP] [--follower AGENT] [--path PATH,...] [--description TEXT] [--json]
 oak mark paths MARK PATH... | --clear [--json]
 oak mark move MARK COMMIT [--note TEXT] [--json]
 oak mark rollback MARK COMMIT [--note TEXT] [--json]

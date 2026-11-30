@@ -24,7 +24,7 @@ oak merge --continue|--abort # resume or abandon a conflicted merge
 
 ## Marks
 
-A mark is a named pointer on `main` per deployable/release (`server-prod`, `cli`). Moves forward along `main` only; rollback requires a repo admin (or owner group with `allow_group_rollback`). Owner-group members (including org agents on that group) may move it.
+A mark is a named pointer on `main` per deployable/release (`server-prod`, `cli`). Moves forward along `main`, or back with `oak mark rollback`. Owner-group members (including org agents on that group) and repo admins may move it either way.
 
 ```bash
 oak mark list --json                  # mark, commit, behind count

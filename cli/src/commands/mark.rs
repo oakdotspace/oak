@@ -74,8 +74,6 @@ pub struct MarkWire {
     pub behind: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_move_id: Option<i64>,
-    #[serde(default)]
-    pub allow_group_rollback: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub followers: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -90,8 +88,6 @@ pub struct MarkWire {
     pub paused_note: String,
     #[serde(default)]
     pub can_move: bool,
-    #[serde(default)]
-    pub can_roll_back: bool,
     #[serde(default)]
     pub can_edit: bool,
 }
@@ -265,19 +261,11 @@ pub async fn show(target: RepoTarget, mark: &str, json: bool) -> Result<()> {
         output::print_line(&m.description);
     }
     output::print_line(&format!(
-        "Moved by: {}",
+        "Moved (forward or back) by: {}",
         match &m.owner_group {
             Some(g) => format!("@group/{g} (and repo admins)"),
             None if m.owner == "group" => "repo admins (its group was deleted)".to_string(),
             None => "anyone who can write the repo".to_string(),
-        }
-    ));
-    output::print_line(&format!(
-        "Rolled back by: {}",
-        if m.allow_group_rollback {
-            "its owners and repo admins"
-        } else {
-            "repo admins"
         }
     ));
     if !m.followers.is_empty() {
@@ -331,7 +319,6 @@ pub struct CreateArgs {
     pub name: String,
     pub commit: Option<String>,
     pub owner_group: Option<String>,
-    pub allow_group_rollback: bool,
     pub description: Option<String>,
     pub followers: Vec<String>,
     pub paths: Vec<String>,
@@ -345,9 +332,6 @@ pub async fn create(target: RepoTarget, args: CreateArgs, json: bool) -> Result<
     }
     if let Some(g) = &args.owner_group {
         body["owner_group"] = json!(g);
-    }
-    if args.allow_group_rollback {
-        body["allow_group_rollback"] = json!(true);
     }
     if let Some(d) = &args.description {
         body["description"] = json!(d);

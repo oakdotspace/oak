@@ -8,9 +8,8 @@ Oak runs none of your code. The checks and deploys run on your machines, and the
 
 - Everyone who can read the repository can list marks, read their history and wait on their moves, read-only API keys included.
 - A mark's **followers** are organization agents listed on it (`--follower NAME`); only the repository's writers and admins see who they are. Only followers get the repository's id with each move, and they can write the mark's logs on its moves and checks with a read-only key (never replacing a log someone else wrote). Being a follower doesn't let an agent move the mark; being on its owner group does.
-- A mark's owner group moves it forward (agents on the group count). A mark with no owner group can be moved by anyone who can write the repository. An API key needs the `write` scope, or the `release` scope, to move one. A key with only `read` and `release` moves marks and writes nothing else, which suits the machine that follows one.
-- Whoever may move a mark forward may also pause and resume it (see Pausing).
-- Moving a mark back is a rollback. That takes an organization owner or admin, or the owner group too when the mark was created with `--allow-group-rollback`.
+- A mark's owner group moves it, forward or back (agents on the group count). Organization owners and admins can too. A mark with no owner group can be moved by anyone who can write the repository. An API key needs the `write` scope, or the `release` scope, to move one. A key with only `read` and `release` moves marks and writes nothing else, which suits the machine that follows one.
+- Whoever may move a mark may also pause and resume it (see Pausing).
 - Owners and admins create, change and delete marks, in the repository's **Settings → Marks** or over the API, its description included. A change can name the `expected_policy_version` it was made against, and is refused when the mark changed since.
 
 A thing that needs a person to sign off before it goes out gets an owner group of the people who sign off, and a follower with only `--run`: it deploys what they move the mark to.
@@ -157,7 +156,7 @@ A mark's page says who owns it and where it is. While its check or deploy runs, 
 | Request | What |
 |---|---|
 | `GET /api/:owner/:name/marks` | Every mark, with how far behind `main` it is |
-| `POST /api/:owner/:name/marks` | Create one (`name`, `commit`, `owner_group`, `followers`, `allow_group_rollback`, `paths`) |
+| `POST /api/:owner/:name/marks` | Create one (`name`, `commit`, `owner_group`, `followers`, `paths`) |
 | `GET`, `PATCH`, `DELETE /api/:owner/:name/marks/:mark` | Show, change, delete |
 | `POST /api/:owner/:name/marks/:mark/move`, `…/rollback` | `{"commit", "note"}` |
 | `GET /api/:owner/:name/marks/:mark/moves` | The moves, newest first, with the mark's log at each |

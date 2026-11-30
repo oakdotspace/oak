@@ -275,7 +275,7 @@ oak mark show MARK --json                  # + current_move + in-progress run
 oak mark create MARK --path DIRS --owner-group G  # org owners/admins
 oak mark paths MARK PATH...                # update watched paths (admins)
 oak mark move MARK COMMIT [--note TEXT] --json    # forward along main only (same commit = redeploy)
-oak mark rollback MARK COMMIT --json       # admins, or owners with --allow-group-rollback (pauses if paths set)
+oak mark rollback MARK COMMIT --json       # owners or admins (pauses if paths set)
 oak mark pause|resume MARK [--note TEXT]   # stop/restart change events (owners)
 oak mark moves MARK [-n 20] --json         # move history with logs
 oak mark log MARK [COMMIT] [-n N] [--body TEXT|--body-file F] [--url U] [--move-id ID] --json

@@ -2674,9 +2674,6 @@ pub(super) enum MarkCommands {
         /// The group whose members move it (org agents on it count).
         #[arg(long, value_name = "GROUP")]
         owner_group: Option<String>,
-        /// Let its owners roll it back, not only repo admins.
-        #[arg(long)]
-        allow_group_rollback: bool,
         /// A line saying what the mark means.
         #[arg(long)]
         description: Option<String>,
@@ -2740,8 +2737,8 @@ pub(super) enum MarkCommands {
     },
     /// Move a mark back to an earlier commit
     ///
-    /// Move a mark back to COMMIT, before its current one. Takes a repo
-    /// admin, or one of its owners when the mark allows group rollback.
+    /// Move a mark back to COMMIT, before its current one. Takes one of
+    /// its owners, or a repo admin.
     Rollback {
         /// The mark's name.
         mark: String,
