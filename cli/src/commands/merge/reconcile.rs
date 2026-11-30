@@ -110,11 +110,18 @@ pub(crate) fn apply_remote_merge_reconcile(
         let Some(branch_commit) = repo.get_commit(&plan.branch_head)? else {
             return Ok(None);
         };
-        branch_commit.manifest_hash != main_commit.manifest_hash
+        let behind_main = branch_commit.manifest_hash != main_commit.manifest_hash;
+        // The plan only runs with the branch's head at a merged tip. A tip
+        // committed under another branch's name means an earlier reconcile
+        // seeded this branch there, so it has no commits of its own to retire.
+        // Its first-parent lineage can't tell: it includes the merged branch's
+        // commits. A renamed branch's commits keep their old name too, so it
+        // also waits until the tree is clean.
+        if behind_main && branch_commit.branch_name != plan.branch_name {
+            return Ok(None);
+        }
+        behind_main
     };
-    if behind_main && repo.count_commits_for_branch(&plan.branch_name)? == 0 {
-        return Ok(None);
-    }
 
     let held_root = repo
         .get_commit(&plan.branch_head)?

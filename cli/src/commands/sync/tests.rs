@@ -413,11 +413,16 @@ async fn sync_reseeds_headless_empty_branch_to_latest_parent() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn sync_zero_count_branch_does_not_reseed_foreign_branch_work() {
+async fn sync_zero_count_branch_does_not_reseed_from_an_unrelated_main_commit() {
     let temp = TempDir::new().unwrap();
     let server = MockServer::start().await;
     let repo = open_linked_worktree_repo(&temp, &server.uri());
 
+    // `topic` sits on a `main` commit that the server's main history doesn't
+    // contain. Branch membership follows first-parent lineage up to the first
+    // `main` commit, so `topic` has no commits of its own, and the empty-branch
+    // reseed must refuse rather than move it. (A head committed under any
+    // other name would count as the branch's own work and take the merge path.)
     let foreign_blob = repo.put_blob(b"foreign\n".to_vec()).unwrap();
     let foreign_manifest = repo
         .put_manifest(vec![ManifestEntry {
@@ -428,7 +433,7 @@ async fn sync_zero_count_branch_does_not_reseed_foreign_branch_work() {
         .unwrap();
     let foreign_head = repo
         .put_commit(
-            "other".to_string(),
+            "main".to_string(),
             None,
             None,
             foreign_manifest,
