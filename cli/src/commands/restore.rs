@@ -8,7 +8,7 @@ use oak_core::{
     SqliteRepository,
 };
 
-use crate::materialize::{apply_manifest, ApplyOpts};
+use crate::materialize::{apply_manifest, ApplyOpts, DeleteScope};
 use crate::output;
 use crate::workdir_lock::WorkdirLock;
 
@@ -219,13 +219,27 @@ pub fn run_reporting(
     // Only meaningful against HEAD: with an explicit `--source`, status isn't
     // diffing against that commit, so there's no report to reconcile.
     let now_ignored: Vec<String> = if source.is_none() {
-        manifest
-            .entries
-            .iter()
-            .filter(|e| matches_target(&e.path))
-            .filter(|e| super::commit::is_tracked_path_now_ignored(&e.path, root, &ignore))
-            .map(|e| e.path.clone())
-            .collect()
+        use rayon::prelude::*;
+        let now_ignored = |e: &&oak_core::ManifestEntry| {
+            super::commit::is_tracked_path_now_ignored(&e.path, root, &ignore)
+        };
+        if manifest.entries.len() < LIST_FOLDERS_FROM {
+            manifest
+                .entries
+                .iter()
+                .filter(|e| matches_target(&e.path))
+                .filter(now_ignored)
+                .map(|e| e.path.clone())
+                .collect()
+        } else {
+            manifest
+                .entries
+                .par_iter()
+                .filter(|e| matches_target(&e.path))
+                .filter(now_ignored)
+                .map(|e| e.path.clone())
+                .collect()
+        }
     } else {
         Vec::new()
     };
@@ -330,7 +344,16 @@ pub fn run_reporting(
                 } else {
                     Some(&matches_target as &dyn Fn(&str) -> bool)
                 },
-                clean_empty_dirs: restore_all,
+                // With no untracked file to delete, the filter keeps the
+                // materializer to tracked paths, so its walk for untracked
+                // files (and the empty folders their deletion leaves) could
+                // find nothing to do. Two walks of the whole tree, skipped.
+                delete: if files_to_delete.is_empty() {
+                    DeleteScope::Nothing
+                } else {
+                    DeleteScope::Untracked
+                },
+                clean_empty_dirs: restore_all && !files_to_delete.is_empty(),
                 missing_blobs,
                 ..ApplyOpts::default()
             },
@@ -396,51 +419,171 @@ pub(super) fn differences(
 ) -> Result<Vec<Option<Difference>>> {
     use rayon::prelude::*;
 
-    let cache = repo.load_stat_cache()?;
-    entries
+    // A few files are quicker to stat one by one than to list their folders.
+    if entries.len() < LIST_FOLDERS_FROM {
+        let cache = repo.load_stat_cache()?;
+        return entries
+            .par_iter()
+            .map(|entry| lstat_difference(root, repo, &cache, entry))
+            .collect();
+    }
+    differences_by_folder(root, repo, entries)
+}
+
+/// [`differences`] for many paths.
+fn differences_by_folder(
+    root: &Path,
+    repo: &dyn Repository,
+    entries: &[&oak_core::ManifestEntry],
+) -> Result<Vec<Option<Difference>>> {
+    use rayon::prelude::*;
+    use std::collections::HashMap;
+
+    // One listing per folder instead of one lstat per file: on macOS a
+    // listing carries every file's size, times and mode (see `dir_listing`),
+    // the way the status scan reads the tree. Anything the listing doesn't
+    // settle (a name it doesn't show as spelled, a symlink, a listing without
+    // metadata) is looked at on its own, as before.
+    let mut by_dir: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let dir = entry.path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        by_dir.entry(dir).or_default().push(index);
+    }
+    let by_dir: Vec<(&str, Vec<usize>)> = by_dir.into_iter().collect();
+    // The folders are read while the stat cache loads.
+    let (listings, cache) = std::thread::scope(|scope| {
+        let cache = scope.spawn(|| repo.load_stat_cache());
+        let listings: Vec<Option<Vec<crate::dir_listing::Entry>>> = by_dir
+            .par_iter()
+            .map(|(dir, _)| crate::dir_listing::list(&root.join(dir)).ok())
+            .collect();
+        let cache = cache
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        (listings, cache)
+    });
+    let cache = cache?;
+    let found: Vec<Vec<(usize, Option<Difference>)>> = by_dir
         .par_iter()
-        .map(|entry| {
-            let path = root.join(&entry.path);
-            let md = match fs::symlink_metadata(&path) {
-                Ok(md) => md,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                    ) =>
-                {
-                    return Ok(Some(Difference::Missing));
-                }
-                Err(e) => return Err(e.into()),
-            };
-            // Compare mode too, not just content: a chmod-only change leaves
-            // the blob hash identical but still differs from the source.
-            // Mirror `oak status` (Manifest::diff compares mode) so restore
-            // can undo a mode-only change instead of reporting the tree clean.
-            if md.is_dir()
-                || crate::file_permissions::current_file_mode(&path)
-                    .is_some_and(|mode| mode != entry.mode)
-            {
-                return Ok(Some(Difference::Changed));
-            }
-            let hash = if md.file_type().is_symlink() {
-                repo.worktree_hash(&entry.path, &super::commit::symlink_target_bytes(&path)?)?
-            } else {
-                let (size, mtime_ns, ctime_ns) = super::commit::file_stat_for_cache(&md);
-                match cache.get(&entry.path) {
-                    Some(row)
-                        if mtime_ns == Some(row.mtime_ns)
-                            && ctime_ns == row.ctime_ns
-                            && size == row.size =>
-                    {
-                        row.blob_hash.clone()
-                    }
-                    _ => repo.worktree_hash(&entry.path, &fs::read(&path)?)?,
-                }
-            };
-            Ok((hash != entry.blob_hash).then_some(Difference::Changed))
+        .zip(listings)
+        .map(|((_, indices), listing)| {
+            let listed: HashMap<&std::ffi::OsStr, &crate::dir_listing::Entry> = listing
+                .iter()
+                .flatten()
+                .map(|item| (item.name.as_os_str(), item))
+                .collect();
+            indices
+                .par_iter()
+                .with_min_len(64)
+                .map(|&index| {
+                    let entry = entries[index];
+                    let name = entry.path.rsplit('/').next().unwrap_or(&entry.path);
+                    let listed = listed.get(std::ffi::OsStr::new(name)).copied();
+                    let difference = match listed {
+                        Some(item) if item.kind == crate::dir_listing::EntryKind::Directory => {
+                            Some(Difference::Changed)
+                        }
+                        Some(crate::dir_listing::Entry {
+                            kind: crate::dir_listing::EntryKind::File,
+                            stat: Some(stat),
+                            ..
+                        }) => listed_difference(root, repo, &cache, entry, stat)?,
+                        _ => lstat_difference(root, repo, &cache, entry)?,
+                    };
+                    Ok((index, difference))
+                })
+                .collect::<Result<Vec<_>>>()
         })
-        .collect()
+        .collect::<Result<_>>()?;
+    let mut out = vec![None; entries.len()];
+    for (index, difference) in found.into_iter().flatten() {
+        out[index] = difference;
+    }
+    Ok(out)
+}
+
+/// From how many paths [`differences`] reads whole folders.
+const LIST_FOLDERS_FROM: usize = 2048;
+
+type StatCacheRows = std::collections::HashMap<String, oak_core::StatCacheEntry>;
+
+/// [`differences`] for a regular file whose folder listing gave its
+/// metadata.
+fn listed_difference(
+    root: &Path,
+    repo: &dyn Repository,
+    cache: &StatCacheRows,
+    entry: &oak_core::ManifestEntry,
+    stat: &crate::dir_listing::FileStat,
+) -> Result<Option<Difference>> {
+    #[cfg(unix)]
+    let mode = Some(if stat.executable {
+        oak_core::FileMode::Executable
+    } else {
+        oak_core::FileMode::Regular
+    });
+    #[cfg(not(unix))]
+    let mode: Option<oak_core::FileMode> = None;
+    if mode.is_some_and(|mode| mode != entry.mode) {
+        return Ok(Some(Difference::Changed));
+    }
+    let hash = match cache.get(&entry.path) {
+        Some(row)
+            if stat.mtime_ns == Some(row.mtime_ns)
+                && stat.ctime_ns == row.ctime_ns
+                && stat.size == row.size =>
+        {
+            row.blob_hash.clone()
+        }
+        _ => repo.worktree_hash(&entry.path, &fs::read(root.join(&entry.path))?)?,
+    };
+    Ok((hash != entry.blob_hash).then_some(Difference::Changed))
+}
+
+/// [`differences`] for one file, from its own lstat.
+fn lstat_difference(
+    root: &Path,
+    repo: &dyn Repository,
+    cache: &StatCacheRows,
+    entry: &oak_core::ManifestEntry,
+) -> Result<Option<Difference>> {
+    let path = root.join(&entry.path);
+    let md = match fs::symlink_metadata(&path) {
+        Ok(md) => md,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(Some(Difference::Missing));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    // Compare mode too, not just content: a chmod-only change leaves the blob
+    // hash identical but still differs from the source. Mirror `oak status`
+    // (Manifest::diff compares mode) so restore can undo a mode-only change
+    // instead of reporting the tree clean. The mode comes from the lstat
+    // above, as `file_permissions::current_file_mode` would read it.
+    if md.is_dir() || mode_of(&md).is_some_and(|mode| mode != entry.mode) {
+        return Ok(Some(Difference::Changed));
+    }
+    let hash = if md.file_type().is_symlink() {
+        repo.worktree_hash(&entry.path, &super::commit::symlink_target_bytes(&path)?)?
+    } else {
+        let (size, mtime_ns, ctime_ns) = super::commit::file_stat_for_cache(&md);
+        match cache.get(&entry.path) {
+            Some(row)
+                if mtime_ns == Some(row.mtime_ns)
+                    && ctime_ns == row.ctime_ns
+                    && size == row.size =>
+            {
+                row.blob_hash.clone()
+            }
+            _ => repo.worktree_hash(&entry.path, &fs::read(&path)?)?,
+        }
+    };
+    Ok((hash != entry.blob_hash).then_some(Difference::Changed))
 }
 
 /// Bring `hash` and its tree down from the remote when `--source` names a
@@ -479,17 +622,37 @@ fn fetch_source_commit(ctx: &crate::resolve::RepoContext, hash: &Hash) -> Result
     })
 }
 
-fn find_new_files(
+pub(super) fn find_new_files(
     dir: &Path,
     root: &Path,
     ignore: &IgnorePatterns,
     head_files: &HashSet<&str>,
     new_files: &mut Vec<String>,
-    matches_target: &dyn Fn(&str) -> bool,
+    matches_target: &(dyn Fn(&str) -> bool + Sync),
 ) -> Result<()> {
     if !dir.exists() {
         return Ok(());
     }
+    let mut found = new_files_below(dir, root, ignore, head_files, matches_target)?;
+    // Sibling folders are listed in parallel; report in path order.
+    found.sort_unstable();
+    new_files.extend(found);
+    Ok(())
+}
+
+/// The untracked files under `dir`, in no particular order. Sibling folders
+/// are read in parallel: on a large tree this walk was most of a restore.
+fn new_files_below(
+    dir: &Path,
+    root: &Path,
+    ignore: &IgnorePatterns,
+    head_files: &HashSet<&str>,
+    matches_target: &(dyn Fn(&str) -> bool + Sync),
+) -> Result<Vec<String>> {
+    use rayon::prelude::*;
+
+    let mut new_files = Vec::new();
+    let mut subdirs = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let entry_path = entry.path();
@@ -506,14 +669,7 @@ fn find_new_files(
         }
 
         if is_real_dir {
-            find_new_files(
-                &entry_path,
-                root,
-                ignore,
-                head_files,
-                new_files,
-                matches_target,
-            )?;
+            subdirs.push(entry_path);
         } else {
             let relative_str = relative.to_string_lossy();
             if !head_files.contains(relative_str.as_ref()) && matches_target(&relative_str) {
@@ -521,7 +677,33 @@ fn find_new_files(
             }
         }
     }
-    Ok(())
+    let nested: Vec<Vec<String>> = subdirs
+        .par_iter()
+        .map(|subdir| new_files_below(subdir, root, ignore, head_files, matches_target))
+        .collect::<Result<_>>()?;
+    new_files.extend(nested.into_iter().flatten());
+    Ok(new_files)
+}
+
+/// A file's mode from its lstat, as `file_permissions::current_file_mode`
+/// reads it: a symlink is a symlink, otherwise the execute bits decide.
+#[cfg(unix)]
+fn mode_of(md: &fs::Metadata) -> Option<oak_core::FileMode> {
+    use std::os::unix::fs::PermissionsExt;
+    Some(if md.file_type().is_symlink() {
+        oak_core::FileMode::Symlink
+    } else if md.permissions().mode() & 0o111 != 0 {
+        oak_core::FileMode::Executable
+    } else {
+        oak_core::FileMode::Regular
+    })
+}
+
+/// Mode isn't represented in non-Unix working trees (see
+/// `file_permissions::current_file_mode`).
+#[cfg(not(unix))]
+fn mode_of(_md: &fs::Metadata) -> Option<oak_core::FileMode> {
+    None
 }
 
 /// What `oak restore` / `oak reset` may touch: the active sparse cone (the
@@ -617,5 +799,95 @@ impl RestoreScope {
             output::warning(&format!("  - {path}"));
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// Reading a folder listing gives the same answer as one lstat per file,
+    /// for every state a tracked path can be in.
+    #[test]
+    fn listed_differences_match_per_file_lstat() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path();
+        fs::create_dir(root.join(".oak")).unwrap();
+        let repo = SqliteRepository::open(&root.join(".oak/oak.db")).unwrap();
+        let entry = |path: &str, bytes: &[u8], mode: oak_core::FileMode| oak_core::ManifestEntry {
+            path: path.to_string(),
+            blob_hash: repo.worktree_hash(path, bytes).unwrap(),
+            mode,
+        };
+        let regular = oak_core::FileMode::Regular;
+        fs::create_dir_all(root.join("dir/deeper")).unwrap();
+        fs::create_dir(root.join("replaced")).unwrap();
+        fs::write(root.join("same.txt"), "same").unwrap();
+        fs::write(root.join("dir/edited.txt"), "edited").unwrap();
+        fs::write(root.join("dir/deeper/same.txt"), "deep").unwrap();
+        fs::write(root.join("dir/chmod.sh"), "run").unwrap();
+        fs::set_permissions(root.join("dir/chmod.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(root.join("dir/exec.sh"), "run").unwrap();
+        fs::set_permissions(root.join("dir/exec.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(root.join("lower.txt"), "case").unwrap();
+        std::os::unix::fs::symlink("same.txt", root.join("link")).unwrap();
+        std::os::unix::fs::symlink("elsewhere", root.join("moved-link")).unwrap();
+        fs::write(root.join("not-a-dir"), "file").unwrap();
+
+        let entries = vec![
+            entry("same.txt", b"same", regular),
+            entry("dir/edited.txt", b"original", regular),
+            entry("dir/deeper/same.txt", b"deep", regular),
+            entry("dir/chmod.sh", b"run", regular),
+            entry("dir/exec.sh", b"run", oak_core::FileMode::Executable),
+            entry("dir/missing.txt", b"gone", regular),
+            entry("gone/inside.txt", b"gone", regular),
+            entry("not-a-dir/inside.txt", b"x", regular),
+            entry("replaced", b"was a file", regular),
+            // Another spelling of a file that is on disk: the listing doesn't
+            // show it, so it is looked up on its own.
+            entry("LOWER.txt", b"case", regular),
+            entry("link", b"same.txt", oak_core::FileMode::Symlink),
+            entry("moved-link", b"there", oak_core::FileMode::Symlink),
+        ];
+        let refs: Vec<&oak_core::ManifestEntry> = entries.iter().collect();
+        let listed = differences_by_folder(root, &repo, &refs).unwrap();
+        assert_eq!(differences(root, &repo, &refs).unwrap(), listed);
+        let cache = repo.load_stat_cache().unwrap();
+        let one_by_one: Vec<Option<Difference>> = refs
+            .iter()
+            .map(|entry| lstat_difference(root, &repo, &cache, entry).unwrap())
+            .collect();
+        assert_eq!(listed, one_by_one);
+        let changed = Some(Difference::Changed);
+        let missing = Some(Difference::Missing);
+        assert_eq!(
+            listed[..9],
+            [None, changed, None, changed, None, missing, missing, missing, changed]
+        );
+        assert_eq!(listed[10..], [None, changed]);
+
+        // A stat-cache row whose size and times match is trusted the same
+        // way by both: here it names other content, so the file differs.
+        let md = fs::symlink_metadata(root.join("same.txt")).unwrap();
+        let (size, mtime_ns, ctime_ns) = super::super::commit::file_stat_for_cache(&md);
+        let row = oak_core::StatCacheEntry {
+            mtime_ns: mtime_ns.unwrap(),
+            ctime_ns,
+            size,
+            blob_hash: repo.worktree_hash("same.txt", b"other").unwrap(),
+        };
+        repo.update_stat_cache(&[("same.txt".to_string(), row)], &[])
+            .unwrap();
+        let cache = repo.load_stat_cache().unwrap();
+        assert_eq!(
+            differences_by_folder(root, &repo, &refs[..1]).unwrap(),
+            [changed]
+        );
+        assert_eq!(
+            lstat_difference(root, &repo, &cache, refs[0]).unwrap(),
+            changed
+        );
     }
 }

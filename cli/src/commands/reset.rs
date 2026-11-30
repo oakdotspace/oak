@@ -1,5 +1,4 @@
 use std::collections::HashSet;
-use std::fs;
 use std::io;
 use std::path::Path;
 
@@ -106,50 +105,7 @@ pub fn run_reporting(
     }
 
     // Check for untracked files
-    fn find_new_files(
-        dir: &Path,
-        root: &Path,
-        ignore: &IgnorePatterns,
-        head_files: &HashSet<&str>,
-        new_files: &mut Vec<String>,
-        matches_target: &dyn Fn(&str) -> bool,
-    ) -> Result<()> {
-        if !dir.exists() {
-            return Ok(());
-        }
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            let entry_path = entry.path();
-            let relative = entry_path.strip_prefix(root).unwrap();
-
-            // Classify without following symlinks: a symlink to a directory
-            // (even one outside the repo) is a single untracked entry, never
-            // a directory to recurse into — descending through it would list
-            // (and later delete) the *target's* contents.
-            let file_type = entry.file_type()?;
-            let is_real_dir = file_type.is_dir();
-            if ignore.is_ignored(relative, is_real_dir) {
-                continue;
-            }
-
-            if is_real_dir {
-                find_new_files(
-                    &entry_path,
-                    root,
-                    ignore,
-                    head_files,
-                    new_files,
-                    matches_target,
-                )?;
-            } else {
-                let relative_str = relative.to_string_lossy();
-                if !head_files.contains(relative_str.as_ref()) && matches_target(&relative_str) {
-                    new_files.push(relative_str.into_owned());
-                }
-            }
-        }
-        Ok(())
-    }
+    use super::restore::find_new_files;
 
     let search_dir = match &target_relative {
         Some(target) => {
