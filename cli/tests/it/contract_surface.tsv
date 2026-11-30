@@ -3,14 +3,22 @@
 # Checked by `contract_surface_matches_the_golden_file` (cli/src/contract_tests.rs);
 # walked by cli/tests/it/contract_surface.rs. Hidden commands are marked `hidden`.
 access	json	
+access add	json	
+access list	json	
+access rm	json	
+access set	json	
 agent publication forget	json	
 agent state	json	
+auth key create	json	
+auth key list	json	
+auth key rm	json	
 auth status	json	
 blame	json	
 branch	json	
 branch diff	json	
 branch list	json	
 branch rename	exempt	local-only rename with no receipt yet; `oak branch --json rename` is rejected and failures still get the envelope
+branch reopen	json	
 branch review	json	
 branch show	json	
 branch triage	json	
@@ -55,11 +63,13 @@ group agent add	json
 group agent list	json	
 group agent remove	json	
 group create	json	
+group delete	json	
 group grant	json	
 group invite	json	
 group list	json	
 group remove	json	
 group revoke	json	
+group set	json	
 group show	json	
 groups	json	
 hash	exempt	prints one bare commit hash, already machine-readable
@@ -80,10 +90,26 @@ mark paths	json
 mark pause	json	
 mark resume	json	
 mark rollback	json	
+mark set	json	
 mark show	json	
 mark watch	json	
 merge	json	
 open	json	
+org agent create	json	
+org agent delete	json	
+org agent disable	json	
+org agent enable	json	
+org agent key-create	json	
+org agent key-rm	json	
+org agent keys	json	
+org agent list	json	
+org audit	json	
+org create	json	
+org list	json	
+org members	json	
+org role	json	
+org set	json	
+org show	json	
 owners	json	
 page check	json	
 page create	json	
@@ -103,14 +129,25 @@ page show	json
 pull	json	
 push	json	
 ready	json	
+repo access	json	
+repo access grant	json	
+repo access list	json	
+repo access revoke	json	
+repo archive	json	
+repo create	json	
+repo delete	json	
 repo list	json	
+repo transfer	json	
+repo unarchive	json	
 repo visibility	json	
 reset	json	
 restore	json	
 retention	json	
 retention list	json	
 retention remove	json	
+retention run	json	
 retention set	json	
+revert	json	
 skill install	json	
 skill show	exempt	the output is the skill file itself, printed as-is
 skill status	json	
@@ -125,6 +162,11 @@ start	json
 status	json	
 switch	json	
 upgrade	exempt	self-update with human progress output
+webhook	json	
+webhook add	json	
+webhook list	json	
+webhook rm	json	
+webhook set	json	
 whoami	json	
 worktree add	json	
 worktree list	json	

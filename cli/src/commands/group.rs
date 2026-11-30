@@ -134,6 +134,14 @@ pub enum GroupAction {
         slug: String,
         repo: String,
     },
+    Set {
+        slug: String,
+        parent: Option<String>,
+        description: Option<String>,
+    },
+    Delete {
+        slug: String,
+    },
     AgentList,
     AgentAdd {
         slug: String,
@@ -515,6 +523,65 @@ pub async fn run(remote: String, org: &str, action: GroupAction, json_output: bo
                 output::success(&format!("Created @group/{}", group.slug));
             }
             print_group(&target.org, &group, Vec::new(), json_output)
+        }
+        GroupAction::Set {
+            slug,
+            parent,
+            description,
+        } => {
+            let slug = validate_slug(&slug, "group name")?;
+            let mut body = json!({});
+            if let Some(parent) = parent {
+                // `""` (or `/`) moves it to the top level.
+                let parent = parent.trim().trim_matches('/');
+                body["parent"] = json!(if parent.is_empty() {
+                    String::new()
+                } else {
+                    validate_slug(parent, "group name")?
+                });
+            }
+            if let Some(description) = description {
+                body["description"] = json!(description);
+            }
+            if body.as_object().is_some_and(serde_json::Map::is_empty) {
+                return Err(OakError::InvalidArgument(
+                    "nothing to change: pass --parent or --description".to_string(),
+                ));
+            }
+            let group = parse_group(
+                call(
+                    &target,
+                    reqwest::Method::PATCH,
+                    &oak_core::urlencoding::encode(&slug),
+                    Some(body),
+                )
+                .await?,
+            )?;
+            if !json_output {
+                output::success(&format!("Changed @group/{}", group.slug));
+            }
+            print_group(&target.org, &group, Vec::new(), json_output)
+        }
+        GroupAction::Delete { slug } => {
+            let slug = validate_slug(&slug, "group name")?;
+            call(
+                &target,
+                reqwest::Method::DELETE,
+                &oak_core::urlencoding::encode(&slug),
+                None,
+            )
+            .await?;
+            if json_output {
+                return output::print_json(&json!({
+                    "schema_version": SCHEMA_VERSION,
+                    "org": target.org,
+                    "action": "delete",
+                    "group": slug,
+                    "recommended_next_commands": [format!("oak group list --org {} --json", output::shell_quote(&target.org))],
+                }));
+            }
+            output::success(&format!("Deleted @group/{slug}"));
+            Ok(())
         }
         GroupAction::Add {
             slug,

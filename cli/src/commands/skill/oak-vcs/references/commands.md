@@ -189,8 +189,14 @@ Refresh local `main` only; never touches working tree (`kind: fetch`, `head_befo
 
 - `oak login` / `logout` / `whoami [-r URL] [--json]` (`remote`, `username`, `device`).
 - `oak auth status [-r URL] [--json]` — active credential source (never secret) and identity.
+- `oak auth key list|create NAME|rm ID [--json]` — your API keys. `create` prints the secret once, alone on stdout; `--read-only`, `--only-repo ORG/REPO`, `--expires DAYS`, `--org ORG --group G` (a grant: the key reaches only those groups, for agents).
+- `oak org list|show|create|set|members|role|audit [--org ORG] [--json]` — the org itself. `oak org agent list|create|disable|enable|delete|keys|key-create|key-rm` — org agents and their keys (`key-create` prints the secret once).
 - `oak repo list [--org ORG] [--limit N] [-r URL] [--json]` — visible repos (`owner`, `name`, `full_name`).
 - `oak repo visibility [public|private] [--repo ORG/REPO] [-r URL] [--json]` — inspect or change visibility (org owners/admins; no-op returns `changed: false`; exit `6` on error).
+- `oak repo create ORG/NAME [--public]`, `delete ORG/NAME --yes` (restorable 30 days), `archive`/`unarchive`, `transfer NEW_OWNER`, `access [grant USER read|write | revoke USER]` (`--repo`, `--json`).
+- `oak webhook [list]|add URL [--event E]... [--secret-file F] [--audience G]|set ID --audience G|--everyone|rm ID` — repo webhooks (write access).
+- `oak revert COMMIT [--repo ORG/REPO] [--json]` — server writes a commit undoing COMMIT on its own branch (usually main); refuses if its files changed since. Then `oak pull`.
+- `oak branch reopen NAME [--repo ORG/REPO] [--json]` — reopen a closed branch.
 
 ## Groups and path rules
 
@@ -200,6 +206,8 @@ Refresh local `main` only; never touches working tree (`kind: fetch`, `head_befo
 oak groups [--org ORG] --json
 oak group list|show NAME [--org ORG] --json
 oak group create CHILD --parent PARENT
+oak group set NAME [--parent P|""] [--description T]
+oak group delete NAME
 oak group add|remove GROUP USER [--maintainer]  # GROUP=members adds/removes org membership
 oak group invite GROUP USER                     # adds to org + group (owners/admins)
 oak group grant|revoke GROUP REPO [--role write] # grant/revoke public REPO toggles visibility
@@ -207,12 +215,15 @@ oak group agent list --json
 oak group agent add|remove GROUP AGENT          # org agents reach only their groups (never built-ins)
 ```
 
-**Path rules** (edited in Settings → Access or API, never in commits) set ownership and `readers`/`writers` on a directory/file (deepest matching rule owns; access only narrows downward; unreadable rules are hidden). Principals: `@group/name` (legacy `@team/name`), `@user`, `*` (repo readers), `@public`.
+**Path rules** (edited with `oak access`, in Settings → Access or over the API, never in commits) set ownership and `readers`/`writers` on a directory/file (deepest matching rule owns; access only narrows downward; unreadable rules are hidden). Principals: `@group/name` (legacy `@team/name`), `@user`, `*` (repo readers), `@public`.
 
 ```bash
 oak access [--repo OWNER/NAME] --json     # visible path_rules
 oak owners PATH --json                    # deepest path_rule
 oak owners --branch --json                # touched_boundaries ({path, owner_team, changed_files})
+oak access add DIR --owner GROUP [--read WHO]... [--write WHO]...   # org owners/admins
+oak access set DIR [--owner G] [--read WHO|--read-default] [--write WHO|--write-default]
+oak access rm DIR
 ```
 
 `oak finish --json` and `oak merge --json` include the same `impact` block when boundaries exist.
@@ -274,6 +285,7 @@ oak mark list [--changed] --json           # name, commit, behind, owner_group, 
 oak mark show MARK --json                  # + current_move + in-progress run
 oak mark create MARK --path DIRS --owner-group G  # org owners/admins
 oak mark paths MARK PATH...                # update watched paths (admins)
+oak mark set MARK [--description T] [--owner-group G|--writers] [--follower A|--no-followers]  # admins
 oak mark move MARK COMMIT [--note TEXT] --json    # forward along main only (same commit = redeploy)
 oak mark rollback MARK COMMIT --json       # owners or admins (pauses if paths set)
 oak mark pause|resume MARK [--note TEXT]   # stop/restart change events (owners)

@@ -394,6 +394,7 @@ mod tests {
 }
 
 pub mod access;
+pub mod api_call;
 pub mod auth_status;
 pub mod blame;
 pub mod blob_fetch;
@@ -424,6 +425,7 @@ pub mod import;
 pub mod init;
 pub mod integrity;
 // Shared key bindings for the full-screen viewers (`oak log`, `oak diff`).
+pub mod api_keys;
 pub mod authorship;
 pub mod group;
 pub mod keys;
@@ -440,6 +442,7 @@ pub mod merge_check;
 pub mod merge_safety;
 pub mod merge_tree;
 pub mod open;
+pub mod org;
 pub mod pull;
 pub mod push;
 pub mod ready;
@@ -447,12 +450,14 @@ pub mod remote_read;
 pub mod repo;
 // Full-screen repository picker for bare `oak clone`.
 pub mod mark_log;
+pub mod repo_admin;
 pub mod repo_picker;
 pub mod repo_visibility;
 pub mod reset;
 pub mod restore;
 pub mod restricted;
 pub mod retention;
+pub mod revert;
 pub mod review;
 pub mod site;
 pub mod skill;
@@ -468,5 +473,6 @@ pub mod tui;
 pub mod upgrade;
 pub mod version_check;
 pub mod view;
+pub mod webhook;
 pub mod whoami;
 pub mod worktree;

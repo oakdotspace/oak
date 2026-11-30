@@ -299,6 +299,35 @@ pub async fn remove(target: RepoTarget, path: &str, json: bool) -> Result<()> {
     Ok(())
 }
 
+/// `oak retention run`: ask the server to apply the rules now instead of on
+/// its next pass.
+pub async fn run(target: RepoTarget, json: bool) -> Result<()> {
+    send(
+        &target,
+        target.request(
+            reqwest::Method::POST,
+            target.url("retention/run"),
+            REQUEST_TIMEOUT,
+        ),
+        true,
+    )
+    .await?;
+    let slug = target.slug();
+    if json {
+        return output::print_json(&serde_json::json!({
+            "schema_version": SCHEMA_VERSION,
+            "repo": slug,
+            "action": "run",
+            "requested": true,
+            "recommended_next_commands": [format!("oak retention --repo {} --json", output::shell_quote(&slug))],
+        }));
+    }
+    output::success(&format!(
+        "Asked the server to apply {slug}'s retention rules now"
+    ));
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

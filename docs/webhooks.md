@@ -24,6 +24,14 @@ Under the repo's **Settings → Webhooks** (you need write access), enter:
 - a **secret**, to sign deliveries (recommended);
 - which **events** to send. Choosing none means all of them, including events added later, so switch on `event` and ignore what you don't handle.
 
+From the terminal:
+
+```bash
+oak webhook add https://ci.example.com/oak --secret-file secret.txt --event push --event branch.created
+oak webhook list
+oak webhook rm ID
+```
+
 Or over the API:
 
 ```bash

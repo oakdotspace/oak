@@ -133,7 +133,7 @@ fn merge_help_discloses_server_side_squash_merge() {
         "{help}"
     );
     assert!(help.contains("advancing the remote main"), "{help}");
-    assert!(help.contains("not a local-only merge"), "{help}");
+    assert!(help.contains("not only this checkout"), "{help}");
     assert!(!help.contains("stack"), "{help}");
     assert!(help.contains("closing the"), "{help}");
     // Nothing gates a merge on the server; marks record what passed.

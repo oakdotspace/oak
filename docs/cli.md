@@ -71,21 +71,34 @@ oak whoami [-r URL] [--json]
 
 `oak login` signs in through your browser, with a password or GitHub (or prints a URL and asks for a one-time code when there's no browser) and saves a token in `~/.config/oak/credentials`. `whoami` prints the signed-in username, and this machine's device fingerprint when it has one; with `OAK_API_KEY` set it asks the server whose key it is. See [Install and sign in](install.md).
 
-### oak auth status
+### oak auth status / oak auth key
 
 ```text
 oak auth status [--json] [-r URL]
+oak auth key list [--json] [-r URL]
+oak auth key create NAME [--read-only] [--only-repo OWNER/NAME] [--org ORG [--group GROUP]...] [--expires DAYS] [--json]
+oak auth key rm ID [--json]
 ```
 
-Show which credential the CLI would use (`OAK_API_KEY`, the checkout's key, or your login) and who the server says it belongs to. Never prints the secret.
+`oak auth status` shows which credential the CLI would use (`OAK_API_KEY`, the checkout's key, or your login) and who the server says it belongs to. It never prints the secret.
 
-### oak repo list
+`oak auth key` lists, makes and revokes your API keys. `create` prints the new key once, alone on stdout, so it can go straight into a secret store. `--read-only` makes a key that can't change anything, `--only-repo` confines it to one repository, and `--expires` makes it stop working after that many days. `--org` with `--group` gives the key a grant: it then works only in that organization's repos and reaches only what those groups reach, never your own access. Use that for a key you hand to an agent. `rm` (or `revoke`) takes the key's id from `list`.
+
+### oak repo
 
 ```text
 oak repo list [--org ORG] [--limit N] [--json] [-r URL]
+oak repo create OWNER/NAME [--public] [--description TEXT] [--json] [-r URL]
+oak repo delete OWNER/NAME [--yes] [--json] [-r URL]
+oak repo archive [--repo OWNER/NAME] [--json]
+oak repo unarchive [--repo OWNER/NAME] [--json]
+oak repo transfer NEW_OWNER [--repo OWNER/NAME] [--json]
+oak repo access list [--repo OWNER/NAME] [--json]
+oak repo access grant USER read|write [--repo OWNER/NAME] [--json]
+oak repo access revoke USER [--repo OWNER/NAME] [--json]
 ```
 
-List repositories you can see (public ones only when signed out). `--limit` defaults to 200.
+`list` shows repositories you can see (public ones only when signed out); `--limit` defaults to 200. `create` makes an empty repository owned by an organization or by you, private unless `--public`. `delete` takes it off the server; its organization's Settings page can bring it back for 30 days. `archive` makes a repository read-only and `unarchive` undoes it. `transfer` gives it to another organization, or to you (pass your username); its name stays the same. `access` lists the groups and people that can read or write it, and `access grant`/`access revoke` give one person their own Read or Write. Prefer a group (`oak group grant`); a grant to one person is for an outside collaborator. Subcommands that act on one repository use this checkout's unless `--repo` names one.
 
 ### oak skill
 
@@ -236,9 +249,10 @@ oak branch [--show-current] [--json]
 oak branch list [--remote] [--ready] [--status open|closed|all] [--json]
 oak branch show <NAME> [--remote] [--json]
 oak branch rename <OLD> <NEW>
+oak branch reopen <NAME> [--repo OWNER/NAME] [--json]
 ```
 
-List branches, print the current one, or show one branch's details. `--remote` reads the server and prints JSON; `oak branch list --remote` lists open branches unless you pass `--status closed` or `--status all`, the 1,000 most recently active by default: `--limit N` changes how many, and when more follow the JSON has a `next_cursor` to pass to `--after` (and the command for the next page in `recommended_next_commands`). `--all` reads every page. `--ready` lists only branches marked ready (see `oak ready`), and reads the server like `--remote`. `oak branch rename <old> <new>` renames a branch without altering commit hashes. To close a branch, use `oak close`. Other `oak branch` subcommands: `triage`, `review` and `diff`.
+List branches, print the current one, or show one branch's details. `--remote` reads the server and prints JSON; `oak branch list --remote` lists open branches unless you pass `--status closed` or `--status all`, the 1,000 most recently active by default: `--limit N` changes how many, and when more follow the JSON has a `next_cursor` to pass to `--after` (and the command for the next page in `recommended_next_commands`). `--all` reads every page. `--ready` lists only branches marked ready (see `oak ready`), and reads the server like `--remote`. `oak branch rename <old> <new>` renames a branch without altering commit hashes. To close a branch, use `oak close`; `oak branch reopen` opens a closed one again. Other `oak branch` subcommands: `triage`, `review` and `diff`.
 
 ### oak close
 
@@ -385,6 +399,14 @@ oak hash
 
 Print the full hash of the current commit, bare, for scripts. Repository, branch, parent and remote details are in `oak status --json`.
 
+### oak revert
+
+```text
+oak revert COMMIT [--repo OWNER/NAME] [--json]
+```
+
+Undo a commit on the server: it writes a commit that reverses COMMIT and lands it on COMMIT's own branch, usually `main`. It refuses when files the commit touched have changed since. In a checkout, COMMIT can be a unique prefix; with `--repo`, pass the full hash. Run `oak pull` afterwards to bring it here. Landing on `main` takes the `merge` scope on a scoped key.
+
 ### oak open
 
 ```text
@@ -400,10 +422,15 @@ Open the repo on oak.space, or just print its URL. `--page NAME` opens that [Oak
 ```text
 oak owners PATH [--json]
 oak owners --branch [--json]
-oak access [--json]
+oak access list [--repo OWNER/NAME] [--json]
+oak access add PATH --owner GROUP [--read WHO]... [--write WHO]... [--json]
+oak access set PATH [--owner GROUP] [--read WHO... | --read-default] [--write WHO... | --write-default] [--json]
+oak access rm PATH [--json]
 ```
 
 `oak owners PATH` shows the [path rule](path-permissions.md) that covers a path: its owner group, readers and writers. `oak owners --branch` shows what the current branch touches. `oak access` lists the repo's path rules you can see.
+
+`oak access add` puts a folder under a group. Readers default to everyone who can read the repo, and writers to everyone who can read the folder; `--read` and `--write` narrow them to people (`@user`) and groups (`@group/web`, `@public`), repeatable or comma-separated, and `--read ""` leaves only organization owners and admins. `set` changes a rule's owner, readers or writers; `--read-default` and `--write-default` go back to the defaults. `rm` removes a rule. Changing a path rule takes an organization owner or admin, or a maintainer of the group that owns it.
 
 ### oak crypt
 
@@ -443,9 +470,10 @@ oak retention list [--repo OWNER/NAME] [-r URL] [--json]
 oak retention [--repo OWNER/NAME] [--json]
 oak retention set DIR --keep N [--json]
 oak retention remove DIR [--json]
+oak retention run [--json]
 ```
 
-Lists or changes the repo's [retention rules](retention.md): keep only the newest N versions of each file under a directory. Changing a rule needs an organization owner or admin.
+Lists or changes the repo's [retention rules](retention.md): keep only the newest N versions of each file under a directory. `run` applies the rules now instead of on the server's next pass. Changing a rule needs an organization owner or admin.
 
 ### oak groups / oak group
 
@@ -454,6 +482,8 @@ oak groups [--org ORG] [--json]
 oak group list [--org ORG] [--json]
 oak group show GROUP
 oak group create GROUP [--parent GROUP] [--description TEXT]
+oak group set GROUP [--parent GROUP] [--description TEXT]
+oak group delete GROUP
 oak group add GROUP USER [--maintainer]
 oak group remove GROUP USER
 oak group invite GROUP USER [--maintainer]
@@ -464,9 +494,44 @@ oak group agent add GROUP AGENT
 oak group agent remove GROUP AGENT
 ```
 
-`oak groups` lists the groups you're in, across your organizations. `oak group` manages your organization's [groups](groups.md): sub-groups, members and maintainers. `invite` also adds the person to the organization when they aren't in it yet. `grant` and `revoke` give a group access to a repo or take it away; `oak group grant public REPO` makes a repo public. `oak team` is the old name and still works.
+`oak groups` lists the groups you're in, across your organizations. `oak group` manages your organization's [groups](groups.md): sub-groups, members and maintainers. `invite` also adds the person to the organization when they aren't in it yet. `set` changes a group's description, or moves it under another group (`--parent ""` for the top level). `delete` removes a group; one that still owns a path rule can't be deleted. `grant` and `revoke` give a group access to a repo or take it away; `oak group grant public REPO` makes a repo public. `oak team` is the old name and still works.
 
 `oak group agent` puts an organization's agents on groups. An agent reaches what its groups reach, never its creator's access. `list` (organization owners and admins) shows each agent and its groups; `add` takes a maintainer of the group or an owner or admin, and the built-in groups (`public`, `members`) don't take agents; `remove` takes an agent off a group. Every `oak group` subcommand takes `--org ORG` (default: this checkout's), `--server URL` and `--json`. `oak group add members USER` adds someone to the organization itself, and `oak group remove members USER` removes them from it and every group.
+
+### oak org
+
+```text
+oak org list [--json]
+oak org show [--org ORG] [--json]
+oak org create SLUG [--description TEXT] [--json]
+oak org set --description TEXT [--org ORG] [--json]
+oak org members [--org ORG] [--json]
+oak org role USER owner|admin|member [--org ORG] [--json]
+oak org audit [--action PREFIX] [-n N] [--before ID] [--org ORG] [--json]
+oak org agent list [--org ORG] [--json]
+oak org agent create NAME [--display-name TEXT] [--only-repo REPO] [--json]
+oak org agent disable NAME
+oak org agent enable NAME
+oak org agent delete NAME [--yes]
+oak org agent keys NAME
+oak org agent key-create NAME KEY_NAME [--scopes read,write,release]
+oak org agent key-rm NAME ID
+```
+
+The organization itself. `show` prints its description, your role and its storage. `members` lists everyone in it and their role; add and remove people with `oak group add members USER` and `oak group remove members USER`, and change a role with `role` (owners and admins). `audit` reads the audit log, newest first; when there are more, the output names the `--before` to pass for the next page.
+
+`oak org agent` manages the organization's agents: non-human accounts that reach what the groups they're on reach (`oak group agent add GROUP AGENT`). `--only-repo` confines one to a single repository. `disable` stops its keys working without deleting it. `key-create` prints a new key once, alone on stdout; its `--scopes` are a subset of `read`, `write` and `release` (default `read,write`). Every `oak org` subcommand takes `--org ORG` (default: this checkout's), `--server URL` and `--json`.
+
+### oak webhook
+
+```text
+oak webhook list [--repo OWNER/NAME] [--json]
+oak webhook add URL [--event EVENT]... [--secret-file FILE] [--audience GROUP] [--json]
+oak webhook set ID (--audience GROUP | --everyone) [--json]
+oak webhook rm ID [--json]
+```
+
+A webhook POSTs a JSON event to URL when something happens in the repo: `branch.created`, `push`, `merge`, `branch.closed`, `branch.reopened`, `mark.moved` or `mark.checked`. Without `--event` it hears all of them. With a secret (read from a file, or `-` for stdin), each delivery carries an `X-Oak-Signature-256` HMAC header. `--audience` limits what it hears to what that group can read; without it, it hears what every reader of the repo can. Webhooks take write access to the repo, since their URLs often hold secrets.
 
 ### oak repo visibility
 
@@ -520,6 +585,7 @@ oak mark list [--changed] [--json]
 oak mark show MARK [--json]
 oak mark create NAME [--commit main|HASH] [--owner-group GROUP] [--follower AGENT] [--path PATH,...] [--description TEXT] [--json]
 oak mark paths MARK PATH... | --clear [--json]
+oak mark set MARK [--description TEXT] [--owner-group GROUP | --writers] [--follower AGENT... | --no-followers] [--json]
 oak mark move MARK COMMIT [--note TEXT] [--json]
 oak mark rollback MARK COMMIT [--note TEXT] [--json]
 oak mark pause MARK [--note TEXT] [--json]
@@ -533,7 +599,7 @@ oak mark follow MARK [--check SCRIPT] [--run SCRIPT] [--dir DIR] [--state-file F
 oak mark follow --match PATTERN [--check SCRIPT] [--run SCRIPT] [--jobs N] [--dir DIR] [--state-file FILE] [--once] [--no-checkout] [--json] [-- ARGS...]
 ```
 
-Named pointers to commits on `main`, one per thing you deploy or release. A mark names the folders it is about (`--path`, or `oak mark paths` later). `follow --check` runs the check whenever `main` changes those folders and moves the mark when it passes; `follow --run` deploys each move. `pause` stops change events and `resume` starts them again; `list --changed` shows the marks whose folders hold something new at `main`'s head. `watch` follows the mark's check or deploy as it runs, a line per step (`--log` adds the script's output), and exits 0 when it passes or goes live and 1 when it fails or `--timeout` passes; under `--json` each event is a JSON line on stderr and stdout gets one document at the end. `show` includes the run in progress. `log` lists the mark's logs, newest first, shows its log at one commit, or writes what was done with the mark at a commit (the mark's commit by default); see [Mark logs](mark-logs.md). `moves` lists its moves. Every subcommand takes `--repo OWNER/NAME` and `--server URL`. See [Marks](marks.md) for the rules (forward only, rollbacks) and the variables `follow` gives its scripts.
+Named pointers to commits on `main`, one per thing you deploy or release. A mark names the folders it is about (`--path`, or `oak mark paths` later). `follow --check` runs the check whenever `main` changes those folders and moves the mark when it passes; `follow --run` deploys each move. `set` changes its description, who moves it (`--owner-group`, or `--writers` for everyone who can write the repo) and its followers. `pause` stops change events and `resume` starts them again; `list --changed` shows the marks whose folders hold something new at `main`'s head. `watch` follows the mark's check or deploy as it runs, a line per step (`--log` adds the script's output), and exits 0 when it passes or goes live and 1 when it fails or `--timeout` passes; under `--json` each event is a JSON line on stderr and stdout gets one document at the end. `show` includes the run in progress. `log` lists the mark's logs, newest first, shows its log at one commit, or writes what was done with the mark at a commit (the mark's commit by default); see [Mark logs](mark-logs.md). `moves` lists its moves. Every subcommand takes `--repo OWNER/NAME` and `--server URL`. See [Marks](marks.md) for the rules (forward only, rollbacks) and the variables `follow` gives its scripts.
 
 ## Reading a remote repository
 

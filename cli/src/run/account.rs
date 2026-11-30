@@ -24,9 +24,41 @@ pub(crate) fn whoami(rt: &Runtime, args: WhoamiArgs) -> oak_core::Result<()> {
 }
 
 pub(crate) fn auth(cwd: &Path, rt: &Runtime, args: AuthArgs) -> oak_core::Result<()> {
-    let AuthArgs {
-        action: AuthCommands::Status { json, remote },
-    } = args;
+    let (json, remote) = match args.action {
+        AuthCommands::Status { json, remote } => (json, remote),
+        AuthCommands::Key {
+            action,
+            json,
+            remote,
+        } => {
+            let remote = remote_arg_or_env_or_default(remote.as_deref())?;
+            return match action {
+                AuthKeyCommands::List => rt.block_on(commands::api_keys::list(&remote, json)),
+                AuthKeyCommands::Create {
+                    name,
+                    read_only,
+                    repo,
+                    org,
+                    groups,
+                    expires,
+                } => rt.block_on(commands::api_keys::create(
+                    &remote,
+                    commands::api_keys::NewKey {
+                        name,
+                        read_only,
+                        repo,
+                        org,
+                        groups,
+                        expires_days: expires,
+                    },
+                    json,
+                )),
+                AuthKeyCommands::Rm { id } => {
+                    rt.block_on(commands::api_keys::remove(&remote, id, json))
+                }
+            };
+        }
+    };
 
     let explicit = match remote.as_deref() {
         Some(remote) => Some((

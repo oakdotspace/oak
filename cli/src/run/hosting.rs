@@ -68,7 +68,96 @@ pub(crate) fn repo(cwd: &Path, rt: &Runtime, args: RepoArgs) -> oak_core::Result
                 Ok(())
             }
         })(),
+        RepoArgs {
+            action:
+                RepoCommands::Create {
+                    name,
+                    public,
+                    description,
+                    server,
+                },
+        } => {
+            let remote = remote_arg_or_env_or_default(server.remote.as_deref())?;
+            rt.block_on(commands::repo_admin::create(
+                &remote,
+                &name,
+                public,
+                description.as_deref(),
+                server.json,
+            ))
+        }
+        RepoArgs {
+            action: RepoCommands::Delete { name, yes, server },
+        } => {
+            commands::repo_admin::split_spec(&name)?;
+            let target =
+                commands::access::RepoTarget::resolve(cwd, Some(&name), server.remote.as_deref())?;
+            if !commands::api_call::confirm(
+                &format!("Delete {name}?"),
+                yes,
+                server.json,
+                &format!("deleting {name} takes it off the server"),
+            )? {
+                return Ok(());
+            }
+            rt.block_on(commands::repo_admin::delete(target, server.json))
+        }
+        RepoArgs {
+            action: RepoCommands::Archive { target },
+        } => {
+            let json = target.json;
+            let target = repo_target(cwd, &target)?;
+            rt.block_on(commands::repo_admin::set_archived(target, true, json))
+        }
+        RepoArgs {
+            action: RepoCommands::Unarchive { target },
+        } => {
+            let json = target.json;
+            let target = repo_target(cwd, &target)?;
+            rt.block_on(commands::repo_admin::set_archived(target, false, json))
+        }
+        RepoArgs {
+            action: RepoCommands::Transfer { to, target },
+        } => {
+            let json = target.json;
+            let target = repo_target(cwd, &target)?;
+            rt.block_on(commands::repo_admin::transfer(target, &to, json))
+        }
+        RepoArgs {
+            action: RepoCommands::Access { action, target },
+        } => {
+            let json = target.json;
+            let target = repo_target(cwd, &target)?;
+            match action.unwrap_or(RepoAccessCommands::List) {
+                RepoAccessCommands::List => {
+                    rt.block_on(commands::repo_admin::access_list(target, json))
+                }
+                RepoAccessCommands::Grant { user, role } => {
+                    let role = if role.starts_with("read") {
+                        "reader"
+                    } else {
+                        "writer"
+                    };
+                    rt.block_on(commands::repo_admin::access_user(
+                        target,
+                        &user,
+                        Some(role),
+                        json,
+                    ))
+                }
+                RepoAccessCommands::Revoke { user } => {
+                    rt.block_on(commands::repo_admin::access_user(target, &user, None, json))
+                }
+            }
+        }
     }
+}
+
+fn repo_target(
+    cwd: &Path,
+    args: &RepoTargetArgs,
+) -> oak_core::Result<commands::access::RepoTarget> {
+    commands::access::RepoTarget::resolve(cwd, args.repo.as_deref(), args.remote.as_deref())
 }
 
 pub(crate) fn mark(cwd: &Path, rt: &Runtime, args: MarkArgs) -> oak_core::Result<()> {
@@ -111,6 +200,31 @@ pub(crate) fn mark(cwd: &Path, rt: &Runtime, args: MarkArgs) -> oak_core::Result
             target,
             &m,
             if clear { Vec::new() } else { paths },
+            json,
+        )),
+        MarkCommands::Set {
+            mark: m,
+            description,
+            owner_group,
+            writers,
+            followers,
+            no_followers,
+        } => rt.block_on(mark::set(
+            target,
+            &m,
+            mark::MarkChanges {
+                description,
+                owner_group: if writers {
+                    Some(String::new())
+                } else {
+                    owner_group
+                },
+                followers: if no_followers {
+                    Some(Vec::new())
+                } else {
+                    followers
+                },
+            },
             json,
         )),
         MarkCommands::Pause { mark: m, note } => {
@@ -317,10 +431,61 @@ pub(crate) fn docs(cwd: &Path, rt: &Runtime, args: DocsArgs) -> oak_core::Result
 }
 
 pub(crate) fn access(cwd: &Path, rt: &Runtime, args: AccessArgs) -> oak_core::Result<()> {
-    let AccessArgs { repo, remote, json } = args;
+    let AccessArgs {
+        action,
+        repo,
+        remote,
+        json,
+    } = args;
 
+    use commands::access::RuleAccess;
     let target = commands::access::RepoTarget::resolve(cwd, repo.as_deref(), remote.as_deref())?;
-    rt.block_on(commands::access::access(target, json))
+    match action.unwrap_or(AccessCommands::List) {
+        AccessCommands::List => rt.block_on(commands::access::access(target, json)),
+        AccessCommands::Add {
+            path,
+            owner,
+            readers,
+            writers,
+        } => rt.block_on(commands::access::add_rule(
+            target,
+            &path,
+            &owner,
+            RuleAccess {
+                readers: readers.map(Some),
+                writers: writers.map(Some),
+            },
+            json,
+        )),
+        AccessCommands::Set {
+            path,
+            owner,
+            readers,
+            writers,
+            read_default,
+            write_default,
+        } => rt.block_on(commands::access::set_rule(
+            target,
+            &path,
+            owner.as_deref(),
+            RuleAccess {
+                readers: if read_default {
+                    Some(None)
+                } else {
+                    readers.map(Some)
+                },
+                writers: if write_default {
+                    Some(None)
+                } else {
+                    writers.map(Some)
+                },
+            },
+            json,
+        )),
+        AccessCommands::Rm { path } => {
+            rt.block_on(commands::access::remove_rule(target, &path, json))
+        }
+    }
 }
 
 pub(crate) fn owners(cwd: &Path, rt: &Runtime, args: OwnersArgs) -> oak_core::Result<()> {
@@ -365,7 +530,7 @@ pub(crate) fn group(cwd: &Path, rt: &Runtime, args: GroupArgs) -> oak_core::Resu
 
     use commands::group::GroupAction;
     let (org, remote) = match org {
-        Some(org) => (org, remote_arg_or_env_or_default(remote.as_deref())?),
+        Some(org) => (org, remote_here_or_default(cwd, remote.as_deref())?),
         None => {
             let target = commands::access::RepoTarget::resolve(cwd, None, None).map_err(|_| {
                 oak_core::OakError::InvalidArgument(
@@ -412,6 +577,16 @@ pub(crate) fn group(cwd: &Path, rt: &Runtime, args: GroupArgs) -> oak_core::Resu
         },
         GroupCommands::Grant { slug, repo, role } => GroupAction::Grant { slug, repo, role },
         GroupCommands::Revoke { slug, repo } => GroupAction::Revoke { slug, repo },
+        GroupCommands::Set {
+            slug,
+            parent,
+            description,
+        } => GroupAction::Set {
+            slug,
+            parent,
+            description,
+        },
+        GroupCommands::Delete { slug } => GroupAction::Delete { slug },
         GroupCommands::Agent { action } => match action {
             GroupAgentCommands::List => GroupAction::AgentList,
             GroupAgentCommands::Add { slug, agent } => GroupAction::AgentAdd { slug, agent },
@@ -438,6 +613,7 @@ pub(crate) fn retention(cwd: &Path, rt: &Runtime, args: RetentionArgs) -> oak_co
         RetentionCommands::Remove { path } => {
             rt.block_on(commands::retention::remove(target, &path, json))
         }
+        RetentionCommands::Run => rt.block_on(commands::retention::run(target, json)),
     }
 }
 
@@ -543,4 +719,167 @@ pub(crate) fn device_remote(cwd: &std::path::Path, remote: Option<&str>) -> Stri
     }
     remote_arg_or_env_or_default(remote)
         .unwrap_or_else(|_| commands::push::DEFAULT_REMOTE.to_string())
+}
+
+/// The org a command names with --org, or this checkout's, and the server.
+fn org_and_remote(
+    cwd: &Path,
+    org: Option<String>,
+    remote: Option<&str>,
+) -> oak_core::Result<(Option<String>, String)> {
+    match org {
+        Some(org) => Ok((Some(org), remote_here_or_default(cwd, remote)?)),
+        None => match commands::access::RepoTarget::resolve(cwd, None, None) {
+            Ok(target) => {
+                let remote = match remote {
+                    Some(_) => remote_arg_or_env_or_default(remote)?,
+                    None => target.remote.clone(),
+                };
+                Ok((Some(target.owner), remote))
+            }
+            Err(_) => Ok((None, remote_arg_or_env_or_default(remote)?)),
+        },
+    }
+}
+
+pub(crate) fn org(cwd: &Path, rt: &Runtime, args: OrgArgs) -> oak_core::Result<()> {
+    let OrgArgs {
+        action,
+        org,
+        remote,
+        json,
+    } = args;
+    use commands::org::OrgAction;
+    let (org, remote) = org_and_remote(cwd, org, remote.as_deref())?;
+    let action = match action {
+        OrgCommands::List => OrgAction::List,
+        OrgCommands::Show => OrgAction::Show,
+        OrgCommands::Create { slug, description } => OrgAction::Create { slug, description },
+        OrgCommands::Set { description } => OrgAction::Set { description },
+        OrgCommands::Members => OrgAction::Members,
+        OrgCommands::Role { username, role } => OrgAction::Role { username, role },
+        OrgCommands::Audit {
+            action,
+            limit,
+            before,
+        } => OrgAction::Audit {
+            action,
+            limit,
+            before,
+        },
+        OrgCommands::Agent { action } => match action {
+            OrgAgentCommands::List => OrgAction::AgentList,
+            OrgAgentCommands::Create {
+                name,
+                display_name,
+                repo,
+            } => OrgAction::AgentCreate {
+                name,
+                display_name,
+                repo,
+            },
+            OrgAgentCommands::Disable { name } => OrgAction::AgentEnable {
+                name,
+                enabled: false,
+            },
+            OrgAgentCommands::Enable { name } => OrgAction::AgentEnable {
+                name,
+                enabled: true,
+            },
+            OrgAgentCommands::Delete { name, yes } => {
+                if !commands::api_call::confirm(
+                    &format!("Delete the agent {name} and its keys?"),
+                    yes,
+                    json,
+                    &format!("deleting {name} revokes its keys"),
+                )? {
+                    return Ok(());
+                }
+                OrgAction::AgentDelete { name }
+            }
+            OrgAgentCommands::Keys { name } => OrgAction::AgentKeys { name },
+            OrgAgentCommands::KeyCreate {
+                name,
+                key_name,
+                scopes,
+            } => OrgAction::AgentKeyCreate {
+                name,
+                key_name,
+                scopes,
+            },
+            OrgAgentCommands::KeyRm { name, id } => OrgAction::AgentKeyRemove { name, id },
+        },
+    };
+    rt.block_on(commands::org::run(&remote, org.as_deref(), action, json))
+}
+
+pub(crate) fn webhook(cwd: &Path, rt: &Runtime, args: WebhookArgs) -> oak_core::Result<()> {
+    let WebhookArgs {
+        action,
+        repo,
+        remote,
+        json,
+    } = args;
+    use commands::webhook;
+    let target = commands::access::RepoTarget::resolve(cwd, repo.as_deref(), remote.as_deref())?;
+    match action.unwrap_or(WebhookCommands::List) {
+        WebhookCommands::List => rt.block_on(webhook::list(target, json)),
+        WebhookCommands::Add {
+            url,
+            events,
+            secret_file,
+            audience,
+        } => {
+            let secret = secret_file
+                .map(|f| commands::api_call::read_secret_file(&f, "the webhook secret"))
+                .transpose()?;
+            rt.block_on(webhook::add(
+                target,
+                &url,
+                secret,
+                events,
+                audience.as_deref(),
+                json,
+            ))
+        }
+        WebhookCommands::Set {
+            id,
+            audience,
+            everyone,
+        } => rt.block_on(webhook::set_audience(
+            target,
+            id,
+            if everyone { None } else { audience.as_deref() },
+            json,
+        )),
+        WebhookCommands::Rm { id } => rt.block_on(webhook::remove(target, id, json)),
+    }
+}
+
+pub(crate) fn revert(cwd: &Path, rt: &Runtime, args: RevertArgs) -> oak_core::Result<()> {
+    let RevertArgs {
+        commit,
+        repo,
+        remote,
+        json,
+    } = args;
+    let in_checkout = repo.is_none();
+    let target = commands::access::RepoTarget::resolve(cwd, repo.as_deref(), remote.as_deref())?;
+    rt.block_on(commands::revert::run(
+        target,
+        cwd,
+        &commit,
+        in_checkout,
+        json,
+    ))
+}
+
+/// `--server`, then OAK_REMOTE, then this checkout's server, then oak.space.
+fn remote_here_or_default(cwd: &Path, remote: Option<&str>) -> oak_core::Result<String> {
+    if let Some(remote) = remote_arg_or_env(remote)? {
+        return Ok(remote);
+    }
+    Ok(commands::access::RepoTarget::resolve(cwd, None, None)
+        .map(|target| target.remote)
+        .unwrap_or_else(|_| commands::push::DEFAULT_REMOTE.to_string()))
 }

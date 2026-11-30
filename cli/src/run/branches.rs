@@ -198,6 +198,23 @@ pub(crate) fn branch(cwd: &Path, rt: &Runtime, args: BranchArgs) -> oak_core::Re
                     changed_files_offset,
                 )
             }
+            Some(BranchCommands::Reopen {
+                name,
+                repo,
+                remote,
+                json: reopen_json,
+            }) => {
+                let in_checkout = repo.is_none();
+                let target =
+                    commands::access::RepoTarget::resolve(cwd, repo.as_deref(), remote.as_deref())?;
+                rt.block_on(commands::branch_close::reopen(
+                    cwd,
+                    target,
+                    &name,
+                    in_checkout,
+                    json || reopen_json,
+                ))
+            }
             Some(BranchCommands::Rename { old_name, new_name }) => {
                 if json {
                     Err(oak_core::OakError::InvalidArgument(

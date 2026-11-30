@@ -493,6 +493,81 @@ pub async fn set_paths(
     Ok(())
 }
 
+/// What `oak mark set` changes; `None` leaves it.
+#[derive(Default)]
+pub struct MarkChanges {
+    pub description: Option<String>,
+    /// A group slug, or `""` for every writer of the repo.
+    pub owner_group: Option<String>,
+    pub followers: Option<Vec<String>>,
+}
+
+/// `oak mark set MARK`: change a mark's description, owner or followers
+/// (repo admins).
+pub async fn set(target: RepoTarget, mark: &str, changes: MarkChanges, json: bool) -> Result<()> {
+    let mut body = serde_json::Map::new();
+    if let Some(d) = changes.description {
+        body.insert("description".into(), json!(d));
+    }
+    if let Some(o) = changes.owner_group {
+        body.insert(
+            "owner_group".into(),
+            json!(o.trim().trim_start_matches("@group/")),
+        );
+    }
+    if let Some(f) = changes.followers {
+        let f: Vec<String> = f
+            .iter()
+            .flat_map(|x| x.split(','))
+            .map(str::trim)
+            .filter(|x| !x.is_empty())
+            .map(str::to_string)
+            .collect();
+        body.insert("followers".into(), json!(f));
+    }
+    if body.is_empty() {
+        return Err(OakError::InvalidArgument(
+            "nothing to change: pass --description, --owner-group, --writers, --follower or --no-followers"
+                .to_string(),
+        ));
+    }
+    let value = send(
+        &target,
+        target
+            .request(
+                reqwest::Method::PATCH,
+                target.url(&mark_path(mark, "")),
+                REQUEST_TIMEOUT,
+            )
+            .json(&Value::Object(body)),
+    )
+    .await?;
+    let m: MarkWire = parse(value, "mark")?;
+    if json {
+        return output::print_json(&json!({
+            "schema_version": SCHEMA_VERSION,
+            "repo": target.slug(),
+            "action": "set",
+            "mark": m,
+            "recommended_next_commands": Vec::<String>::new(),
+        }));
+    }
+    output::success(&format!(
+        "Changed {}: moved by {}{}",
+        m.name,
+        m.owner_group
+            .as_deref()
+            .map(|g| format!("@group/{g}"))
+            .unwrap_or_else(|| "every writer".to_string()),
+        if m.followers.is_empty() {
+            String::new()
+        } else {
+            format!(", followed by {}", m.followers.join(", "))
+        }
+    ));
+    Ok(())
+}
+
 /// `oak mark delete MARK`.
 pub async fn delete(target: RepoTarget, mark: &str, json: bool) -> Result<()> {
     send(

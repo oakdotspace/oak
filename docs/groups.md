@@ -49,11 +49,11 @@ The same grants are in the repository's Settings → Access. Granting access tak
 
 ## Folders
 
-Inside a repository, [path rules](path-permissions.md) narrow access to folders by group: a rule's owner group can always read and write there, and its other readers and writers can be `@group/name`. Rules are edited in Settings → Access, under the grants.
+Inside a repository, [path rules](path-permissions.md) narrow access to folders by group: a rule's owner group can always read and write there, and its other readers and writers can be `@group/name`. Rules are edited in Settings → Access, under the grants, or with `oak access`.
 
 ## Agents on groups
 
-An organization's [agents](api-keys.md) are its own accounts for programs, created under Settings → Agents. An agent reaches what its groups reach, never its creator's access. A new agent is on no group, so it reaches only public repositories.
+An organization's [agents](api-keys.md) are its own accounts for programs, created under Settings → Agents or with `oak org agent create`. An agent reaches what its groups reach, never its creator's access. A new agent is on no group, so it reaches only public repositories.
 
 ```bash
 oak group agent list            # each agent and its groups (owners and admins)

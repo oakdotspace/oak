@@ -61,25 +61,28 @@ pub(super) struct Cli {
 
 #[derive(Subcommand)]
 pub(super) enum Commands {
-    /// Create a repository in the current or given directory
+    /// Create a repository here, or in PATH
+    ///
+    /// In a folder with a `.git`, offers to import its history.
     Init(InitArgs),
 
-    /// Create a local checkpoint within the current branch.
+    /// Checkpoint your changes on this branch
     ///
-    /// Commits carry no message. The branch description says what the branch
-    /// does: set it with `oak desc "..."`.
+    /// Commits every change, or only the PATHS given; there is no staging
+    /// area. Commits carry no message: the branch description says what the
+    /// branch does (`oak desc`). They stay local until `oak push`.
     Commit(CommitArgs),
 
     /// Squash-merge a branch into main on the server
     ///
-    /// This is a remote mutation, not a local-only merge: `oak merge` first
-    /// pushes BRANCH (default: the current branch), then the Oak server
-    /// squash-merges it into main, advancing the remote main and closing the
-    /// branch; the closed state is mirrored locally. There is no later `oak
-    /// push` step. The branch description becomes the squash commit message.
-    /// Nothing runs on the server before or after it; record what passed with
-    /// marks (`oak mark`). Use `--dry-run --json` for a read-only
-    /// prediction, certified against the remote main head, first.
+    /// This changes the server, not only this checkout: it pushes BRANCH
+    /// (default: the current one), then the server squash-merges it into
+    /// main, advancing the remote main and closing the branch. The branch
+    /// description becomes the commit message on main. There is no push
+    /// afterwards.
+    /// Nothing runs on the server before or after a merge; marks record what
+    /// passed (`oak mark`). `--dry-run --json` predicts the result without
+    /// changing anything.
     Merge(MergeArgs),
 
     /// Switch to a branch, or detach HEAD at a commit
@@ -87,18 +90,18 @@ pub(super) enum Commands {
     /// With no name, pick a branch interactively.
     Switch(SwitchArgs),
 
-    /// Close a branch, defaulting to the current branch
+    /// Close a branch without merging it
     ///
-    /// With `--remote --json`, several branches can be closed checkout-free
-    /// in one call by pinning each to its exact head: `oak close --remote
-    /// A@FULL_HEAD B@FULL_HEAD --reason superseded --json`. Each branch is
-    /// closed independently. The fence is read-then-close: a branch whose
-    /// remote head differs from its pin when read is refused and nothing is
-    /// sent, but the server close has no expected-head precondition, so a push
-    /// landing between that read and the close is not prevented. It is
-    /// detected afterwards and reported as `closed_after_head_moved` (exit 5);
-    /// `fence_verified: "unchecked"` (exit 6) means the final re-check could
-    /// not run. Exit 0 only when every branch is confirmed closed at its pin.
+    /// Closes NAME, or the current branch. `oak branch reopen` opens it
+    /// again.
+    ///
+    /// With `--remote --json`, close several branches without a checkout by
+    /// pinning each to its head: `oak close --remote A@FULL_HEAD
+    /// B@FULL_HEAD --reason superseded --json`. A branch whose head differs
+    /// from its pin is left open. A push that lands between that check and
+    /// the close is reported afterwards as `closed_after_head_moved` (exit 5);
+    /// `fence_verified: "unchecked"` (exit 6) means the last check couldn't
+    /// run. Exits 0 only when every branch closed at its pin.
     Close(CloseArgs),
 
     /// Mark a branch ready to merge, or clear it with --off
@@ -109,7 +112,7 @@ pub(super) enum Commands {
     /// ready branches.
     Ready(ReadyArgs),
 
-    /// Set the current branch description
+    /// Set the branch description, which becomes the merge message
     Desc(DescArgs),
 
     /// Make and manage parallel checkouts of this repository
@@ -132,23 +135,25 @@ pub(super) enum Commands {
     // debug builds, and the parse tests run on 2 MiB test threads.
     Start(StartArgs),
 
-    /// Finalize a branch: preflight, push, description sync
+    /// Describe, checkpoint and publish a branch in one step
     ///
-    /// In a worktree made by `oak start`, a finish that publishes everything
-    /// then deletes the worktree (kept when the branch conflicts with main,
-    /// or with --keep-worktree).
+    /// Checks the branch can publish, saves the description, commits any
+    /// changes, pushes, and marks the branch ready. In a worktree made by
+    /// `oak start`, it then deletes the worktree (kept when the branch
+    /// conflicts with main, or with --keep-worktree). If a step fails, the
+    /// JSON names the command to run next.
     Finish(FinishArgs),
 
-    /// Manage branches
+    /// List, inspect, rename and reopen branches
     Branch(BranchArgs),
 
-    /// Agent-oriented machine-readable state
+    /// The repo's state and next steps, as JSON
     Agent(AgentArgs),
 
-    /// Inspect and mechanically resolve in-progress conflicts
+    /// Inspect and resolve a merge or pull conflict
     Conflict(ConflictArgs),
 
-    /// Restore working directory files to their HEAD state
+    /// Restore files from HEAD or another commit
     Restore(RestoreArgs),
 
     /// Browse changes vs HEAD, a branch, or a commit
@@ -160,10 +165,10 @@ pub(super) enum Commands {
     // `Commands::augment_subcommands`'s debug stack frame (see `Start`).
     Diff(DiffArgs),
 
-    /// Show the status of the working directory
+    /// Show the branch and what changed in the working tree
     Status(StatusArgs),
 
-    /// Print the current HEAD commit hash, bare, for scripts
+    /// Print the HEAD commit hash, bare, for scripts
     Hash,
 
     /// Show commit history
@@ -184,13 +189,16 @@ pub(super) enum Commands {
     // Args in their own struct, like `Diff` (debug stack frame).
     Blame(BlameArgs),
 
-    /// Push commits to remote server
+    /// Publish this branch's commits
+    ///
+    /// The first push of a new repo names where it goes: `oak push --repo
+    /// ORG/REPO`. Pushes to main are refused; merge a branch instead.
     Push(PushArgs),
 
     /// Update this branch, then merge in main
     ///
-    /// Bring the local clone fully up to date: fetch new commits on the current
-    /// branch from the remote, then merge in any changes from main.
+    /// Fetches new commits on this branch, then merges in what landed on
+    /// main.
     ///
     /// Also the recovery for a working-tree update that was killed part-way
     /// (`oak status --json` reports `progress_state.kind:
@@ -201,20 +209,22 @@ pub(super) enum Commands {
 
     /// Refresh the local copy of main
     ///
-    /// Doesn't touch the working tree or merge anything. Useful for previewing
-    /// what's new on main before deciding to `oak pull` or `oak merge`
+    /// Doesn't touch the working tree or merge anything. Use it to see what's
+    /// new on main before `oak pull` or `oak merge`.
     Fetch(FetchArgs),
 
-    /// Discard uncommitted changes (reset to HEAD)
+    /// Discard uncommitted changes
+    ///
+    /// Asks first; `-f` skips the question.
     Reset(ResetArgs),
 
-    /// Clone a repository from the server
+    /// Clone a repository
     ///
-    /// With no repository argument, opens an interactive repo picker.
+    /// With no repository, pick one interactively.
     // Args in their own struct, like `Diff` (debug stack frame).
     Clone(CloneArgs),
 
-    /// Check integrity: remote content, local refs, trees, files
+    /// Check that history and file content are intact
     ///
     /// With --repo, check remote content integrity, commits to bytes.
     /// Exits 0 when verified, 6 when the proof found a problem, and 8 when
@@ -229,20 +239,20 @@ pub(super) enum Commands {
 
     /// List the environment variables Oak reads
     ///
-    /// List the environment variables Oak itself reads plus known
-    /// dependency-honored ones (proxies, HOME, TMPDIR), their effective values
-    /// (secrets as presence only), and background network behaviour
+    /// The variables Oak reads, and those its libraries honor (proxies,
+    /// HOME, TMPDIR), with their values (secrets only as set or unset), and
+    /// what Oak does on the network in the background.
     #[command(alias = "env")]
     Environment(EnvironmentArgs),
 
-    /// Manage Oak Pages sites (https://NAME.oak.page/)
+    /// Serve a folder of main as a website
     ///
-    /// Oak Pages: static sites served at https://NAME.oak.page/ from a folder
-    /// of a repo's main branch
+    /// Oak Pages: static sites served at https://NAME.oak.page/, or on your
+    /// own domains, from a folder of a repo's main branch.
     #[command(alias = "site")]
     Page(PageArgs),
 
-    /// Manage a sparse (partial) checkout
+    /// Choose which folders this checkout holds
     ///
     /// A sparse checkout holds only some directories (the "cone"). Files
     /// outside it aren't written to disk and their content isn't downloaded,
@@ -254,16 +264,16 @@ pub(super) enum Commands {
     /// `--path /` for everything.
     Sparse(SparseArgs),
 
-    /// Move and follow marks: named pointers to commits on main
+    /// Named pointers to commits on main, for checks and deploys
     ///
     /// One mark per thing you deploy or release (`server-prod`, `cli`). Its
     /// follower (`oak mark follow`) checks each change under the mark's
     /// paths, moves the mark when the check passes, and deploys the move. A
     /// rollback moves it back. Marks live on the server; creating and
-    /// changing them takes an organization owner or admin
+    /// changing them takes an org owner or admin.
     Mark(MarkArgs),
 
-    /// Read a repository's docs
+    /// Read Oak's docs, or a repository's
     ///
     /// With no PAGE, list the pages: each name and its first sentence. A
     /// page is a Markdown or text file in the repository's docs folder, named
@@ -276,26 +286,27 @@ pub(super) enum Commands {
     /// Older versions keep their commits and history, but the server stops
     /// serving their content and reclaims the storage. Content an open branch
     /// head or a file outside the rule still uses is always kept. Rules
-    /// live on the server; changing one needs an organization owner or admin.
+    /// live on the server; changing one takes an org owner or admin.
     Retention(RetentionArgs),
 
-    /// Encrypted files and folders
+    /// Encrypt a folder, and give its readers the key
     ///
     /// Files in an encrypted path, and their names, are encrypted on this
     /// machine before they are sent, so the server can't read them. Everyone
     /// who reads the path needs its key as well as access to it.
     Crypt(CryptArgs),
 
-    /// This machine's device key
+    /// Manage the keys that open encrypted paths
     ///
-    /// The key that encrypted paths give their keys to. One per machine; its
-    /// private half never leaves it.
+    /// Each machine has a device key, and encrypted paths give their keys to
+    /// it. Its private half never leaves the machine.
     Device(DeviceArgs),
 
-    /// List a repo's path rules and the groups that own them
+    /// List and change a repo's path rules
     ///
-    /// Each rule is a directory or file with its owner group and who may read and write it. Rules live on the server; ones over
-    /// paths you can't read aren't listed.
+    /// A path rule puts a folder under a group, and says who may read and
+    /// write it. The deepest rule over a path wins. Rules live on the server;
+    /// rules over folders you can't read aren't listed.
     Access(AccessArgs),
 
     /// Show who owns a path, or what this branch touches
@@ -310,7 +321,7 @@ pub(super) enum Commands {
     /// The groups you're in, across your orgs (or in --org).
     Groups(GroupsArgs),
 
-    /// Manage an org's groups and their repo access
+    /// Manage an org's groups and what they can reach
     ///
     /// An org's groups: who can reach which repos, and who path rules name
     /// (`@group/web`). Give a group Read or Write on a repo and everyone in it
@@ -321,17 +332,38 @@ pub(super) enum Commands {
     #[command(alias = "team")]
     Group(GroupArgs),
 
-    /// List a directory on the remote
+    /// Manage organizations, their members and agents
     ///
-    /// List a directory on the remote without a clone or checkout change (e.g.
-    /// a directory outside a partial checkout). Permission-filtered by the
-    /// server; never changes refs or the working tree.
+    /// The org itself: its members and their roles, the audit log, storage,
+    /// and the org's agents and their keys. Who reaches which repo is set
+    /// with `oak group`.
+    Org(OrgArgs),
+
+    /// Manage a repo's webhooks
+    ///
+    /// A webhook POSTs a JSON event to a URL when a branch is created or
+    /// closed, on a push or merge, and when a mark moves or is checked.
+    /// Takes write access to the repo.
+    Webhook(WebhookArgs),
+
+    /// Undo a commit on the server
+    ///
+    /// The server writes a commit that undoes COMMIT and lands it on
+    /// COMMIT's own branch, usually main. It refuses when files the commit
+    /// touched have changed since. Run `oak pull` afterwards to get it.
+    Revert(RevertArgs),
+
+    /// List a folder on the server without checking it out
+    ///
+    /// Reads a folder of a branch or commit on the server, such as one
+    /// outside a partial checkout. Changes nothing here. Folders you can't
+    /// read are left out.
     Ls(LsArgs),
 
-    /// Print one file from the remote
+    /// Print a file from the server without checking it out
     ///
-    /// Print one file from the remote, hash-verified against the pinned commit
-    /// (same as `oak doctor file --remote`). Read-only.
+    /// The bytes are checked against the commit's hash before they're
+    /// printed. Changes nothing here.
     Cat(CatArgs),
 
     /// Publish a git history to a new repo on the server
@@ -357,10 +389,10 @@ pub(super) enum Commands {
     /// .gitignore or your git hooks say.
     Export(ExportArgs),
 
-    /// Upgrade oak to the latest version
+    /// Upgrade the Oak CLI
     ///
     /// Downloads the latest release from oak.space and checks its signature
-    /// before replacing this binary. There is one release line.
+    /// before replacing this binary.
     Upgrade(UpgradeArgs),
 
     /// Log in to an Oak server
@@ -369,16 +401,16 @@ pub(super) enum Commands {
     /// Log out of an Oak server
     Logout(LogoutArgs),
 
-    /// Print the logged-in username for an Oak server
+    /// Print the username you're logged in as
     Whoami(WhoamiArgs),
 
-    /// List, move, or change the visibility of repositories
+    /// Create, list, archive, transfer and delete repositories
     Repo(RepoArgs),
 
-    /// Inspect credentials and account identity (read-only)
+    /// Show which credential is in use, and manage API keys
     Auth(AuthArgs),
 
-    /// Open the repository in the web browser
+    /// Open the repo or a Pages site in a browser
     Open(OpenArgs),
 
     /// Send feedback or a feature request to the Oak team
@@ -392,7 +424,7 @@ pub(super) enum Commands {
     #[command(alias = "feature-request")]
     Feedback(FeedbackArgs),
 
-    /// Print or install a shell-completion script for `oak`.
+    /// Print or install shell completions
     ///
     /// With a shell name, print the script to stdout:
     ///
@@ -409,12 +441,10 @@ pub(super) enum Commands {
     #[command(verbatim_doc_comment)]
     Completions(CompletionsArgs),
 
-    /// Split a branch's commits into independent branches
+    /// Split a branch's commits into separate branches
     ///
-    /// Commits can also be reordered or dropped.
-    ///
-    /// Like `git rebase -i`, plus a split step, driven by a todo list in a
-    /// file (or `-` for stdin).
+    /// Commits can also be reordered or dropped. Like `git rebase -i`, with
+    /// a split step, driven by a plan in a file (or `-` for stdin).
     ///
     /// A plan is one directive per line (`#` starts a comment). Every commit
     /// on the branch must appear exactly once as `pick` or `drop`:
@@ -440,12 +470,11 @@ pub(super) enum Commands {
     #[command(verbatim_doc_comment)]
     Split(SplitArgs),
 
-    /// Manage the bundled agent skill
+    /// Install the skill that teaches agents to use Oak
     ///
-    /// Oak ships a `SKILL.md` (plus reference files) in the open Agent Skills
-    /// format that teaches coding agents like Claude Code how to drive Oak. The
-    /// files are baked into this binary, so the installed skill always
-    /// documents the CLI version that wrote it
+    /// A `SKILL.md` and reference files in the Agent Skills format, for
+    /// coding agents such as Claude Code. They're built into this binary, so
+    /// an installed skill describes the CLI that wrote it.
     Skill(SkillArgs),
 }
 
@@ -897,6 +926,7 @@ pub(super) struct DoctorArgs {
 
 #[derive(Args)]
 pub(super) struct EnvironmentArgs {
+    /// Emit machine-readable JSON
     #[arg(long)]
     pub(super) json: bool,
 }
@@ -1024,8 +1054,11 @@ pub(super) struct DeviceArgs {
 
 #[derive(Args)]
 pub(super) struct AccessArgs {
+    #[command(subcommand)]
+    pub(super) action: Option<AccessCommands>,
+
     /// The repository as OWNER/NAME, instead of this checkout's.
-    #[arg(long, value_name = "OWNER/NAME")]
+    #[arg(long, value_name = "OWNER/NAME", global = true)]
     pub(super) repo: Option<String>,
 
     /// Server URL (with --repo).
@@ -1033,13 +1066,65 @@ pub(super) struct AccessArgs {
         long = "server",
         short_alias = 'r',
         alias = "remote",
+        global = true,
         value_name = "URL"
     )]
     pub(super) remote: Option<String>,
 
     /// Emit machine-readable JSON.
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub(super) json: bool,
+}
+
+#[derive(Subcommand)]
+pub(super) enum AccessCommands {
+    /// List the path rules (the default)
+    List,
+    /// Add a path rule to a folder
+    ///
+    /// The folder's owner group runs the rule. Readers and writers default
+    /// to everyone who can read the repo; name people (`@user`) or groups
+    /// (`@group/web`, `@public`) to narrow them. An empty `--read ""` leaves
+    /// only org owners and admins. Org owners and admins only.
+    Add {
+        /// The folder, relative to the repo root (`/` for the whole repo).
+        path: String,
+        /// The group that owns it.
+        #[arg(long, value_name = "GROUP")]
+        owner: String,
+        /// Who may read it (repeatable or comma-separated).
+        #[arg(long = "read", value_name = "WHO")]
+        readers: Option<Vec<String>>,
+        /// Who may write it (repeatable or comma-separated).
+        #[arg(long = "write", value_name = "WHO")]
+        writers: Option<Vec<String>>,
+    },
+    /// Change a path rule's owner, readers or writers
+    Set {
+        /// The folder the rule is on.
+        path: String,
+        /// A new owner group.
+        #[arg(long, value_name = "GROUP")]
+        owner: Option<String>,
+        /// Replace who may read it (repeatable or comma-separated).
+        #[arg(long = "read", value_name = "WHO", conflicts_with = "read_default")]
+        readers: Option<Vec<String>>,
+        /// Replace who may write it (repeatable or comma-separated).
+        #[arg(long = "write", value_name = "WHO", conflicts_with = "write_default")]
+        writers: Option<Vec<String>>,
+        /// Let everyone who can read the repo read it again.
+        #[arg(long)]
+        read_default: bool,
+        /// Let everyone who can read it write it again.
+        #[arg(long)]
+        write_default: bool,
+    },
+    /// Remove a path rule; repo access applies to the folder again
+    #[command(alias = "remove")]
+    Rm {
+        /// The folder the rule is on.
+        path: String,
+    },
 }
 
 #[derive(Args)]
@@ -1103,7 +1188,7 @@ pub(super) struct GroupArgs {
     #[arg(long, global = true, value_name = "ORG")]
     pub(super) org: Option<String>,
 
-    /// Server URL (defaults to OAK_REMOTE, then oak.space).
+    /// Server URL (default: OAK_REMOTE, then this checkout's, then oak.space).
     #[arg(
         long = "server",
         short_alias = 'r',
@@ -1115,6 +1200,241 @@ pub(super) struct GroupArgs {
 
     /// Emit machine-readable JSON.
     #[arg(long, global = true)]
+    pub(super) json: bool,
+}
+
+#[derive(Args)]
+pub(super) struct OrgArgs {
+    #[command(subcommand)]
+    pub(super) action: OrgCommands,
+
+    /// The org (default: this checkout's).
+    #[arg(long, global = true, value_name = "ORG")]
+    pub(super) org: Option<String>,
+
+    /// Server URL (default: OAK_REMOTE, then this checkout's, then oak.space).
+    #[arg(
+        long = "server",
+        short_alias = 'r',
+        alias = "remote",
+        global = true,
+        value_name = "URL"
+    )]
+    pub(super) remote: Option<String>,
+
+    /// Emit machine-readable JSON.
+    #[arg(long, global = true)]
+    pub(super) json: bool,
+}
+
+#[derive(Subcommand)]
+pub(super) enum OrgCommands {
+    /// List the orgs you're in
+    List,
+    /// Show an org, your role in it, and its storage
+    Show,
+    /// Create an org; you own it
+    Create {
+        /// Its slug: lowercase letters, digits and `-`.
+        slug: String,
+        /// A line saying what it is.
+        #[arg(long)]
+        description: Option<String>,
+    },
+    /// Change an org's description (org owners and admins)
+    Set {
+        /// The new description.
+        #[arg(long)]
+        description: String,
+    },
+    /// List an org's members and their roles
+    ///
+    /// Add and remove people with `oak group add members USER` and `oak
+    /// group remove members USER`.
+    Members,
+    /// Change someone's role in an org (org owners and admins)
+    Role {
+        /// Username.
+        username: String,
+        /// owner, admin or member.
+        #[arg(value_parser = ["owner", "admin", "member"])]
+        role: String,
+    },
+    /// Read an org's audit log, newest first
+    ///
+    /// Takes an org owner or admin.
+    Audit {
+        /// Only actions starting with this, such as `repo` or `group.deleted`.
+        #[arg(long)]
+        action: Option<String>,
+        /// How many events.
+        #[arg(short = 'n', long, default_value_t = 50, value_parser = clap::value_parser!(u32).range(1..=500))]
+        limit: u32,
+        /// Only events older than this id (the next page).
+        #[arg(long, value_name = "ID")]
+        before: Option<i64>,
+    },
+    /// Create, disable and delete the org's agents, and their keys
+    ///
+    /// An agent is a non-human account owned by the org. It reaches what the
+    /// groups it's on reach (`oak group agent add GROUP AGENT`), never its
+    /// creator's access.
+    Agent {
+        #[command(subcommand)]
+        action: OrgAgentCommands,
+    },
+}
+
+#[derive(Subcommand)]
+pub(super) enum OrgAgentCommands {
+    /// List the org's agents and their groups
+    List,
+    /// Create an agent
+    Create {
+        /// Its name, such as `deploy-bot`.
+        name: String,
+        /// A display name.
+        #[arg(long)]
+        display_name: Option<String>,
+        /// Confine it to this repository of the org, whatever groups it's on.
+        #[arg(long = "only-repo", value_name = "REPO")]
+        repo: Option<String>,
+    },
+    /// Stop an agent's keys working, keeping its history
+    Disable {
+        /// The agent.
+        name: String,
+    },
+    /// Let a disabled agent's keys work again
+    Enable {
+        /// The agent.
+        name: String,
+    },
+    /// Delete an agent and its keys
+    Delete {
+        /// The agent.
+        name: String,
+        /// Don't ask.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// List an agent's keys
+    Keys {
+        /// The agent.
+        name: String,
+    },
+    /// Make a key for an agent and print it once
+    ///
+    /// The key goes to stdout alone, so it can be piped into a secret store.
+    KeyCreate {
+        /// The agent.
+        name: String,
+        /// A name for the key.
+        key_name: String,
+        /// What it may do: a comma-separated subset of read, write, release.
+        #[arg(long, default_value = "read,write")]
+        scopes: String,
+    },
+    /// Revoke one of an agent's keys
+    KeyRm {
+        /// The agent.
+        name: String,
+        /// The key's id, from `oak org agent keys`.
+        id: i64,
+    },
+}
+
+#[derive(Args)]
+pub(super) struct WebhookArgs {
+    #[command(subcommand)]
+    pub(super) action: Option<WebhookCommands>,
+
+    /// The repository as OWNER/NAME, instead of this checkout's.
+    #[arg(long, value_name = "OWNER/NAME", global = true)]
+    pub(super) repo: Option<String>,
+
+    /// Server URL (with --repo).
+    #[arg(
+        long = "server",
+        short_alias = 'r',
+        alias = "remote",
+        global = true,
+        value_name = "URL"
+    )]
+    pub(super) remote: Option<String>,
+
+    /// Emit machine-readable JSON.
+    #[arg(long, global = true)]
+    pub(super) json: bool,
+}
+
+#[derive(Subcommand)]
+pub(super) enum WebhookCommands {
+    /// List the repo's webhooks (the default)
+    List,
+    /// Add a webhook
+    ///
+    /// Without --event it hears every event. With --audience it hears only
+    /// what that group can read; without, what every reader of the repo can.
+    /// A secret signs each delivery (`X-Oak-Signature-256`).
+    Add {
+        /// Where to POST events.
+        url: String,
+        /// An event to hear (repeatable): branch.created, push, merge,
+        /// branch.closed, branch.reopened, mark.moved, mark.checked.
+        #[arg(long = "event", value_name = "EVENT", value_parser = commands::webhook::EVENTS)]
+        events: Vec<String>,
+        /// A file holding the signing secret (`-` for stdin).
+        #[arg(long, value_name = "FILE")]
+        secret_file: Option<String>,
+        /// The group whose reads it hears.
+        #[arg(long, value_name = "GROUP")]
+        audience: Option<String>,
+    },
+    /// Change whose reads a webhook hears
+    Set {
+        /// Its id, from `oak webhook list`.
+        id: i64,
+        /// Hear what this group can read.
+        #[arg(
+            long,
+            value_name = "GROUP",
+            required_unless_present = "everyone",
+            conflicts_with = "everyone"
+        )]
+        audience: Option<String>,
+        /// Hear what every reader of the repo can.
+        #[arg(long)]
+        everyone: bool,
+    },
+    /// Remove a webhook
+    #[command(alias = "remove")]
+    Rm {
+        /// Its id, from `oak webhook list`.
+        id: i64,
+    },
+}
+
+#[derive(Args)]
+pub(super) struct RevertArgs {
+    /// The commit: a full hash, or in a checkout a unique prefix.
+    pub(super) commit: String,
+
+    /// The repository as OWNER/NAME, instead of this checkout's.
+    #[arg(long, value_name = "OWNER/NAME")]
+    pub(super) repo: Option<String>,
+
+    /// Server URL (with --repo).
+    #[arg(
+        long = "server",
+        short_alias = 'r',
+        alias = "remote",
+        value_name = "URL"
+    )]
+    pub(super) remote: Option<String>,
+
+    /// Emit machine-readable JSON.
+    #[arg(long)]
     pub(super) json: bool,
 }
 
@@ -1132,6 +1452,7 @@ pub(super) struct LsArgs {
     /// Stop after this many entries (the JSON says `truncated`).
     #[arg(long, default_value_t = 1000)]
     pub(super) max_entries: usize,
+    /// Emit machine-readable JSON
     #[arg(long)]
     pub(super) json: bool,
 }
@@ -1149,6 +1470,7 @@ pub(super) struct CatArgs {
     /// Maximum bytes to read; a larger file is reported, not printed.
     #[arg(long, default_value_t = 16 * 1024 * 1024, value_parser = clap::value_parser!(u64).range(1..=268435456))]
     pub(super) max_bytes: u64,
+    /// Emit machine-readable JSON
     #[arg(long)]
     pub(super) json: bool,
 }
@@ -1405,6 +1727,7 @@ pub(super) enum DoctorCommands {
         /// Maximum logical file bytes to verify; exhausted budgets are inconclusive
         #[arg(long, default_value_t = 16 * 1024 * 1024, value_parser = clap::value_parser!(u64).range(1..=268435456))]
         max_bytes: u64,
+        /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
         /// Read the file from the configured remote without a clone or
@@ -1512,7 +1835,7 @@ pub(super) enum BranchCommands {
         remote: bool,
     },
 
-    /// Show a checkout-free diff summary for a branch
+    /// Summarize a branch's changes without checking it out
     Diff {
         /// Branch name
         name: String,
@@ -1562,7 +1885,7 @@ pub(super) enum BranchCommands {
         paths: Vec<PathBuf>,
     },
 
-    /// Show checkout-free branch review evidence
+    /// Show a branch for review, as JSON, without checking it out
     Review {
         /// Branch name
         name: String,
@@ -1648,6 +1971,24 @@ pub(super) enum BranchCommands {
         /// New branch name
         new_name: String,
     },
+
+    /// Open a closed branch again
+    Reopen {
+        /// The branch
+        name: String,
+
+        /// Repository as OWNER/NAME (default: this checkout's repo)
+        #[arg(long, value_name = "OWNER/NAME")]
+        repo: Option<String>,
+
+        /// Server URL (with --repo)
+        #[arg(long = "server", alias = "remote", value_name = "URL")]
+        remote: Option<String>,
+
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1692,6 +2033,7 @@ pub(super) enum AgentPublicationCommands {
         operation_id: String,
         #[arg(long)]
         acknowledge_unknown: bool,
+        /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
     },
@@ -1792,6 +2134,168 @@ pub(super) enum RepoCommands {
         )]
         remote: Option<String>,
     },
+
+    /// Create an empty repository on the server
+    ///
+    /// OWNER is an org you can create repos in, or your username. Private
+    /// unless --public. `oak push --repo OWNER/NAME` from a checkout also
+    /// creates one.
+    Create {
+        /// The new repository, as OWNER/NAME.
+        #[arg(value_name = "OWNER/NAME")]
+        name: String,
+        /// Make it public.
+        #[arg(long)]
+        public: bool,
+        /// A line saying what it is.
+        #[arg(long)]
+        description: Option<String>,
+        #[command(flatten)]
+        server: RepoServerArgs,
+    },
+
+    /// Delete a repository
+    ///
+    /// Its org's Settings page can bring it back for 30 days. Takes an
+    /// owner of the repo.
+    Delete {
+        /// The repository, as OWNER/NAME.
+        #[arg(value_name = "OWNER/NAME")]
+        name: String,
+        /// Don't ask.
+        #[arg(long)]
+        yes: bool,
+        #[command(flatten)]
+        server: RepoServerArgs,
+    },
+
+    /// Make a repository read-only
+    Archive {
+        #[command(flatten)]
+        target: RepoTargetArgs,
+    },
+
+    /// Make an archived repository writable again
+    Unarchive {
+        #[command(flatten)]
+        target: RepoTargetArgs,
+    },
+
+    /// Give a repository to another org, or to yourself
+    ///
+    /// The repo keeps its name; only the owner changes. Takes an owner of
+    /// the repo, and an owner or admin of the org it goes to.
+    Transfer {
+        /// The org, or your username.
+        #[arg(value_name = "NEW_OWNER")]
+        to: String,
+        #[command(flatten)]
+        target: RepoTargetArgs,
+    },
+
+    /// Show who can reach a repository, or grant one person access
+    ///
+    /// Lists the groups and people with Read or Write. Prefer groups (`oak
+    /// group grant`); a grant to one person is for an outside collaborator.
+    Access {
+        #[command(subcommand)]
+        action: Option<RepoAccessCommands>,
+        #[command(flatten)]
+        target: RepoTargetArgs,
+    },
+}
+
+/// `--repo` and `--server` for `oak repo` subcommands that act on one repo.
+#[derive(clap::Args)]
+pub(super) struct RepoTargetArgs {
+    /// Repository as OWNER/NAME (default: this checkout's repo)
+    #[arg(long, value_name = "OWNER/NAME", global = true)]
+    pub(super) repo: Option<String>,
+
+    /// Emit machine-readable JSON
+    #[arg(long, global = true)]
+    pub(super) json: bool,
+
+    /// Server URL (with --repo)
+    #[arg(
+        long = "server",
+        short_alias = 'r',
+        alias = "remote",
+        global = true,
+        value_name = "URL"
+    )]
+    pub(super) remote: Option<String>,
+}
+
+/// `--server` and `--json` for `oak repo` subcommands that name the repo.
+#[derive(clap::Args)]
+pub(super) struct RepoServerArgs {
+    /// Emit machine-readable JSON
+    #[arg(long)]
+    pub(super) json: bool,
+
+    /// Server URL
+    #[arg(
+        long = "server",
+        short_alias = 'r',
+        alias = "remote",
+        value_name = "URL"
+    )]
+    pub(super) remote: Option<String>,
+}
+
+#[derive(Subcommand)]
+pub(super) enum RepoAccessCommands {
+    /// List the grants (the default)
+    List,
+    /// Give one person Read or Write (org owners and admins)
+    Grant {
+        /// Username.
+        user: String,
+        /// read or write.
+        #[arg(value_parser = ["read", "write", "reader", "writer"])]
+        role: String,
+    },
+    /// Take away one person's own grant
+    Revoke {
+        /// Username.
+        user: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub(super) enum AuthKeyCommands {
+    /// List your API keys
+    List,
+    /// Make an API key and print it once
+    ///
+    /// The key goes to stdout alone, so it can be piped into a secret store.
+    Create {
+        /// A name to tell it apart.
+        name: String,
+        /// Read-only.
+        #[arg(long)]
+        read_only: bool,
+        /// Confine it to one repository (OWNER/NAME).
+        #[arg(long = "only-repo", value_name = "OWNER/NAME")]
+        repo: Option<String>,
+        /// Work only in this org's repos, as the groups named by --group.
+        #[arg(long)]
+        org: Option<String>,
+        /// A group of --org that the key reaches as (repeatable). None: a
+        /// reader on no group.
+        #[arg(long = "group", value_name = "GROUP", requires = "org")]
+        groups: Vec<String>,
+        /// Stop working after this many days (1 to 366).
+        #[arg(long, value_name = "DAYS", value_parser = clap::value_parser!(u32).range(1..=366))]
+        expires: Option<u32>,
+    },
+    /// Revoke an API key
+    #[command(alias = "remove", alias = "revoke")]
+    Rm {
+        /// Its id, from `oak auth key list`.
+        id: i64,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1812,6 +2316,30 @@ pub(super) enum AuthCommands {
             long = "server",
             short_alias = 'r',
             alias = "remote",
+            value_name = "URL"
+        )]
+        remote: Option<String>,
+    },
+
+    /// List, create or revoke your API keys
+    ///
+    /// A key signs in as you, for scripts and agents. Give an agent a key
+    /// with a grant (`--org` and `--group`): it then reaches only what those
+    /// groups reach in that org, never your own access.
+    Key {
+        #[command(subcommand)]
+        action: AuthKeyCommands,
+
+        /// Emit machine-readable JSON
+        #[arg(long, global = true)]
+        json: bool,
+
+        /// Server URL (default: OAK_REMOTE, then https://oak.space)
+        #[arg(
+            long = "server",
+            short_alias = 'r',
+            alias = "remote",
+            global = true,
             value_name = "URL"
         )]
         remote: Option<String>,
@@ -2705,6 +3233,33 @@ pub(super) enum MarkCommands {
         #[arg(long, conflicts_with = "paths")]
         clear: bool,
     },
+    /// Change a mark's description, owner or followers
+    ///
+    /// Takes an org owner or admin.
+    Set {
+        /// The mark's name.
+        mark: String,
+        /// A line saying what the mark means.
+        #[arg(long)]
+        description: Option<String>,
+        /// The group whose members move it.
+        #[arg(long, value_name = "GROUP", conflicts_with = "writers")]
+        owner_group: Option<String>,
+        /// Let everyone who can write the repo move it.
+        #[arg(long)]
+        writers: bool,
+        /// The org agents that follow it; replaces the list (repeatable or
+        /// comma-separated).
+        #[arg(
+            long = "follower",
+            value_name = "AGENT",
+            conflicts_with = "no_followers"
+        )]
+        followers: Option<Vec<String>>,
+        /// Remove every follower.
+        #[arg(long)]
+        no_followers: bool,
+    },
     /// Stop a mark's followers hearing about changes
     ///
     /// Pause a mark with paths: its followers stop getting change events,
@@ -2971,7 +3526,7 @@ pub(super) enum CryptCommands {
         #[arg(long)]
         rewrite: bool,
     },
-    /// An organization's recovery key
+    /// Show, set or clear an org's recovery key
     ///
     /// The public half of a device key kept offline. Key holders add it to
     /// each encrypted path (`oak crypt grant PATH --recovery`), and whoever
@@ -3016,7 +3571,7 @@ pub(super) enum DeviceCommands {
         #[arg(long)]
         name: Option<String>,
     },
-    /// Your devices
+    /// List your devices
     List,
     /// Make a key for an agent, or to keep offline
     ///
@@ -3054,7 +3609,7 @@ pub(super) enum DeviceCommands {
 
 #[derive(Subcommand)]
 pub(super) enum RetentionCommands {
-    /// List the rules and what they have expired (the default).
+    /// List the rules and what they have expired (the default)
     List,
     /// Create or change a directory's retention rule
     ///
@@ -3075,11 +3630,13 @@ pub(super) enum RetentionCommands {
         /// The directory.
         path: String,
     },
+    /// Apply the rules now instead of on the server's next pass
+    Run,
 }
 
 #[derive(Subcommand)]
 pub(super) enum SparseCommands {
-    /// Show the active cone (default when no subcommand is given).
+    /// Show the folders this checkout holds (the default)
     #[command(alias = "show")]
     List {
         /// Emit machine-readable JSON.
@@ -3149,7 +3706,7 @@ pub(super) enum GroupCommands {
     ///
     /// Every group in the org, as a tree, with how many people and repos.
     List,
-    /// One group: its parent, maintainers, members and repos.
+    /// Show a group: its parent, maintainers, members and repos
     Show {
         /// Group name (e.g. `web`).
         slug: String,
@@ -3203,6 +3760,27 @@ pub(super) enum GroupCommands {
         /// Make them a maintainer.
         #[arg(long)]
         maintainer: bool,
+    },
+    /// Change a group's description or parent
+    ///
+    /// `--parent ""` makes it a top-level group.
+    Set {
+        /// Group name.
+        slug: String,
+        /// Move it under this group.
+        #[arg(long)]
+        parent: Option<String>,
+        /// What the group is for.
+        #[arg(long)]
+        description: Option<String>,
+    },
+    /// Delete a group
+    ///
+    /// Takes an org owner or admin, or a maintainer of a group above it. A
+    /// group that still owns a path rule can't be deleted.
+    Delete {
+        /// Group name.
+        slug: String,
     },
     /// Give a group read or write access to a repo
     ///

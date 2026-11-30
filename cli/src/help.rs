@@ -32,23 +32,28 @@ pub(crate) fn print_help() {
 
     // Plain wordmark banner: the Oak mark is an SVG a terminal can't
     // render, so the banner leads with the name.
-    help_line(&format!("{BOLD}Oak{RESET}"));
+    help_line(&format!("{BOLD}Oak{RESET}  version control for agents"));
     help_line(&format!("{DIM}v{version}{RESET}\n"));
     help_line(&format!(
         "{WHITE}{BOLD}Usage:{RESET} oak {DIM}[--timings]{RESET} <command> {DIM}[args]{RESET}\n"
     ));
 
-    // The baseline flow.
+    // A task from start to finish.
     help_line(&format!("{BRIGHT_GREEN}{BOLD}Getting started{RESET}"));
     for (cmd, desc) in [
-        ("oak init", "Create a repository in the current directory"),
-        ("oak clone ORG/REPO", "Or clone an existing one"),
-        ("oak start \"SUMMARY\"", "Start a task in its own worktree"),
-        ("oak commit", "Checkpoint your work locally"),
-        ("oak merge", "Squash-merge the task onto main"),
-        ("oak push --repo ORG/REPO", "First push of a new repo"),
+        (
+            "oak clone ORG/REPO",
+            "Clone a repository (or `oak init` for a new one)",
+        ),
+        (
+            "oak start \"SUMMARY\"",
+            "Start a task on its own branch and worktree",
+        ),
+        ("oak commit", "Checkpoint your work"),
+        ("oak finish", "Describe the branch and publish it"),
+        ("oak merge", "Squash-merge it onto main"),
     ] {
-        help_line(&format!("  {BRIGHT_GREEN}{cmd:<26}{RESET}{desc}"));
+        help_line(&format!("  {BRIGHT_GREEN}{cmd:<22}{RESET}{desc}"));
     }
 
     // The full command list: names and one-line descriptions only. Flags
@@ -75,141 +80,126 @@ pub(crate) fn print_help() {
     ));
 }
 
-/// The command groups in `oak --help`. Each group is tinted by the domain it
-/// acts on, so related commands read as a block:
-///   GREEN    the local repository and working tree
-///   YELLOW   branches and tasks (moves HEAD around, lands on main)
-///   BLUE     talks to the server: sync, account, groups, marks, sites
-///   CYAN     read-only inspection (history, refs, remote peeks)
-///   WHITE    storage and misc utilities
+/// The command groups in `oak --help`. Each group is tinted by what it acts
+/// on, so related commands read as a block:
+///   GREEN    the working tree
+///   YELLOW   branches and tasks
+///   BLUE     the server: syncing, access, and what's set up there
+///   CYAN     history
+///   WHITE    accounts and tools
 ///
 /// Keep this in sync with the clap `Commands` enum: every user-facing
 /// top-level command should appear in exactly one group.
 pub(crate) fn help_groups() -> Vec<HelpGroup> {
     use output::colors::*;
-    let mut groups: Vec<HelpGroup> = vec![
+    vec![
         (
-            "Repository & working tree",
+            "Working tree",
             GREEN,
             vec![
                 ("init", "Create a repository here"),
-                ("clone", "Clone a repository, or pick one interactively"),
-                ("status", "Show working tree status"),
-                ("diff", "Browse changes vs HEAD, a branch, or a commit"),
-                ("commit", "Checkpoint your changes locally"),
-                ("restore", "Restore files from HEAD or a commit"),
+                ("clone", "Clone a repository"),
+                ("status", "Show what changed"),
+                ("diff", "Show changes against HEAD, a branch or a commit"),
+                ("commit", "Checkpoint your changes on this branch"),
+                ("restore", "Restore files from HEAD or another commit"),
                 ("reset", "Discard uncommitted changes"),
-                ("conflict", "Inspect or resolve in-progress conflicts"),
+                ("conflict", "Inspect and resolve a conflict"),
+                ("sparse", "Choose which folders this checkout holds"),
             ],
         ),
         (
-            "Branches & tasks",
+            "Branches",
             YELLOW,
             vec![
-                ("start", "Start a task in a new worktree on a new branch"),
-                ("switch", "Switch to or create a branch"),
-                ("branch", "List, inspect, review, or rename branches"),
+                ("start", "Start a task on a new branch in a new worktree"),
+                ("switch", "Switch to a branch, or create one"),
+                ("branch", "List, inspect, rename and reopen branches"),
                 ("desc", "Set the branch description (the merge message)"),
-                (
-                    "finish",
-                    "Finalize a branch: preflight, push, description sync",
-                ),
-                ("merge", "Squash-merge a branch into main on the server"),
-                ("close", "Close a branch without merging"),
+                ("ready", "Mark a branch ready to merge"),
+                ("finish", "Describe, checkpoint and publish a branch"),
+                ("merge", "Squash-merge a branch onto main"),
+                ("close", "Close a branch without merging it"),
+                ("split", "Split a branch's commits into separate branches"),
                 ("worktree", "Make and manage parallel checkouts"),
-                (
-                    "split",
-                    "Split a branch's commits into independent branches",
-                ),
             ],
         ),
         (
-            "Sync with the server",
+            "Syncing",
             BLUE,
             vec![
-                ("push", "Publish the current branch"),
+                ("push", "Publish this branch"),
                 ("pull", "Update this branch, then merge in main"),
                 ("fetch", "Refresh the local copy of main"),
             ],
         ),
         (
-            "History & inspection",
+            "History",
             CYAN,
             vec![
                 ("log", "Show commit history"),
                 ("blame", "Show which commit each line comes from"),
-                ("hash", "Print the current HEAD commit hash"),
-                ("agent state", "The repo's state and next actions, as JSON"),
+                ("hash", "Print the HEAD commit hash"),
                 (
-                    "ls|cat",
-                    "Peek at the remote without widening your checkout",
+                    "ls, cat",
+                    "Read the server's files without checking them out",
                 ),
-                ("sparse", "Manage a partial checkout"),
+                ("revert", "Undo a commit, on the server"),
+                ("agent state", "The repo's state and next steps, as JSON"),
             ],
         ),
         (
-            "Account, groups & access",
+            "Access",
             BLUE,
+            vec![
+                ("group", "Manage an org's groups and what they can reach"),
+                ("groups", "List the groups you're in"),
+                ("access", "List and change a repo's path rules"),
+                ("owners", "Show who owns a path, or what a branch touches"),
+                ("crypt", "Encrypt a folder, and give its readers the key"),
+                ("device", "Manage the keys that open encrypted paths"),
+            ],
+        ),
+        (
+            "On the server",
+            BLUE,
+            vec![
+                ("repo", "Create, list, archive, transfer and delete repos"),
+                ("org", "Manage orgs, their members and agents"),
+                (
+                    "mark",
+                    "Pointers to commits on main, for checks and deploys",
+                ),
+                ("page", "Serve a folder of main as a website"),
+                ("webhook", "Manage a repo's webhooks"),
+                ("retention", "Keep only the newest versions of files"),
+                ("open", "Open the repo in a browser"),
+            ],
+        ),
+        (
+            "Account",
+            WHITE,
             vec![
                 ("login", "Log in to an Oak server"),
                 ("logout", "Log out of an Oak server"),
-                ("whoami", "Show the logged-in username"),
-                ("crypt", "Encrypted files and folders"),
-                ("device", "This machine's key for encrypted paths"),
-                ("auth", "Show which credential is in use and who you are"),
-                ("repo", "List, move, or change the visibility of repos"),
-                ("open", "Open the repo or branch in a browser"),
-                ("groups", "List the groups you're in"),
-                ("group", "Manage an org's groups and their repo access"),
-                ("access", "List a repo's path rules and who owns them"),
-                (
-                    "owners",
-                    "Show who owns a path, or what this branch touches",
-                ),
+                ("whoami", "Print the username you're logged in as"),
+                ("auth", "Show your credential, and manage API keys"),
             ],
         ),
         (
-            "Marks & pages",
-            BLUE,
-            vec![
-                ("mark", "Move and follow marks, and read their logs"),
-                ("page", "Oak Pages sites served at https://NAME.oak.page/"),
-            ],
-        ),
-    ];
-
-    groups.extend([
-        (
-            "Storage & health",
+            "Tools",
             WHITE,
             vec![
-                (
-                    "doctor",
-                    "Check integrity: remote content, local refs, trees, files",
-                ),
-                (
-                    "retention",
-                    "Keep only the newest versions of files in a directory",
-                ),
-            ],
-        ),
-        (
-            "More",
-            WHITE,
-            vec![
-                (
-                    "import",
-                    "Publish a git history to a new repo on the server",
-                ),
-                ("export", "Export history into a git repository"),
+                ("import", "Publish a git history to a new repo"),
+                ("export", "Write history into a git repository"),
+                ("doctor", "Check that history and file content are intact"),
                 ("docs", "Read Oak's docs, or a repository's"),
                 ("environment", "List the environment variables Oak reads"),
-                ("skill", "Install the agent skill that teaches agents Oak"),
-                ("feedback", "Send feedback to the Oak team"),
+                ("skill", "Install the skill that teaches agents Oak"),
                 ("completions", "Print or install shell completions"),
+                ("feedback", "Send feedback to the Oak team"),
                 ("upgrade", "Upgrade the Oak CLI"),
             ],
         ),
-    ]);
-    groups
+    ]
 }

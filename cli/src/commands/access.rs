@@ -406,6 +406,203 @@ pub async fn owners(target: RepoTarget, path: &str, json: bool) -> Result<()> {
 }
 
 // ---------------------------------------------------------------------------
+// Changing path rules: `oak access add|set|rm`
+// ---------------------------------------------------------------------------
+
+/// Who may read or write a path rule's folder, as `oak access add|set` was
+/// told. `None` leaves the side as it is (`set`) or at its default (`add`).
+#[derive(Debug, Clone, Default)]
+pub struct RuleAccess {
+    /// `Some(None)`: back to the default. `Some(Some(list))`: exactly these.
+    pub readers: Option<Option<Vec<String>>>,
+    pub writers: Option<Option<Vec<String>>>,
+}
+
+impl RepoTarget {
+    pub(crate) fn api(&self) -> super::api_call::Api {
+        super::api_call::Api::with_token(&self.remote, self.token.clone())
+    }
+}
+
+fn principals(list: &[String]) -> Vec<String> {
+    list.iter()
+        .flat_map(|p| p.split(','))
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+async fn rule_at(target: &RepoTarget, path: &str) -> Result<Boundary> {
+    let path = normalize(path);
+    let rules = fetch_boundaries(target, REQUEST_TIMEOUT)
+        .await?
+        .ok_or_else(|| server_error(target, reqwest::StatusCode::NOT_FOUND, &[]))?;
+    rules.into_iter().find(|b| b.path == path).ok_or_else(|| {
+        OakError::InvalidArgument(format!(
+            "{} has no path rule on {} (`oak access` lists them)",
+            target.slug(),
+            display_path(&path)
+        ))
+    })
+}
+
+fn parse_rule(value: Value) -> Result<Boundary> {
+    let mut value = value;
+    if let Some(rule) = value.as_object_mut() {
+        if rule.contains_key("owner_group") {
+            rule.remove("owner_team");
+        }
+    }
+    serde_json::from_value(value)
+        .map_err(|_| OakError::Server("invalid path rule response".to_string()))
+}
+
+fn print_rule_result(target: &RepoTarget, action: &str, rule: &Boundary, json: bool) -> Result<()> {
+    if json {
+        return output::print_json(&serde_json::json!({
+            "schema_version": SCHEMA_VERSION,
+            "repo": target.slug(),
+            "action": action,
+            "path_rule": rule,
+            "recommended_next_commands": [format!(
+                "oak access --repo {} --json",
+                output::shell_quote(&target.slug())
+            )],
+        }));
+    }
+    output::success(&format!(
+        "{} the path rule on {}: owned by @group/{}, read: {}, write: {}",
+        action_verb(action),
+        display_path(&rule.path),
+        rule.owner_team,
+        access_label(&rule.readers, "everyone who can read the repo"),
+        access_label(&rule.writers, "everyone who can read it"),
+    ));
+    Ok(())
+}
+
+fn action_verb(action: &str) -> &'static str {
+    match action {
+        "add" => "Added",
+        _ => "Changed",
+    }
+}
+
+/// `oak access add PATH --owner GROUP`.
+pub async fn add_rule(
+    target: RepoTarget,
+    path: &str,
+    owner: &str,
+    access: RuleAccess,
+    json: bool,
+) -> Result<()> {
+    let mut body = serde_json::json!({
+        "path": normalize(path),
+        "owner_group": owner,
+    });
+    if let Some(Some(readers)) = &access.readers {
+        body["readers"] = serde_json::json!(principals(readers));
+    }
+    if let Some(Some(writers)) = &access.writers {
+        body["writers"] = serde_json::json!(principals(writers));
+    }
+    let api = target.api();
+    let value = api
+        .send(
+            target
+                .request(
+                    reqwest::Method::POST,
+                    target.url("boundaries"),
+                    REQUEST_TIMEOUT,
+                )
+                .json(&body),
+            "adding the path rule",
+        )
+        .await?;
+    print_rule_result(&target, "add", &parse_rule(value)?, json)
+}
+
+/// `oak access set PATH`: change a rule's owner, readers or writers.
+pub async fn set_rule(
+    target: RepoTarget,
+    path: &str,
+    owner: Option<&str>,
+    access: RuleAccess,
+    json: bool,
+) -> Result<()> {
+    let rule = rule_at(&target, path).await?;
+    let mut body = serde_json::Map::new();
+    if let Some(owner) = owner {
+        body.insert("owner_group".into(), owner.into());
+    }
+    for (key, side) in [("readers", &access.readers), ("writers", &access.writers)] {
+        match side {
+            None => {}
+            Some(None) => {
+                body.insert(key.into(), Value::Null);
+            }
+            Some(Some(list)) => {
+                body.insert(key.into(), serde_json::json!(principals(list)));
+            }
+        }
+    }
+    if body.is_empty() {
+        return Err(OakError::InvalidArgument(
+            "nothing to change: pass --owner, --read, --write, --read-default or --write-default"
+                .to_string(),
+        ));
+    }
+    let value = target
+        .api()
+        .send(
+            target
+                .request(
+                    reqwest::Method::PATCH,
+                    target.url(&format!("boundaries/{}", rule.id)),
+                    REQUEST_TIMEOUT,
+                )
+                .json(&Value::Object(body)),
+            "changing the path rule",
+        )
+        .await?;
+    print_rule_result(&target, "set", &parse_rule(value)?, json)
+}
+
+/// `oak access rm PATH`.
+pub async fn remove_rule(target: RepoTarget, path: &str, json: bool) -> Result<()> {
+    let rule = rule_at(&target, path).await?;
+    target
+        .api()
+        .send(
+            target.request(
+                reqwest::Method::DELETE,
+                target.url(&format!("boundaries/{}", rule.id)),
+                REQUEST_TIMEOUT,
+            ),
+            "removing the path rule",
+        )
+        .await?;
+    if json {
+        return output::print_json(&serde_json::json!({
+            "schema_version": SCHEMA_VERSION,
+            "repo": target.slug(),
+            "action": "rm",
+            "path": rule.path,
+            "recommended_next_commands": [format!(
+                "oak access --repo {} --json",
+                output::shell_quote(&target.slug())
+            )],
+        }));
+    }
+    output::success(&format!(
+        "Removed the path rule on {}: repo access applies there now",
+        display_path(&rule.path)
+    ));
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Impact: the boundaries a branch touches
 // ---------------------------------------------------------------------------
 

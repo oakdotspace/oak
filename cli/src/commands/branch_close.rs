@@ -567,6 +567,57 @@ pub async fn close_many_remote_json(
     Ok(code)
 }
 
+/// `oak branch reopen NAME`: open a closed branch again on the server, and
+/// in this checkout when it has the branch.
+pub async fn reopen(
+    cwd: &Path,
+    target: super::access::RepoTarget,
+    name: &str,
+    in_checkout: bool,
+    json: bool,
+) -> Result<()> {
+    if name == oak_core::DEFAULT_BRANCH {
+        return Err(OakError::InvalidArgument(
+            "the main branch is never closed".to_string(),
+        ));
+    }
+    let api = target.api();
+    api.send(
+        api.request(
+            reqwest::Method::POST,
+            &format!(
+                "{}/{}/branches/{}/reopen",
+                super::api_call::seg(&target.owner),
+                super::api_call::seg(&target.repo),
+                super::branch_api_segment(name)
+            ),
+        ),
+        "reopening the branch",
+    )
+    .await?;
+    if in_checkout {
+        if let Ok(repo) = crate::resolve::resolve(cwd).and_then(|ctx| ctx.open()) {
+            if repo
+                .get_branch(name)?
+                .is_some_and(|b| b.status == BranchStatus::Closed)
+            {
+                repo.update_branch_status(name, BranchStatus::Open)?;
+            }
+        }
+    }
+    if json {
+        return output::print_json(&serde_json::json!({
+            "schema_version": 1,
+            "repo": target.slug(),
+            "branch": name,
+            "status": "open",
+            "recommended_next_commands": [format!("oak switch {}", output::shell_quote(name))],
+        }));
+    }
+    output::success(&format!("Reopened '{name}'"));
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

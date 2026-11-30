@@ -18,7 +18,7 @@ There are three kinds of token. ([Device keys](encrypted-paths.md) are something
 
 ## Personal API keys
 
-Create one under **Settings → API keys** on oak.space, or over the API:
+Create one under **Settings → API keys** on oak.space, with `oak auth key create NAME`, or over the API:
 
 ```bash
 curl -X POST https://oak.space/api/api-keys \
@@ -77,7 +77,7 @@ An organization agent is an account an organization owns for a program: a deploy
 
 It reaches what its [groups](groups.md) reach, like a person, and never borrows the access of whoever created it or issued its keys. A new agent is on no group, so it reaches only public repositories.
 
-Organization owners and admins create agents and issue their keys under the organization's Settings → Agents, or over the API. Whoever manages a group adds agents to it from a repository's Settings → Access. An agent made there (or created with `"repo": "<name>"`) works only in that repository, whatever its groups reach, and is deleted with it.
+Organization owners and admins create agents and issue their keys under the organization's Settings → Agents, with `oak org agent`, or over the API. Whoever manages a group adds agents to it from a repository's Settings → Access. An agent made there (or created with `"repo": "<name>"`) works only in that repository, whatever its groups reach, and is deleted with it.
 
 ```bash
 # Create the agent
