@@ -559,9 +559,14 @@ impl Arrivals {
 
     async fn check_all(self: &Arc<Self>, files: Vec<(String, Vec<u8>)>) -> Result<Vec<Arrived>> {
         let arrivals = Arc::clone(self);
+        // Files of one range are decoded, hashed and (in a clone) written in
+        // parallel: written one after another, a clone of many small files
+        // waited on creating each of them in turn. `EarlyFiles` bounds how
+        // many write at once.
         tokio::task::spawn_blocking(move || {
+            use rayon::prelude::*;
             files
-                .into_iter()
+                .into_par_iter()
                 .map(|(hash, stored)| arrivals.check(hash, stored))
                 .collect()
         })
