@@ -106,7 +106,7 @@ pub fn resolve(path: &Path, site: Option<&str>) -> Result<OpenTargetJson> {
 pub fn run(path: &Path, site: Option<&str>) -> Result<()> {
     let url = resolve(path, site)?.url;
 
-    open::that(&url).map_err(|e| OakError::Io(std::io::Error::other(e)))?;
+    crate::system_open::that(&url).map_err(OakError::Io)?;
 
     output::success(&format!("Opened {url}"));
     Ok(())

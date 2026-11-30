@@ -19,6 +19,7 @@ pub mod release_signature;
 /// server-side consumer without the `local-repo` feature.
 pub mod sparse;
 pub mod tree;
+pub mod urlencoding;
 /// Views: pruned, hash-verifiable slices of a repository (partial clones,
 /// restricted readers). Pure tree logic, no I/O.
 pub mod view;

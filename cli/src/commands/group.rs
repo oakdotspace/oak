@@ -166,7 +166,7 @@ impl OrgTarget {
         let base = format!(
             "{}/api/orgs/{}/groups",
             self.remote,
-            urlencoding::encode(&self.org)
+            oak_core::urlencoding::encode(&self.org)
         );
         if tail.is_empty() {
             base
@@ -281,8 +281,14 @@ async fn call(
     match call_with(&target.remote, &target.org, token, build(target.url(tail))).await {
         Err(OakError::GroupNotFound(first)) => {
             let legacy = target.url(tail).replacen(
-                &format!("/api/orgs/{}/groups", urlencoding::encode(&target.org)),
-                &format!("/api/orgs/{}/teams", urlencoding::encode(&target.org)),
+                &format!(
+                    "/api/orgs/{}/groups",
+                    oak_core::urlencoding::encode(&target.org)
+                ),
+                &format!(
+                    "/api/orgs/{}/teams",
+                    oak_core::urlencoding::encode(&target.org)
+                ),
                 1,
             );
             call_with(&target.remote, &target.org, token, build(legacy))
@@ -338,7 +344,7 @@ async fn list_agents(target: &OrgTarget) -> Result<Vec<Agent>> {
     let url = format!(
         "{}/api/orgs/{}/service-accounts",
         target.remote,
-        urlencoding::encode(&target.org)
+        oak_core::urlencoding::encode(&target.org)
     );
     let value = call_with(
         &target.remote,
@@ -519,8 +525,8 @@ pub async fn run(remote: String, org: &str, action: GroupAction, json_output: bo
             let username = validate_slug(username.trim_start_matches('@'), "username")?;
             let tail = format!(
                 "{}/members/{}",
-                urlencoding::encode(&slug),
-                urlencoding::encode(&username)
+                oak_core::urlencoding::encode(&slug),
+                oak_core::urlencoding::encode(&username)
             );
             let group = parse_group(
                 call(
@@ -548,8 +554,8 @@ pub async fn run(remote: String, org: &str, action: GroupAction, json_output: bo
             let username = validate_slug(username.trim_start_matches('@'), "username")?;
             let tail = format!(
                 "{}/members/{}",
-                urlencoding::encode(&slug),
-                urlencoding::encode(&username)
+                oak_core::urlencoding::encode(&slug),
+                oak_core::urlencoding::encode(&username)
             );
             let group = parse_group(call(&target, reqwest::Method::DELETE, &tail, None).await?)?;
             if !json_output {
@@ -564,7 +570,7 @@ pub async fn run(remote: String, org: &str, action: GroupAction, json_output: bo
         } => {
             let slug = validate_slug(&slug, "group name")?;
             let username = validate_slug(username.trim_start_matches('@'), "username")?;
-            let tail = format!("{}/invite", urlencoding::encode(&slug));
+            let tail = format!("{}/invite", oak_core::urlencoding::encode(&slug));
             let value = call(
                 &target,
                 reqwest::Method::POST,
@@ -598,8 +604,8 @@ pub async fn run(remote: String, org: &str, action: GroupAction, json_output: bo
             let role = parse_role(&role)?;
             let tail = format!(
                 "{}/repos/{}",
-                urlencoding::encode(&slug),
-                urlencoding::encode(&repo)
+                oak_core::urlencoding::encode(&slug),
+                oak_core::urlencoding::encode(&repo)
             );
             let value = call(
                 &target,
@@ -627,8 +633,8 @@ pub async fn run(remote: String, org: &str, action: GroupAction, json_output: bo
             let repo = repo_name(&target.org, &repo)?;
             let tail = format!(
                 "{}/repos/{}",
-                urlencoding::encode(&slug),
-                urlencoding::encode(&repo)
+                oak_core::urlencoding::encode(&slug),
+                oak_core::urlencoding::encode(&repo)
             );
             let value = call(&target, reqwest::Method::DELETE, &tail, None).await?;
             if json_output {
@@ -672,8 +678,8 @@ pub async fn run(remote: String, org: &str, action: GroupAction, json_output: bo
             let agent = validate_slug(&agent, "agent name")?;
             let tail = format!(
                 "{}/agents/{}",
-                urlencoding::encode(&slug),
-                urlencoding::encode(&agent)
+                oak_core::urlencoding::encode(&slug),
+                oak_core::urlencoding::encode(&agent)
             );
             let group = parse_group(agent_call(&target, reqwest::Method::PUT, &tail).await?)?;
             if !json_output {
@@ -688,8 +694,8 @@ pub async fn run(remote: String, org: &str, action: GroupAction, json_output: bo
             let agent = validate_slug(&agent, "agent name")?;
             let tail = format!(
                 "{}/agents/{}",
-                urlencoding::encode(&slug),
-                urlencoding::encode(&agent)
+                oak_core::urlencoding::encode(&slug),
+                oak_core::urlencoding::encode(&agent)
             );
             let group = parse_group(agent_call(&target, reqwest::Method::DELETE, &tail).await?)?;
             if !json_output {

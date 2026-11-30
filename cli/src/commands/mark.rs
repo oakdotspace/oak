@@ -148,7 +148,7 @@ pub(crate) async fn send(target: &RepoTarget, req: reqwest::RequestBuilder) -> R
 }
 
 fn mark_path(mark: &str, tail: &str) -> String {
-    let base = format!("marks/{}", urlencoding::encode(mark));
+    let base = format!("marks/{}", oak_core::urlencoding::encode(mark));
     if tail.is_empty() {
         base
     } else {

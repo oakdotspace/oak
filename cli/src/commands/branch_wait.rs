@@ -300,7 +300,7 @@ async fn wait_once(
         remote,
         &format!(
             "branches/{}/wait?timeout={hold}",
-            urlencoding::encode(branch)
+            oak_core::urlencoding::encode(branch)
         ),
     );
     if let Some(seen) = seen {
@@ -343,7 +343,10 @@ struct BranchRow {
 }
 
 async fn get_branch(remote: &RemoteIdentity, branch: &str) -> Result<BranchRow> {
-    let url = api_url(remote, &format!("branches/{}", urlencoding::encode(branch)));
+    let url = api_url(
+        remote,
+        &format!("branches/{}", oak_core::urlencoding::encode(branch)),
+    );
     let resp = request(remote, url, Duration::from_secs(30))
         .send()
         .await

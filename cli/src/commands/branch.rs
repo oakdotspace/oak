@@ -1295,7 +1295,7 @@ async fn probe_remote_description(
         remote.remote_url,
         remote.owner,
         remote.repo_name,
-        urlencoding::encode(branch)
+        oak_core::urlencoding::encode(branch)
     );
     match local_head {
         Some(head) => pull_url.push_str(&format!("&since={head}")),

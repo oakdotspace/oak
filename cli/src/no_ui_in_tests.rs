@@ -16,6 +16,7 @@ const LAUNCHERS: &[&str] = &[
     "osascript",
     "Command::new(\"open\")",
     "open::that",
+    "xdg-open",
 ];
 
 /// `(file, needle, max occurrences, reason)` for production code.
@@ -31,6 +32,12 @@ const LAUNCHER_ALLOWLIST: &[(&str, &str, usize, &str)] = &[
         "open::that",
         1,
         "the `open` command; tests pass --print or --json",
+    ),
+    (
+        "cli/src/system_open.rs",
+        "xdg-open",
+        1,
+        "the system opener behind `login` and `open`",
     ),
 ];
 

@@ -210,7 +210,7 @@ pub fn branch_web_url(remote: &str, repo_path: &str, branch: &str) -> String {
 }
 
 pub fn branch_api_segment(branch: &str) -> String {
-    urlencoding::encode(branch).into_owned()
+    oak_core::urlencoding::encode(branch).into_owned()
 }
 
 /// Repository identity fields shared by `oak status --json` and `oak branch

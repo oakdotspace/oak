@@ -402,7 +402,7 @@ fn durable_request_identity_binds_the_actual_publication_route() {
     digest.update(body);
     assert_eq!(
         page.pending_publications[0].request_identity,
-        hex::encode(digest.finalize())
+        crate::publication_state::hex_lower(&digest.finalize())
     );
 
     let ordinary_body = b"exact ordinary body";
@@ -435,7 +435,10 @@ fn durable_request_identity_binds_the_actual_publication_route() {
     let mut digest = Sha256::new();
     digest.update(b"POST\0/base/api/owner/repo/push\0");
     digest.update(ordinary_body);
-    assert_eq!(recorded.request_identity, hex::encode(digest.finalize()));
+    assert_eq!(
+        recorded.request_identity,
+        crate::publication_state::hex_lower(&digest.finalize())
+    );
     drop(handle);
     drop(ordinary);
 }

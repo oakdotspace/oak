@@ -55,24 +55,19 @@ chrono.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 zeroize = "1"
-dialoguer = { version = "0.12", features = ["fuzzy-select"] }
-urlencoding = "2"
+dialoguer = "0.12"
 ratatui.workspace = true
 crossterm.workspace = true
 indicatif.workspace = true
-open = "5"
 dirs = "7"
 tempfile.workspace = true
 uuid = { workspace = true }
 # Publication-state fingerprints.
 sha2 = "0.11"
-# sha2 0.11 digests no longer implement `LowerHex`; hex-encode them explicitly.
-hex = "0.4"
 # Opens another checkout's database directly (`oak worktree`); integrity tests
 # also construct storage states no public API can produce.
 # Same version + features oak-core already links, so this adds no second build.
 rusqlite = { version = "0.39", features = ["bundled", "fallible_uint"] }
-toml = { workspace = true }
 rayon = { workspace = true }
 # `oak log -G <regex>`: compiled once per invocation and matched against the
 # added/removed lines of each commit's diff.

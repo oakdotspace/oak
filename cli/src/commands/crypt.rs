@@ -268,9 +268,7 @@ async fn append(
 
 fn device_holder(waiting: &Waiting) -> Result<Holder> {
     let bytes = |hex: &str| -> Result<[u8; 32]> {
-        hex::decode(hex)
-            .ok()
-            .and_then(|bytes| bytes.try_into().ok())
+        oak_core::crypt::keylist::decode32(&hex.to_ascii_lowercase())
             .ok_or_else(|| OakError::Server("invalid device key".to_string()))
     };
     // The id is computed from the keys, so the fingerprint a person checked
@@ -855,7 +853,7 @@ async fn recovery(
     let account = Account::on(remote)?;
     let mut request = account.request(
         method,
-        &format!("orgs/{}/recovery-key", urlencoding::encode(org)),
+        &format!("orgs/{}/recovery-key", oak_core::urlencoding::encode(org)),
     );
     if let Some(body) = body {
         request = request.json(&body);
@@ -901,8 +899,8 @@ pub async fn recovery_set(remote: &str, org: &str, file: &Path, json: bool) -> R
     let public = device.public();
     let body = serde_json::json!({
         "name": public.name,
-        "ed25519": hex::encode(public.ed25519),
-        "x25519": hex::encode(public.x25519),
+        "ed25519": oak_core::crypt::keylist::encode32(&public.ed25519),
+        "x25519": oak_core::crypt::keylist::encode32(&public.x25519),
     });
     let answer = recovery(remote, org, reqwest::Method::PUT, Some(body)).await?;
     show_recovery(org, &answer, json)

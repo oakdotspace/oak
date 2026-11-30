@@ -114,7 +114,7 @@ pub async fn index(target: RepoTarget, search: Option<&str>, json: bool) -> Resu
     let query = search.map(str::trim).filter(|q| !q.is_empty());
     let mut url = target.url("docs");
     if let Some(q) = query {
-        url.push_str(&format!("?q={}", urlencoding::encode(q)));
+        url.push_str(&format!("?q={}", oak_core::urlencoding::encode(q)));
     }
     let body = get(&target, url).await?;
     let wire: IndexWire = serde_json::from_slice(&body)
@@ -162,7 +162,7 @@ pub async fn page(target: RepoTarget, name: &str, json: bool) -> Result<()> {
     let name = name.trim().trim_matches('/');
     let encoded: Vec<String> = name
         .split('/')
-        .map(|s| urlencoding::encode(s).into_owned())
+        .map(|s| oak_core::urlencoding::encode(s).into_owned())
         .collect();
     let url = format!("{}/{}", target.url("docs"), encoded.join("/"));
     let body = get(&target, url).await?;

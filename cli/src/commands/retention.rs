@@ -269,7 +269,7 @@ pub async fn remove(target: RepoTarget, path: &str, json: bool) -> Result<()> {
     let url = format!(
         "{}?path={}",
         target.url("retention"),
-        urlencoding::encode(&path)
+        oak_core::urlencoding::encode(&path)
     );
     send(
         &target,

@@ -49,7 +49,7 @@ pub(crate) async fn mark_remote(
         remote.remote_url.trim_end_matches('/'),
         remote.owner,
         remote.repo_name,
-        urlencoding::encode(branch)
+        oak_core::urlencoding::encode(branch)
     );
     let mut body = serde_json::json!({ "ready": ready });
     if let Some(head) = head {

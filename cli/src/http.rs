@@ -555,7 +555,7 @@ pub(crate) fn dedicated_http1_api_client(connections: usize) -> reqwest::Client 
 fn view_headers(view: &ActiveView) -> reqwest::header::HeaderMap {
     use reqwest::header::{HeaderName, HeaderValue};
     let mut headers = reqwest::header::HeaderMap::new();
-    let encoded = urlencoding::encode(&view.spec).into_owned();
+    let encoded = oak_core::urlencoding::encode(&view.spec).into_owned();
     for (name, value) in [
         ("oak-view-repo", view.repo.as_str()),
         ("oak-view-protocol", oak_core::VIEW_PROTOCOL),

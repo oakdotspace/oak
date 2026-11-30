@@ -583,7 +583,10 @@ pub async fn watch(target: RepoTarget, args: WatchArgs, json: bool) -> Result<()
         }
         let url = format!(
             "{}?after={version}&timeout={wait}{}",
-            target.url(&format!("marks/{}/now", urlencoding::encode(&mark))),
+            target.url(&format!(
+                "marks/{}/now",
+                oak_core::urlencoding::encode(&mark)
+            )),
             if args.log { "&log=true" } else { "" }
         );
         let answer = send(

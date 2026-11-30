@@ -23,6 +23,7 @@ pub mod publication_state;
 pub mod remote_head;
 pub mod removed_worktrees;
 pub mod resolve;
+pub mod system_open;
 mod test_waits;
 pub(crate) mod transfer;
 pub mod work_state;

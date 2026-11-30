@@ -79,8 +79,8 @@ impl Account {
             .request(reqwest::Method::POST, "device-keys")
             .json(&serde_json::json!({
                 "name": device.name,
-                "ed25519": hex::encode(device.ed25519),
-                "x25519": hex::encode(device.x25519),
+                "ed25519": oak_core::crypt::keylist::encode32(&device.ed25519),
+                "x25519": oak_core::crypt::keylist::encode32(&device.x25519),
             }))
             .send()
             .await
@@ -310,8 +310,8 @@ pub fn new(out: &std::path::Path, name: &str, json: bool) -> Result<()> {
             name: name.to_string(),
             file: out.display().to_string(),
             fingerprint: public.fingerprint(),
-            ed25519: hex::encode(public.ed25519),
-            x25519: hex::encode(public.x25519),
+            ed25519: oak_core::crypt::keylist::encode32(&public.ed25519),
+            x25519: oak_core::crypt::keylist::encode32(&public.x25519),
             recommended_next_commands: Vec::new(),
         });
     }

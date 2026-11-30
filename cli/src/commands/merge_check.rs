@@ -97,11 +97,11 @@ pub(crate) async fn check(target: MergeCheckTarget<'_>) -> MergeCheckJson {
     let url = format!(
         "{}/api/{}/{}/branches/{}/conflicts?against={}&branch_head={}",
         target.remote_url.trim_end_matches('/'),
-        urlencoding::encode(target.owner),
-        urlencoding::encode(target.repo_name),
-        urlencoding::encode(target.branch),
-        urlencoding::encode(target.target),
-        urlencoding::encode(target.head),
+        oak_core::urlencoding::encode(target.owner),
+        oak_core::urlencoding::encode(target.repo_name),
+        oak_core::urlencoding::encode(target.branch),
+        oak_core::urlencoding::encode(target.target),
+        oak_core::urlencoding::encode(target.head),
     );
     let request = fetch_verdict(url, target.token);
     let answer = match tokio::time::timeout(CHECK_TIMEOUT, request).await {

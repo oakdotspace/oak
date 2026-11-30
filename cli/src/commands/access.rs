@@ -153,8 +153,8 @@ impl RepoTarget {
         format!(
             "{}/api/{}/{}/{tail}",
             self.remote,
-            urlencoding::encode(&self.owner),
-            urlencoding::encode(&self.repo),
+            oak_core::urlencoding::encode(&self.owner),
+            oak_core::urlencoding::encode(&self.repo),
         )
     }
 

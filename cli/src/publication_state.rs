@@ -840,11 +840,21 @@ fn request_identity(endpoint_path: &str, body: &[u8]) -> String {
     digest.update(endpoint_path.as_bytes());
     digest.update(b"\0");
     digest.update(body);
-    hex::encode(digest.finalize())
+    hex_lower(&digest.finalize())
 }
 
 fn hex_digest(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
+    hex_lower(&Sha256::digest(bytes))
+}
+
+pub(crate) fn hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut out, b| {
+            let _ = write!(out, "{b:02x}");
+            out
+        })
 }
 
 #[cfg(unix)]

@@ -2974,7 +2974,7 @@ pub(crate) async fn pull_async_with_stats(
     {
         params.push(format!(
             "paths={}",
-            urlencoding::encode(&cone.prefixes().join(","))
+            oak_core::urlencoding::encode(&cone.prefixes().join(","))
         ));
         // This exact opt-in tells corrected servers that the client preserves
         // full manifest identities while intentionally storing bytes for only

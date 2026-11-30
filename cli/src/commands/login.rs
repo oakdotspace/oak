@@ -6,7 +6,7 @@
 //!   loopback port, open the user's browser at
 //!   `{remote}/cli-auth?callback=…&state=…`, wait for the 302 back with
 //!   `?token=…&username=…&state=…`, validate the state, save the credential.
-//! - **Manual paste fallback**: if `open::that` errors (typical on a
+//! - **Manual paste fallback**: if `system_open::that` errors (typical on a
 //!   headless VM / SSH session / container with no browser launcher), drop
 //!   the loopback listener and print the bare `{remote}/cli-auth` URL.
 //!   The user opens it on any other device, authorizes, and the web shows
@@ -80,8 +80,8 @@ async fn run_browser_login(remote: &str) -> Result<(String, String)> {
     let callback = format!("http://127.0.0.1:{port}");
     let url = format!(
         "{remote}/cli-auth?callback={cb}&state={st}",
-        cb = urlencoding::encode(&callback),
-        st = urlencoding::encode(&csrf),
+        cb = oak_core::urlencoding::encode(&callback),
+        st = oak_core::urlencoding::encode(&csrf),
     );
 
     output::info(&format!("Opening browser to authorize this device: {url}"));
@@ -119,7 +119,7 @@ fn open_browser(url: &str) -> std::io::Result<()> {
     let browser = std::env::var("OAK_BROWSER").unwrap_or_default();
     let mut words = browser.split_whitespace();
     let Some(program) = words.next() else {
-        return open::that(url);
+        return crate::system_open::that(url);
     };
     let status = std::process::Command::new(program)
         .args(words)
@@ -213,7 +213,9 @@ async fn handle_callback(
             Some((k, v)) => (k, v),
             None => (pair, ""),
         };
-        let decoded = urlencoding::decode(v).map(|c| c.into_owned()).ok();
+        let decoded = oak_core::urlencoding::decode(v)
+            .map(|c| c.into_owned())
+            .ok();
         match k {
             "token" => token = decoded,
             "username" => username = decoded,

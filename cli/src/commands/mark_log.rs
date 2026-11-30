@@ -39,7 +39,7 @@ fn short(hash: &str) -> &str {
 }
 
 fn mark_url(target: &RepoTarget, mark: &str) -> String {
-    target.url(&format!("marks/{}", urlencoding::encode(mark)))
+    target.url(&format!("marks/{}", oak_core::urlencoding::encode(mark)))
 }
 
 /// The log's text from `--body` or `--body-file` (`-` reads stdin).
@@ -144,7 +144,7 @@ async fn fetch(
     limit: u32,
 ) -> Result<Vec<Value>> {
     let query = match commit {
-        Some(c) => format!("commit={}", urlencoding::encode(c)),
+        Some(c) => format!("commit={}", oak_core::urlencoding::encode(c)),
         None => format!("limit={}", limit.clamp(1, 200)),
     };
     let url = format!("{}/logs?{query}", mark_url(target, mark));
