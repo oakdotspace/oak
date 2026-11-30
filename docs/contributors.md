@@ -2,17 +2,12 @@
 
 Oak is made by Oakspace, a small studio in Seattle.
 
-## Zach Geier
-
-Founder, in Seattle, Washington. Zach grew up in a small town called [Forest, Virginia](https://en.wikipedia.org/wiki/Forest,_Virginia), which may have influenced the name. You can reach him at [zach@oak.space](mailto:zach@oak.space).
-
-## Adam Morse
-
-Design, in Los Angeles, California. Adam ([@mrmrs_](https://x.com/mrmrs_)) works on how Oak looks and feels. More of his work is at [mrmrs.cc](https://mrmrs.cc/).
+- [Zach Geier](https://www.linkedin.com/in/zdgeier/), Seattle, Washington. [zach@oak.space](mailto:zach@oak.space)
+- [Adam Morse](https://www.linkedin.com/in/mrmrs/), Los Angeles, California. [mrmrs.cc](https://mrmrs.cc/)
 
 ## Getting involved
 
-You can send a change to Oak itself, without being a member: sign in, clone [oak/oak](https://oak.space/oak/oak), and push a branch. It shows up as External, and one of us reviews and merges it. This works while the repository has [External contributions](organizations.md#external-contributions) on.
+You can send a change to Oak itself, without being a member: sign in, clone [oak/oak](https://oak.space/oak/oak), and push a branch.
 
 ```bash
 oak clone oak/oak
