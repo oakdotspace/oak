@@ -43,6 +43,7 @@ Land on `main` with `oak merge <branch>`. Teach your agent with `oak skill insta
 
 - [`cli/`](cli/) — `oak` CLI (`oakvcs-cli`)
 - [`core/`](core/) — VCS library (`oakvcs-core`)
+- [`server/`](server/) — the oak.space server and web app ([README](server/README.md))
 - [`docs/`](docs/) — documentation
 
 ```bash
@@ -53,4 +54,5 @@ Feedback: `oak feedback -m "..."`, zach@oak.space, or [Discord](https://discord.
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE).
+The CLI and core library are Apache-2.0 ([LICENSE](LICENSE)). The server in
+`server/` is AGPL-3.0-only ([server/LICENSE](server/LICENSE)).

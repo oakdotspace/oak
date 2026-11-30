@@ -1,6 +1,7 @@
 # AGENTS.md
 
-Guidance for AI coding agents in this repository (`core/` library + `cli/` binary).
+Guidance for AI coding agents in this repository (`core/` library, `cli/` binary,
+and the `server/` workspace).
 `CLAUDE.md` imports this file (`@AGENTS.md`), making it the single source of truth.
 
 ## Oak, not Git
@@ -61,5 +62,6 @@ the command named in its JSON; if publication is unconfirmed, run
   on command/flag changes.
 - **Build & checks:** package is `oakvcs-cli` (`cargo build -p oakvcs-cli`). Run
   `cargo xtask ci` (fmt, clippy, nextest); repo tasks live in `cli/xtask` (no root Makefile).
-- **Subdirectory instructions:** if other top-level folders in your checkout have a
-  `CLAUDE.md`, read them before finishing `cli/` or `core/` changes.
+- **Server:** `server/` is its own Cargo workspace. Read `server/CLAUDE.md` before
+  changing it, or before finishing `cli/`/`core/` protocol changes (they need
+  `cargo nextest run -p oak-cli-tests` from `server/`).
