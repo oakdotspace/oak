@@ -112,9 +112,7 @@ pub async fn run(path: &Path, branch: Option<&str>, off: bool, json: bool) -> Re
     let receipt = mark_remote(&workspace.remote, &branch, !off, head.as_deref())
         .await?
         .ok_or_else(|| {
-            OakError::Server(
-                "this server doesn't support ready marks yet; update it".to_string(),
-            )
+            OakError::Server("this server doesn't support ready marks yet; update it".to_string())
         })?;
     if json {
         output::print_json(&ReadyJson {
