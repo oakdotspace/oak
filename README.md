@@ -4,11 +4,10 @@ Version control for agents.
 
 ## What's different
 
-- **One worktree per task.** `oak start "<summary>"` creates a sibling worktree, branch, and description.
-- **No staging area.** `oak commit` checkpoints everything (or the paths you pass).
-- **No commit messages.** Describe the branch with `oak desc`; that becomes the merge message.
-- **Flat branches.** Every branch comes off server-side `main`; direct pushes to `main` are refused.
-- **No hosted CI.** Test locally; move [marks](docs/marks.md) on `main` to track passes and deploys.
+- **One worktree per task.** `oak start "<summary>"` creates a sibling worktree, branch, and description so parallel agents don't collide.
+- **Zero-ceremony checkpoints.** Skip staging and per-commit messages — `oak commit` snapshots your changes, and `oak desc` writes the branch description that becomes the merge message.
+- **Flat, trunk-based branches.** Every branch starts from latest `main` and lands via server-side squash merge, keeping history linear.
+- **Release marks on `main`.** Track what's tested and deployed with folder-scoped [marks](docs/marks.md), automated followers, and rollbacks.
 - **Folder permissions & encryption.** [Path rules](docs/path-permissions.md), [sparse views](docs/sparse-clones.md), and client-side [encrypted paths](docs/encrypted-paths.md) in one repo.
 - **Built for scripts and agents.** `--json` with `recommended_next_commands`, bundled `oak-vcs` skill (`oak skill install`), and [MCP](docs/mcp.md).
 - **Git interop.** Import with `oak init --import-git` or `oak clone <git-url>`; export anytime with `oak export`.
