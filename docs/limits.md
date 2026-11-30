@@ -1,6 +1,6 @@
 # Plans and limits
 
-Oak is free while it's in beta, and every organization gets the same allowances. Paid plans will come after the beta, and we'll say so well ahead of time. If you need more than this, email [zach@oak.space](mailto:zach@oak.space).
+Oak is free while it's in beta, and every organization gets the same allowances. Paid plans will come after the beta, and we'll say so well ahead of time; [Pricing](pricing.md) has what we plan to charge. If you need more than this, email [zach@oak.space](mailto:zach@oak.space).
 
 ## Per organization
 

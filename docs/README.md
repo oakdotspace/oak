@@ -40,6 +40,7 @@ Around that, oak.space has [groups](groups.md) and [path rules](path-permissions
 - [HTTP API reference](api.md)
 - [MCP server](mcp.md)
 - [Plans and limits](limits.md)
+- [Pricing](pricing.md)
 - [Reading a repository without a clone](remote-inspection.md)
 - [Sparse clones](sparse-clones.md)
 - [Retention](retention.md)
