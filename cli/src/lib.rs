@@ -11,6 +11,7 @@ pub mod crypt_state;
 mod dir_listing;
 mod early_files;
 pub mod file_permissions;
+mod git_index;
 pub mod http;
 pub mod materialize;
 #[cfg(test)]

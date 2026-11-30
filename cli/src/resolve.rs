@@ -130,11 +130,16 @@ pub fn git_checkout_root(path: &Path) -> Option<PathBuf> {
 /// `git clone` checks out; opening it would trust its remote URL, so `oak
 /// push` would send the user's key to the repository author's server. Only
 /// asks git when `.git` sits beside `.oak/`, which is rare (`oak init` inside
-/// a git checkout). When git can't answer, the database is treated as not
-/// tracked, so a missing git never locks anyone out of a real Oak repo.
+/// a git checkout). The index file answers in the plain cases
+/// ([`crate::git_index`]); otherwise git is asked. When git can't answer, the
+/// database is treated as not tracked, so a missing git never locks anyone
+/// out of a real Oak repo.
 fn oak_db_tracked_by_git(dir: &Path) -> bool {
     if !dir.join(".git").exists() {
         return false;
+    }
+    if let Some(tracked) = crate::git_index::tracks(dir, ".oak/oak.db") {
+        return tracked;
     }
     match std::process::Command::new("git")
         .arg("-C")
