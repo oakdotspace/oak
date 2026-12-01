@@ -42,8 +42,6 @@ pub enum NextCommand {
     StatusJson,
     /// `oak status --json --compact`
     StatusJsonCompact,
-    /// `oak agent state --json`
-    AgentStateJson,
     /// `oak merge --continue`
     MergeContinue,
     /// `oak merge --abort`
@@ -104,7 +102,6 @@ oak_core::closed_vocabulary! {
         ClonePlaceholder => "clone_placeholder",
         StatusJson => "status_json",
         StatusJsonCompact => "status_json_compact",
-        AgentStateJson => "agent_state_json",
         MergeContinue => "merge_continue",
         MergeAbort => "merge_abort",
         ConflictStatusJson => "conflict_status_json",
@@ -136,7 +133,6 @@ impl NextCommand {
             NextCommand::ClonePlaceholder => NextCommandKind::ClonePlaceholder,
             NextCommand::StatusJson => NextCommandKind::StatusJson,
             NextCommand::StatusJsonCompact => NextCommandKind::StatusJsonCompact,
-            NextCommand::AgentStateJson => NextCommandKind::AgentStateJson,
             NextCommand::MergeContinue => NextCommandKind::MergeContinue,
             NextCommand::MergeAbort => NextCommandKind::MergeAbort,
             NextCommand::ConflictStatusJson => NextCommandKind::ConflictStatusJson,
@@ -171,7 +167,6 @@ impl NextCommand {
             NextCommand::ClonePlaceholder,
             NextCommand::StatusJson,
             NextCommand::StatusJsonCompact,
-            NextCommand::AgentStateJson,
             NextCommand::MergeContinue,
             NextCommand::MergeAbort,
             NextCommand::ConflictStatusJson,
@@ -205,7 +200,6 @@ impl NextCommand {
             NextCommand::ClonePlaceholder => "oak clone <repo>".to_string(),
             NextCommand::StatusJson => "oak status --json".to_string(),
             NextCommand::StatusJsonCompact => "oak status --json --compact".to_string(),
-            NextCommand::AgentStateJson => "oak agent state --json".to_string(),
             NextCommand::MergeContinue => "oak merge --continue".to_string(),
             NextCommand::MergeAbort => "oak merge --abort".to_string(),
             NextCommand::ConflictStatusJson => "oak conflict status --json".to_string(),
@@ -735,7 +729,7 @@ fn finish_blocker_exit(blocker: oak_core::FinishBlocker) -> ExitCode {
 
 /// The commands a failed multi-phase command (finish, commit --push) carries:
 /// its retry command first, then its manual recovery commands, without
-/// duplicates. `finish` falls back to the agent state document when it
+/// duplicates. `finish` falls back to `oak status --json` when it
 /// carries none; `commit` keeps its recovery list's own order when that list
 /// already names the retry.
 fn saga_next_commands(
@@ -758,7 +752,7 @@ fn saga_next_commands(
         }
     }
     if commands.is_empty() && finish {
-        commands.push(NextCommand::AgentStateJson);
+        commands.push(NextCommand::StatusJson);
     }
     commands
 }
@@ -885,7 +879,7 @@ pub fn sample_errors() -> Vec<OakError> {
         OakError::PublicationUnconfirmed {
             operation: s("push"),
             reason: s("timeout"),
-            reconciliation_commands: vec![s("oak agent state --refresh --json --compact")],
+            reconciliation_commands: vec![s("oak status --json")],
         },
         OakError::AuthRequired {
             remote: s("https://oak.example"),

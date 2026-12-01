@@ -325,11 +325,10 @@ oak finish --desc-file <file> --json        # describe, checkpoint, publish, rem
 ## Common commands
 
 ```bash
-oak status --json --compact # what changed
+oak status --json --compact # what changed, and what to run next
 oak diff --print            # changes vs HEAD
 oak log -n 10               # history
 oak switch my-feature       # switch branch
-oak agent state --json      # current state and next commands
 ```
 
 Don't land your own work unless asked:

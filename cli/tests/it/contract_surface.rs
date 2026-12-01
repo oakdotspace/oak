@@ -239,8 +239,6 @@ fn commands_without_json_are_exactly_the_reasoned_exempt_list() {
         "sparse add",
         "sparse remove",
         "sparse disable",
-        "agent state",
-        "agent publication forget",
         "conflict status",
         "branch list",
     ] {
@@ -313,17 +311,6 @@ fn commands_that_gained_json_fail_with_one_specific_document() {
         (&["reset", "--json"], "invalid_argument", 2),
         (&["restore", "--json"], "invalid_argument", 2),
         (&["merge", "--abort", "--json"], "no_merge_in_progress", 1),
-        (
-            &[
-                "agent",
-                "publication",
-                "forget",
-                "no-such-operation",
-                "--json",
-            ],
-            "invalid_argument",
-            2,
-        ),
     ] {
         let context = format!("oak {}", args.join(" "));
         let output = oak(repo.path(), args);

@@ -8,7 +8,7 @@
 - [Working tree](#working-tree): status, diff, commit, restore, reset, conflict
 - [Branches & tasks](#branches--tasks): branch, start, worktree, switch, desc, finish, close, split
 - [Review & merge](#review--merge): merge
-- [History & inspection](#history--inspection): log, blame, hash, agent state, doctor file
+- [History & inspection](#history--inspection): log, blame, hash, doctor file
 - [Sparse checkouts](#sparse-checkouts): sparse, restricted content
 - [Sync with the server](#sync-with-the-server): push, pull, fetch
 - [Account & repos](#account--repos): login/logout/whoami, auth status, repo list, repo visibility
@@ -43,6 +43,7 @@ Clone from the server (bare `repo` defaults to personal org; omitting repo opens
 ### oak status
 - `--json`, `--compact` (bounded JSON with recall metadata), `--porcelain` / `-s, --short` (compact rows), `--reconcile` (apply pending remote-merge reconciliation first).
 - Full JSON separates `working_changes` (uncommitted vs HEAD) from `branch_changes` (committed contribution, fork base to head).
+- `recommended_next_commands` (both forms): what to run next, first choice first, from local state only; absent when there is nothing to do.
 
 ### oak diff [REVS] [PATHS]
 Up to two leading revision args (branch or unique ≥4-hex prefix); remaining args (or after `--`) filter paths.
@@ -57,7 +58,7 @@ Up to two leading revision args (branch or unique ≥4-hex prefix); remaining ar
 
 ### oak commit [PATHS]
 Local checkpoint of the whole tree or given paths (never pushes by itself; no `-m`).
-- `--push` — checkpoint then publish (same auth/reconciliation as `oak push`; local checkpoint survives publish error; unconfirmed replies persist a local operation record inspectable via `oak agent state --refresh --json --compact`).
+- `--push` — checkpoint then publish (same auth/reconciliation as `oak push`; local checkpoint survives publish error).
 - `--no-verify` — skip pre-/post-commit hooks. `--json --quiet` — silent no-op JSON.
 - Literal backslashes in Unix paths are rejected with `InvalidPath` (exit `2`); ignored paths are not scanned.
 
@@ -136,9 +137,6 @@ Line-level commit/author/date (working tree by default, uncommitted lines have `
 
 ### oak hash
 Print current HEAD commit hash.
-
-### oak agent state [--json] [--compact] [--refresh] [--publication-after ID]
-Single JSON preflight of repo state and next actions. `--refresh` updates remote freshness and interrupted publication observations (`--publication-after ID` pages). Retire an accepted unknown publication locally with `oak agent publication forget ID --acknowledge-unknown --json` (offline; refuses if owned by live process).
 
 ### oak doctor file --at HEAD|FULL_HASH --json PATH [--max-bytes N] [--output FILE]
 Read-only hash-verified inspection of one committed file in local SQLite (no ref/DB/tree mutation; `PATH` is repo-relative, slash-separated, no `..`/`.`/empty/control chars; tracked `.oak/` files supported; `--at` requires `HEAD` or 64 lowercase hex).

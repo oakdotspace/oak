@@ -98,7 +98,7 @@ Details: [references/commands.md](references/commands.md#groups-and-path-rules).
 - **Prefer `--json`:** follow `recommended_next_commands` rather than guessing flags; failures return one JSON object with `error.code` ([references/json-and-automation.md](references/json-and-automation.md)).
 - **Non-interactive forms:** bare `oak diff` opens a browser UI (use `--print`, `--stat`, `--json`); pass a name to `oak switch` and a repo to `oak clone`.
 - **Destructive commands:** `oak reset` / `oak restore` prompt; pass `-f` only after `oak status` confirms what will be discarded.
-- **Lost?** Run `oak agent state --json --compact`.
+- **Lost?** Run `oak status --json --compact`.
 - **Pre-push check:** run `oak diff --branch --stat` to confirm only your files changed.
 
 ## Exit codes
@@ -109,7 +109,7 @@ Details: [references/commands.md](references/commands.md#groups-and-path-rules).
 
 - [references/commands.md](references/commands.md): all commands, flags, clone integrity, groups/path rules, marks, sites, retention.
 - [references/merging.md](references/merging.md): merging, marks, waiting, checkout-free review, landing verification.
-- [references/json-and-automation.md](references/json-and-automation.md): JSON contract, error codes, `oak agent state`, env vars (`oak environment --json`), scripting.
+- [references/json-and-automation.md](references/json-and-automation.md): JSON contract, error codes, `oak status --json`, env vars (`oak environment --json`), scripting.
 - [references/conflicts-and-recovery.md](references/conflicts-and-recovery.md): conflicts, interrupted updates, discarding/restoring, `oak split`, git export.
 
 More: `oak <command> --help`, `oak docs` / `oak docs PAGE` (https://oak.space/oak/oak/docs).

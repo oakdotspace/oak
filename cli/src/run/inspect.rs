@@ -107,54 +107,6 @@ pub(crate) fn hash(cwd: &Path) -> oak_core::Result<()> {
     commands::hash::run(cwd)
 }
 
-pub(crate) fn agent(cwd: &Path, rt: &Runtime, args: AgentArgs) -> oak_core::Result<()> {
-    let AgentArgs { action } = args;
-    match action {
-        AgentCommands::State {
-            json: _,
-            refresh,
-            compact,
-            publication_after,
-        } => {
-            // Output is JSON (see `imply_json`).
-            rt.block_on(commands::status::run_agent_state_json(
-                cwd,
-                refresh,
-                compact,
-                publication_after.as_deref(),
-            ))
-        }
-        AgentCommands::Publication { action } => match action {
-            AgentPublicationCommands::Forget {
-                operation_id,
-                acknowledge_unknown,
-                json,
-            } => {
-                if !acknowledge_unknown || !json {
-                    Err(oak_core::OakError::InvalidArgument(
-                        "`oak agent publication forget` requires --acknowledge-unknown --json"
-                            .to_string(),
-                    ))
-                } else {
-                    (|| -> oak_core::Result<()> {
-                        let store = oak_cli::publication_state::store_for_work_tree(cwd)?;
-                        let forgotten = store.forget(&operation_id)?;
-                        output::print_json(&serde_json::json!({
-                            "schema_version": 1,
-                            "operation_id": forgotten.operation_id,
-                            "forgotten": true,
-                            "outcome": "unknown_acknowledged_by_user",
-                            "remote_contacted": false,
-                            "recommended_next_commands": ["oak agent state --json --compact"]
-                        }))?;
-                        Ok(())
-                    })()
-                }
-            }
-        },
-    }
-}
-
 pub(crate) fn doctor(cwd: &Path, rt: &Runtime, args: DoctorArgs) -> oak_core::Result<()> {
     match args {
         DoctorArgs {

@@ -83,9 +83,6 @@ fn imply_json(command: &mut Commands) -> bool {
         })
         | Commands::Push(PushArgs {
             plan: true, json, ..
-        })
-        | Commands::Agent(AgentArgs {
-            action: AgentCommands::State { json, .. },
         }) => {
             *json = true;
             true
@@ -225,10 +222,7 @@ fn removed_command_message(args: &[String]) -> Option<String> {
             "`oak checkout` was removed. Use `oak switch --detach <commit>`".to_string()
         }
         "rev-parse" => "`oak rev-parse` was removed. Use `oak hash`".to_string(),
-        "info" => {
-            "`oak info` was removed. Use `oak status --json` or `oak agent state --json`"
-                .to_string()
-        }
+        "info" | "agent" => format!("`oak {command}` was removed. Use `oak status --json`"),
         "archive" => {
             "`oak archive` was removed. Use `oak export <dir>`".to_string()
         }
@@ -601,7 +595,6 @@ fn main() {
         Commands::Desc(args) => run::branches::desc(&cwd, &rt, args),
         Commands::Finish(args) => run::branches::finish(&cwd, &rt, args),
         Commands::Branch(args) => run::branches::branch(&cwd, &rt, args),
-        Commands::Agent(args) => run::inspect::agent(&cwd, &rt, args),
         Commands::Conflict(args) => run::work::conflict(&cwd, args),
         Commands::Restore(args) => run::work::restore(&cwd, args),
         Commands::Diff(args) => run::work::diff(&cwd, &rt, args),

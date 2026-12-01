@@ -269,8 +269,8 @@ pub fn read_only_probe_timeout() -> std::time::Duration {
 }
 
 /// Total deadline for the one small request that verifies a remote head on
-/// the way to something else (branch creation, `oak merge --dry-run`,
-/// `oak agent state --refresh`). Short, because the caller is waiting to do
+/// the way to something else (branch creation, `oak merge --dry-run`).
+/// Short, because the caller is waiting to do
 /// local work and has a truthful fallback ("not verified").
 pub const HEAD_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 

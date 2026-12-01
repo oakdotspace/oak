@@ -10,7 +10,7 @@
 //! that explain the new tree are stored. While the record exists and its
 //! writer is gone:
 //!
-//! - `oak status` / `oak agent state` / `oak conflict status` report it
+//! - `oak status` / `oak conflict status` report it
 //!   ([`pending`]),
 //! - every command that takes the working-directory lock is refused
 //!   ([`ensure_none`]), so nothing snapshots the torn tree,

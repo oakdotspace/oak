@@ -1,13 +1,11 @@
 //! Command-aware construction for agent-facing recommended action metadata.
 //!
 //! Callers pass the concrete command and the facts they know about the work
-//! context. This module owns the action contract so `agent state`, branch
-//! review, and branch triage do not reimplement mutability, network, freshness,
+//! context. This module owns the action contract so branch review and
+//! branch triage do not reimplement mutability, network, freshness,
 //! confidence, or risk-note rules.
 
-use crate::output::{
-    AgentRecommendedActionJson, AgentRecommendedActionKindJson as ActionKind, ProgressStateJson,
-};
+use crate::output::{AgentRecommendedActionJson, AgentRecommendedActionKindJson as ActionKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentActionContext {
@@ -122,9 +120,7 @@ fn kind_for_command(command: &str) -> ActionKind {
         _ if command.starts_with("oak push ") => ActionKind::Push,
         "oak pull" | "oak pull --continue" | "oak pull --abort" => ActionKind::Pull,
         "oak merge" | "oak merge --continue" | "oak merge --abort" => ActionKind::Merge,
-        "oak status --json" | "oak agent state --json" | "oak status --porcelain" => {
-            ActionKind::Inspect
-        }
+        "oak status --json" | "oak status --porcelain" => ActionKind::Inspect,
         _ if command.starts_with("oak merge ") => ActionKind::Merge,
         _ if command.starts_with("oak switch ") => ActionKind::ResolveConflict,
         _ if command.starts_with("oak finish ") => ActionKind::Finish,
@@ -149,7 +145,6 @@ fn mutates(command: &str, kind: ActionKind) -> bool {
         || command.starts_with("oak branch diff ")
         || command.starts_with("oak branch triage ")
         || command.starts_with("oak status ")
-        || command.starts_with("oak agent state ")
     {
         return false;
     }
@@ -241,10 +236,7 @@ fn noop_candidate(
         && state.unpushed_commit_count == 0
         && blocking_reason.is_none()
         && remote_freshness == "fresh"
-        && matches!(
-            command,
-            "oak status --json" | "oak agent state --json" | "oak status --porcelain"
-        )
+        && matches!(command, "oak status --json" | "oak status --porcelain")
 }
 
 fn risk_notes(input: &AgentActionDetailInput<'_>, kind: ActionKind) -> Vec<String> {
@@ -283,38 +275,6 @@ fn risk_notes(input: &AgentActionDetailInput<'_>, kind: ActionKind) -> Vec<Strin
     }
     notes.extend(input.risk_hints.iter().cloned());
     notes
-}
-
-pub fn from_progress_command(
-    context: AgentActionContext,
-    recommended_next_commands: &[String],
-    progress_state: &ProgressStateJson,
-    state: AgentActionState,
-    remote: RemoteFreshnessInput<'_>,
-    blocking_reason: Option<String>,
-) -> AgentRecommendedActionJson {
-    let mut command = recommended_next_commands
-        .first()
-        .cloned()
-        .unwrap_or_else(|| "oak status --json".to_string());
-    if !remote.remote_configured && command == "oak push" {
-        command = crate::commands::push::PUSH_REPO_PLACEHOLDER_COMMAND.to_string();
-    }
-    build(AgentActionDetailInput {
-        context,
-        command,
-        kind: progress_state
-            .in_progress
-            .then_some(ActionKind::ResolveConflict),
-        state: AgentActionState {
-            progress_in_progress: progress_state.in_progress,
-            ..state
-        },
-        remote,
-        blocking_reason,
-        risk_hints: Vec::new(),
-        confidence_hint: None,
-    })
 }
 
 #[cfg(test)]
@@ -445,36 +405,5 @@ mod tests {
             assert!(action.needs_network);
             assert_eq!(action.confidence, "medium");
         }
-    }
-
-    #[test]
-    fn noop_requires_fresh_idle_state() {
-        let progress = ProgressStateJson::default();
-        let fresh = from_progress_command(
-            AgentActionContext::Checkout,
-            &["oak status --json".to_string()],
-            &progress,
-            AgentActionState::default(),
-            fresh_remote(),
-            None,
-        );
-        let unknown = from_progress_command(
-            AgentActionContext::Checkout,
-            &["oak status --json".to_string()],
-            &progress,
-            AgentActionState::default(),
-            RemoteFreshnessInput {
-                remote_configured: true,
-                refresh_requested: false,
-                refresh_supported: true,
-                refresh_errors: &[],
-                remote_parent_fetched_at: None,
-                current_branch_push_checked: false,
-            },
-            None,
-        );
-
-        assert_eq!(fresh.kind, ActionKind::Noop);
-        assert_eq!(unknown.kind, ActionKind::Inspect);
     }
 }

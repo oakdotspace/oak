@@ -555,14 +555,7 @@ fn json_mode_is_read_from_any_level_of_the_command_path() {
     assert!(json_mode(&["oak", "branch", "list", "--json"]));
     assert!(json_mode(&["oak", "sparse", "--json", "add", "src"]));
     assert!(json_mode(&["oak", "sparse", "add", "src", "--json"]));
-    assert!(json_mode(&[
-        "oak",
-        "agent",
-        "publication",
-        "forget",
-        "op",
-        "--json"
-    ]));
+    assert!(json_mode(&["oak", "group", "agent", "list", "--json"]));
     // A literal `--json` after `--` is a value, not the flag.
     assert!(!json_mode(&["oak", "desc", "--", "--json"]));
     let argv = |args: &[&str]| -> Vec<String> { args.iter().map(|a| a.to_string()).collect() };

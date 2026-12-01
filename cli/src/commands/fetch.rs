@@ -70,7 +70,7 @@ async fn run_once(path: &Path, remote_url: Option<&str>) -> Result<()> {
     activity.set_message("Fetching main from remote...");
     // `oak fetch` is the history repair that review/diff/merge errors name
     // for incomplete local lineage, so it keeps the complete ancestry
-    // backfill (head-only refreshes live in `switch -c` / `agent state`).
+    // backfill (head-only refreshes live in `switch -c`).
     let after = match super::sync::fetch_parent_from_server_with_remote(
         &repo,
         "main",

@@ -1195,6 +1195,10 @@ pub struct StatusJson {
     pub merge_in_progress: bool,
     pub sync_in_progress: bool,
     pub progress_state: ProgressStateJson,
+    /// What to run next, first choice first. Absent when there is nothing
+    /// to do.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub recommended_next_commands: Vec<String>,
     /// Repository identity, working-tree root, and web URLs (null when the
     /// checkout is not linked to a remote).
     #[serde(flatten)]
@@ -1303,123 +1307,6 @@ pub struct ProgressStateJson {
     pub next_commands: Vec<String>,
 }
 
-#[derive(Debug, Serialize)]
-pub struct AgentStateJson {
-    pub schema_version: u32,
-    pub context: String,
-    pub repo_owner: Option<String>,
-    pub repo_name: Option<String>,
-    pub remote_url: Option<String>,
-    pub branch: Option<String>,
-    pub branch_description: Option<String>,
-    pub branch_description_present: bool,
-    pub head: Option<String>,
-    pub local_parent_head: Option<String>,
-    pub remote_parent_head: Option<String>,
-    pub remote_parent_fetched_at: Option<String>,
-    pub current_branch_pushed_head: Option<String>,
-    pub current_branch_push_checked: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub current_branch_push_source: Option<String>,
-    pub refresh_requested: bool,
-    pub refresh_supported: bool,
-    pub refresh_errors: Vec<String>,
-    pub needs_pull: bool,
-    pub needs_push: bool,
-    pub dirty: bool,
-    pub changes: Vec<StatusChangeJson>,
-    pub unpushed_commit_count: usize,
-    pub progress_state: ProgressStateJson,
-    pub recommended_next_commands: Vec<String>,
-    pub recommended_action: AgentRecommendedActionJson,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub blocking_reason: Option<String>,
-    pub finish_eligible: bool,
-    pub pending_publication_count: usize,
-    pub pending_publications: Vec<crate::publication_state::PendingPublicationJson>,
-    pub pending_publication_diagnostics: Vec<crate::publication_state::PublicationRecordDiagnostic>,
-    pub pending_publications_has_more: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pending_publications_next_after: Option<String>,
-    pub publication_capacity: usize,
-    pub publication_blocked: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub parent_sync_deferred: Option<ParentSyncDeferredJson>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct AgentStateCompactJson {
-    pub schema_version: u32,
-    pub context: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub repo_owner: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub repo_name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub remote_url: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub branch: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub branch_description: Option<String>,
-    #[serde(skip_serializing_if = "bool_is_false")]
-    pub branch_description_present: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub head: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub local_parent_head: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub remote_parent_head: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub remote_parent_fetched_at: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub current_branch_pushed_head: Option<String>,
-    #[serde(skip_serializing_if = "bool_is_false")]
-    pub current_branch_push_checked: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub current_branch_push_source: Option<String>,
-    #[serde(skip_serializing_if = "bool_is_false")]
-    pub refresh_requested: bool,
-    #[serde(skip_serializing_if = "bool_is_true")]
-    pub refresh_supported: bool,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub refresh_errors: Vec<String>,
-    #[serde(skip_serializing_if = "bool_is_false")]
-    pub needs_pull: bool,
-    #[serde(skip_serializing_if = "bool_is_false")]
-    pub needs_push: bool,
-    pub finish_eligible: bool,
-    pub dirty: bool,
-    pub change_count: usize,
-    pub change_counts: StatusChangeCountsJson,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub changes: Vec<StatusChangeJson>,
-    #[serde(skip_serializing_if = "usize_is_zero")]
-    pub changes_omitted: usize,
-    pub changes_truncated: bool,
-    #[serde(skip_serializing_if = "usize_is_zero")]
-    pub unpushed_commit_count: usize,
-    pub progress_state: ProgressStateJson,
-    pub recommended_next_commands: Vec<String>,
-    pub recommended_action: AgentRecommendedActionJson,
-    #[serde(skip_serializing_if = "usize_is_zero")]
-    pub pending_publication_count: usize,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub pending_publications: Vec<crate::publication_state::PendingPublicationJson>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub pending_publication_diagnostics: Vec<crate::publication_state::PublicationRecordDiagnostic>,
-    #[serde(skip_serializing_if = "bool_is_false")]
-    pub pending_publications_has_more: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pending_publications_next_after: Option<String>,
-    pub publication_capacity: usize,
-    #[serde(skip_serializing_if = "bool_is_false")]
-    pub publication_blocked: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub blocking_reason: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub parent_sync_deferred: Option<ParentSyncDeferredJson>,
-}
-
 #[derive(Debug, Serialize, Clone, PartialEq, Eq)]
 pub struct AgentRecommendedActionJson {
     pub kind: AgentRecommendedActionKindJson,
@@ -1451,66 +1338,6 @@ pub enum AgentRecommendedActionKindJson {
     Noop,
 }
 
-impl From<AgentStateJson> for AgentStateCompactJson {
-    fn from(state: AgentStateJson) -> Self {
-        let change_count = state.changes.len();
-        let change_counts = status_change_counts(&state.changes);
-        let changes_omitted = change_count.saturating_sub(COMPACT_CHANGE_LIMIT);
-        let changes_truncated = changes_omitted > 0;
-        let mut recommended_next_commands = state.recommended_next_commands;
-        if changes_truncated {
-            push_unique_command(&mut recommended_next_commands, "oak agent state --json");
-            push_unique_command(&mut recommended_next_commands, "oak status --porcelain");
-        }
-        Self {
-            schema_version: crate::work_state::AGENT_STATE_COMPACT_SCHEMA_VERSION,
-            context: state.context,
-            repo_owner: state.repo_owner,
-            repo_name: state.repo_name,
-            remote_url: state.remote_url,
-            branch: state.branch,
-            branch_description: state.branch_description,
-            branch_description_present: state.branch_description_present,
-            head: state.head,
-            local_parent_head: state.local_parent_head,
-            remote_parent_head: state.remote_parent_head,
-            remote_parent_fetched_at: state.remote_parent_fetched_at,
-            current_branch_pushed_head: state.current_branch_pushed_head,
-            current_branch_push_checked: state.current_branch_push_checked,
-            current_branch_push_source: state.current_branch_push_source,
-            refresh_requested: state.refresh_requested,
-            refresh_supported: state.refresh_supported,
-            refresh_errors: state.refresh_errors,
-            needs_pull: state.needs_pull,
-            needs_push: state.needs_push,
-            parent_sync_deferred: state.parent_sync_deferred.clone(),
-            finish_eligible: state.finish_eligible,
-            dirty: state.dirty,
-            change_count,
-            change_counts,
-            changes: state
-                .changes
-                .into_iter()
-                .take(COMPACT_CHANGE_LIMIT)
-                .collect(),
-            changes_omitted,
-            changes_truncated,
-            unpushed_commit_count: state.unpushed_commit_count,
-            progress_state: state.progress_state,
-            recommended_next_commands,
-            recommended_action: state.recommended_action,
-            pending_publication_count: state.pending_publication_count,
-            pending_publications: state.pending_publications,
-            pending_publication_diagnostics: state.pending_publication_diagnostics,
-            pending_publications_has_more: state.pending_publications_has_more,
-            pending_publications_next_after: state.pending_publications_next_after,
-            publication_capacity: state.publication_capacity,
-            publication_blocked: state.publication_blocked,
-            blocking_reason: state.blocking_reason,
-        }
-    }
-}
-
 pub fn status_change_counts(changes: &[StatusChangeJson]) -> StatusChangeCountsJson {
     let mut counts = StatusChangeCountsJson::default();
     for change in changes {
@@ -1525,18 +1352,8 @@ pub fn status_change_counts(changes: &[StatusChangeJson]) -> StatusChangeCountsJ
     counts
 }
 
-fn push_unique_command(commands: &mut Vec<String>, command: &str) {
-    if !commands.iter().any(|existing| existing == command) {
-        commands.push(command.to_string());
-    }
-}
-
 fn bool_is_false(value: &bool) -> bool {
     !*value
-}
-
-fn bool_is_true(value: &bool) -> bool {
-    *value
 }
 
 fn usize_is_zero(value: &usize) -> bool {

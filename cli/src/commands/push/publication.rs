@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use dialoguer::{Confirm, Input, Select};
-use oak_core::protocol::{BranchPushData as BranchData, PushResponse};
+use oak_core::protocol::PushResponse;
 use oak_core::{Hash, MetadataKey, OakError, Repository, Result, SqliteRepository};
 use serde::Deserialize;
 
@@ -277,163 +277,36 @@ pub(super) fn publication_identity(endpoint_path: &str) -> Option<(&str, &str)> 
     (!owner.is_empty() && !repo.is_empty() && !repo.contains('/')).then_some((owner, repo))
 }
 
-pub(super) struct PublicationAttemptInput<'a> {
-    pub(super) branch: Option<&'a BranchData>,
-    pub(super) target: Option<&'a Hash>,
-    pub(super) expected: Option<&'a Hash>,
-    pub(super) force: bool,
-    pub(super) transport: crate::publication_state::PublicationTransport,
-    pub(super) body: &'a [u8],
-    pub(super) request_url: &'a str,
-}
-
-pub(super) fn prepare_publication_attempt(
-    work_tree: &Path,
-    remote: &str,
-    endpoint_path: &str,
-    input: PublicationAttemptInput<'_>,
-) -> Result<Option<crate::publication_state::AttemptHandle>> {
-    let (Some(branch), Some(target), Some((owner, repo))) = (
-        input.branch,
-        input.target,
-        publication_identity(endpoint_path),
-    ) else {
-        return Ok(None);
-    };
-    let desired = crate::publication_state::DesiredBranchState {
-        head: target.to_string(),
-        description: branch.description.clone(),
-        parent_branch: branch.parent_branch.clone(),
-        status: branch.status.clone(),
-        close_reason: branch.close_reason.clone(),
-    };
-    let expected_predecessor = if input.force {
-        crate::publication_state::ExpectedPredecessor::Unconstrained
-    } else if let Some(expected) = input.expected {
-        crate::publication_state::ExpectedPredecessor::Exact(expected.to_string())
-    } else {
-        crate::publication_state::ExpectedPredecessor::Absent
-    };
-    let request_url = reqwest::Url::parse(input.request_url).map_err(|_| {
-        OakError::InvalidArgument(
-            "could not record the publication request path; no remote state was mutated"
-                .to_string(),
-        )
-    })?;
-    let store = match crate::publication_state::store_for_work_tree(work_tree) {
-        Ok(store) => store,
-        // This low-level helper is also used with standalone in-memory/test
-        // repositories that have no checkout. Public CLI callers always
-        // have the checkout's durable adapter; keep the older embedding seam operational without
-        // claiming restart coverage for it.
-        Err(OakError::RepoNotFound) => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    let mut attempt = store.reserve(crate::publication_state::NewAttempt {
-        remote,
-        owner,
-        repo,
-        branch: &branch.name,
-        expected_predecessor,
-        target_head: target.as_str(),
-        desired_branch: &desired,
-        transport: input.transport,
-        request_body: input.body,
-        endpoint_path: request_url.path(),
-    })?;
-    attempt.mark_sent()?;
-    Ok(Some(attempt))
-}
-
-pub(super) fn publication_error_with_operation(
-    error: OakError,
-    attempt: Option<&crate::publication_state::AttemptHandle>,
-) -> OakError {
-    let Some(attempt) = attempt else { return error };
-    match error {
-        OakError::PublicationUnconfirmed {
-            operation,
-            reason,
-            mut reconciliation_commands,
-        } => {
-            reconciliation_commands
-                .insert(0, "oak agent state --refresh --json --compact".to_string());
-            OakError::PublicationUnconfirmed {
-                operation,
-                reason: format!(
-                    "{reason}; durable local operation id {}",
-                    attempt.operation_id()
-                ),
-                reconciliation_commands,
-            }
-        }
-        error => error,
-    }
-}
-
-pub(super) fn reject_and_retire_publication_attempt(
-    attempt: &mut Option<crate::publication_state::AttemptHandle>,
-) {
-    if let Some(mut handle) = attempt.take() {
-        if handle.mark_rejected().is_ok() {
-            let _ = handle.retire();
-        }
-    }
-}
-
-pub(super) fn acknowledge_and_finish_publication_attempt(
-    attempt: &mut Option<crate::publication_state::AttemptHandle>,
+/// Remember the head this checkout just published, so `oak status --json`
+/// can tell whether the branch still needs a push. Best-effort: the push
+/// itself has already succeeded.
+pub(super) fn record_publication_receipt(
     work_tree: &Path,
     remote: &str,
     endpoint_path: &str,
     branch_name: Option<&str>,
     target: Option<&Hash>,
-) -> Result<()> {
-    let Some(mut handle) = attempt.take() else {
-        return Ok(());
+) {
+    let (Some((owner, repo)), Some(branch), Some(target)) =
+        (publication_identity(endpoint_path), branch_name, target)
+    else {
+        return;
     };
-    handle.mark_acknowledged().map_err(|error| {
-        OakError::InvalidArgument(format!(
-            "publication acknowledgement was valid, but durable operation {} could not record it: {error}; do not retry the mutation; inspect `oak agent state --refresh --json --compact`",
-            handle.operation_id()
-        ))
-    })?;
-    let (owner, repo_name) = publication_identity(endpoint_path).ok_or_else(|| {
-        OakError::InvalidArgument(format!(
-            "publication acknowledgement was valid, but durable operation {} has no repository-shaped receipt destination; do not retry the mutation",
-            handle.operation_id()
-        ))
-    })?;
-    let branch = branch_name.ok_or_else(|| {
-        OakError::InvalidArgument(
-            "acknowledged branch-head publication lost its branch identity".to_string(),
-        )
-    })?;
-    let target = target.ok_or_else(|| {
-        OakError::InvalidArgument(
-            "acknowledged branch-head publication lost its target identity".to_string(),
-        )
-    })?;
-    crate::publication_state::persist_downstream_receipt(
-        work_tree,
+    let Ok(ctx) = crate::resolve::resolve(work_tree) else {
+        return;
+    };
+    if let Err(error) = crate::work_state::record_checkout_push_success(
+        &ctx.oak_dir,
         remote,
         owner,
-        repo_name,
+        repo,
         branch,
         target.as_str(),
-    )
-    .map_err(|error| {
-        OakError::InvalidArgument(format!(
-            "publication acknowledgement was valid, but its downstream receipt could not be saved for durable operation {}: {error}; do not retry the mutation; inspect `oak agent state --refresh --json --compact`",
-            handle.operation_id()
-        ))
-    })?;
-    let operation_id = handle.operation_id().to_string();
-    handle.retire().map_err(|error| {
-        OakError::InvalidArgument(format!(
-            "publication acknowledgement and downstream receipt were saved, but durable operation {operation_id} could not be retired: {error}; do not retry the mutation; inspect `oak agent state --refresh --json --compact`"
-        ))
-    })
+    ) {
+        output::vlog(&format!(
+            "push: could not save the pushed-head receipt: {error}"
+        ));
+    }
 }
 
 /// First push to a freshly-created repo: the push lands on the user's

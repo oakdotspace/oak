@@ -54,7 +54,6 @@ fn info(commit: &Commit) -> Value {
 struct Fx {
     temp: tempfile::TempDir,
     _server: MockServer,
-    m0: Hash,
     x_tip: Hash,
     m2: Hash,
 }
@@ -181,7 +180,6 @@ async fn fixture() -> Fx {
     Fx {
         temp,
         _server: server,
-        m0: m0.hash,
         x_tip: x.hash,
         m2: m2.hash,
     }
@@ -194,55 +192,8 @@ fn fork_point(dir: &Path) -> Value {
     json["branch_changes"].clone()
 }
 
-/// RED on the candidate: `agent state --refresh` (HeadOnly) moves local main
-/// to M2 but leaves X missing, so the contribution diff (fork point M0) that
-/// the pre-change Complete refresh made available is now unavailable.
-#[tokio::test]
-async fn qa1_agent_state_refresh_keeps_local_fork_point_resolvable() {
-    let fx = fixture().await;
-    let dir = fx.temp.path();
-    let out = oak(dir, &["agent", "state", "--json", "--compact", "--refresh"]);
-    assert_ok(&out);
-    eprintln!("agent state: {}", String::from_utf8_lossy(&out.stdout));
-    let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
-    assert_eq!(repo.get_branch_head("main").unwrap(), Some(fx.m2.clone()));
-    let x_local = repo.get_commit(&fx.x_tip).unwrap().is_some();
-    drop(repo);
-
-    let changes = fork_point(dir);
-    let merge = oak(dir, &["merge", "--dry-run", "--json"]);
-    let diff = oak(dir, &["diff", "work", "--json"]);
-    eprintln!(
-        "diff work --json rc={:?} stdout: {}",
-        diff.status.code(),
-        String::from_utf8_lossy(&diff.stdout)
-            .chars()
-            .take(600)
-            .collect::<String>()
-    );
-    eprintln!(
-        "diff work stderr: {}",
-        String::from_utf8_lossy(&diff.stderr)
-    );
-    eprintln!("x_tip local after refresh: {x_local}");
-    eprintln!("status branch_changes: {changes}");
-    eprintln!(
-        "merge --dry-run stdout: {}",
-        String::from_utf8_lossy(&merge.stdout)
-    );
-    eprintln!(
-        "merge --dry-run stderr: {}",
-        String::from_utf8_lossy(&merge.stderr)
-    );
-    assert!(
-        changes["caveats"].as_array().is_none_or(|c| c.is_empty()),
-        "fork point M0 {} should stay resolvable after agent state --refresh: {changes}",
-        fx.m0.short()
-    );
-}
-
-/// Control: the Complete path (`oak fetch`, i.e. what agent state --refresh
-/// did before the candidate) leaves the fork point resolvable.
+/// Control: the Complete path (`oak fetch`) leaves the fork point
+/// resolvable.
 #[tokio::test]
 async fn qa1_control_complete_refresh_resolves_fork_point() {
     let fx = fixture().await;

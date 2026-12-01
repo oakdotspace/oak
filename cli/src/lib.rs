@@ -20,7 +20,6 @@ pub mod output;
 mod pack_ranges;
 mod path_hash;
 pub mod pathutil;
-pub mod publication_state;
 pub mod remote_head;
 pub mod removed_worktrees;
 pub mod resolve;

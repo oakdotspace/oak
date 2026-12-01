@@ -95,7 +95,7 @@ async fn run_linked_push_json_with_response_and_receipt_obstruction(
 }
 
 #[tokio::test]
-async fn lost_publication_reply_leaves_durable_restart_evidence_without_replay() {
+async fn lost_publication_reply_is_not_replayed() {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -201,99 +201,37 @@ async fn lost_publication_reply_leaves_durable_restart_evidence_without_replay()
     server.join().unwrap();
     assert!(!output.status.success(), "lost reply must remain uncertain");
 
-    let page = oak_cli::publication_state::AttemptStore::checkout(&temp.path().join(".oak"))
-        .page(None, 50)
-        .unwrap();
-    assert_eq!(page.pending_publication_count, 1);
-    assert_eq!(
-        page.pending_publications[0].state,
-        oak_cli::publication_state::AttemptState::SentUnconfirmed
-    );
-    assert_eq!(page.pending_publications[0].owner, "agents");
-    assert_eq!(page.pending_publications[0].repo, "widget");
-
-    std::fs::write(
-        temp.path().join("after.txt"),
-        "new work after uncertainty\n",
-    )
-    .unwrap();
-    oak_cli::commands::commit::run(temp.path()).unwrap();
-    let head_after = repo
-        .get_branch_head(&page.pending_publications[0].branch)
-        .unwrap()
-        .unwrap()
-        .to_string();
-    assert_ne!(head_after, page.pending_publications[0].target_head);
-
-    let state = std::process::Command::new(env!("CARGO_BIN_EXE_oak"))
-        .args(["agent", "state", "--json", "--compact"])
+    // Nothing is recorded as pushed, so status still recommends publishing:
+    // a fresh `oak push` compares against what the server holds.
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_oak"))
+        .args(["status", "--json"])
         .current_dir(temp.path())
         .env("OAK_NO_UPDATE_CHECK", "1")
-        .env_remove("OAK_API_KEY")
+        .env("OAK_API_KEY", "test-token")
         .output()
         .unwrap();
     assert!(
-        state.status.success(),
+        status.status.success(),
         "{}",
-        String::from_utf8_lossy(&state.stderr)
+        String::from_utf8_lossy(&status.stderr)
     );
-    let state: serde_json::Value = serde_json::from_slice(&state.stdout).unwrap();
-    assert_eq!(state["pending_publication_count"], 1);
-    assert_eq!(
-        state["pending_publications"][0]["acknowledgement"],
-        "unconfirmed"
+    assert!(!temp.path().join(".oak/LAST_PUSHED_HEAD.json").exists());
+    let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    let commands = status["recommended_next_commands"].as_array().unwrap();
+    assert!(
+        commands
+            .iter()
+            .any(|command| command == "oak push"
+                || command == "oak finish --desc-file <file> --json"),
+        "{status}"
     );
-    assert_eq!(state["finish_eligible"], false);
-    assert_eq!(state["needs_push"], true);
-    assert_eq!(state["head"], head_after);
-    assert_eq!(state["publication_blocked"], true);
-    assert_eq!(
-        state["recommended_next_commands"][0],
-        "oak agent state --refresh --json --compact"
-    );
-    assert!(!state["recommended_next_commands"]
+}
+
+/// Whether `oak status --json` output recommends pushing.
+fn recommends_push(status: &serde_json::Value) -> bool {
+    status["recommended_next_commands"]
         .as_array()
-        .unwrap()
-        .iter()
-        .any(|command| command == "oak push"));
-
-    let operation_id = page.pending_publications[0].operation_id.clone();
-    let refused = std::process::Command::new(env!("CARGO_BIN_EXE_oak"))
-        .args(["agent", "publication", "forget", &operation_id, "--json"])
-        .current_dir(temp.path())
-        .env("OAK_NO_UPDATE_CHECK", "1")
-        .output()
-        .unwrap();
-    assert!(!refused.status.success());
-    assert_eq!(
-        oak_cli::publication_state::AttemptStore::checkout(&temp.path().join(".oak"))
-            .page(None, 50)
-            .unwrap()
-            .pending_publication_count,
-        1
-    );
-    let forgotten = std::process::Command::new(env!("CARGO_BIN_EXE_oak"))
-        .args([
-            "agent",
-            "publication",
-            "forget",
-            &operation_id,
-            "--acknowledge-unknown",
-            "--json",
-        ])
-        .current_dir(temp.path())
-        .env("OAK_NO_UPDATE_CHECK", "1")
-        .output()
-        .unwrap();
-    assert!(
-        forgotten.status.success(),
-        "{}",
-        String::from_utf8_lossy(&forgotten.stderr)
-    );
-    let forgotten: serde_json::Value = serde_json::from_slice(&forgotten.stdout).unwrap();
-    assert_eq!(forgotten["operation_id"], operation_id);
-    assert_eq!(forgotten["outcome"], "unknown_acknowledged_by_user");
-    assert_eq!(forgotten["remote_contacted"], false);
+        .is_some_and(|commands| commands.iter().any(|command| command == "oak push"))
 }
 
 fn seed_one_commit(repo: &SqliteRepository, branch_name: &str) {
@@ -2285,57 +2223,58 @@ async fn push_json_reports_the_exact_published_head() {
     assert_eq!(output["current_branch_push_checked"], true);
 
     let state = std::process::Command::new(env!("CARGO_BIN_EXE_oak"))
-        .args(["agent", "state", "--json"])
+        .args(["status", "--json"])
         .current_dir(temp.path())
         .env("OAK_NO_UPDATE_CHECK", "1")
-        .env_remove("OAK_API_KEY")
+        .env("OAK_API_KEY", "test-token")
         .output()
         .unwrap();
     assert!(state.status.success());
     let state: serde_json::Value = serde_json::from_slice(&state.stdout).unwrap();
-    assert_eq!(state["needs_push"], false);
-    assert_eq!(state["current_branch_pushed_head"], head);
-    assert_eq!(state["current_branch_push_source"], "local_push_receipt");
+    assert!(!recommends_push(&state), "{state}");
+    assert_eq!(
+        state["recommended_next_commands"][0],
+        "oak finish --desc-file <file> --json",
+        "{state}"
+    );
 
     repo.set_metadata(MetadataKey::RepoName, "different-widget")
         .unwrap();
     let relinked = std::process::Command::new(env!("CARGO_BIN_EXE_oak"))
-        .args(["agent", "state", "--json"])
+        .args(["status", "--json"])
         .current_dir(temp.path())
         .env("OAK_NO_UPDATE_CHECK", "1")
-        .env_remove("OAK_API_KEY")
+        .env("OAK_API_KEY", "test-token")
         .output()
         .unwrap();
     let relinked: serde_json::Value = serde_json::from_slice(&relinked.stdout).unwrap();
-    assert_eq!(relinked["needs_push"], true);
-    assert!(relinked["current_branch_push_source"].is_null());
+    assert!(recommends_push(&relinked), "{relinked}");
     repo.set_metadata(MetadataKey::RepoName, "widget").unwrap();
 
     repo.set_metadata(MetadataKey::RepoOwner, "different-agents")
         .unwrap();
     let relinked_owner = std::process::Command::new(env!("CARGO_BIN_EXE_oak"))
-        .args(["agent", "state", "--json"])
+        .args(["status", "--json"])
         .current_dir(temp.path())
         .env("OAK_NO_UPDATE_CHECK", "1")
-        .env_remove("OAK_API_KEY")
+        .env("OAK_API_KEY", "test-token")
         .output()
         .unwrap();
     let relinked_owner: serde_json::Value = serde_json::from_slice(&relinked_owner.stdout).unwrap();
-    assert_eq!(relinked_owner["needs_push"], true);
-    assert!(relinked_owner["current_branch_push_source"].is_null());
+    assert!(recommends_push(&relinked_owner), "{relinked_owner}");
     repo.set_metadata(MetadataKey::RepoOwner, "agents").unwrap();
 
     std::fs::write(temp.path().join("hello.txt"), "new local work\n").unwrap();
     assert!(oak_cli::commands::commit::run(temp.path()).is_ok());
     let changed = std::process::Command::new(env!("CARGO_BIN_EXE_oak"))
-        .args(["agent", "state", "--json"])
+        .args(["status", "--json"])
         .current_dir(temp.path())
         .env("OAK_NO_UPDATE_CHECK", "1")
+        .env("OAK_API_KEY", "test-token")
         .output()
         .unwrap();
     let changed: serde_json::Value = serde_json::from_slice(&changed.stdout).unwrap();
-    assert_eq!(changed["needs_push"], true);
-    assert_eq!(changed["current_branch_pushed_head"], head);
+    assert!(recommends_push(&changed), "{changed}");
 
     std::fs::write(
         temp.path().join(".oak/LAST_PUSHED_HEAD.json"),
@@ -2348,15 +2287,14 @@ async fn push_json_reports_the_exact_published_head() {
     )
     .unwrap();
     let legacy = std::process::Command::new(env!("CARGO_BIN_EXE_oak"))
-        .args(["agent", "state", "--json"])
+        .args(["status", "--json"])
         .current_dir(temp.path())
         .env("OAK_NO_UPDATE_CHECK", "1")
-        .env_remove("OAK_API_KEY")
+        .env("OAK_API_KEY", "test-token")
         .output()
         .unwrap();
     let legacy: serde_json::Value = serde_json::from_slice(&legacy.stdout).unwrap();
-    assert_eq!(legacy["needs_push"], true);
-    assert!(legacy["current_branch_push_source"].is_null());
+    assert!(recommends_push(&legacy), "{legacy}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2438,16 +2376,15 @@ async fn push_json_ambiguous_server_error_is_redacted_unconfirmed_and_not_retrie
     );
 
     let state = std::process::Command::new(env!("CARGO_BIN_EXE_oak"))
-        .args(["agent", "state", "--json"])
+        .args(["status", "--json"])
         .current_dir(temp.path())
         .env("OAK_NO_UPDATE_CHECK", "1")
-        .env_remove("OAK_API_KEY")
+        .env("OAK_API_KEY", "test-token")
         .output()
         .unwrap();
     assert!(state.status.success());
     let state: serde_json::Value = serde_json::from_slice(&state.stdout).unwrap();
-    assert_eq!(state["needs_push"], true);
-    assert!(state["current_branch_push_source"].is_null());
+    assert!(recommends_push(&state), "{state}");
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -2562,7 +2499,7 @@ async fn push_json_malformed_success_receipt_is_redacted_unconfirmed() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn valid_legacy_null_ack_retires_attempt_without_extra_http() {
+async fn valid_legacy_null_ack_records_the_pushed_head_without_extra_http() {
     let (temp, command, _branch, _head, publication_requests) = run_linked_push_json_with_response(
         ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "success": true,
@@ -2577,88 +2514,12 @@ async fn valid_legacy_null_ack_retires_attempt_without_extra_http() {
         String::from_utf8_lossy(&command.stdout)
     );
     assert_eq!(publication_requests, 1);
-    assert_eq!(
-        oak_cli::publication_state::AttemptStore::checkout(&temp.path().join(".oak"))
-            .page(None, 50)
-            .unwrap()
-            .pending_publication_count,
-        0
-    );
     assert!(temp.path().join(".oak/LAST_PUSHED_HEAD.json").exists());
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn full_publication_record_capacity_refuses_before_any_mutation_post() {
-    let temp = TempDir::new().unwrap();
-    oak_cli::commands::init::run(temp.path(), false).unwrap();
-    std::fs::write(temp.path().join("hello.txt"), "capacity guard\n").unwrap();
-    oak_cli::commands::commit::run(temp.path()).unwrap();
-    let repo = SqliteRepository::open(&temp.path().join(".oak/oak.db")).unwrap();
-    let branch = repo.get_current_branch_name().unwrap().unwrap();
-    let server = MockServer::builder().start().await;
-    repo.set_metadata(MetadataKey::RemoteUrl, &server.uri())
-        .unwrap();
-    repo.set_metadata(MetadataKey::RepoOwner, "agents").unwrap();
-    repo.set_metadata(MetadataKey::RepoName, "widget").unwrap();
-    Mock::given(method("GET"))
-        .and(path("/api/agents/widget"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"head": null})))
-        .expect(1)
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path(format!("/api/agents/widget/branches/{branch}")))
-        .respond_with(ResponseTemplate::new(404))
-        .expect(1)
-        .mount(&server)
-        .await;
-    Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(500))
-        .expect(0)
-        .mount(&server)
-        .await;
-    let records = temp.path().join(".oak/publication-attempts");
-    std::fs::create_dir(&records).unwrap();
-    std::thread::scope(|scope| {
-        for _ in 0..8 {
-            scope.spawn(|| {
-                for _ in 0..4096 / 8 {
-                    let record = records.join(format!("{}.json", uuid::Uuid::new_v4()));
-                    std::fs::write(record, b"{}").unwrap();
-                }
-            });
-        }
-    });
-
-    let root = temp.path().to_path_buf();
-    let output = tokio::task::spawn_blocking(move || {
-        std::process::Command::new(env!("CARGO_BIN_EXE_oak"))
-            .args(["push", "--json"])
-            .current_dir(root)
-            .env("OAK_NO_UPDATE_CHECK", "1")
-            .env_remove("OAK_API_KEY")
-            .output()
-            .unwrap()
-    })
-    .await
-    .unwrap();
-    assert!(!output.status.success());
-    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert!(json["error"]["message"]
-        .as_str()
-        .unwrap()
-        .contains("publication_state_full"));
-    assert!(server
-        .received_requests()
-        .await
-        .unwrap()
-        .iter()
-        .all(|request| request.method.as_str() != "POST"));
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn acknowledged_publication_with_failed_local_receipt_stays_durable_without_retry_advice() {
-    let (temp, command, _branch, _head, publication_requests) =
+async fn acknowledged_publication_succeeds_when_the_local_receipt_cannot_be_saved() {
+    let (_temp, command, _branch, _head, publication_requests) =
         run_linked_push_json_with_response_and_receipt_obstruction(
             ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "success": true,
@@ -2668,25 +2529,12 @@ async fn acknowledged_publication_with_failed_local_receipt_stays_durable_withou
             true,
         )
         .await;
-    assert!(!command.status.success());
+    assert!(
+        command.status.success(),
+        "{}",
+        String::from_utf8_lossy(&command.stdout)
+    );
     assert_eq!(publication_requests, 1);
-    let diagnostics = format!(
-        "{}{}",
-        String::from_utf8_lossy(&command.stdout),
-        String::from_utf8_lossy(&command.stderr)
-    );
-    assert!(diagnostics.contains("acknowledgement was valid"));
-    assert!(diagnostics.contains("do not retry the mutation"));
-    assert!(diagnostics.contains("durable operation"));
-
-    let page = oak_cli::publication_state::AttemptStore::checkout(&temp.path().join(".oak"))
-        .page(None, 50)
-        .unwrap();
-    assert_eq!(page.pending_publication_count, 1);
-    assert_eq!(
-        page.pending_publications[0].state,
-        oak_cli::publication_state::AttemptState::Acknowledged
-    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2798,42 +2646,16 @@ async fn push_json_distinguishes_an_exact_head_noop_from_publication() {
     }
     assert_eq!(protocol_requests(&server).await, 2);
 
-    server.reset().await;
-    Mock::given(method("GET"))
-        .and(path(format!("/api/agents/widget/branches/{branch}")))
-        .respond_with(ResponseTemplate::new(404))
-        .expect(1)
-        .mount(&server)
-        .await;
-    let root = temp.path().to_path_buf();
-    let refreshed = tokio::task::spawn_blocking(move || {
-        std::process::Command::new(env!("CARGO_BIN_EXE_oak"))
-            .args(["agent", "state", "--refresh", "--json"])
-            .current_dir(root)
-            .env("OAK_NO_UPDATE_CHECK", "1")
-            .env_remove("OAK_API_KEY")
-            .output()
-            .unwrap()
-    })
-    .await
-    .unwrap();
-    assert!(refreshed.status.success());
-    let refreshed: serde_json::Value = serde_json::from_slice(&refreshed.stdout).unwrap();
-    assert_eq!(refreshed["needs_push"], true);
-
     let offline = std::process::Command::new(env!("CARGO_BIN_EXE_oak"))
-        .args(["agent", "state", "--json"])
+        .args(["status", "--json"])
         .current_dir(temp.path())
         .env("OAK_NO_UPDATE_CHECK", "1")
-        .env_remove("OAK_API_KEY")
+        .env("OAK_API_KEY", "test-token")
         .output()
         .unwrap();
     let offline: serde_json::Value = serde_json::from_slice(&offline.stdout).unwrap();
-    assert_eq!(offline["needs_push"], true);
-    assert_eq!(
-        offline["current_branch_push_source"],
-        "remote_refresh_cache"
-    );
+    // The no-op push recorded the server's head, which is the local head.
+    assert!(!recommends_push(&offline), "{offline}");
 }
 
 #[tokio::test(flavor = "current_thread")]

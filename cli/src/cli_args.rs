@@ -147,9 +147,6 @@ pub(super) enum Commands {
     /// List, inspect, rename and reopen branches
     Branch(BranchArgs),
 
-    /// The repo's state and next steps, as JSON
-    Agent(AgentArgs),
-
     /// Inspect and resolve a merge or pull conflict
     Conflict(ConflictArgs),
 
@@ -713,12 +710,6 @@ pub(super) struct BranchArgs {
 
     #[command(subcommand)]
     pub(super) action: Option<BranchCommands>,
-}
-
-#[derive(Args)]
-pub(super) struct AgentArgs {
-    #[command(subcommand)]
-    pub(super) action: AgentCommands,
 }
 
 #[derive(Args)]
@@ -1985,54 +1976,6 @@ pub(super) enum BranchCommands {
         #[arg(long = "server", alias = "remote", value_name = "URL")]
         remote: Option<String>,
 
-        /// Emit machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
-}
-
-#[derive(Subcommand)]
-pub(super) enum AgentCommands {
-    /// Print the repo's state and next actions as JSON
-    ///
-    /// Print one compact JSON document with the next useful agent actions.
-    State {
-        /// Accepted for scripts; output is always JSON
-        #[arg(long)]
-        json: bool,
-
-        /// Refresh remote freshness fields before printing JSON.
-        #[arg(long)]
-        refresh: bool,
-
-        /// Omit null/default fields and redundant aliases from JSON output.
-        #[arg(long)]
-        compact: bool,
-
-        /// Continue the bounded publication-attempt page after this operation.
-        #[arg(long, value_name = "OPERATION_ID")]
-        publication_after: Option<String>,
-    },
-
-    /// Manage local records of interrupted publishes
-    ///
-    /// Manage local interrupted-publication evidence without remote mutation.
-    Publication {
-        #[command(subcommand)]
-        action: AgentPublicationCommands,
-    },
-}
-
-#[derive(Subcommand)]
-pub(super) enum AgentPublicationCommands {
-    /// Forget a local publish record whose outcome is unknown
-    ///
-    /// Forget one exact local record after accepting its outcome remains
-    /// unknown.
-    Forget {
-        operation_id: String,
-        #[arg(long)]
-        acknowledge_unknown: bool,
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,

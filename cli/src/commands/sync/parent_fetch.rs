@@ -76,7 +76,7 @@ pub(crate) async fn fetch_parent_from_server_with_remote(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AncestryNeed {
     /// The caller only uses the parent's head (`oak switch -c`,
-    /// `oak agent state --refresh`, remote-branch seed lookup). The only
+    /// remote-branch seed lookup). The only
     /// difference from `Complete`: when the server's head is *already* the
     /// local, hydrated parent head, pre-existing gaps below it (a shallow
     /// clone's boundary, partial state from older binaries) are not walked
@@ -120,7 +120,7 @@ pub(crate) enum FetchBounds {
     /// so a slow link never cuts a long transfer off.
     Unbounded,
     /// A head verification made on the way to something else (branch
-    /// creation, `oak merge --dry-run`, `agent state --refresh`): the head
+    /// creation, `oak merge --dry-run`): the head
     /// request has a short total deadline, and every later request fails
     /// when the server stalls (connect and per-read idle deadlines) instead
     /// of hanging the command. A transfer that keeps making progress is

@@ -36,7 +36,7 @@ This repo uses Oak (`oak` CLI), not git. Never run git commands here.
 - Prefer `--json`. Avoid interactive commands: use `oak diff --print`/`--stat`/`--json`, and pass names to `oak switch` and `oak clone`.
 - `oak reset` / `oak restore` prompt; pass `-f` only after `oak status` confirms what will be discarded.
 - First push of a new repo: `oak push --repo <org>/<name>` (ask for the org if unknown).
-- Lost? Run `oak agent state --json --compact`.
+- Lost? Run `oak status --json --compact`.
 ```
 
 ## Starting and syncing
@@ -52,8 +52,7 @@ Creates a sibling worktree on a new branch off `main`, sets the description, and
 | Command | Use |
 |---|---|
 | `oak start "<summary>" --json` | Begin a task (`worktree`, `branch`, `pushed`, `push_error`). |
-| `oak agent state --json --compact` | Repo, branch, changes, unpushed state, `recommended_next_commands`. |
-| `oak status --json --compact` | Bounded working-tree status. |
+| `oak status --json --compact` | Branch, bounded working-tree changes, `recommended_next_commands`. |
 | `oak diff --json --hunks --max-bytes N` | Diff with a byte budget. |
 | `oak commit --json`, `oak push --json`, `oak pull --json` | Receipts with next commands. |
 | `oak finish --desc-file <file> --json` | Describe, checkpoint, and publish in one step. |
@@ -80,11 +79,10 @@ Preflights, saves the description, checkpoints dirty files, pushes, and marks th
 If a push reply is lost, `oak finish` / `oak push` exit `6` with `publication_unconfirmed` and no retry command (retrying blindly can duplicate or overwrite work). Inspect first:
 
 ```bash
-oak agent state --refresh --json --compact  # re-reads server; lists interrupted publications
-oak branch show BRANCH --remote --json      # head currently on the server
+oak branch show BRANCH --remote --json  # head currently on the server
 ```
 
-If the server holds your commit, it landed; if it holds the old head, push again. The local interrupted-publication record blocks push/finish advice until cleared with `oak agent publication forget OPERATION_ID --acknowledge-unknown --json` (checking the server does not clear it).
+If the server holds your commit, it landed; if it holds the old head, push again.
 
 ## Keeping a branch mergeable
 

@@ -132,22 +132,6 @@ pub fn run_porcelain(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Show the single preflight document agents can use before acting.
-pub async fn run_agent_state_json(
-    path: &Path,
-    refresh: bool,
-    compact: bool,
-    publication_after: Option<&str>,
-) -> Result<()> {
-    let state =
-        crate::work_state::checkout_agent_state_json(path, refresh, publication_after).await?;
-    if compact {
-        output::print_json(&output::AgentStateCompactJson::from(state))
-    } else {
-        output::print_json(&state)
-    }
-}
-
 fn print_status_json(
     repo: &dyn Repository,
     ctx: &crate::resolve::RepoContext,
@@ -188,22 +172,29 @@ fn print_status_json(
     let progress = crate::work_state::checkout_progress_state(ctx);
     let parent_sync_deferred =
         output::ParentSyncDeferredJson::for_branch(repo, branch_name.as_deref());
+    let mut recommended_next_commands = crate::work_state::status_next_commands(
+        repo,
+        ctx,
+        branch_name.as_deref(),
+        branch.as_ref(),
+        head.as_ref(),
+        !changes.is_empty(),
+        &progress.json,
+    )?;
+    if let Some(deferred) = &parent_sync_deferred {
+        if !recommended_next_commands.contains(&deferred.sync_command) {
+            recommended_next_commands.push(deferred.sync_command.clone());
+        }
+    }
 
     if compact {
         let counts = output::status_change_counts(&changes);
         let change_count = changes.len();
         let changes_omitted = change_count.saturating_sub(output::COMPACT_CHANGE_LIMIT);
         let changes_truncated = changes_omitted > 0;
-        let mut recommended_next_commands = Vec::new();
-        if progress.json.kind.as_deref() == Some("interrupted_update") {
-            recommended_next_commands.extend(progress.json.next_commands.iter().cloned());
-        }
         if changes_truncated {
             recommended_next_commands.push("oak status --json".to_string());
             recommended_next_commands.push("oak status --porcelain".to_string());
-        }
-        if let Some(deferred) = &parent_sync_deferred {
-            recommended_next_commands.push(deferred.sync_command.clone());
         }
         output::print_json(&output::StatusCompactJson {
             schema_version: crate::work_state::SCHEMA_VERSION,
@@ -258,6 +249,7 @@ fn print_status_json(
         merge_in_progress: progress.merge_in_progress,
         sync_in_progress: progress.sync_in_progress,
         progress_state: progress.json,
+        recommended_next_commands,
         identity,
         parent_sync_deferred,
     })

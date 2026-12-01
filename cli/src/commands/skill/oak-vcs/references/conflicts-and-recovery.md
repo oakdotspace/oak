@@ -5,8 +5,8 @@ Every in-progress operation (merge, pull parent-sync) can be inspected, continue
 ## Check current state
 
 ```bash
-oak conflict status [--json]      # in-progress conflicted operation summary
-oak agent state --json --compact  # full state + recommended next commands
+oak conflict status [--json]  # in-progress conflicted operation summary
+oak status --json --compact   # state + recommended next commands
 ```
 
 Exit codes: `3` repo locked · `4` dirty tree or interrupted update · `5` conflicts.
@@ -36,7 +36,7 @@ oak switch -c work --clean  # DISCARDS the edit and starts from fresh main
 ## Interrupted worktree update (process killed mid-write)
 
 If a tree-rewriting command (`oak pull`, `oak merge`, `oak reset`, `oak restore`, `oak sparse`, …) is killed mid-write, `.oak/WORKTREE_UPDATE` records the partial state:
-- `oak status --json`, `oak agent state --json`, and `oak conflict status --json` report `progress_state.kind: "interrupted_update"`, `interrupted_operation`, `detail`, and `next_commands`.
+- `oak status --json` and `oak conflict status --json` report `progress_state.kind: "interrupted_update"`, `interrupted_operation`, `detail`, and `next_commands`.
 - Tree-mutating commands exit `4` with `error.code: "interrupted_worktree_update"`. Read-only commands and `oak fetch` still run.
 
 ```bash
@@ -122,7 +122,7 @@ Every commit on the branch must appear once (`pick` or `drop`). Picks before the
 
 ## Interrupted finish
 
-`oak finish` is a multi-leg saga; JSON reports the phase reached. Explicit rejections may name a retry; unconfirmed publications have a null retry and supply read-only reconciliation commands instead. Work is never dropped. Covered branch-head attempts survive restarts; inspect with `oak agent state --refresh --json --compact`. Observing a state never retires the record automatically.
+`oak finish` is a multi-leg saga; JSON reports the phase reached. Explicit rejections may name a retry; unconfirmed publications have a null retry and supply read-only reconciliation commands instead. Work is never dropped. Before pushing again after an unconfirmed publication, check the server with `oak branch show BRANCH --remote --json`.
 
 ## Escape hatch to git
 

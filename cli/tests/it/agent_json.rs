@@ -8,10 +8,8 @@ use oak_core::{
     Repository, SqliteRepository,
 };
 use serde_json::Value;
-use wiremock::matchers::{header, method, path};
+use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
-
-const AGENT_STATE_SCHEMA_VERSION: i64 = 2;
 
 fn oak(dir: &Path, args: &[&str]) -> Output {
     oak_with_env(dir, args, &[])
@@ -50,50 +48,6 @@ fn fixture_repo() -> tempfile::TempDir {
     std::fs::write(dir.join("tracked.txt"), "base\n").unwrap();
     assert!(oak(dir, &["commit"]).status.success());
     temp
-}
-
-#[test]
-fn agent_state_preserves_malformed_publication_evidence_with_bounded_guidance() {
-    let temp = fixture_repo();
-    let operation_id = uuid::Uuid::new_v4().to_string();
-    let records = temp.path().join(".oak/publication-attempts");
-    std::fs::create_dir(&records).unwrap();
-    std::fs::write(records.join(format!("{operation_id}.json")), b"{not-json").unwrap();
-
-    let out = oak(temp.path(), &["agent", "state", "--json", "--compact"]);
-    assert!(out.status.success(), "{}", stderr(&out));
-    assert!(
-        out.stdout.len() < 16 * 1024,
-        "diagnostic output must stay bounded"
-    );
-    let value: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(value["pending_publication_count"], 1);
-    assert_eq!(value["publication_blocked"], true);
-    assert_eq!(
-        value["pending_publication_diagnostics"][0]["operation_id"],
-        operation_id
-    );
-    assert_eq!(
-        value["pending_publication_diagnostics"][0]["problem"],
-        "malformed"
-    );
-    assert_eq!(
-        value["pending_publication_diagnostics"][0]["owner_liveness"],
-        "unknown"
-    );
-    assert!(
-        value["pending_publication_diagnostics"][0]["operator_action"]
-            .as_str()
-            .unwrap()
-            .contains("will not remove")
-    );
-    assert!(!value["recommended_next_commands"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|command| command
-            .as_str()
-            .is_some_and(|command| command.contains("forget"))));
 }
 
 fn current_branch(dir: &Path) -> String {
@@ -521,25 +475,6 @@ fn link_remote(dir: &Path, server: &MockServer) {
         .unwrap();
 }
 
-fn credential_bearing_remote(server: &MockServer) -> String {
-    let with_userinfo =
-        server
-            .uri()
-            .replacen("http://", "http://QA_LEGACY_USER:QA_LEGACY_PASSWORD@", 1);
-    format!("{with_userinfo}/?access_token=QA_LEGACY_QUERY#QA_LEGACY_FRAGMENT")
-}
-
-fn assert_legacy_remote_secrets_absent(value: &str) {
-    for secret in [
-        "QA_LEGACY_USER",
-        "QA_LEGACY_PASSWORD",
-        "QA_LEGACY_QUERY",
-        "QA_LEGACY_FRAGMENT",
-    ] {
-        assert!(!value.contains(secret), "output leaked {secret}: {value}");
-    }
-}
-
 fn stored_remote(dir: &Path) -> Option<String> {
     SqliteRepository::open(&dir.join(".oak/oak.db"))
         .unwrap()
@@ -712,11 +647,12 @@ fn status_json_compact_bounds_changes_but_preserves_recall_metadata() {
     assert_eq!(compact["changes"].as_array().unwrap().len(), 20);
     assert_eq!(compact["changes_omitted"], 5);
     assert_eq!(compact["changes_truncated"], true);
-    assert_eq!(compact["recommended_next_commands"][0], "oak status --json");
-    assert_eq!(
-        compact["recommended_next_commands"][1],
-        "oak status --porcelain"
-    );
+    let commands = compact["recommended_next_commands"].as_array().unwrap();
+    assert_eq!(commands[0], "oak commit", "{compact}");
+    assert!(commands.iter().any(|command| command == "oak status --json"));
+    assert!(commands
+        .iter()
+        .any(|command| command == "oak status --porcelain"));
     assert!(
         compact.get("progress_state").is_none(),
         "idle compact status should omit default progress_state"
@@ -1197,167 +1133,7 @@ fn setup_hunk_conflict(dir: &Path) {
 }
 
 #[test]
-fn agent_state_json_contains_regular_preflight_state() {
-    let temp = fixture_repo();
-    let dir = temp.path();
-    std::fs::write(dir.join("tracked.txt"), "changed\n").unwrap();
-
-    let json = json_stdout(&oak(dir, &["agent", "state", "--json"]));
-
-    assert_eq!(json["schema_version"], AGENT_STATE_SCHEMA_VERSION);
-    assert_eq!(json["context"], "checkout");
-    assert!(json["branch"].as_str().unwrap().starts_with("tester-"));
-    assert_eq!(json["dirty"], true);
-    assert_eq!(json["changes"][0]["path"], "tracked.txt");
-    assert_eq!(json["recommended_next_commands"][0], "oak commit");
-    assert_eq!(json["recommended_action"]["kind"], "commit");
-    assert_eq!(json["recommended_action"]["command"], "oak commit");
-    assert_eq!(json["recommended_action"]["mutates"], true);
-    assert_eq!(json["recommended_action"]["needs_network"], false);
-    assert_eq!(json["recommended_action"]["confidence"], "high");
-    assert_eq!(
-        json["recommended_action"]["remote_freshness"],
-        "not_configured"
-    );
-    assert_eq!(
-        json["recommended_action"]["blocking_reason"],
-        "no_remote_configured"
-    );
-    assert!(json["recommended_action"]["risk_notes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|note| note == "commit_is_local_checkpoint_only"));
-    assert_eq!(json["local_parent_head"], Value::Null);
-    assert_eq!(json["remote_parent_head"], Value::Null);
-    assert_eq!(json["remote_parent_fetched_at"], Value::Null);
-    assert_eq!(json["current_branch_pushed_head"], Value::Null);
-    assert_eq!(json["current_branch_push_checked"], false);
-    assert_eq!(json["refresh_requested"], false);
-    assert_eq!(json["refresh_supported"], true);
-    assert_eq!(json["refresh_errors"].as_array().unwrap().len(), 0);
-    assert_eq!(json["needs_pull"], false);
-    assert_eq!(json["needs_push"], true);
-    // This fixture is an UNLINKED checkout (no RepoOwner/RepoName/RemoteUrl), so
-    // `oak finish` would push to a remote that does not exist and fail after the
-    // commit already mutated the branch. Finish must be blocked honestly.
-    // Full agent-state schema v2 uses `finish_eligible`; the v1
-    // `can_finish` alias is intentionally no longer emitted.
-    assert!(json.get("can_finish").is_none());
-    assert_eq!(json["blocking_reason"], "no_remote_configured");
-    assert_eq!(json["finish_eligible"], false);
-}
-
-#[test]
-fn agent_state_json_does_not_store_dirty_file_blob() {
-    let temp = fixture_repo();
-    let dir = temp.path();
-
-    let dirty_content = "dirty content unique to agent state no-store regression\n";
-    let dirty_hash = oak_core::hash_bytes(dirty_content.as_bytes());
-    let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
-    assert!(
-        !repo.has_blob(&dirty_hash).unwrap(),
-        "test setup should start without the dirty blob"
-    );
-
-    std::fs::write(dir.join("tracked.txt"), dirty_content).unwrap();
-    let json = json_stdout(&oak(dir, &["agent", "state", "--json"]));
-
-    assert_eq!(json["dirty"], true);
-    assert_eq!(json["changes"][0]["path"], "tracked.txt");
-    assert!(
-        !repo.has_blob(&dirty_hash).unwrap(),
-        "oak agent state --json must not persist dirty working-tree content"
-    );
-}
-
-#[test]
-fn agent_state_json_compact_omits_null_defaults_and_duplicate_finish_alias() {
-    let temp = fixture_repo();
-    let dir = temp.path();
-    std::fs::write(dir.join("tracked.txt"), "changed\n").unwrap();
-
-    let full_out = oak(dir, &["agent", "state", "--json"]);
-    assert!(full_out.status.success(), "stderr: {}", stderr(&full_out));
-    let compact_out = oak(dir, &["agent", "state", "--json", "--compact"]);
-    assert!(
-        compact_out.status.success(),
-        "stderr: {}",
-        stderr(&compact_out)
-    );
-    let compact: Value =
-        serde_json::from_str(&stdout(&compact_out)).expect("compact stdout should be JSON");
-
-    assert!(
-        stdout(&compact_out).len() < stdout(&full_out).len(),
-        "compact output should be smaller\nfull: {}\ncompact: {}",
-        stdout(&full_out),
-        stdout(&compact_out)
-    );
-    assert_eq!(compact["schema_version"], 1);
-    assert_eq!(compact["context"], "checkout");
-    assert_eq!(compact["dirty"], true);
-    assert_eq!(compact["change_count"], 1);
-    assert_eq!(compact["change_counts"]["modified"], 1);
-    assert!(compact.get("changes_omitted").is_none());
-    assert_eq!(compact["changes_truncated"], false);
-    assert_eq!(compact["changes"][0]["path"], "tracked.txt");
-    assert_eq!(compact["finish_eligible"], false);
-    assert_eq!(compact["blocking_reason"], "no_remote_configured");
-    assert_eq!(compact["recommended_next_commands"][0], "oak commit");
-    assert_eq!(compact["recommended_action"]["kind"], "commit");
-    assert_eq!(compact["recommended_action"]["command"], "oak commit");
-    assert_eq!(compact["recommended_action"]["needs_network"], false);
-
-    assert!(compact.get("can_finish").is_none());
-    assert!(compact.get("repo_owner").is_none());
-    assert!(compact.get("remote_url").is_none());
-    assert!(compact.get("local_parent_head").is_none());
-    assert!(compact.get("remote_parent_head").is_none());
-    assert!(compact.get("remote_parent_fetched_at").is_none());
-    assert!(compact.get("current_branch_pushed_head").is_none());
-    assert!(compact.get("current_branch_push_checked").is_none());
-    assert!(compact.get("refresh_requested").is_none());
-    assert!(compact.get("refresh_supported").is_none());
-    assert!(compact.get("refresh_errors").is_none());
-}
-
-#[test]
-fn agent_state_json_compact_bounds_changes_but_preserves_recall_metadata() {
-    let temp = fixture_repo();
-    let dir = temp.path();
-    for i in 0..25 {
-        std::fs::write(dir.join(format!("new-{i:02}.txt")), format!("new {i}\n")).unwrap();
-    }
-
-    let full = json_stdout(&oak(dir, &["agent", "state", "--json"]));
-    assert_eq!(full["changes"].as_array().unwrap().len(), 25);
-
-    let compact = json_stdout(&oak(dir, &["agent", "state", "--json", "--compact"]));
-
-    assert_eq!(compact["schema_version"], 1);
-    assert_eq!(compact["dirty"], true);
-    assert_eq!(compact["change_count"], 25);
-    assert_eq!(compact["change_counts"]["added"], 25);
-    assert_eq!(compact["change_counts"]["modified"], 0);
-    assert_eq!(compact["change_counts"]["deleted"], 0);
-    assert_eq!(compact["change_counts"]["renamed"], 0);
-    assert_eq!(compact["changes"].as_array().unwrap().len(), 20);
-    assert_eq!(compact["changes_omitted"], 5);
-    assert_eq!(compact["changes_truncated"], true);
-
-    let commands = compact["recommended_next_commands"].as_array().unwrap();
-    assert!(commands
-        .iter()
-        .any(|command| command == "oak agent state --json"));
-    assert!(commands
-        .iter()
-        .any(|command| command == "oak status --porcelain"));
-}
-
-#[test]
-fn agent_state_json_recommends_start_for_a_branch_with_no_task() {
+fn status_json_recommends_start_for_a_branch_with_no_task() {
     let temp = tempfile::TempDir::new().unwrap();
     let dir = temp.path();
     assert!(oak(dir, &["init", "."]).status.success());
@@ -1370,23 +1146,24 @@ fn agent_state_json_recommends_start_for_a_branch_with_no_task() {
     repo.set_metadata(MetadataKey::ApiKey, "test-token")
         .unwrap();
 
-    let json = json_stdout(&oak(dir, &["agent", "state", "--json"]));
-
-    assert_eq!(json["recommended_action"]["kind"], "start", "{json}");
+    let json = json_stdout(&oak(dir, &["status", "--json"]));
     assert_eq!(
-        json["recommended_action"]["command"],
-        "oak start \"<summary>\""
+        json["recommended_next_commands"],
+        serde_json::json!(["oak start \"<summary>\""]),
+        "{json}"
     );
-    assert_eq!(json["recommended_action"]["needs_network"], true);
 
     // Once the branch is a described task, finishing it is the next step.
     oak(dir, &["desc", "a task"]);
-    let json = json_stdout(&oak(dir, &["agent", "state", "--json"]));
-    assert_eq!(json["recommended_action"]["kind"], "finish", "{json}");
+    let json = json_stdout(&oak(dir, &["status", "--json"]));
+    assert_eq!(
+        json["recommended_next_commands"][0], "oak finish --desc-file <file> --json",
+        "{json}"
+    );
 }
 
 #[test]
-fn agent_state_json_recommends_finish_first_for_linked_dirty_checkout() {
+fn status_json_recommends_finish_first_for_linked_dirty_checkout() {
     let temp = fixture_repo();
     let dir = temp.path();
     let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
@@ -1399,270 +1176,32 @@ fn agent_state_json_recommends_finish_first_for_linked_dirty_checkout() {
         .unwrap();
     std::fs::write(dir.join("tracked.txt"), "changed\n").unwrap();
 
-    let json = json_stdout(&oak(dir, &["agent", "state", "--json"]));
-
-    let commands = json["recommended_next_commands"].as_array().unwrap();
-    assert_eq!(commands[0], "oak finish --desc-file <file> --json");
-    assert!(commands.iter().any(|cmd| cmd == "oak commit --push"));
-    assert!(commands.iter().any(|cmd| cmd == "oak push"));
-    assert_eq!(json["recommended_action"]["kind"], "finish");
-    assert_eq!(
-        json["recommended_action"]["command"],
-        "oak finish --desc-file <file> --json"
-    );
-    assert_eq!(json["recommended_action"]["needs_network"], true);
-    assert_eq!(json["recommended_action"]["confidence"], "medium");
-    assert!(json["recommended_action"]["risk_notes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|note| note == "finish_will_commit_and_push"));
-}
-
-#[tokio::test]
-async fn agent_state_refresh_uses_remote_branch_head_for_push_state() {
-    let temp = fixture_repo();
-    let dir = temp.path();
-    let branch = current_branch(dir);
-    let head = seed_local_main_from_current_head(dir).to_string();
-    let server = MockServer::start().await;
-
-    let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
-    repo.set_metadata(MetadataKey::RepoOwner, "oak").unwrap();
-    repo.set_metadata(MetadataKey::RepoName, "agent-json")
-        .unwrap();
-    repo.set_metadata(MetadataKey::RemoteUrl, &credential_bearing_remote(&server))
-        .unwrap();
-    repo.set_metadata(MetadataKey::ApiKey, "refresh-bearer-token")
-        .unwrap();
-
-    Mock::given(method("GET"))
-        .and(path("/api/oak/agent-json"))
-        .and(header("authorization", "Bearer refresh-bearer-token"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "head": head,
-            "name": "agent-json",
-            "is_public": true,
-            "owner": "oak"
-        })))
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path(format!("/api/oak/agent-json/branches/{branch}")))
-        .and(header("authorization", "Bearer refresh-bearer-token"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "head": head
-        })))
-        .mount(&server)
-        .await;
-
-    let output = oak(dir, &["agent", "state", "--json", "--refresh"]);
-    let json = json_stdout(&output);
-
-    assert_eq!(json["schema_version"], AGENT_STATE_SCHEMA_VERSION);
-    assert_eq!(json["current_branch_pushed_head"], head);
-    assert_eq!(json["current_branch_push_checked"], true);
-    assert_eq!(json["refresh_requested"], true);
-    assert_eq!(json["refresh_supported"], true);
-    assert_eq!(json["refresh_errors"].as_array().unwrap().len(), 0);
-    assert_eq!(json["needs_push"], false);
-    assert_eq!(json["unpushed_commit_count"], 0);
-    assert_eq!(json["remote_url"], server.uri());
-    assert_legacy_remote_secrets_absent(&stdout(&output));
-    assert_legacy_remote_secrets_absent(&stderr(&output));
-    let receipt = std::fs::read_to_string(dir.join(".oak/LAST_PUSHED_HEAD.json")).unwrap();
-    assert_legacy_remote_secrets_absent(&receipt);
-    assert_eq!(
-        serde_json::from_str::<Value>(&receipt).unwrap()["remote"],
-        server.uri()
-    );
-    assert_eq!(stored_remote(dir).as_deref(), Some(server.uri().as_str()));
-    for request in server.received_requests().await.unwrap() {
-        assert_eq!(request.url.query(), None);
-        assert_legacy_remote_secrets_absent(request.url.as_str());
+    for args in [
+        &["status", "--json"][..],
+        &["status", "--json", "--compact"][..],
+    ] {
+        let json = json_stdout(&oak(dir, args));
+        let commands = json["recommended_next_commands"].as_array().unwrap();
+        assert_eq!(
+            commands[0], "oak finish --desc-file <file> --json",
+            "{json}"
+        );
+        assert!(commands.iter().any(|cmd| cmd == "oak commit --push"));
+        assert!(commands.iter().any(|cmd| cmd == "oak push"));
+        assert!(commands.iter().any(|cmd| cmd == "oak diff --json"));
     }
-    assert!(!json["recommended_next_commands"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|cmd| cmd == "oak push"));
-}
-
-#[tokio::test]
-async fn agent_state_refresh_degrades_when_remote_errors() {
-    let temp = fixture_repo();
-    let dir = temp.path();
-    let branch = current_branch(dir);
-    seed_local_main_from_current_head(dir);
-    let server = MockServer::start().await;
-
-    let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
-    repo.set_metadata(MetadataKey::RepoOwner, "oak").unwrap();
-    repo.set_metadata(MetadataKey::RepoName, "agent-json")
-        .unwrap();
-    repo.set_metadata(MetadataKey::RemoteUrl, &credential_bearing_remote(&server))
-        .unwrap();
-    repo.set_metadata(MetadataKey::ApiKey, "refresh-bearer-token")
-        .unwrap();
-
-    Mock::given(method("GET"))
-        .and(path("/api/oak/agent-json"))
-        .and(header("authorization", "Bearer refresh-bearer-token"))
-        .respond_with(ResponseTemplate::new(503).set_body_string("down"))
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path(format!("/api/oak/agent-json/branches/{branch}")))
-        .and(header("authorization", "Bearer refresh-bearer-token"))
-        .respond_with(ResponseTemplate::new(503).set_body_string("down"))
-        .mount(&server)
-        .await;
-
-    let output = oak(dir, &["agent", "state", "--json", "--refresh"]);
-    let json = json_stdout(&output);
-
-    assert_eq!(json["schema_version"], AGENT_STATE_SCHEMA_VERSION);
-    assert_eq!(json["context"], "checkout");
-    assert_eq!(json["refresh_requested"], true);
-    assert_eq!(json["refresh_supported"], true);
-    assert_eq!(json["current_branch_push_checked"], false);
-    assert_eq!(json["remote_parent_head"], Value::Null);
-    let errors = json["refresh_errors"].as_array().unwrap();
-    assert!(errors
-        .iter()
-        .any(|e| e.as_str().unwrap().contains("remote_parent_head")));
-    assert!(errors
-        .iter()
-        .any(|e| e.as_str().unwrap().contains("current_branch_pushed_head")));
-    assert_eq!(json["remote_url"], server.uri());
-    assert_legacy_remote_secrets_absent(&stdout(&output));
-    assert_legacy_remote_secrets_absent(&stderr(&output));
-    assert!(!dir.join(".oak/LAST_PUSHED_HEAD.json").exists());
-    assert_eq!(stored_remote(dir).as_deref(), Some(server.uri().as_str()));
-    for request in server.received_requests().await.unwrap() {
-        assert_eq!(request.url.query(), None);
-        assert_legacy_remote_secrets_absent(request.url.as_str());
-    }
-}
-
-#[tokio::test]
-async fn agent_state_refresh_persists_sanitized_deleted_branch_tombstone() {
-    let temp = fixture_repo();
-    let dir = temp.path();
-    let branch = current_branch(dir);
-    let head = seed_local_main_from_current_head(dir).to_string();
-    let server = MockServer::start().await;
-    let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
-    repo.set_metadata(MetadataKey::RepoOwner, "oak").unwrap();
-    repo.set_metadata(MetadataKey::RepoName, "agent-json")
-        .unwrap();
-    repo.set_metadata(MetadataKey::RemoteUrl, &credential_bearing_remote(&server))
-        .unwrap();
-    repo.set_metadata(MetadataKey::ApiKey, "refresh-bearer-token")
-        .unwrap();
-
-    Mock::given(method("GET"))
-        .and(path("/api/oak/agent-json"))
-        .and(header("authorization", "Bearer refresh-bearer-token"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "head": head,
-            "name": "agent-json",
-            "is_public": true,
-            "owner": "oak"
-        })))
-        .expect(1)
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path(format!("/api/oak/agent-json/branches/{branch}")))
-        .and(header("authorization", "Bearer refresh-bearer-token"))
-        .respond_with(ResponseTemplate::new(404))
-        .expect(1)
-        .mount(&server)
-        .await;
-
-    let refreshed = oak(dir, &["agent", "state", "--json", "--refresh"]);
-    let refreshed_json = json_stdout(&refreshed);
-    assert_eq!(refreshed_json["needs_push"], true);
-    assert_eq!(refreshed_json["remote_url"], server.uri());
-    assert_legacy_remote_secrets_absent(&stdout(&refreshed));
-    assert_legacy_remote_secrets_absent(&stderr(&refreshed));
-
-    let receipt = std::fs::read_to_string(dir.join(".oak/LAST_PUSHED_HEAD.json")).unwrap();
-    assert_legacy_remote_secrets_absent(&receipt);
-    let receipt_json: Value = serde_json::from_str(&receipt).unwrap();
-    assert_eq!(receipt_json["remote"], server.uri());
-    assert_eq!(receipt_json["head"], Value::Null);
-    assert_eq!(receipt_json["source"], "remote_refresh_cache");
-    assert_eq!(stored_remote(dir).as_deref(), Some(server.uri().as_str()));
-    for request in server.received_requests().await.unwrap() {
-        assert_eq!(request.url.query(), None);
-        assert_legacy_remote_secrets_absent(request.url.as_str());
-    }
-
-    let offline = oak(dir, &["agent", "state", "--json"]);
-    let offline_json = json_stdout(&offline);
-    assert_eq!(offline_json["needs_push"], true);
-    assert_eq!(
-        offline_json["current_branch_push_source"],
-        "remote_refresh_cache"
-    );
-    assert_eq!(offline_json["remote_url"], server.uri());
-    assert_legacy_remote_secrets_absent(&stdout(&offline));
-    assert_legacy_remote_secrets_absent(&stderr(&offline));
 }
 
 #[test]
-fn agent_state_json_reports_finish_eligibility() {
-    let temp = tempfile::TempDir::new().unwrap();
-    let dir = temp.path();
-    assert!(oak(dir, &["init", "."]).status.success());
-    // Link a remote and token so this clean checkout is genuinely finish-eligible.
-    // Without credentials, `oak finish` would fail its preflight before mutating.
-    let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
-    repo.set_metadata(MetadataKey::RepoOwner, "oak").unwrap();
-    repo.set_metadata(MetadataKey::RepoName, "agent-json")
-        .unwrap();
-    repo.set_metadata(MetadataKey::RemoteUrl, "https://oak.example")
-        .unwrap();
-    repo.set_metadata(MetadataKey::ApiKey, "test-token")
-        .unwrap();
-
-    let json = json_stdout(&oak(dir, &["agent", "state", "--json"]));
-
-    assert_eq!(json["schema_version"], AGENT_STATE_SCHEMA_VERSION);
-    assert_eq!(json["context"], "checkout");
-    assert_eq!(json["dirty"], false);
-    assert_eq!(json["unpushed_commit_count"], 0);
-    assert_eq!(json["blocking_reason"], Value::Null);
-    assert!(json.get("can_finish").is_none());
-    assert_eq!(json["finish_eligible"], true);
-    // Eligible, but with no work or description there is no task to finish.
-    assert_eq!(
-        json["recommended_next_commands"][0],
-        "oak start \"<summary>\""
-    );
-    assert_eq!(json["recommended_action"]["kind"], "start");
-}
-
-#[test]
-fn agent_state_json_blocks_finish_for_unlinked_dirty_checkout() {
-    // Regression: an UNLINKED checkout (no RepoOwner/RepoName/RemoteUrl) with work to
-    // finish must NOT report finish_eligible. `oak finish` commits and then pushes;
-    // with no remote the push fails (exit 6) AFTER the commit mutated the branch, so an
-    // agent trusting finish_eligible would get a mutate-then-fail. This mirrors
-    // `agent_state_json_recommends_finish_first_for_linked_dirty_checkout` but unlinked.
+fn status_json_recommends_commit_not_finish_for_unlinked_dirty_checkout() {
+    // `oak finish` commits and then pushes; with no remote the push fails
+    // after the commit, so an unlinked checkout is told to commit instead.
     let temp = fixture_repo();
     let dir = temp.path();
     std::fs::write(dir.join("tracked.txt"), "changed\n").unwrap();
 
-    let json = json_stdout(&oak(dir, &["agent", "state", "--json"]));
+    let json = json_stdout(&oak(dir, &["status", "--json"]));
 
-    assert_eq!(json["dirty"], true);
-    assert!(json.get("can_finish").is_none());
-    assert_eq!(json["finish_eligible"], false);
-    assert_eq!(json["blocking_reason"], "no_remote_configured");
-    // No remote → recommend committing, never `oak finish`.
     let commands = json["recommended_next_commands"].as_array().unwrap();
     assert_eq!(commands[0], "oak commit");
     assert!(!commands
@@ -1671,33 +1210,20 @@ fn agent_state_json_blocks_finish_for_unlinked_dirty_checkout() {
 }
 
 #[test]
-fn agent_state_json_uses_repo_placeholder_for_unlinked_publish_action() {
+fn status_json_uses_repo_placeholder_for_unlinked_publish() {
     let temp = fixture_repo();
     let dir = temp.path();
 
-    let json = json_stdout(&oak(dir, &["agent", "state", "--json"]));
+    let json = json_stdout(&oak(dir, &["status", "--json"]));
 
-    assert_eq!(json["dirty"], false);
-    assert_eq!(json["needs_push"], true);
-    assert_eq!(json["blocking_reason"], "no_remote_configured");
     assert_eq!(
-        json["recommended_next_commands"][0],
-        "oak push --repo <org>/<repo>"
-    );
-    assert_eq!(json["recommended_action"]["kind"], "push");
-    assert_eq!(
-        json["recommended_action"]["command"],
-        "oak push --repo <org>/<repo>"
-    );
-    assert_eq!(json["recommended_action"]["needs_network"], true);
-    assert_eq!(
-        json["recommended_action"]["blocking_reason"],
-        "no_remote_configured"
+        json["recommended_next_commands"][0], "oak push --repo <org>/<repo>",
+        "{json}"
     );
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn agent_state_json_blocks_finish_for_closed_current_branch() {
+async fn status_json_does_not_recommend_finish_for_closed_branch() {
     let temp = fixture_repo();
     let dir = temp.path();
     let server = MockServer::start().await;
@@ -1709,23 +1235,17 @@ async fn agent_state_json_blocks_finish_for_closed_current_branch() {
         repo.close_branch(&branch, None).unwrap();
     }
 
-    let json = json_stdout(&oak(dir, &["agent", "state", "--json"]));
+    let json = json_stdout(&oak(dir, &["status", "--json"]));
 
-    assert_eq!(json["finish_eligible"], false);
-    assert_eq!(json["blocking_reason"], "branch_closed");
-    assert!(!json["recommended_next_commands"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|cmd| cmd.as_str().unwrap().starts_with("oak finish")));
     assert_eq!(
-        json["recommended_action"]["blocking_reason"],
-        "branch_closed"
+        json["recommended_next_commands"],
+        serde_json::json!(["oak start \"<summary>\""]),
+        "{json}"
     );
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn agent_state_json_blocks_finish_for_linked_checkout_without_auth() {
+async fn status_json_recommends_login_for_linked_checkout_without_auth() {
     let temp = fixture_repo();
     let dir = temp.path();
     let server = MockServer::start().await;
@@ -1739,11 +1259,8 @@ async fn agent_state_json_blocks_finish_for_linked_checkout_without_auth() {
     }
     std::fs::write(dir.join("tracked.txt"), "changed without auth\n").unwrap();
 
-    let json = json_stdout(&oak(dir, &["agent", "state", "--json"]));
+    let json = json_stdout(&oak(dir, &["status", "--json"]));
 
-    assert_eq!(json["dirty"], true);
-    assert_eq!(json["finish_eligible"], false);
-    assert_eq!(json["blocking_reason"], "auth_missing");
     let commands = json["recommended_next_commands"].as_array().unwrap();
     assert_eq!(commands[0], format!("oak login --server {}", server.uri()));
     assert!(!commands
@@ -2638,14 +2155,9 @@ async fn finish_json_unconfirmed_push_preserves_state_without_blind_retry() {
         serde_json::json!(["push", "metadata_sync"])
     );
     assert_eq!(json["error"]["finish"]["retry_command"], Value::Null);
-    assert!(json["error"]["message"]
-        .as_str()
-        .unwrap()
-        .contains("durable local operation id"));
     assert_eq!(
         json["error"]["finish"]["manual_recovery_commands"],
         serde_json::json!([
-            "oak agent state --refresh --json --compact",
             format!("oak branch show {branch} --remote --json"),
             "oak status --json"
         ])
@@ -3185,14 +2697,9 @@ async fn commit_push_json_quiet_unconfirmed_publication_preserves_checkpoint() {
     assert_eq!(json["error"]["commit"]["head_before"], head_before.as_str());
     assert_ne!(json["error"]["commit"]["head_after"], head_before.as_str());
     assert_eq!(json["error"]["commit"]["retry_command"], Value::Null);
-    assert!(json["error"]["message"]
-        .as_str()
-        .unwrap()
-        .contains("durable local operation id"));
     assert_eq!(
         json["error"]["commit"]["manual_recovery_commands"],
         serde_json::json!([
-            "oak agent state --refresh --json --compact",
             format!("oak branch show {branch_name} --remote --json"),
             "oak status --json"
         ])
@@ -3239,24 +2746,6 @@ fn finish_rejects_empty_description_before_push() {
         "stderr: {}",
         stderr(&out)
     );
-}
-
-#[test]
-fn agent_state_json_error_uses_structured_envelope() {
-    let temp = tempfile::TempDir::new().unwrap();
-
-    let out = oak(temp.path(), &["agent", "state", "--json"]);
-
-    assert!(!out.status.success());
-    let json: Value = serde_json::from_str(&stdout(&out)).expect("stdout should be valid JSON");
-    assert_eq!(json["schema_version"], 1);
-    assert_eq!(json["error"]["code"], "repo_not_found");
-    assert!(json["error"]["message"]
-        .as_str()
-        .unwrap()
-        .contains("Repository not found"));
-    assert_eq!(json["error"]["conflict_paths"].as_array().unwrap().len(), 0);
-    assert_eq!(json["error"]["recommended_next_commands"][0], "oak init");
 }
 
 #[test]
@@ -6249,7 +5738,7 @@ fn home_directory_is_never_a_repository_root() {
 fn json_only_commands_imply_json() {
     let temp = fixture_repo();
 
-    let out = oak(temp.path(), &["agent", "state", "--compact"]);
+    let out = oak(temp.path(), &["status", "--compact"]);
     assert!(out.status.success(), "stderr={}", stderr(&out));
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(json.get("recommended_next_commands").is_some(), "{json}");

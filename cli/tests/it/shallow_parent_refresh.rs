@@ -1,8 +1,8 @@
 //! Parent (`main`) refresh cost in a shallow worker (fb-526).
 //!
 //! A `oak clone --shallow` worker holds main's head commit and snapshot but
-//! none of its ancestors. Commands that only need main's *head* (`oak switch
-//! -c`, `oak agent state --refresh`) must not walk the whole ancestry chain one
+//! none of its ancestors. Commands that only need main's *head*
+//! (`oak switch -c`) must not walk the whole ancestry chain one
 //! `POST /commits/info` per commit; commands that compute merge bases or that
 //! are advertised as the local-history repair (`oak fetch`, `oak pull`) must
 //! still backfill the complete chain exactly as before.
@@ -233,28 +233,6 @@ async fn switch_create_in_shallow_worker_needs_only_mains_head() {
         requests.len(),
         0,
         "switch -c must not walk main's ancestry: {} commits/info request(s)",
-        requests.len()
-    );
-    assert_eq!(fx.local_ancestor_rows(), 0);
-}
-
-#[tokio::test]
-async fn agent_state_refresh_in_shallow_worker_needs_only_mains_head() {
-    let fx = shallow_fixture().await;
-
-    let out = oak(
-        fx.dir(),
-        &["agent", "state", "--json", "--compact", "--refresh"],
-    );
-    assert_ok(&out);
-    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(json["remote_parent_head"], fx.head.to_string());
-
-    let requests = fx.commit_info_requests().await;
-    assert_eq!(
-        requests.len(),
-        0,
-        "agent state --refresh must not walk main's ancestry: {} commits/info request(s)",
         requests.len()
     );
     assert_eq!(fx.local_ancestor_rows(), 0);

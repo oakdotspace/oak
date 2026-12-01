@@ -14,7 +14,7 @@ Oak's `--json` output is a stable contract for agents and scripts.
 
 ## JSON-only commands
 
-Always emit one JSON document (with or without `--json`), including on failure: `oak agent state`, `oak status --compact`, `oak log --remote`, `oak branch list|show --remote`, `oak branch review`, `oak branch triage`, `oak merge --dry-run`, `oak close --remote`, `oak push --plan`.
+Always emit one JSON document (with or without `--json`), including on failure: `oak status --compact`, `oak log --remote`, `oak branch list|show --remote`, `oak branch review`, `oak branch triage`, `oak merge --dry-run`, `oak close --remote`, `oak push --plan`.
 
 - `oak branch list --remote` and `oak branch triage` default to open branches (`--status closed|all` for others). Remote list caps at 1,000 most recently active (`--limit N`), with `next_cursor` + `--after CURSOR` in `recommended_next_commands`, or `--all` for every page.
 - List commands emit an object, never a bare array: `oak log --json` → `{"schema_version":2,"kind":"log","commits":[…]}`; `oak branch list --json` → `{"schema_version":2,"kind":"branch_list","remote":…,"branches":[…]}`. Commit `description` is the merge branch description on `main`, else first message line, else file count.
@@ -56,13 +56,13 @@ All carry `schema_version`, `kind`, operation fields, and `recommended_next_comm
 
 `oak status --reconcile --json` reconciles then prints status. `oak reset`/`restore` require `-f` under `--json` (no-op reports `changed: false`). `oak switch --json` requires `NAME` or `-c`.
 
-## oak agent state
+## Where am I, what next?
 
 ```bash
-oak agent state --json --compact [--refresh]
+oak status --json --compact
 ```
 
-Preflight "where am I, what next?" document. `--compact` omits null/default fields; `--refresh` re-checks remote state. On an empty undescribed branch, `recommended_action.kind` is `start` (`oak start "<summary>"`).
+Branch, bounded changes, progress state, and `recommended_next_commands` (first choice first; absent when there is nothing to do). It reads local state only: run `oak pull` to pick up `main`. On an empty undescribed branch it recommends `oak start "<summary>"`.
 
 ## Non-interactive discipline
 
@@ -85,7 +85,7 @@ Preflight "where am I, what next?" document. `--compact` omits null/default fiel
 - **Post-push merge check:** `oak push`, `oak commit --push`, and `oak finish` include advisory `merge_check.status` (`clean`, `conflicts` + `conflict_files` + `recommended_next_commands`, or `unknown` + `reason`); conflicts do not fail the exit code.
 - **Large pushes:** commits with >128 new files or >64 MiB new content against servers without `staged_v1` preload blobs in bounded requests then publish once. If neither is supported, exits `6` with `push_capability_unavailable` before mutating (`oak push --plan --json` reports `publication_blocked`, `transport: "unavailable"`).
 - **Transfer counts (`oak push --json`):** `chunks_required`, `chunks_already_present`, `chunks_uploaded`, `bytes_uploaded`. Files <10 MiB are one chunk; larger files use content-defined chunks so edits/resumes upload only unacknowledged chunks. Progress on stderr is off for `--json`/pipes/CI unless `OAK_PROGRESS=always` (`never` silences).
-- **Publication receipts:** offline `oak agent state --json` uses the local pushed-head receipt; `--refresh` authoritatively replaces contradicted evidence. Exit `6` with `publication_unconfirmed` retains a local operation ID across restarts — inspect via `oak agent state --refresh --json --compact` (observation never auto-acknowledges).
+- **Publication receipts:** a successful push records the pushed head locally, so `oak status --json` stops recommending `oak push`. Exit `6` with `publication_unconfirmed` means the reply was lost: check `oak branch show BRANCH --remote --json`, then push again only if the server still holds the old head.
 
 ## Environment variables
 

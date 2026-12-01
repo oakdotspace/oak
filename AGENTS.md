@@ -16,7 +16,7 @@ Core rules:
 - **Local until published:** commits stay local until `oak push`, `oak commit --push`, or `oak finish`.
 - **Prefer `--json`:** payloads include `recommended_next_commands`; failures return one JSON object with `error.code`. Run recommended commands instead of guessing flags.
 - **Non-interactive forms:** use `oak diff --print`/`--stat`/`--json`; always pass a branch name to `oak switch`.
-- **Lost?** Run `oak agent state --json --compact`.
+- **Lost?** Run `oak status --json --compact`.
 
 ## Task workflow (one task = one worktree = one branch)
 
@@ -46,8 +46,9 @@ oak finish --desc-file /tmp/oak-branch-desc.txt --json
 
 `oak finish --json` preflights, sets the description, checkpoints, publishes once,
 and deletes the worktree (follow its recommended `cd` back). If a phase stops, run
-the command named in its JSON; if publication is unconfirmed, run
-`oak agent state --refresh --json --compact`. Do not run `oak merge` unless asked.
+the command named in its JSON; if publication is unconfirmed, check the server
+with `oak branch show <branch> --remote --json` before pushing again. Do not run
+`oak merge` unless asked.
 
 ## Working on Oak source
 

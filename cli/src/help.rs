@@ -145,7 +145,6 @@ pub(crate) fn help_groups() -> Vec<HelpGroup> {
                     "Read the server's files without checking them out",
                 ),
                 ("revert", "Undo a commit, on the server"),
-                ("agent state", "The repo's state and next steps, as JSON"),
             ],
         ),
         (

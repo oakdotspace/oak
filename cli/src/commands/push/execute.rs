@@ -21,12 +21,10 @@ use super::preload::{
     upload_outgoing_chunks,
 };
 use super::publication::{
-    acknowledge_and_finish_publication_attempt, annotate_publication_error, create_remote_repo,
-    fetch_remote_branch_head, prepare_publication_attempt, publication_error_with_operation,
-    publication_reason, publication_reconciliation_context, push_info, push_success, quiet_stdout,
-    reject_and_retire_publication_attempt, self_heal_diverged_push,
-    validate_successful_publication_ack, EndpointPushOutcome, PublicationAttemptInput,
-    PushMergeIntent, RelayedMerge,
+    annotate_publication_error, create_remote_repo, fetch_remote_branch_head, publication_reason,
+    publication_reconciliation_context, push_info, push_success, quiet_stdout,
+    record_publication_receipt, self_heal_diverged_push, validate_successful_publication_ack,
+    EndpointPushOutcome, PushMergeIntent, RelayedMerge,
 };
 use super::transport::{
     outgoing_boundary_parents, outgoing_operation_is_self_contained, publication_max_blobs,
@@ -1417,7 +1415,6 @@ pub(super) async fn push_async_with_endpoint_outcome(
     let blob_count = blobs.len();
     let tree_count = trees.len();
     let t_push = std::time::Instant::now();
-    let mut publication_attempt;
     let mut merge_reply: Option<crate::commands::merge::MergeReply> = None;
     let push_resp: PushResponse = {
         let ordinary_request = PushRequest {
@@ -1468,28 +1465,13 @@ pub(super) async fn push_async_with_endpoint_outcome(
                     .header(reqwest::header::CONTENT_TYPE, content_type),
                 api_key,
             );
-            publication_attempt = prepare_publication_attempt(
-                work_tree,
-                remote,
-                endpoint_path,
-                PublicationAttemptInput {
-                    branch: ordinary_request.branch.as_ref(),
-                    target: intended_published_head.as_ref(),
-                    expected: remote_head.as_ref(),
-                    force,
-                    transport: crate::publication_state::PublicationTransport::Ordinary,
-                    body: &body,
-                    request_url: &request_path,
-                },
-            )?;
             // The body stays for an ordinary retry only while one may follow.
             let sent = if is_push_merge {
                 body.clone()
             } else {
                 std::mem::take(&mut body)
             };
-            // The attempt journal above recorded the body itself; only the
-            // wire form is compressed, and only for a server that has
+            // Only the wire form is compressed, and only for a server that has
             // already read a compressed push body in this process (every
             // server that reads framed bodies does). A framed body's files
             // are compressed already, but its JSON (the trees above all:
@@ -1521,12 +1503,7 @@ pub(super) async fn push_async_with_endpoint_outcome(
             .map_err(|error| annotate_publication_error(error, publication_reconciliation_note))
             {
                 Ok(response) => response,
-                Err(error) => {
-                    return Err(publication_error_with_operation(
-                        error,
-                        publication_attempt.as_ref(),
-                    ));
-                }
+                Err(error) => return Err(error),
             };
             output::vlog(&format!(
                 "push: publication returned {} in {:.3}s",
@@ -1540,26 +1517,21 @@ pub(super) async fn push_async_with_endpoint_outcome(
                 )
             {
                 // A server without push-merges: nothing was published.
-                reject_and_retire_publication_attempt(&mut publication_attempt);
                 output::vlog("push: the server has no push-merge; pushing, then merging");
                 continue;
             }
             if !response.status().is_success() {
                 let status = response.status();
                 if crate::http::publication_status_is_unconfirmed(status) {
-                    return Err(publication_error_with_operation(
-                        crate::http::publication_unconfirmed(
-                            "push publication",
-                            publication_reason(
-                                format!("the server returned HTTP {status}"),
-                                publication_reconciliation_note,
-                            ),
-                            publication_reconciliation_commands,
+                    return Err(crate::http::publication_unconfirmed(
+                        "push publication",
+                        publication_reason(
+                            format!("the server returned HTTP {status}"),
+                            publication_reconciliation_note,
                         ),
-                        publication_attempt.as_ref(),
+                        publication_reconciliation_commands,
                     ));
                 }
-                reject_and_retire_publication_attempt(&mut publication_attempt);
                 let sent = ordinary_request.commits.iter().flat_map(|c| &c.files);
                 return Err(OakError::Server(
                     refusal_text(
@@ -1573,26 +1545,20 @@ pub(super) async fn push_async_with_endpoint_outcome(
             let receipt = crate::http::bounded_publication_body(response)
                 .await
                 .map_err(|reason| {
-                    publication_error_with_operation(
-                        crate::http::publication_unconfirmed(
-                            "push publication",
-                            publication_reason(reason.to_string(), publication_reconciliation_note),
-                            publication_reconciliation_commands.clone(),
-                        ),
-                        publication_attempt.as_ref(),
+                    crate::http::publication_unconfirmed(
+                        "push publication",
+                        publication_reason(reason.to_string(), publication_reconciliation_note),
+                        publication_reconciliation_commands.clone(),
                     )
                 })?;
             let push_resp: PushResponse = serde_json::from_slice(&receipt).map_err(|_| {
-                publication_error_with_operation(
-                    crate::http::publication_unconfirmed(
-                        "push publication",
-                        publication_reason(
-                            "the successful response did not contain a valid receipt",
-                            publication_reconciliation_note,
-                        ),
-                        publication_reconciliation_commands.clone(),
+                crate::http::publication_unconfirmed(
+                    "push publication",
+                    publication_reason(
+                        "the successful response did not contain a valid receipt",
+                        publication_reconciliation_note,
                     ),
-                    publication_attempt.as_ref(),
+                    publication_reconciliation_commands.clone(),
                 )
             })?;
             if is_push_merge {
@@ -1615,32 +1581,25 @@ pub(super) async fn push_async_with_endpoint_outcome(
         t_push.elapsed().as_secs_f64()
     ));
 
-    if let Err(error) = validate_successful_publication_ack(
+    validate_successful_publication_ack(
         &push_resp,
         intended_published_head.as_ref(),
         "push publication",
         &publication_reconciliation_commands,
     )
-    .map_err(|error| annotate_publication_error(error, publication_reconciliation_note))
-    {
-        return Err(publication_error_with_operation(
-            error,
-            publication_attempt.as_ref(),
-        ));
-    }
+    .map_err(|error| annotate_publication_error(error, publication_reconciliation_note))?;
 
     if push_resp.success {
         // Inline blobs are their own single chunks, carried by the request
         // the server just acknowledged.
         transfer_session.record_inline_blobs(inline_blob_count, total_inline_bytes);
-        acknowledge_and_finish_publication_attempt(
-            &mut publication_attempt,
+        record_publication_receipt(
             work_tree,
             remote,
             endpoint_path,
             branch_name,
             intended_published_head.as_ref(),
-        )?;
+        );
         if description_is_published {
             if let Some((name, description)) = &published_description {
                 acknowledge_published_description(
@@ -1667,7 +1626,6 @@ pub(super) async fn push_async_with_endpoint_outcome(
             output::success("Push complete");
         }
     } else {
-        reject_and_retire_publication_attempt(&mut publication_attempt);
         return Err(OakError::ConflictDetected);
     }
 

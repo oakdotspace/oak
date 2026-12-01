@@ -2,7 +2,7 @@
 
 Every public `oak` command, grouped by what it's for. Run `oak <command> --help` for the same information in your terminal; `oak` with no arguments prints a grouped overview.
 
-This page follows the source on `main`, so it can be ahead of the release you have; `oak <command> --help` describes your build. Commands for Oak staff and for recovery (`oak doctor blob`, `oak agent publication`) are listed under Staff and recovery commands.
+This page follows the source on `main`, so it can be ahead of the release you have; `oak <command> --help` describes your build. Commands for Oak staff (`oak doctor blob`) are listed under Staff and recovery commands.
 
 ## Global options
 
@@ -135,7 +135,7 @@ Print a shell-completion script. `--install` writes it to the shell's completion
 oak status [--json [--compact]] [--short | --porcelain] [--reconcile]
 ```
 
-Show modified, added, and deleted files. `--short` / `--porcelain` print Git-compatible short rows; `--json --compact` is bounded output for agents; `--reconcile` applies any pending reconciliation after a remote merge first.
+Show modified, added, and deleted files. `--short` / `--porcelain` print Git-compatible short rows; `--json` adds `recommended_next_commands`, what to run next; `--json --compact` is bounded output for agents; `--reconcile` applies any pending reconciliation after a remote merge first.
 
 ### oak diff
 
@@ -323,14 +323,6 @@ oak conflict take <PATH> (--ours | --theirs) [--json]
 ```
 
 Inspect an in-progress merge or pull conflict, and resolve a file by taking one side of every conflict block. See [Resolving conflicts](merging.md).
-
-### oak agent
-
-```text
-oak agent state --json [--compact] [--refresh] [--publication-after OPERATION_ID]
-```
-
-One JSON document with the repository's state and `recommended_next_commands`. `--refresh` checks the server first, and also re-observes any interrupted publications it lists. `--publication-after OPERATION_ID` continues the bounded page of interrupted-publication records after that operation.
 
 ## Syncing
 
@@ -714,11 +706,3 @@ oak doctor blob HASH --repo ORG/REPO [--depth N [--branch NAME]] [--json]
 ```
 
 Privileged: prove one blob's metadata, chunk mapping, stored objects and affected paths. It needs administrator access to the server; `--depth` bounds how many of a branch's newest commits it inspects.
-
-### oak agent publication forget
-
-```text
-oak agent publication forget OPERATION_ID --acknowledge-unknown --json
-```
-
-Delete one local record of an interrupted publication, without contacting the server, after you accept that its outcome stays unknown. Both `--acknowledge-unknown` and `--json` are required. The record stays until you do this; a read-only check of the server never removes it. It refuses a record owned by a running process. Reconcile first: see [Unconfirmed publications](agents.md).

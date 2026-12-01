@@ -7,8 +7,6 @@ access add	json
 access list	json	
 access rm	json	
 access set	json	
-agent publication forget	json	
-agent state	json	
 auth key create	json	
 auth key list	json	
 auth key rm	json	
