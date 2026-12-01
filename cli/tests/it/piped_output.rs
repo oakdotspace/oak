@@ -2584,31 +2584,6 @@ fn json_error_envelope_into_closed_pipe_stays_quiet() {
     );
 }
 
-/// `oak split` has no editor: without `--plan` it is a usage error naming it.
-#[test]
-fn split_without_a_plan_names_the_flag() {
-    let temp = tempfile::TempDir::new().unwrap();
-    let dir = temp.path();
-    assert!(oak(dir, &["init", "."]).status.success());
-    std::fs::write(dir.join("a.txt"), "one\n").unwrap();
-    assert!(oak(dir, &["commit"]).status.success());
-
-    let out = oak(dir, &["split"]);
-    assert_eq!(
-        out.status.code(),
-        Some(2),
-        "usage error expected\nstdout:\n{}\nstderr:\n{}",
-        stdout(&out),
-        stderr(&out)
-    );
-    assert_eq!(stdout(&out), "");
-    assert!(
-        stderr(&out).contains("--plan"),
-        "the refusal must name the flag:\n{}",
-        stderr(&out)
-    );
-}
-
 // ---------------------------------------------------------------------------
 // Destructive confirmations need BOTH streams, not just a TTY stdin
 // ---------------------------------------------------------------------------

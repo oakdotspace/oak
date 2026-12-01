@@ -105,20 +105,17 @@ oak switch <branch>             # return
 oak restore -s <hash> <path>    # extract one file from an old commit
 ```
 
-## Untangling a branch: oak split
+## Untangling a branch
 
-Split unrelated work off one branch:
+Commits on a branch aren't rewritten. Prevent tangles by doing each independent piece of work in its own worktree (`oak start "<summary>"` or `oak worktree add DIR`). To move unrelated work off a branch afterwards:
 
 ```bash
-oak split --dry-run --plan - <<'EOF'
-pick a1b2c3
-pick d4e5f6
-split docs-cleanup
-pick 778899
-EOF
+oak switch -c docs-cleanup --clean       # new branch off latest main
+oak restore -s <old-branch-head> docs/ -f
+oak commit
 ```
 
-Every commit on the branch must appear once (`pick` or `drop`). Picks before the first `split` rewrite the source branch; each `split NAME` starts a new branch off `main` for subsequent picks. Each segment must stand alone on `main`: a dependent segment conflicts and **nothing is written** (atomic). Always preview with `--dry-run`.
+Then on the original branch, `oak restore -s <main-head> docs/ -f` and `oak commit` to drop those changes there. Check both with `oak diff --branch --stat`.
 
 ## Interrupted finish
 

@@ -245,7 +245,7 @@ fn removed_command_message(args: &[String]) -> Option<String> {
         "mount" => "`oak mount` was removed. For a parallel task, use `oak worktree add DIR` or `oak start \"summary\"`".to_string(),
         "grep" => "`oak grep --remote` was removed. Search a clone instead: `oak clone ORG/REPO --shallow DIR`, then grep there".to_string(),
         "mcp" => "`oak mcp` was removed. Agents with a shell use the CLI and `oak skill install`; others connect to https://oak.space/mcp".to_string(),
-        "histedit" => "`oak histedit` was removed. Use `oak split --plan FILE`".to_string(),
+        "split" | "histedit" => format!("`oak {command}` was removed. Do each part of the work in its own worktree: `oak worktree add DIR`"),
         "watch" => "`oak watch` was removed. Commit with `oak commit` and publish with `oak push`".to_string(),
         "report" => "`oak report` moved: what was done with a mark is its log. Use `oak mark log MARK [COMMIT]`".to_string(),
         "mark" if words.next().map(String::as_str) == Some("report") => {
@@ -643,7 +643,6 @@ fn main() {
         Commands::Open(args) => run::account::open(&cwd, args),
         Commands::Feedback(args) => run::account::feedback(&cwd, &rt, args),
         Commands::Completions(args) => run::account::completions(args),
-        Commands::Split(args) => run::work::split(&cwd, args),
         Commands::Skill(args) => run::account::skill(&cwd, args),
         Commands::Start(args) => run::setup::start(&cwd, &rt, args),
         Commands::Worktree(args) => run::setup::worktree(&cwd, &rt, args),

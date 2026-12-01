@@ -17,7 +17,7 @@ description: >-
 
 1. **No staging area:** `oak commit [PATHS]` checkpoints everything, or only the given paths.
 2. **No commit messages:** `oak commit -m` is refused. The **branch description** (`oak desc "..."` / `oak desc --file F`, `-` for stdin) is the narrative and becomes the squash-merge message on `main`.
-3. **Flat branches:** every branch parents onto `main` (`oak start`, `oak switch -c`). To split a large branch into independent pieces, use `oak split` ([references/conflicts-and-recovery.md](references/conflicts-and-recovery.md#untangling-a-branch-oak-split)).
+3. **Flat branches:** every branch parents onto `main` (`oak start`, `oak switch -c`). Keep independent pieces of work on separate branches, each in its own worktree ([references/conflicts-and-recovery.md](references/conflicts-and-recovery.md#untangling-a-branch)).
 4. **Local until published:** commits stay local until `oak push`, `oak commit --push`, or `oak finish`.
 5. **Server-side squash merge, no server CI:** `oak merge` squashes onto `main`; nothing runs on the server, so test locally first. Deployables use **marks** (named pointers on `main` followed by machines that test, move, and deploy). No `oak ci` or `oak workflow`. See [references/merging.md](references/merging.md).
 6. **No stash:** `oak switch -c` carries dirty files that `main` didn't touch (exits `4` if `main` changed one); `--clean` discards them and starts from fresh `main`.
@@ -79,7 +79,7 @@ On `event: conflicts` (exit `5`), run `recommended_next_commands` (reopen a work
 | merge PR | `oak merge` (server-side squash) |
 | `git restore p` / `git reset --hard` | `oak restore p -f` / `oak reset -f` |
 | `git stash` | `oak switch -c` carries dirty files |
-| `git rebase -i` | `oak split --plan FILE` |
+| `git rebase -i` | none: one worktree per piece of work, or split by hand ([conflicts-and-recovery.md](references/conflicts-and-recovery.md#untangling-a-branch)) |
 | `git worktree add` | `oak start "…"` (or `oak worktree add ../dir`) |
 | `git branch --show-current` | `oak branch --show-current` |
 | inspect branch checkout-free | `oak diff BRANCH`, `oak branch review BRANCH --json` |
@@ -110,6 +110,6 @@ Details: [references/commands.md](references/commands.md#groups-and-path-rules).
 - [references/commands.md](references/commands.md): all commands, flags, clone integrity, groups/path rules, marks, sites, retention.
 - [references/merging.md](references/merging.md): merging, marks, waiting, checkout-free review, landing verification.
 - [references/json-and-automation.md](references/json-and-automation.md): JSON contract, error codes, `oak status --json`, env vars (`oak environment --json`), scripting.
-- [references/conflicts-and-recovery.md](references/conflicts-and-recovery.md): conflicts, interrupted updates, discarding/restoring, `oak split`, git export.
+- [references/conflicts-and-recovery.md](references/conflicts-and-recovery.md): conflicts, interrupted updates, discarding/restoring, splitting a branch by hand, git export.
 
 More: `oak <command> --help`, `oak docs` / `oak docs PAGE` (https://oak.space/oak/oak/docs).

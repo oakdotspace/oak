@@ -114,9 +114,6 @@ Close a branch.
 ### oak ready [NAME] [--off] [--json]
 Mark a branch (default: current) ready to merge at this checkout's head; refused (exit 6) if the server's head differs, so push first. The next push, close or merge clears it; `--off` clears it by hand. A signal only: merging never asks for it. JSON: `branch`, `ready`, `ready_at`, `head`. List ready branches with `oak branch list --ready` (reads the remote; rows carry `ready`).
 
-### oak split --plan FILE|- [--from BRANCH] [--dry-run] [--json]
-Reorder/drop/split commits (`kind: split`, `written`, `branches: [{name, head}]`). Every commit appears once (`pick <hash>`, `drop <hash>`, `split <branch>`). Picks before first `split` rewrite source branch; each `split` starts a new branch off `main` and must stand alone (atomic: conflicts write nothing). Preview with `--dry-run`.
-
 ### oak branch wait [BRANCH] [--timeout SECONDS] [--on-main-move] [--json]
 Wait until pushed branch is `merged`, `closed`, or `conflicts` (exit `5`). Reports `unpublished` if local commits aren't pushed. See [merging.md](merging.md#waiting-until-a-branch-lands).
 

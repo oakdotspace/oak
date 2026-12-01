@@ -72,7 +72,6 @@ mod review_evidence_ergonomics;
 mod shallow_parent_refresh;
 mod sparse;
 mod sparse_restricted;
-mod split;
 mod stalled_server;
 mod subdirectory;
 mod tree_merge;

@@ -442,35 +442,6 @@ pub(super) enum Commands {
     #[command(verbatim_doc_comment)]
     Completions(CompletionsArgs),
 
-    /// Split a branch's commits into separate branches
-    ///
-    /// Commits can also be reordered or dropped. Like `git rebase -i`, with
-    /// a split step, driven by a plan in a file (or `-` for stdin).
-    ///
-    /// A plan is one directive per line (`#` starts a comment). Every commit
-    /// on the branch must appear exactly once as `pick` or `drop`:
-    ///
-    ///   pick <commit>     replay this commit (prefix of the hash is fine)
-    ///   drop <commit>     leave this commit out
-    ///   split <branch>    start a new branch off main; later picks go there
-    ///
-    /// Picks before the first `split` rewrite the source branch in place.
-    /// Split segments are parented on `main`, so each must stand alone on
-    /// `main`; a segment that depends on another conflicts and nothing is
-    /// written. Use `--dry-run` to preview the resulting structure.
-    ///
-    /// Example: keep two commits, carve two off into a new branch:
-    ///
-    ///   oak split --plan - <<'EOF'
-    ///   pick a1b2c3
-    ///   pick d4e5f6
-    ///   split my-feature-docs
-    ///   pick 778899
-    ///   pick aabbcc
-    ///   EOF
-    #[command(verbatim_doc_comment)]
-    Split(SplitArgs),
-
     /// Install the skill that teaches agents to use Oak
     ///
     /// A `SKILL.md` and reference files in the Agent Skills format, for
@@ -1680,23 +1651,6 @@ pub(super) struct CompletionsArgs {
     /// printing it.
     #[arg(long)]
     pub(super) install: bool,
-}
-
-#[derive(Args)]
-pub(super) struct SplitArgs {
-    /// Edit this branch instead of the current one.
-    #[arg(long, value_name = "BRANCH")]
-    pub(super) from: Option<String>,
-    /// The todo-list plan to apply (file path, or `-` for stdin). Required.
-    #[arg(long, value_name = "FILE")]
-    pub(super) plan: Option<String>,
-    /// Print the resulting branch/commit structure without writing anything.
-    #[arg(long)]
-    pub(super) dry_run: bool,
-    /// With --plan: emit one JSON receipt on stdout (the branches the
-    /// plan wrote and their heads; `written: false` for --dry-run).
-    #[arg(long, requires = "plan")]
-    pub(super) json: bool,
 }
 
 #[derive(Args)]

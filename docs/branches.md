@@ -5,7 +5,7 @@ In Oak the branch is the unit of work, not the commit. A branch is one task, oft
 ## How branches work
 
 - **`main` exists only on the server.** There's no local `main`, and the server refuses pushes to it. It changes only when a branch is [merged](merging.md).
-- **Every other branch starts from `main`.** No branch is built on another open branch. `oak pull` keeps a branch current by merging `main` in. To break a large branch into pieces that land separately, use `oak split`.
+- **Every other branch starts from `main`.** No branch is built on another open branch. `oak pull` keeps a branch current by merging `main` in. For pieces of work that should land separately, use one branch each, in its own worktree (`oak start` or [`oak worktree add`](cli.md)).
 - **You always have a branch.** `oak init` and `oak clone` make one named `<you>-<6 hex characters>`, such as `zdgeier-3f2a8b`, so two clones never collide on push. The name comes from your login, or `USER` or `USERNAME`.
 - **Branches are cheap.** Make one per task with `oak start`.
 
@@ -86,25 +86,18 @@ To close several pushed branches only if they haven't moved since you looked, pi
 
 Merging closes a branch. Closing keeps everything, and a closed branch can be reopened from its page on oak.space or through the [API](api.md).
 
-## Reshape a branch with oak split
+## Split a branch by hand
 
-`oak split` is like `git rebase -i`. A plan file lists the branch's commits, and can reorder them, drop some, or send groups of them to new branches of their own, for when one branch did two unrelated things.
+Oak doesn't rewrite a branch's commits. When one branch did two unrelated things, move one of them to a new branch:
 
 ```bash
-oak log --oneline                             # the commits to plan with
-oak split --plan plan.txt                     # on the current branch (--plan - for stdin)
-oak split --plan plan.txt --from big-branch   # on another branch
-oak split --plan plan.txt --dry-run           # print the resulting structure without writing
+oak log --oneline                             # find the head commit of the big branch
+oak switch -c docs-cleanup --clean            # new branch off latest main
+oak restore -s <head> docs/ -f                # bring over the files that belong here
+oak commit
 ```
 
-Every commit on the branch appears once. Picks before the first `split` stay on the branch; the ones after it go to the branch it names:
-
-```text
-pick a1b2c3
-drop d4e5f6
-split my-feature-docs
-pick 778899
-```
+Then remove those changes from the original branch (`oak restore -s <main> docs/ -f` there, using `main`'s head from `oak log --remote`) and commit. Next time, start each piece in its own worktree from the beginning.
 
 ## Branch names
 

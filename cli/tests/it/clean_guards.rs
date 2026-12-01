@@ -1,4 +1,4 @@
-//! `oak switch`, `oak switch -c`, `oak split` and `oak branch --from` guard
+//! `oak switch`, `oak switch -c` and `oak branch --from` guard
 //! against a dirty tree with the tree-hash clean check instead of the status
 //! pipeline. These tests pin what that buys and what it must keep:
 //!
@@ -33,14 +33,12 @@ fn init_repo(dir: &Path) -> SqliteRepository {
     // stays offline.
     repo.store_branch(&oak_core::Branch::new("main".to_string(), None, None))
         .unwrap();
-    for name in ["feature", "topic"] {
-        repo.store_branch(&oak_core::Branch::new(
-            name.to_string(),
-            None,
-            Some("main".to_string()),
-        ))
-        .unwrap();
-    }
+    repo.store_branch(&oak_core::Branch::new(
+        "feature".to_string(),
+        None,
+        Some("main".to_string()),
+    ))
+    .unwrap();
     repo.set_current_branch("feature").unwrap();
     repo
 }
@@ -190,20 +188,6 @@ impl Fixture {
         delete_rows(self.dir(), "blobs", &reverted);
     }
 
-    /// `topic`: two commits on `main`, editing `d2` then `d3`.
-    fn topic(&self) -> [Hash; 2] {
-        let repo = self.repo();
-        let first = with(&self.base_entries, "d2/f0.txt", &blob(&repo, "topic 1\n"));
-        let c1 = commit(&repo, "topic", Some(&self.base), first.clone());
-        let c2 = commit(
-            &repo,
-            "topic",
-            Some(&c1),
-            with(&first, "d3/f0.txt", &blob(&repo, "topic 2\n")),
-        );
-        [c1, c2]
-    }
-
     /// `other`: one commit on `main` editing `d2/f0.txt`.
     fn other(&self) -> Hash {
         let repo = self.repo();
@@ -237,14 +221,6 @@ fn delete_rows(dir: &Path, table: &str, hash: &Hash) {
         )
         .unwrap();
     assert_eq!(deleted, 1, "{table} row {hash} should exist");
-}
-
-/// Write a split plan outside the working tree (inside it, the plan file
-/// would itself be untracked work).
-fn plan_file(plans: &TempDir, text: &str) -> String {
-    let path = plans.path().join("plan.txt");
-    fs::write(&path, text).unwrap();
-    path.to_str().unwrap().to_string()
 }
 
 fn current_branch(fx: &Fixture) -> Option<String> {
@@ -345,105 +321,6 @@ fn switch_create_refuses_a_dirty_tree_it_cannot_plan_from() {
         assert_eq!(fx.read("d1/f0.txt"), "branch\n");
         assert_eq!(fx.read("legacy/old.txt"), "legacy\n");
     });
-}
-
-/// Splitting another branch never touches the working tree, so HEAD's
-/// missing data can't matter; the old status guard refused it anyway.
-#[test]
-fn split_of_another_branch_runs_without_reading_head() {
-    let fx = Fixture::new();
-    let [c1, c2] = fx.topic();
-    fx.forget_legacy();
-    let plans = TempDir::new().unwrap();
-    let plan = plan_file(&plans, &format!("pick {c1}\nsplit part2\npick {c2}\n"));
-
-    oak_cli::commands::split::run(fx.dir(), Some("topic"), Some(&plan), false).unwrap();
-
-    let repo = fx.repo();
-    let topic = repo.get_branch_head("topic").unwrap().unwrap();
-    assert_eq!(
-        topic, c1,
-        "the first pick replays onto the same base unchanged"
-    );
-    let part2 = repo.get_branch_head("part2").unwrap().unwrap();
-    let part2 = repo.get_commit(&part2).unwrap().unwrap();
-    assert_eq!(part2.parent_hash.as_ref(), Some(&fx.base));
-    assert_eq!(repo.get_head().unwrap(), Some(fx.feature[1].clone()));
-    assert_eq!(fx.read("legacy/old.txt"), "legacy\n");
-}
-
-/// Splitting the checked-out branch moves the working tree to the new tip.
-/// Dropping the commit that added `legacy` leaves a tip that doesn't need
-/// HEAD's missing data, so the split runs.
-#[test]
-fn split_in_place_runs_without_reading_head() {
-    let fx = Fixture::new();
-    let [first, second] = fx.feature.clone();
-    fx.forget_legacy();
-    let plans = TempDir::new().unwrap();
-    let plan = plan_file(&plans, &format!("pick {first}\ndrop {second}\n"));
-
-    oak_cli::commands::split::run(fx.dir(), None, Some(&plan), false).unwrap();
-
-    let repo = fx.repo();
-    let tip = repo.get_branch_head("feature").unwrap().unwrap();
-    assert_eq!(tip, first);
-    assert_eq!(repo.get_head().unwrap(), Some(first));
-    assert_eq!(fx.read("d1/f0.txt"), "branch\n");
-    assert!(!fx.dir().join("legacy").exists());
-}
-
-#[test]
-fn split_guard_refuses_untracked_and_edited_files() {
-    Fixture::each_dirty(|fx, path, content| {
-        let [first, second] = fx.feature.clone();
-        let plans = TempDir::new().unwrap();
-        let plan = plan_file(
-            &plans,
-            &format!("pick {first}\nsplit part2\npick {second}\n"),
-        );
-        let err = oak_cli::commands::split::run(fx.dir(), None, Some(&plan), false)
-            .expect_err("a dirty tree refuses the split");
-        assert!(matches!(err, OakError::UncommittedChanges), "got {err:?}");
-        let repo = fx.repo();
-        assert_eq!(repo.get_branch_head("feature").unwrap(), Some(second));
-        assert!(repo.get_branch("part2").unwrap().is_none());
-        assert_eq!(fx.read(path), content);
-    });
-}
-
-/// The clean check no longer fails on a missing HEAD blob, and split moves
-/// refs before the working tree. So it checks the blobs the move to the new
-/// tip writes first: a missing one stops it before any ref, row or file
-/// moves. Here the tip keeps only the second commit, so the move reverts
-/// `d1/f0.txt` to `main`'s version, whose blob is gone.
-#[test]
-fn split_in_place_checks_the_new_tips_blobs_before_moving_refs() {
-    let fx = Fixture::new();
-    let [first, second] = fx.feature.clone();
-    fx.forget_reverted_blob();
-    let plans = TempDir::new().unwrap();
-    let plan = plan_file(
-        &plans,
-        &format!("pick {second}\nsplit part2\npick {first}\n"),
-    );
-
-    let err = oak_cli::commands::split::run(fx.dir(), None, Some(&plan), false)
-        .expect_err("a missing blob stops the split");
-    assert!(
-        matches!(err, OakError::IncompleteBlobData { .. }),
-        "got {err:?}"
-    );
-
-    let repo = fx.repo();
-    assert_eq!(
-        repo.get_branch_head("feature").unwrap(),
-        Some(second.clone())
-    );
-    assert_eq!(repo.get_head().unwrap(), Some(second));
-    assert!(repo.get_branch("part2").unwrap().is_none());
-    assert_eq!(fx.read("d1/f0.txt"), "branch\n");
-    assert_eq!(fx.read("legacy/old.txt"), "legacy\n");
 }
 
 #[test]

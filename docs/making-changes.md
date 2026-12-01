@@ -77,7 +77,7 @@ oak reset                     # discard every uncommitted change (asks first; -f
 oak reset src/                # …or only under a path
 ```
 
-`oak switch -d <hash>` puts the working tree at an earlier checkpoint, and `oak switch -c` from there starts a new branch. `oak split` drops, reorders or splits a branch's commits into separate branches, like `git rebase -i`.
+`oak switch -d <hash>` puts the working tree at an earlier checkpoint, and `oak switch -c` from there starts a new branch.
 
 ## Ignore files
 

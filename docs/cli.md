@@ -279,14 +279,6 @@ oak ready [NAME] [--off] [--json]
 
 Mark a branch (default: the current one) ready to merge, at the head this checkout has. The server refuses if that isn't the branch's head there, so push first. The next push clears it, and so do closing and merging. `oak finish` marks the branch ready once everything is published. `--off` clears it. It is a signal for whoever reads the branch list (`oak branch list --ready`, the Branches tab); merging never asks for it.
 
-### oak split
-
-```text
-oak split --plan <FILE> [--from BRANCH] [--dry-run]
-```
-
-Reorder or drop a branch's commits, or split them into separate branches as `--plan` says: a todo list in a file, or `-` for stdin. See [Branches](branches.md).
-
 ### oak finish
 
 ```text

@@ -155,7 +155,6 @@ sparse disable	json
 sparse list	json	
 sparse remove	json	
 sparse set	json	
-split	json	
 start	json	
 status	json	
 switch	json	

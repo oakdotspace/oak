@@ -50,7 +50,6 @@ All carry `schema_version`, `kind`, operation fields, and `recommended_next_comm
 | `oak pull --continue --json` | `pull_continue` | `branch`, `parent`, `head`, `checkout_branch` |
 | `oak reset [PATH] -f --json` | `reset` | `changed`, `reverted`, `deleted` (≤200 each), `reverted_count`, `deleted_count`, `paths_truncated` |
 | `oak restore [PATHS] -f --json` | `restore` | same as `reset` |
-| `oak split --plan FILE --json` | `split` | `branch`, `dry_run`, `written`, `branches` (`name`, `head`) |
 | `oak whoami --json` | `whoami` | `remote`, `username`, `device` (`name`, `fingerprint`) |
 | `oak sparse set\|add\|remove\|disable --json` | `sparse` | `sparse`, `paths` |
 

@@ -1,5 +1,4 @@
-//! `oak switch`, `oak switch -c`, in-place `oak split` and `oak branch
-//! --from` move the working tree by tree diff once their dirty guard has
+//! `oak switch`, `oak switch -c` and `oak branch --from` move the working tree by tree diff once their dirty guard has
 //! proved it holds HEAD's snapshot, the way `oak merge` and `oak pull`'s
 //! fast-forward do. These tests pin what that buys and what it keeps:
 //!
@@ -129,8 +128,6 @@ struct Fixture {
     temp: TempDir,
     base: Hash,
     base_entries: Vec<ManifestEntry>,
-    /// `feature`'s commits, oldest first.
-    feature: [Hash; 2],
 }
 
 impl Fixture {
@@ -165,7 +162,6 @@ impl Fixture {
             temp,
             base,
             base_entries,
-            feature: [first, second],
         }
     }
 
@@ -255,14 +251,6 @@ impl Fixture {
             "nothing read or fetched d5"
         );
     }
-}
-
-/// Write a split plan outside the working tree (inside it, the plan file
-/// would itself be untracked work).
-fn plan_file(plans: &TempDir, text: &str) -> String {
-    let path = plans.path().join("plan.txt");
-    fs::write(&path, text).unwrap();
-    path.to_str().unwrap().to_string()
 }
 
 #[test]
@@ -361,32 +349,6 @@ fn switch_create_moves_by_diff_without_reading_untouched_directories() {
     );
     assert_eq!(fx.read("d1/f0.txt"), "d1f0\n");
     assert!(!fx.exists("legacy"));
-    fx.assert_untouched(&d5);
-    fx.assert_unseen_extras_survive();
-}
-
-/// In-place `oak split` moves the tree to the rewritten tip by the diff from
-/// the old one. Dropping the first commit reverts `d1/f0.txt` and keeps
-/// `legacy/old.txt`.
-#[test]
-fn split_in_place_moves_by_diff_without_reading_untouched_directories() {
-    let fx = Fixture::new();
-    let [first, second] = fx.feature.clone();
-    let d5 = fx.forget_untouched();
-    let _socket = fx.add_unseen_extras();
-    let plans = TempDir::new().unwrap();
-    let plan = plan_file(&plans, &format!("drop {first}\npick {second}\n"));
-
-    oak_cli::commands::split::run(fx.dir(), None, Some(&plan), false).unwrap();
-
-    let repo = fx.repo();
-    let tip = repo.get_branch_head("feature").unwrap().unwrap();
-    assert_ne!(tip, second);
-    assert_eq!(repo.get_head().unwrap(), Some(tip.clone()));
-    let tip = repo.get_commit(&tip).unwrap().unwrap();
-    assert_eq!(tip.parent_hash.as_ref(), Some(&fx.base));
-    assert_eq!(fx.read("d1/f0.txt"), "d1f0\n");
-    assert_eq!(fx.read("legacy/old.txt"), "legacy\n");
     fx.assert_untouched(&d5);
     fx.assert_unseen_extras_survive();
 }

@@ -35,7 +35,7 @@ Oak has repositories, branches, push, pull and diff, but some of git's defaults 
 | `git branch --show-current` | `oak branch --show-current` | |
 | `git branch -d <b>` | `oak close <b>` | A closed branch can be reopened from its page. |
 | `git merge` / "Squash and merge" | `oak merge` | Server-side squash onto `main`. |
-| `git rebase -i` | `oak split --plan FILE` | Reorder, drop, or split a branch's commits into separate branches. |
+| `git rebase -i` | none | Branch commits aren't rewritten; they're squashed on merge. To keep pieces of work apart, do each in its own worktree. To split a branch afterwards, see [Branches](branches.md). |
 | `git restore <path>` | `oak restore <path>` | `-s <commit>` to restore from elsewhere. |
 | `git reset --hard` | `oak reset` | Discards uncommitted changes. |
 | `git log` | `oak log` | `-S` / `-G` pickaxe search work as in Git. |

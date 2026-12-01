@@ -120,7 +120,6 @@ pub(crate) fn help_groups() -> Vec<HelpGroup> {
                 ("finish", "Describe, checkpoint and publish a branch"),
                 ("merge", "Squash-merge a branch onto main"),
                 ("close", "Close a branch without merging it"),
-                ("split", "Split a branch's commits into separate branches"),
                 ("worktree", "Make and manage parallel checkouts"),
             ],
         ),

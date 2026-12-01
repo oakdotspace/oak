@@ -449,7 +449,7 @@ fn commands_that_gained_json_print_one_truthful_receipt() {
 }
 
 #[test]
-fn init_and_split_print_one_receipt_of_what_they_wrote() {
+fn init_prints_one_receipt_of_what_it_wrote() {
     let dir = tempfile::tempdir().unwrap();
     let output = oak(dir.path(), &["init", "--json"]);
     assert!(output.status.success(), "{output:?}");
@@ -466,70 +466,6 @@ fn init_and_split_print_one_receipt_of_what_they_wrote() {
     assert_eq!(
         assert_one_error_document(&output, "oak init --json (again)")["code"],
         "repo_already_exists"
-    );
-
-    std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
-    assert!(oak(dir.path(), &["commit"]).status.success());
-    std::fs::write(dir.path().join("b.txt"), "two\n").unwrap();
-    assert!(oak(dir.path(), &["commit"]).status.success());
-    let log = json_stdout(&oak(dir.path(), &["log", "--json"]), "log");
-    let commits: Vec<String> = log
-        .as_array()
-        .or_else(|| log["commits"].as_array())
-        .expect("log entries")
-        .iter()
-        .map(|entry| entry["hash"].as_str().unwrap().to_string())
-        .collect();
-    assert_eq!(commits.len(), 2, "{log}");
-    // Oldest first: keep the first commit, move the second to a new branch.
-    // The plan lives outside the repository so the tree stays clean.
-    let plans = tempfile::tempdir().unwrap();
-    let plan_path = plans.path().join("plan.txt");
-    std::fs::write(
-        &plan_path,
-        format!(
-            "pick {}\nsplit contract-split\npick {}\n",
-            commits[1], commits[0]
-        ),
-    )
-    .unwrap();
-    let plan_arg = plan_path.to_str().unwrap();
-
-    let output = oak(
-        dir.path(),
-        &["split", "--plan", plan_arg, "--dry-run", "--json"],
-    );
-    let dry = json_stdout(&output, "oak split --dry-run --json");
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(dry["kind"], "split");
-    assert_eq!(dry["written"], false);
-    assert_eq!(dry["branches"], serde_json::json!([]));
-
-    let output = oak(dir.path(), &["split", "--plan", plan_arg, "--json"]);
-    assert!(output.status.success(), "{output:?}");
-    let receipt = json_stdout(&output, "oak split --json");
-    assert_eq!(receipt["written"], true);
-    let branches = receipt["branches"].as_array().unwrap();
-    assert_eq!(branches.len(), 2, "{receipt}");
-    assert!(branches.iter().any(|b| b["name"] == "contract-split"));
-    // Each reported head is that branch's head now.
-    for branch in branches {
-        let shown = json_stdout(
-            &oak(
-                dir.path(),
-                &["branch", "show", branch["name"].as_str().unwrap(), "--json"],
-            ),
-            "branch show",
-        );
-        assert_eq!(shown["head"], branch["head"], "{shown}");
-    }
-
-    // `--json` without `--plan` is a usage error document (the editor cannot run).
-    let output = oak(dir.path(), &["split", "--json"]);
-    assert_eq!(output.status.code(), Some(2));
-    assert_eq!(
-        assert_one_error_document(&output, "oak split --json")["code"],
-        "invalid_argument"
     );
 }
 

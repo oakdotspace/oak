@@ -843,8 +843,7 @@ impl WorktreeHolds {
 }
 
 /// Moving the working tree to another snapshot (`oak switch`, `oak switch
-/// -c`, in-place `oak split`, `oak branch --from`), planned before any ref
-/// moves.
+/// -c`, `oak branch --from`), planned before any ref moves.
 ///
 /// When the tree is known to hold a snapshot, the move writes only the files
 /// that differ from it and removes the ones the target dropped. The two

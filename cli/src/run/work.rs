@@ -252,42 +252,6 @@ pub(crate) fn conflict(cwd: &Path, args: ConflictArgs) -> oak_core::Result<()> {
     }
 }
 
-pub(crate) fn split(cwd: &Path, args: SplitArgs) -> oak_core::Result<()> {
-    let SplitArgs {
-        from,
-        plan,
-        dry_run,
-        json,
-    } = args;
-
-    if json {
-        output::route_narration_to_stderr();
-    }
-    commands::split::run_reporting(cwd, from.as_deref(), plan.as_deref(), dry_run).and_then(
-        |outcome| {
-            if !json {
-                return Ok(());
-            }
-            print_receipt(
-                "split",
-                serde_json::json!({
-                    "branch": outcome.branch,
-                    "dry_run": dry_run,
-                    "written": outcome.written,
-                    "branches": outcome
-                        .branches
-                        .iter()
-                        .map(|(name, head)| serde_json::json!({"name": name, "head": head}))
-                        .collect::<Vec<_>>(),
-                    "recommended_next_commands": [
-                        oak_cli::contract::NextCommand::StatusJsonCompact.render()
-                    ],
-                }),
-            )
-        },
-    )
-}
-
 pub(crate) fn sparse(
     cwd: &Path,
     rt: &Runtime,
