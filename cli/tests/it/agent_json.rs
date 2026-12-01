@@ -649,7 +649,9 @@ fn status_json_compact_bounds_changes_but_preserves_recall_metadata() {
     assert_eq!(compact["changes_truncated"], true);
     let commands = compact["recommended_next_commands"].as_array().unwrap();
     assert_eq!(commands[0], "oak commit", "{compact}");
-    assert!(commands.iter().any(|command| command == "oak status --json"));
+    assert!(commands
+        .iter()
+        .any(|command| command == "oak status --json"));
     assert!(commands
         .iter()
         .any(|command| command == "oak status --porcelain"));

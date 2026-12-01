@@ -9,6 +9,24 @@ fn help_for(args: &[&str]) -> String {
     String::from_utf8(output.stdout).expect("utf-8 help")
 }
 
+/// What Tab offers for the last of `words`, as the fish script asks for it
+/// (one `value<TAB>help` per line). Values only.
+fn completion_values(words: &[&str]) -> Vec<String> {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_oak"))
+        .arg("--")
+        .args(words)
+        .env("COMPLETE", "fish")
+        .env("OAK_NO_UPDATE_CHECK", "1")
+        .output()
+        .expect("run oak completion");
+    assert!(output.status.success(), "{words:?} failed");
+    String::from_utf8(output.stdout)
+        .expect("utf-8 completions")
+        .lines()
+        .map(|line| line.split('\t').next().unwrap_or_default().to_string())
+        .collect()
+}
+
 /// Help text with its wrapping undone (every run of whitespace becomes one
 /// space), so a phrase can be found wherever the terminal width broke it.
 fn unwrapped(help: &str) -> String {
@@ -263,7 +281,9 @@ fn removed_and_moved_commands_name_their_replacement() {
         .contains("oak refs"));
 
     let help = help_for(&[]);
-    let completions = help_for(&["completions", "bash"]);
+    let top = completion_values(&["oak", ""]);
+    let doctor = completion_values(&["oak", "doctor", ""]);
+    let branch = completion_values(&["oak", "branch", ""]);
     for removed in [
         "checkout",
         "rev-parse",
@@ -282,14 +302,14 @@ fn removed_and_moved_commands_name_their_replacement() {
             "{removed} in help:\n{help}"
         );
         assert!(
-            !completions.contains(&format!("oak,{removed})")),
+            !top.iter().any(|v| v == removed),
             "{removed} in completions"
         );
     }
-    assert!(!completions.contains("oak__subcmd__branch,close)"));
+    assert!(!branch.iter().any(|v| v == "close"));
     for moved in ["file", "blob", "compact"] {
         assert!(
-            completions.contains(&format!("oak__subcmd__doctor,{moved})")),
+            doctor.iter().any(|v| v == moved),
             "doctor {moved} missing from completions"
         );
     }

@@ -427,6 +427,13 @@ fn checkout_has_configured_remote(cwd: &std::path::Path) -> bool {
 }
 
 fn main() {
+    // A shell asking for completions (`COMPLETE=zsh oak -- oak clone za`):
+    // answer and exit before anything else runs, so Tab stays fast.
+    clap_complete::CompleteEnv::with_factory(run::account::completion_command)
+        .var(run::account::COMPLETE_VAR)
+        .shells(run::account::completion_shells())
+        .complete();
+
     let args: Vec<String> = std::env::args().collect();
     // Internal: the background half of removing a worktree.
     if oak_cli::removed_worktrees::sweep_requested(&args) {

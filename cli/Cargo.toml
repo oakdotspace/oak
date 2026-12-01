@@ -39,7 +39,7 @@ oak-core = { workspace = true, features = ["crypt"] }
 # `max_term_width` on `Cli`) instead of letting long lines run on.
 clap = { workspace = true, features = ["color", "wrap_help"] }
 # Generates the shell-completion scripts emitted by `oak completions <shell>`.
-clap_complete = { workspace = true }
+clap_complete = { workspace = true, features = ["unstable-dynamic"] }
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true

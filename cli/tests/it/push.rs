@@ -2233,8 +2233,7 @@ async fn push_json_reports_the_exact_published_head() {
     let state: serde_json::Value = serde_json::from_slice(&state.stdout).unwrap();
     assert!(!recommends_push(&state), "{state}");
     assert_eq!(
-        state["recommended_next_commands"][0],
-        "oak finish --desc-file <file> --json",
+        state["recommended_next_commands"][0], "oak finish --desc-file <file> --json",
         "{state}"
     );
 

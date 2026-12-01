@@ -125,7 +125,7 @@ oak completions <bash | zsh | fish | elvish | powershell>
 oak completions --install [bash | zsh | fish]
 ```
 
-Print a shell-completion script. `--install` writes it to the shell's completions directory instead (the shell comes from `$SHELL` if not named) and prints any startup-file line the shell still needs. See [Shell completion](install.md).
+Print a shell-completion script. `--install` writes it to the shell's completions directory instead (the shell comes from `$SHELL` if not named) and prints any startup-file line the shell still needs. Tab completes org and repo names from the server too (`oak clone zach/<Tab>`). See [Shell completion](install.md).
 
 ## Working tree
 

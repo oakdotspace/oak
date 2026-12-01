@@ -424,6 +424,7 @@ pub mod hydrate;
 pub mod import;
 pub mod init;
 pub mod integrity;
+pub mod name_completion;
 // Shared key bindings for the full-screen viewers (`oak log`, `oak diff`).
 pub mod api_keys;
 pub mod authorship;

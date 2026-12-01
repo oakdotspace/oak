@@ -41,6 +41,7 @@ mod main_head_stub;
 mod materialize;
 mod merge_json_framing;
 mod metadata_sync_outcomes;
+mod name_completion;
 mod pages_site;
 mod pinned_detached_clone;
 mod piped_output;

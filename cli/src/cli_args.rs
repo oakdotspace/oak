@@ -434,6 +434,10 @@ pub(super) enum Commands {
     /// file is missing a line the shell needs to load the script, Oak prints
     /// that line; it never edits startup files itself.
     ///
+    /// The script asks oak itself what to offer, so org and repo names
+    /// (`oak clone zach/<Tab>`) come from the server, cached for five
+    /// minutes in ~/.config/oak/completion-cache.json.
+    ///
     /// elvish and powershell can be printed but not installed.
     #[command(verbatim_doc_comment)]
     Completions(CompletionsArgs),

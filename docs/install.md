@@ -72,6 +72,8 @@ This writes the completion script for your shell (from `$SHELL`, or name it: `oa
 
 To print the script instead, give the shell name: `oak completions zsh`. `elvish` and `powershell` can be printed this way too.
 
+The script asks `oak` itself what to offer, so Tab also completes org and repo names from the server: `oak clone <Tab>` lists orgs, `oak clone zach/<Tab>` lists that org's repos, and the same works for `--repo` and `--org`. The list is the repos you can see on `OAK_REMOTE`, else this checkout's remote, else oak.space. It's kept for five minutes in `~/.config/oak/completion-cache.json`, and offline Tab offers what's cached. A script installed by an older oak doesn't do this; run `oak completions --install` again.
+
 ## Teach your agent
 
 If you use a coding agent, install the bundled skill in each repo you work in:

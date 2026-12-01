@@ -110,11 +110,40 @@ pub struct RepoListJson {
     pub recommended_next_commands: Vec<String>,
 }
 
+/// One repository the caller can see, as Tab completion keeps it.
+pub(crate) struct VisibleRepo {
+    /// The owning org; `None` from servers that leave it out for your own.
+    pub owner: Option<String>,
+    pub name: String,
+    pub description: Option<String>,
+}
+
+/// `GET /api/repos` reduced to names, bounded by `timeout`, for Tab
+/// completion.
+pub(crate) async fn fetch_visible_repos(
+    remote: &str,
+    token: Option<&str>,
+    timeout: std::time::Duration,
+) -> Result<Vec<VisibleRepo>> {
+    Ok(fetch_repo_rows(remote, token, timeout)
+        .await?
+        .into_iter()
+        .map(|row| VisibleRepo {
+            owner: row.owner,
+            name: row.name,
+            description: row.description,
+        })
+        .collect())
+}
+
 /// Fetch `GET /api/repos` with the caller's effective credential. The body is
 /// bounded; 401/403 surface as the typed [`OakError::AuthRequired`].
-async fn fetch_repo_rows(remote: &str, token: Option<&str>) -> Result<Vec<RepoListWireRow>> {
+async fn fetch_repo_rows(
+    remote: &str,
+    token: Option<&str>,
+    timeout: std::time::Duration,
+) -> Result<Vec<RepoListWireRow>> {
     let client = crate::http::api_client();
-    let timeout = crate::http::read_only_probe_timeout();
     let mut request = client
         .get(format!("{remote}/api/repos"))
         .query(&[("sort", "name")])
@@ -177,7 +206,12 @@ pub async fn list_json(remote: &str, org: Option<&str>, limit: usize) -> Result<
     let remote = remote.trim_end_matches('/').to_string();
     let limit = limit.clamp(1, REPO_LIST_MAX_LIMIT);
     let token = super::credentials::effective_token(&remote);
-    let rows = fetch_repo_rows(&remote, token.as_deref()).await?;
+    let rows = fetch_repo_rows(
+        &remote,
+        token.as_deref(),
+        crate::http::read_only_probe_timeout(),
+    )
+    .await?;
     // Everything printed uses the remote without any URL userinfo.
     let remote = crate::http::redact_url_userinfo(&remote);
     let mut repos: Vec<RepoListEntryJson> = rows
