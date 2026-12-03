@@ -4,17 +4,17 @@ Version control for agents.
 
 ## What's different
 
-Large companies built their own version control to keep their monorepos
-workable: Google's Piper, Meta's Mononoke, OpenAI's Pando, Anthropic's Scion.
-Some publish a client, but none offers a server you can run yourself or sign
-up for. Oak is open source, client and server, and hosted at oak.space.
+Google, Meta, OpenAI and Anthropic built their own version control (Piper,
+Mononoke, Pando, Scion) to scale their monorepos. Some publish a client, but none
+offers a server you can run yourself or sign up for. Oak is an open source
+client and server that you can use on oak.space or on your own.
 
-- **Scale.** One repository can hold a whole company's code and history. Clone [shallow](docs/sparse-clones.md) or only the folders you need, and keep large files as ordinary files.
-- **Access control inside a monorepo.** [Groups](docs/groups.md) get access to a repository, and [path rules](docs/path-permissions.md) narrow it folder by folder: who can read, write or own each part.
-- **Trunk-based development.** Every branch starts from the latest `main` and lands as one squash merge. `oak commit` checkpoints without a message, and the branch description becomes the merge message. Each task gets its own worktree, so parallel agents don't collide.
-- **Git interop.** Import with `oak clone <git-url>` or `oak init --import-git`, keep a GitHub repository in step, or write the history out with `oak export`. See [git](docs/git.md).
+- **[Scale](docs/benchmarks.md).** One repository can hold a whole company's code and history. Clone only the files and history you need. Keep large files [as ordinary files](docs/internals.md#chunks), rather than pointers or promisors.
+- **[Access control](docs/path-permissions.md) inside a monorepo.** [Groups](docs/groups.md) get access to a repository, and [path rules](docs/path-permissions.md) narrow it folder by folder: who can read, write or own each part.
+- **[Trunk-based development](docs/branches.md).** Every branch starts from the latest `main` and lands as one squash merge. `oak commit` checkpoints without a message, and the branch description becomes the merge message. Each task gets its own worktree, so parallel agents don't collide.
+- **[Git interop](docs/git.md).** Import with `oak clone <git-url>` or `oak init --import-git`, keep a GitHub repository in step, or write the history out with `oak export`.
 
-Also: [marks](docs/marks.md) for what's tested and deployed, [encrypted paths](docs/encrypted-paths.md), and `--json` output, a bundled skill and [MCP](docs/mcp.md) for agents.
+Also: [marks](docs/marks.md) for communicating what's tested and deployed, [encrypted paths](docs/encrypted-paths.md), and `--json` output, a bundled skill and [MCP](docs/mcp.md) for agents.
 
 ## Install
 

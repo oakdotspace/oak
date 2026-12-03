@@ -46,6 +46,7 @@ Around that, oak.space has [groups](groups.md) and [path rules](path-permissions
 - [Retention](retention.md)
 - [Encrypted paths](encrypted-paths.md)
 - [How Oak works](internals.md)
+- [Benchmarks](benchmarks.md)
 - [Contributors](contributors.md)
 
 ## Reading these docs
