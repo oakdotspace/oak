@@ -6,16 +6,16 @@
 
 - [Create or get a repo](#create-or-get-a-repo): init, clone
 - [Working tree](#working-tree): status, diff, commit, restore, reset, conflict
-- [Branches & tasks](#branches--tasks): branch, start, worktree, switch, desc, finish, close, split
+- [Branches & tasks](#branches--tasks): branch, start, worktree, switch, desc, finish, close, ready
 - [Review & merge](#review--merge): merge
 - [History & inspection](#history--inspection): log, blame, hash, doctor file
 - [Sparse checkouts](#sparse-checkouts): sparse, restricted content
 - [Sync with the server](#sync-with-the-server): push, pull, fetch
 - [Account & repos](#account--repos): login/logout/whoami, auth status, repo list, repo visibility
 - [Groups and path rules](#groups-and-path-rules): groups, group, access, owners, encrypted paths (crypt, device), partial checkouts
-- [Marks](#marks): mark list, show, create, move, rollback, moves, log, follow, watch
+- [Marks](#marks): mark list, show, create, move, rollback, moves, log, follow, watch, delete
 - [Sites](#sites): Oak Pages
-- [Retention](#retention): retention list, set, remove; expired versions
+- [Retention](#retention): retention list, set, remove, run; expired versions
 - [Repo health](#repo-health): doctor, doctor blob, doctor compact
 - [More](#more): import, export, environment, open, feedback, completions, upgrade, skill
 - Elsewhere: merging, marks, and branch review in [merging.md](merging.md)
@@ -288,6 +288,7 @@ oak mark moves MARK [-n 20] --json         # move history with logs
 oak mark log MARK [COMMIT] [-n N] [--body TEXT|--body-file F] [--url U] [--move-id ID] --json
 oak mark follow MARK|--match 'PAT' [--jobs N] [--check S] [--run S] [--dir D] [--once] [-- ARGS]
 oak mark watch MARK [--log] [--timeout S] [--json] # exit 0 pass/live, 1 fail/timeout
+oak mark delete MARK --yes                 # the mark and its moves (repo admins)
 ```
 
 - Commits: `main`, full hash, or unique ≥7-hex prefix. Moving needs owner group (or any writer if unowned) and `write`/`release` API scope. `--follower AGENT` grants `OAK_REPO_ID` and log-writing on a read-only key (cannot move). Create moves are never deployed.
@@ -320,6 +321,7 @@ Keeps only the newest N versions of files under a directory (commits/trees stay 
 oak retention [--repo ORG/REPO] --json
 oak retention set build/out --keep 3       # org owners/admins; deepest rule wins (/ for whole repo)
 oak retention remove build/out             # restores expired versions unless reclaimed
+oak retention run                          # apply the rules now, not on the server's next pass
 ```
 
 - **Expired versions:** clone/pull send `retention_protocol=expired_v1`, skip `retention_expired` blobs with a warning; `switch`/`restore -s` skip them; `diff` notes they're unstored. Policy, not corruption: never `oak pull -f` or re-clone. Legacy clients get HTTP 409 (upgrade or `--shallow`).

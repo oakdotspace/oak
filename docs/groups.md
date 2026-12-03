@@ -4,6 +4,8 @@ A group is a named list of an organization's people, such as `eng` or `billing`.
 
 A repository's Settings → Access lists every group that reaches it, with each group's members, maintainers and agents, edited in place; you can add people and agents there, or make a group and give it access in one step. A group belongs to the organization, so a change made from one repository applies wherever the group has access. The organization's Settings → Groups lists every group with its counts and the repositories it reaches, and is where you set the members of a group that reaches no repository yet. From the terminal it's `oak group`, and over the API `/api/orgs/{slug}/groups` ([api](api.md)).
 
+A personal account has groups too, managed the same way. It has only one member, so its groups can't take other people; they're where the account's agents get access. To let someone else into a repository on a personal account, give them a grant of their own on its Access.
+
 ## Built-in groups
 
 Every organization has two groups it can't delete:
