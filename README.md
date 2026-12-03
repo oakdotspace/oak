@@ -4,13 +4,17 @@ Version control for agents.
 
 ## What's different
 
-- **One worktree per task.** `oak start "<summary>"` creates a sibling worktree, branch, and description so parallel agents don't collide.
-- **No staging, no commit messages.** `oak commit` snapshots your changes, and `oak desc` writes the branch description that becomes the merge message.
-- **Flat, trunk-based branches.** Every branch starts from latest `main` and lands via server-side squash merge, keeping history linear.
-- **Release marks on `main`.** Track what's tested and deployed with folder-scoped [marks](docs/marks.md), automated followers, and rollbacks.
-- **Folder permissions & encryption.** [Path rules](docs/path-permissions.md), [sparse views](docs/sparse-clones.md), and client-side [encrypted paths](docs/encrypted-paths.md) in one repo.
-- **Built for scripts and agents.** `--json` with `recommended_next_commands`, bundled `oak-vcs` skill (`oak skill install`), and [MCP](docs/mcp.md).
-- **Git interop.** Import with `oak init --import-git` or `oak clone <git-url>`; export with `oak export`.
+Large companies built their own version control to keep their monorepos
+workable: Google's Piper, Meta's Mononoke, OpenAI's Pando, Anthropic's Scion.
+Some publish a client, but none offers a server you can run yourself or sign
+up for. Oak is open source, client and server, and hosted at oak.space.
+
+- **Scale.** One repository can hold a whole company's code and history. Clone [shallow](docs/sparse-clones.md) or only the folders you need, and keep large files as ordinary files.
+- **Access control inside a monorepo.** [Groups](docs/groups.md) get access to a repository, and [path rules](docs/path-permissions.md) narrow it folder by folder: who can read, write or own each part.
+- **Trunk-based development.** Every branch starts from the latest `main` and lands as one squash merge. `oak commit` checkpoints without a message, and the branch description becomes the merge message. Each task gets its own worktree, so parallel agents don't collide.
+- **Git interop.** Import with `oak clone <git-url>` or `oak init --import-git`, keep a GitHub repository in step, or write the history out with `oak export`. See [git](docs/git.md).
+
+Also: [marks](docs/marks.md) for what's tested and deployed, [encrypted paths](docs/encrypted-paths.md), and `--json` output, a bundled skill and [MCP](docs/mcp.md) for agents.
 
 ## Install
 
