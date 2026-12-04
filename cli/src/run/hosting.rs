@@ -454,6 +454,7 @@ pub(crate) fn access(cwd: &Path, rt: &Runtime, args: AccessArgs) -> oak_core::Re
             RuleAccess {
                 readers: readers.map(Some),
                 writers: writers.map(Some),
+                history: None,
             },
             json,
         )),
@@ -464,6 +465,8 @@ pub(crate) fn access(cwd: &Path, rt: &Runtime, args: AccessArgs) -> oak_core::Re
             writers,
             read_default,
             write_default,
+            history,
+            history_spans,
         } => rt.block_on(commands::access::set_rule(
             target,
             &path,
@@ -479,6 +482,7 @@ pub(crate) fn access(cwd: &Path, rt: &Runtime, args: AccessArgs) -> oak_core::Re
                 } else {
                     writers.map(Some)
                 },
+                history: commands::access::history_change(history.as_deref(), &history_spans),
             },
             json,
         )),

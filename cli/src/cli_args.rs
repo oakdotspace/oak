@@ -1084,6 +1084,23 @@ pub(super) enum AccessCommands {
         /// Let everyone who can read it write it again.
         #[arg(long)]
         write_default: bool,
+        /// `from-now` keeps every commit so far with the readers the rule
+        /// had until now, so a wider `--read` opens only what comes next;
+        /// `shown` removes the rule's history spans.
+        #[arg(
+            long,
+            value_name = "MODE",
+            value_parser = ["from-now", "shown"],
+            conflicts_with = "history_spans"
+        )]
+        history: Option<String>,
+        /// Replace the rule's history spans with these (repeatable):
+        /// `FROM..TO [WHO,...]`. Each end is a commit on main, a date
+        /// (YYYY-MM-DD, UTC) or an RFC 3339 time, and an empty end is open.
+        /// WHO defaults to the readers the rule had before this change;
+        /// `everyone` is the default readers.
+        #[arg(long = "history-span", value_name = "SPAN")]
+        history_spans: Vec<String>,
     },
     /// Remove a path rule; repo access applies to the folder again
     #[command(alias = "remove")]

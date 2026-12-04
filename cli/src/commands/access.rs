@@ -47,6 +47,89 @@ pub struct Boundary {
     pub encrypted: bool,
     #[serde(default)]
     pub can_edit: bool,
+    /// Spans of the path's history read by their own readers, not the
+    /// rule's: `{from, to, readers}`, each end `{commit?, at}`. Empty when
+    /// every commit is read by `readers`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<HistorySpan>,
+}
+
+/// One span of a path rule's history, as the server describes it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HistorySpan {
+    #[serde(default)]
+    pub from: Option<SpanBound>,
+    #[serde(default)]
+    pub to: Option<SpanBound>,
+    /// `None`: everyone who can read the repo.
+    #[serde(default)]
+    pub readers: Option<Vec<String>>,
+}
+
+/// One end of a [`HistorySpan`]: a commit on `main` (with when it landed)
+/// or a time.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SpanBound {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    pub at: String,
+}
+
+impl HistorySpan {
+    fn label(&self) -> String {
+        let end = |b: &Option<SpanBound>| match b {
+            None => String::new(),
+            Some(SpanBound {
+                commit: Some(c), ..
+            }) => c.chars().take(12).collect(),
+            Some(b) => b.at.clone(),
+        };
+        format!(
+            "{}..{} read: {}",
+            end(&self.from),
+            end(&self.to),
+            access_label(&self.readers, "everyone who can read the repo")
+        )
+    }
+}
+
+/// The `history` of a `PATCH`, from `oak access set --history` or
+/// `--history-span`. `None` leaves the spans as they are.
+pub fn history_change(mode: Option<&str>, spans: &[String]) -> Option<Value> {
+    match mode {
+        Some("from-now") => return Some(Value::from("from_now")),
+        Some(_) => return Some(Value::Array(Vec::new())),
+        None => {}
+    }
+    if spans.is_empty() {
+        return None;
+    }
+    Some(Value::Array(
+        spans.iter().map(|span| history_span_json(span)).collect(),
+    ))
+}
+
+/// `FROM..TO [WHO,...]` as the API's `{from, to, readers}`.
+fn history_span_json(span: &str) -> Value {
+    let span = span.trim();
+    let (range, who) = span.split_once(char::is_whitespace).unwrap_or((span, ""));
+    let (from, to) = range.split_once("..").unwrap_or((range, ""));
+    let mut out = serde_json::Map::new();
+    for (key, end) in [("from", from.trim()), ("to", to.trim())] {
+        if !end.is_empty() {
+            out.insert(key.into(), end.into());
+        }
+    }
+    let who = who.trim();
+    if who.eq_ignore_ascii_case("everyone") {
+        out.insert("readers".into(), Value::Null);
+    } else if !who.is_empty() {
+        out.insert(
+            "readers".into(),
+            serde_json::json!(principals(&[who.replace(char::is_whitespace, ",")])),
+        );
+    }
+    Value::Object(out)
 }
 
 /// The repo (and server) a command talks to.
@@ -360,6 +443,9 @@ pub async fn access(target: RepoTarget, json: bool) -> Result<()> {
             },
             access_label(&b.writers, "everyone who can read it"),
         ));
+        for span in &b.history {
+            output::print_line(&format!("{:<32} history {}", "", span.label()));
+        }
     }
     Ok(())
 }
@@ -416,6 +502,8 @@ pub struct RuleAccess {
     /// `Some(None)`: back to the default. `Some(Some(list))`: exactly these.
     pub readers: Option<Option<Vec<String>>>,
     pub writers: Option<Option<Vec<String>>>,
+    /// The `history` to send (`oak access set` only), from [`history_change`].
+    pub history: Option<Value>,
 }
 
 impl RepoTarget {
@@ -547,9 +635,13 @@ pub async fn set_rule(
             }
         }
     }
+    if let Some(history) = access.history {
+        body.insert("history".into(), history);
+    }
     if body.is_empty() {
         return Err(OakError::InvalidArgument(
-            "nothing to change: pass --owner, --read, --write, --read-default or --write-default"
+            "nothing to change: pass --owner, --read, --write, --read-default, --write-default, \
+             --history or --history-span"
                 .to_string(),
         ));
     }
@@ -748,6 +840,7 @@ mod tests {
             writers: None,
             can_edit: false,
             encrypted: false,
+            history: Vec::new(),
         }
     }
 

@@ -217,9 +217,11 @@ oak access [--repo OWNER/NAME] --json     # visible path_rules
 oak owners PATH --json                    # deepest path_rule
 oak owners --branch --json                # touched_boundaries ({path, owner_team, changed_files})
 oak access add DIR --owner GROUP [--read WHO]... [--write WHO]...   # org owners/admins
-oak access set DIR [--owner G] [--read WHO|--read-default] [--write WHO|--write-default]
+oak access set DIR [--owner G] [--read WHO|--read-default] [--write WHO|--write-default] [--history from-now|shown | --history-span "FROM..TO WHO"]...
 oak access rm DIR
 ```
+
+Widening readers with `--history from-now` keeps every commit so far with the old readers (`oak access set DIR --read @public --history from-now`). `rm` exposes the folder's whole history.
 
 `oak finish --json` and `oak merge --json` include the same `impact` block when boundaries exist.
 

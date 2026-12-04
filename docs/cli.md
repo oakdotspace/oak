@@ -408,13 +408,13 @@ oak owners PATH [--json]
 oak owners --branch [--json]
 oak access list [--repo OWNER/NAME] [--json]
 oak access add PATH --owner GROUP [--read WHO]... [--write WHO]... [--json]
-oak access set PATH [--owner GROUP] [--read WHO... | --read-default] [--write WHO... | --write-default] [--json]
+oak access set PATH [--owner GROUP] [--read WHO... | --read-default] [--write WHO... | --write-default] [--history from-now|shown | --history-span SPAN...] [--json]
 oak access rm PATH [--json]
 ```
 
 `oak owners PATH` shows the [path rule](path-permissions.md) that covers a path: its owner group, readers and writers. `oak owners --branch` shows what the current branch touches. `oak access` lists the repo's path rules you can see.
 
-`oak access add` puts a folder under a group. Readers default to everyone who can read the repo, and writers to everyone who can read the folder; `--read` and `--write` narrow them to people (`@user`) and groups (`@group/web`, `@public`), repeatable or comma-separated, and `--read ""` leaves only organization owners and admins. `set` changes a rule's owner, readers or writers; `--read-default` and `--write-default` go back to the defaults. `rm` removes a rule. Changing a path rule takes an organization owner or admin, or a maintainer of the group that owns it.
+`oak access add` puts a folder under a group. Readers default to everyone who can read the repo, and writers to everyone who can read the folder; `--read` and `--write` narrow them to people (`@user`) and groups (`@group/web`, `@public`), repeatable or comma-separated, and `--read ""` leaves only organization owners and admins. `set` changes a rule's owner, readers or writers; `--read-default` and `--write-default` go back to the defaults. `--history from-now`, given with a new `--read`, keeps every commit so far readable only by the old readers, so the new readers see what comes next and not the past; `--history-span "FROM..TO WHO"` (repeatable) sets those spans by hand, each end a commit on `main`, a date or an RFC 3339 time, and `--history shown` removes them. `rm` removes a rule, and its whole history becomes readable to the repository's readers, so widen a rule with `--history from-now` instead when the past should stay hidden. Changing a path rule takes an organization owner or admin, or a maintainer of the group that owns it.
 
 ### oak crypt
 

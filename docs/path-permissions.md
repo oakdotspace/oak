@@ -79,6 +79,32 @@ Organization owners and admins, and anyone who can read every directory, get the
 
 Older CLIs get a 403 with `"code": "view_required"` that asks them to upgrade or clone with `--path`. `GET /api/{owner}/{repo}/boundaries` reports `view_required` for scripts; send the view with `?view_protocol=view_v1&view=%2B` (the whole repository) or the `oak-view-*` headers.
 
+## Hidden history
+
+A rule's readers apply to every commit, past ones included, so opening a folder normally opens its whole history. To open it only from now on, change the readers with the history kept hidden:
+
+```bash
+oak access set server --read @public --history from-now
+```
+
+Every commit up to `main`'s head keeps the readers the rule had until then; the new readers see the commits that come after. In Settings → Access, write `from now` in the rule's History field as you change Read.
+
+History is a list of spans, each with its own readers. A commit in a span is read by that span's readers, not the rule's, and the first span it falls in counts. Each end of a span is a commit on `main`, a date (`YYYY-MM-DD`, UTC, the whole day) or an RFC 3339 time, and an end left out is open:
+
+```bash
+oak access set server --history-span "2026-01-01..2026-03-31 @group/core" --history-span "..a1b2c3d4 @group/core"
+oak access set server --history shown   # remove the spans
+```
+
+A commit on `main` is placed by where it is on `main`. A commit on a branch is also placed by when it was made, and if either places it in a span, the span counts, so a doubt hides rather than shows. A rule takes at most 8 spans, and a repository's rules at most 64 combinations of them.
+
+What it covers: file views, trees, raw files and diffs at a commit, content asked for by hash, clones and pulls, History and commit pages, and branches. A diff is read by both of its commits' readers. A branch whose base and head fall on different sides of a span's end is judged by both. Things to know:
+
+- **Deleting the rule shows everything.** With no rule, nothing hides the old commits. Widen the readers with history kept hidden instead.
+- **Open branches carry what they started from.** A branch made before the cutoff, then pushed to after it, has the old files in its tree, and those files are shown with its new commits. Merge or close such branches before opening the folder.
+- **Partial clones of old commits.** When a folder is hidden from you before a cutoff and readable after, your clone's commits gain the folder at the cutoff, and a branch based on a commit from before it can't be pushed through that clone: start a new branch from `main`.
+- An encrypted path's history can't have spans, and git sync stays off while a rule hides part of its history.
+
 ## Publishing paths with @public
 
 `@public` works the other way, for people with no access to the repository: for them a path is hidden unless a rule grants it to `@public`. That's how a private repository can hold an open-source directory. Forgetting a rule publishes too little, never too much.
@@ -91,7 +117,7 @@ Outsiders can read a published directory on the web (the file tree and the files
 |---|---|
 | `GET /api/{owner}/{repo}/boundaries` | The rules whose paths you can read, plus `view_required` and `hidden_directories` |
 | `POST /api/{owner}/{repo}/boundaries` | Add one: `{"path", "owner_group", "readers"?, "writers"?}` |
-| `PATCH /api/{owner}/{repo}/boundaries/{id}` | Change one; `readers`/`writers` take `null` for the default |
+| `PATCH /api/{owner}/{repo}/boundaries/{id}` | Change one; `readers`/`writers` take `null` for the default. `history` takes `"from_now"`, or a list of `{"from"?, "to"?, "readers"?}` spans (`[]` removes them; `readers` left out keeps the rule's readers before the change) |
 | `DELETE /api/{owner}/{repo}/boundaries/{id}` | Delete one |
 | `GET /api/{owner}/{repo}/owners?path=P` | The rule that owns `P` |
 | `GET /api/orgs/{org}/groups` | Every group, with members and maintainers |
