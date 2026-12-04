@@ -416,7 +416,12 @@ fn read_hash_format(conn: &Connection) -> Result<HashFormat> {
 /// `tree_entries` rows. `conn` may be a plain connection, a transaction, or a
 /// savepoint (all deref to `Connection`).
 fn insert_tree_row(conn: &Connection, tree: &Tree) -> Result<()> {
-    let format = read_hash_format(conn)?;
+    insert_tree_row_as(conn, tree, read_hash_format(conn)?)
+}
+
+/// [`insert_tree_row`] with the hash format already read, for a caller whose
+/// write transaction must not begin with a read (see [`BulkImporter`]).
+fn insert_tree_row_as(conn: &Connection, tree: &Tree, format: HashFormat) -> Result<()> {
     for e in &tree.entries {
         crate::validate_entry_name(&e.name)?;
     }
@@ -2049,6 +2054,13 @@ impl PreparedBlob {
 
 pub struct BulkImporter {
     conn: Connection,
+    /// The repository's hash format, read between batches rather than inside
+    /// one. A batch is a deferred transaction: if its first statement were a
+    /// read, its first write would have to upgrade a read snapshot to a write
+    /// lock, and SQLite fails that at once with "database is locked" (without
+    /// waiting out the busy timeout) when another connection to the same
+    /// database has written meanwhile, as `oak import`'s uploader does.
+    hash_format: HashFormat,
     tree_cache: HashSet<Hash>,
     uncommitted: usize,
     batch_size: usize,
@@ -2064,12 +2076,15 @@ impl BulkImporter {
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
              PRAGMA temp_store=MEMORY;
-             PRAGMA cache_size=-262144;
-             BEGIN;",
+             PRAGMA cache_size=-262144;",
         )
         .map_err(|e| OakError::Database(e.to_string()))?;
+        let hash_format = read_hash_format(&conn)?;
+        conn.execute_batch("BEGIN;")
+            .map_err(|e| OakError::Database(e.to_string()))?;
         Ok(BulkImporter {
             conn,
+            hash_format,
             tree_cache: HashSet::new(),
             uncommitted: 0,
             batch_size: batch_size.max(1),
@@ -2100,8 +2115,20 @@ impl BulkImporter {
     /// the database even in WAL mode, so never enable this on a durable repo.
     pub fn skip_fsync(&mut self) -> Result<()> {
         self.conn
-            .execute_batch("COMMIT; PRAGMA synchronous=OFF; BEGIN;")
-            .map_err(|e| OakError::Database(e.to_string()))
+            .execute_batch("COMMIT; PRAGMA synchronous=OFF;")
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        self.begin_batch()
+    }
+
+    /// Start the next batch, reading the hash format first, outside it.
+    fn begin_batch(&mut self) -> Result<()> {
+        self.in_tx = false;
+        self.hash_format = read_hash_format(&self.conn)?;
+        self.conn
+            .execute_batch("BEGIN;")
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        self.in_tx = true;
+        Ok(())
     }
 
     /// Commit the open batch now and start a new one, so other connections
@@ -2133,7 +2160,7 @@ impl BulkImporter {
             if !self.tree_cache.insert(tree.hash.clone()) {
                 continue;
             }
-            insert_tree_row(&self.conn, tree)?;
+            insert_tree_row_as(&self.conn, tree, self.hash_format)?;
         }
         Ok(built.root_hash)
     }
@@ -2147,7 +2174,7 @@ impl BulkImporter {
     /// over a flat manifest and rebuilding the whole hierarchy per commit.
     pub fn put_tree_node(&mut self, tree: &Tree) -> Result<()> {
         if self.tree_cache.insert(tree.hash.clone()) {
-            insert_tree_row(&self.conn, tree)?;
+            insert_tree_row_as(&self.conn, tree, self.hash_format)?;
         }
         Ok(())
     }
@@ -2210,8 +2237,9 @@ impl BulkImporter {
             return Ok(());
         }
         self.conn
-            .execute_batch("COMMIT; BEGIN;")
+            .execute_batch("COMMIT;")
             .map_err(|e| OakError::Database(e.to_string()))?;
+        self.begin_batch()?;
         self.uncommitted = 0;
         Ok(())
     }
@@ -6245,6 +6273,42 @@ mod tests {
             )
             .unwrap();
         assert_eq!(commit_file_count, 1);
+    }
+
+    /// A batch whose first write stores a tree waits for another connection's
+    /// write lock like any other write, rather than failing at once with
+    /// "database is locked" (as `oak import` did while its uploader wrote).
+    #[test]
+    fn test_bulk_importer_tree_waits_for_another_writer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("oak.db");
+        let repo = SqliteRepository::open(&db_path).unwrap();
+        let mut importer = repo.bulk_importer(100).unwrap();
+        // A fresh, empty batch, as between two import windows.
+        importer.flush().unwrap();
+
+        let (locked, is_locked) = std::sync::mpsc::channel();
+        let path = db_path.clone();
+        let writer = std::thread::spawn(move || {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+            locked.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            conn.execute_batch("COMMIT;").unwrap();
+        });
+        is_locked.recv().unwrap();
+
+        let entries = vec![ManifestEntry {
+            path: "a.txt".to_string(),
+            blob_hash: Blob::new(b"a".to_vec()).hash,
+            mode: FileMode::Regular,
+        }];
+        let tree = importer
+            .put_tree(entries)
+            .expect("the batch waits for the other writer");
+        writer.join().unwrap();
+        importer.finish().unwrap();
+        assert!(repo.get_manifest(&tree).unwrap().is_some());
     }
 
     #[test]
