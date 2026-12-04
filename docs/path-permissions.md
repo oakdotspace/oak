@@ -96,7 +96,7 @@ oak access set server --history-span "2026-01-01..2026-03-31 @group/core" --hist
 oak access set server --history shown   # remove the spans
 ```
 
-A commit on `main` is placed by where it is on `main`. A commit on a branch is also placed by when it was made, and if either places it in a span, the span counts, so a doubt hides rather than shows. A rule takes at most 8 spans, and a repository's rules at most 64 combinations of them.
+A commit on `main` is placed by where it is on `main`. A commit on a branch is also placed by when it was made, and when that disagrees with where `main` puts it, it is read only by people every span would allow, so a doubt hides rather than shows. A rule takes at most 8 spans, and a repository's rules at most 64 combinations of them.
 
 What it covers: file views, trees, raw files and diffs at a commit, content asked for by hash, clones and pulls, History and commit pages, and branches. A diff is read by both of its commits' readers. A branch whose base and head fall on different sides of a span's end is judged by both. Things to know:
 
