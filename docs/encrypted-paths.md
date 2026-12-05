@@ -81,7 +81,7 @@ oak start "rotate the database password" --private secrets
 
 ## Device keys
 
-Each machine has its own key, made by `oak device init` (or `oak crypt init`) and kept in `~/.config/oak/device/`, readable only by you. The private half never leaves the machine. `oak device list` shows the ones on your account, with fingerprints; `oak device remove` takes one off. Adding and removing take a signed-in session (`oak login`), not an API key. They're on the web too, in **Settings → Device keys**. An account can have 50.
+Each machine has its own key, made by `oak device init` (or `oak crypt init`) and kept in `~/.config/oak/device/`, readable only by you. The private half never leaves the machine. Keys are wrapped to each device with age's post-quantum hybrid (ML-KEM-768 + X25519). A device made by an older CLI gets a post-quantum key the next time you change a key list or run `oak device init`, and `oak crypt rotate PATH --rewrite` then moves the path's files to it. `oak device list` shows the ones on your account, with fingerprints; `oak device remove` takes one off. Adding and removing take a signed-in session (`oak login`), not an API key. They're on the web too, in **Settings → Device keys**. An account can have 50.
 
 ### SSH and hardware keys
 
@@ -127,6 +127,6 @@ The server can't add it to a path; a key holder does, after checking its fingerp
 | `POST /api/{owner}/{repo}/encrypted-paths/{id}/entries` | Add a signed entry to a key list: `{"entry"}`. 409 `key_list_moved` when someone else added one first |
 | `POST /api/{owner}/{repo}/boundaries` | `"encrypted"` (the first entry of a key list) makes the rule encrypted |
 | `GET /api/device-keys` | Your devices |
-| `POST /api/device-keys` | Register one: `{"name", "ed25519", "x25519"}`, public keys as hex |
+| `POST /api/device-keys` | Register one: `{"name", "ed25519", "x25519", "pq", "pq_signature"}`, public keys as hex; `pq` is the device's post-quantum age recipient, signed by its Ed25519 key. Registering a device again adds a `pq` it lacked |
 | `DELETE /api/device-keys/{id}` | Remove one |
-| `GET`, `PUT`, `DELETE /api/orgs/{org}/recovery-key` | The organization's recovery key: `{"name", "ed25519", "x25519"}`. Changing it takes an owner or admin |
+| `GET`, `PUT`, `DELETE /api/orgs/{org}/recovery-key` | The organization's recovery key: `{"name", "ed25519", "x25519", "pq", "pq_signature"}`. Changing it takes an owner or admin |

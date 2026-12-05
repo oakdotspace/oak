@@ -7,7 +7,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use oak_core::crypt::device::DeviceIdentity;
-use oak_core::crypt::keylist::{display_fingerprint, Holder, KeyList, SignedEntry};
+use oak_core::crypt::keylist::{display_fingerprint, Holder, HolderKey, KeyList, SignedEntry};
 use oak_core::crypt::keyring;
 use oak_core::{OakError, Repository, Result, SqliteRepository};
 use serde::Serialize;
@@ -242,6 +242,13 @@ async fn append(
     path: &str,
     make: impl Fn(&Held) -> Result<Option<SignedEntry>>,
 ) -> Result<(Held, Option<Held>)> {
+    // A stored device made before post-quantum keys gets one, and the server
+    // learns it, so this change (or the next rotation) can wrap to it.
+    if !crypt_state::device_from_env()
+        && crypt_state::device()?.is_some_and(|device| !device.has_pq())
+    {
+        device::ensure_registered(&Account::of(target)?).await?;
+    }
     for _ in 0..5 {
         let before = held(repo, target, path).await?;
         let Some(entry) = make(&before)? else {
@@ -285,7 +292,18 @@ fn device_holder(waiting: &Waiting) -> Result<Holder> {
             waiting.user
         )));
     }
-    Ok(holder)
+    match (&waiting.pq, &waiting.pq_signature) {
+        (Some(pq), Some(signature)) => {
+            if !oak_core::crypt::keylist::verify_pq_key(&waiting.ed25519, pq, signature) {
+                return Err(OakError::EncryptedPath(format!(
+                    "@{}'s device has a post-quantum key it didn't sign",
+                    waiting.user
+                )));
+            }
+            Ok(holder.with_pq(pq, signature))
+        }
+        _ => Ok(holder),
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -491,6 +509,23 @@ pub async fn grant(cwd: &Path, path: &str, options: GrantOptions, json: bool) ->
     Ok(())
 }
 
+/// Key holders with the post-quantum keys their devices have since added, for
+/// a rotation to wrap to. Each key is checked against the device's signature.
+fn upgrades(now: &Held) -> Vec<Holder> {
+    now.listed
+        .upgrades
+        .iter()
+        .filter_map(|upgrade| {
+            let holder = now.list.holders.get(&upgrade.fingerprint)?;
+            let HolderKey::Device { ed25519, .. } = &holder.key else {
+                return None;
+            };
+            oak_core::crypt::keylist::verify_pq_key(ed25519, &upgrade.pq, &upgrade.pq_signature)
+                .then(|| holder.clone().with_pq(&upgrade.pq, &upgrade.pq_signature))
+        })
+        .collect()
+}
+
 /// The holder an organization's recovery key is. It belongs to no account.
 fn recovery_holder(key: &Recovery) -> Result<Holder> {
     let device = Waiting {
@@ -498,6 +533,8 @@ fn recovery_holder(key: &Recovery) -> Result<Holder> {
         name: key.name.clone(),
         ed25519: key.ed25519.clone(),
         x25519: key.x25519.clone(),
+        pq: key.pq.clone(),
+        pq_signature: key.pq_signature.clone(),
         fingerprint: key.fingerprint.clone(),
     };
     let mut holder = device_holder(&device)?;
@@ -654,7 +691,7 @@ pub async fn revoke(cwd: &Path, path: &str, who: &[String], json: bool) -> Resul
         if remove.is_empty() {
             return Ok(None);
         }
-        keyring::rotate(&now.list, &now.device, remove).map(Some)
+        keyring::rotate(&now.list, &now.device, remove, &upgrades(now)).map(Some)
     })
     .await?;
     warnings.push(format!(
@@ -748,7 +785,7 @@ pub async fn rotate(cwd: &Path, path: &str, rewrite: bool, json: bool) -> Result
         rewritable(&ctx, &repo)?;
     }
     let (before, after) = append(&repo, &target, &path, |now| {
-        keyring::rotate(&now.list, &now.device, Vec::new()).map(Some)
+        keyring::rotate(&now.list, &now.device, Vec::new(), &upgrades(now)).map(Some)
     })
     .await?;
     let now = after.unwrap_or(before);
@@ -897,11 +934,7 @@ pub async fn recovery_show(remote: &str, org: &str, json: bool) -> Result<()> {
 pub async fn recovery_set(remote: &str, org: &str, file: &Path, json: bool) -> Result<()> {
     let device = crypt_state::read_device_file(file)?;
     let public = device.public();
-    let body = serde_json::json!({
-        "name": public.name,
-        "ed25519": oak_core::crypt::keylist::encode32(&public.ed25519),
-        "x25519": oak_core::crypt::keylist::encode32(&public.x25519),
-    });
+    let body = super::device::public_json(public);
     let answer = recovery(remote, org, reqwest::Method::PUT, Some(body)).await?;
     show_recovery(org, &answer, json)
 }

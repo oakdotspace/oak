@@ -22,6 +22,11 @@ pub struct RemoteDevice {
     pub name: String,
     pub ed25519: String,
     pub x25519: String,
+    /// Its post-quantum age recipient and the device's signature over it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_signature: Option<String>,
     pub fingerprint: String,
     pub created_at: String,
 }
@@ -77,11 +82,7 @@ impl Account {
     pub async fn register(&self, device: &DevicePublic) -> Result<RemoteDevice> {
         let response = self
             .request(reqwest::Method::POST, "device-keys")
-            .json(&serde_json::json!({
-                "name": device.name,
-                "ed25519": oak_core::crypt::keylist::encode32(&device.ed25519),
-                "x25519": oak_core::crypt::keylist::encode32(&device.x25519),
-            }))
+            .json(&public_json(device))
             .send()
             .await
             .map_err(|e| OakError::Http(format!("registering this device: {e}")))?;
@@ -106,6 +107,20 @@ impl Account {
             Err(crate::http::server_error(response).await)
         }
     }
+}
+
+/// A device's public keys as the server takes them.
+pub(super) fn public_json(device: &DevicePublic) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "name": device.name,
+        "ed25519": oak_core::crypt::keylist::encode32(&device.ed25519),
+        "x25519": oak_core::crypt::keylist::encode32(&device.x25519),
+    });
+    if let (Some(pq), Some(signature)) = (&device.pq, &device.pq_signature) {
+        body["pq"] = pq.clone().into();
+        body["pq_signature"] = signature.clone().into();
+    }
+    body
 }
 
 /// This machine's name, for a device that isn't given one.
@@ -144,6 +159,13 @@ fn default_name() -> String {
 /// none. Returns whether it is new.
 pub fn ensure(name: Option<&str>) -> Result<(DeviceIdentity, bool)> {
     if let Some(device) = crate::crypt_state::device()? {
+        // A stored identity made before post-quantum keys gets one. An
+        // identity from the environment or a file stays as it is: `oak
+        // device new` makes a replacement.
+        if !device.has_pq() && !crate::crypt_state::device_from_env() {
+            let device = device.add_pq(&crate::crypt_state::device_dir()?)?;
+            return Ok((device, false));
+        }
         return Ok((device, false));
     }
     let device = DeviceIdentity::generate(name.unwrap_or(&default_name()))?;
@@ -158,7 +180,10 @@ pub async fn ensure_registered(account: &Account) -> Result<(DeviceIdentity, Rem
     let fingerprint = device.fingerprint();
     let listed = account.devices().await?.devices;
     if let Some(remote) = listed.into_iter().find(|d| d.fingerprint == fingerprint) {
-        return Ok((device, remote));
+        if remote.pq.is_some() || !device.has_pq() {
+            return Ok((device, remote));
+        }
+        // Registering it again adds its post-quantum key.
     }
     let remote = account.register(device.public()).await?;
     Ok((device, remote))
@@ -296,6 +321,8 @@ struct NewJson {
     fingerprint: String,
     ed25519: String,
     x25519: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pq: Option<String>,
     recommended_next_commands: Vec<String>,
 }
 
@@ -312,6 +339,7 @@ pub fn new(out: &std::path::Path, name: &str, json: bool) -> Result<()> {
             fingerprint: public.fingerprint(),
             ed25519: oak_core::crypt::keylist::encode32(&public.ed25519),
             x25519: oak_core::crypt::keylist::encode32(&public.x25519),
+            pq: public.pq.clone(),
             recommended_next_commands: Vec::new(),
         });
     }

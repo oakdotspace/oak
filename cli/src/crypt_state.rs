@@ -92,6 +92,13 @@ pub fn device() -> Result<Option<DeviceIdentity>> {
     }
 }
 
+/// Whether [`device`] comes from the environment rather than the stored one.
+pub fn device_from_env() -> bool {
+    [DEVICE_KEY_ENV, DEVICE_KEY_FILE_ENV]
+        .iter()
+        .any(|name| std::env::var(name).is_ok_and(|v| !v.trim().is_empty()))
+}
+
 /// The identity in a file `oak device new` wrote.
 pub fn read_device_file(file: &Path) -> Result<DeviceIdentity> {
     let token = std::fs::read_to_string(file)
@@ -245,6 +252,17 @@ pub struct Listed {
     /// The organization's recovery key, when the path's list lacks it.
     #[serde(default)]
     pub missing_recovery: Option<Recovery>,
+    /// Key holders whose device has a post-quantum key the list lacks.
+    #[serde(default)]
+    pub upgrades: Vec<Upgrade>,
+}
+
+/// A key holder's newer, post-quantum key.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Upgrade {
+    pub fingerprint: String,
+    pub pq: String,
+    pub pq_signature: String,
 }
 
 /// An organization's recovery key: a device key kept offline.
@@ -253,6 +271,11 @@ pub struct Recovery {
     pub name: String,
     pub ed25519: String,
     pub x25519: String,
+    /// Its post-quantum age recipient and the device's signature over it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_signature: Option<String>,
     pub fingerprint: String,
 }
 
@@ -262,6 +285,11 @@ pub struct Waiting {
     pub name: String,
     pub ed25519: String,
     pub x25519: String,
+    /// Its post-quantum age recipient and the device's signature over it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_signature: Option<String>,
     pub fingerprint: String,
 }
 

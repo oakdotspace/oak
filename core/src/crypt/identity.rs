@@ -1,7 +1,12 @@
 //! Keys other than this machine's device that can open a folder key: an SSH
 //! key, a hardware key through an age plugin (`age-plugin-yubikey`), or a
-//! plain age key. They can read. They can't sign changes to a key list; a
-//! device does that.
+//! plain age key (hybrid post-quantum `age1pq1…`, or X25519). They can read.
+//! They can't sign changes to a key list; a device does that.
+//!
+//! SSH keys, X25519 age keys and most plugin keys are classical: a folder key
+//! wrapped to one could be opened by a future quantum computer from a copy of
+//! the key list. `age1pq1…` keys, and plugins with post-quantum recipients
+//! (`age1tagpq1…`), are not.
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -64,7 +69,9 @@ impl KeyFile {
         }
         let mut out: Vec<Box<dyn age::Identity>> = Vec::new();
         for line in lines(&text) {
-            if let Ok(identity) = age::x25519::Identity::from_str(line) {
+            if let Ok(identity) = age::pq::Identity::from_str(line) {
+                out.push(Box::new(identity));
+            } else if let Ok(identity) = age::x25519::Identity::from_str(line) {
                 out.push(Box::new(identity));
             } else if let Ok(identity) = age::plugin::Identity::from_str(line) {
                 let plugin = identity.plugin().to_string();
@@ -81,7 +88,11 @@ impl KeyFile {
 }
 
 /// The age recipient for a holder's recipient text.
+#[allow(deprecated)] // classical recipients stay usable; see the module docs
 pub(super) fn recipient(text: &str) -> Result<Box<dyn age::Recipient + Send>> {
+    if let Ok(recipient) = age::pq::Recipient::from_str(text) {
+        return Ok(Box::new(recipient));
+    }
     if let Ok(recipient) = age::x25519::Recipient::from_str(text) {
         return Ok(Box::new(recipient));
     }
@@ -96,7 +107,7 @@ pub(super) fn recipient(text: &str) -> Result<Box<dyn age::Recipient + Send>> {
         ));
     }
     Err(OakError::InvalidArgument(format!(
-        "{text:?} is not an age recipient (age1…, ssh-ed25519 … or ssh-rsa …)"
+        "{text:?} is not an age recipient (age1pq1…, age1…, ssh-ed25519 … or ssh-rsa …)"
     )))
 }
 
@@ -130,6 +141,9 @@ fn lines(text: &str) -> impl Iterator<Item = &str> {
 /// plugin's key, from the comment its tool writes.
 fn age_recipient(path: &Path, text: &str) -> Result<String> {
     for line in lines(text) {
+        if let Ok(identity) = age::pq::Identity::from_str(line) {
+            return Ok(identity.to_public().to_string());
+        }
         if let Ok(identity) = age::x25519::Identity::from_str(line) {
             return Ok(identity.to_public().to_string());
         }
@@ -188,6 +202,7 @@ impl age::Callbacks for Ask {
 }
 
 #[cfg(test)]
+#[allow(deprecated)] // the tests make classical keys on purpose
 mod tests {
     use std::io::{Read as _, Write as _};
 

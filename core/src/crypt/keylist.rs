@@ -20,6 +20,7 @@ use crate::{OakError, Result};
 
 pub const VERSION: u32 = 1;
 const SIGNING_DOMAIN: &str = "oak crypt key list v1\n";
+const PQ_KEY_DOMAIN: &str = "oak crypt device pq key v1\n";
 /// More than any real list needs; a bound on what a client will verify.
 pub const MAX_ENTRIES: usize = 10_000;
 pub const MAX_BODY_BYTES: usize = 1024 * 1024;
@@ -55,6 +56,22 @@ impl SignedEntry {
 pub fn signed_bytes(body: &str) -> Vec<u8> {
     format!("{SIGNING_DOMAIN}{body}").into_bytes()
 }
+
+/// The bytes a device signs to vouch for its post-quantum key.
+pub fn pq_key_signed_bytes(pq: &str) -> Vec<u8> {
+    format!("{PQ_KEY_DOMAIN}{pq}").into_bytes()
+}
+
+/// Whether `signature` is the device `ed25519`'s signature over its
+/// post-quantum recipient `pq`.
+pub fn verify_pq_key(ed25519: &str, pq: &str, signature: &str) -> bool {
+    pq.starts_with("age1pq1")
+        && pq.len() <= MAX_PQ_RECIPIENT_LEN
+        && verify_raw(ed25519, &pq_key_signed_bytes(pq), signature)
+}
+
+/// Longer than any `age1pq1…` recipient (about 1,960 characters).
+const MAX_PQ_RECIPIENT_LEN: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -129,10 +146,12 @@ pub struct Wrap {
     pub data: String,
 }
 
-/// How this code wraps to a device. The Rust `age` has no hybrid
-/// post-quantum (ML-KEM-768 + X25519) identity yet; when it does, devices get
-/// one and this changes.
-pub const DEVICE_WRAP_TYPE: &str = "x25519";
+/// How this code wraps to a device that has a post-quantum key: age's hybrid
+/// ML-KEM-768 + X25519 recipient type.
+pub const DEVICE_WRAP_TYPE: &str = "mlkem768x25519";
+/// How this code wraps to a device made before post-quantum keys, until it
+/// gets one.
+pub const CLASSIC_DEVICE_WRAP_TYPE: &str = "x25519";
 
 /// Someone a folder key is wrapped to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,7 +170,18 @@ pub struct Holder {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum HolderKey {
     /// A device identity: it can read, and sign changes to the list.
-    Device { ed25519: String, x25519: String },
+    Device {
+        ed25519: String,
+        x25519: String,
+        /// Its hybrid post-quantum age recipient (`age1pq1…`). Keys are
+        /// wrapped to it in place of `x25519` when it is here. Not part of
+        /// the id, so it comes with `pq_signature`, the device's signature
+        /// over it ([`pq_key_signed_bytes`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pq: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pq_signature: Option<String>,
+    },
     /// An age recipient (an offline or organization recovery key, an SSH key,
     /// a hardware key). It can read, and can't sign.
     Recipient { recipient: String },
@@ -218,7 +248,50 @@ impl Holder {
             key: HolderKey::Device {
                 ed25519: data_encoding::HEXLOWER.encode(ed25519),
                 x25519: data_encoding::HEXLOWER.encode(x25519),
+                pq: None,
+                pq_signature: None,
             },
+        }
+    }
+
+    /// This device holder with its signed post-quantum key.
+    pub fn with_pq(mut self, pq: &str, signature: &str) -> Holder {
+        if let HolderKey::Device {
+            pq: slot,
+            pq_signature,
+            ..
+        } = &mut self.key
+        {
+            *slot = Some(pq.to_string());
+            *pq_signature = Some(signature.to_string());
+        }
+        self
+    }
+
+    /// The post-quantum key a device holder has, when it has one.
+    pub fn pq(&self) -> Option<&str> {
+        match &self.key {
+            HolderKey::Device { pq, .. } => pq.as_deref(),
+            HolderKey::Recipient { .. } => None,
+        }
+    }
+
+    /// The same device, keys and all, apart from its post-quantum key.
+    fn same_device(&self, other: &Holder) -> bool {
+        match (&self.key, &other.key) {
+            (
+                HolderKey::Device {
+                    ed25519: e1,
+                    x25519: x1,
+                    ..
+                },
+                HolderKey::Device {
+                    ed25519: e2,
+                    x25519: x2,
+                    ..
+                },
+            ) => self.id == other.id && e1 == e2 && x1 == x2,
+            _ => false,
         }
     }
 
@@ -240,10 +313,24 @@ impl Holder {
     /// The id must be the one its keys give.
     fn id_matches(&self) -> bool {
         match &self.key {
-            HolderKey::Device { ed25519, x25519 } => match (decode32(ed25519), decode32(x25519)) {
-                (Some(e), Some(x)) => device_fingerprint(&e, &x) == self.id,
-                _ => false,
-            },
+            HolderKey::Device {
+                ed25519,
+                x25519,
+                pq,
+                pq_signature,
+            } => {
+                let id_ok = match (decode32(ed25519), decode32(x25519)) {
+                    (Some(e), Some(x)) => device_fingerprint(&e, &x) == self.id,
+                    _ => false,
+                };
+                // A post-quantum key only with the device's signature over it.
+                let pq_ok = match (pq, pq_signature) {
+                    (None, None) => true,
+                    (Some(pq), Some(signature)) => verify_pq_key(ed25519, pq, signature),
+                    _ => false,
+                };
+                id_ok && pq_ok
+            }
             HolderKey::Recipient { recipient } => recipient_id(recipient) == self.id,
         }
     }
@@ -377,15 +464,32 @@ impl KeyList {
 
         if body.op != Op::Create {
             for holder in &body.add {
-                if body.op != Op::Grant {
-                    return Err(fail("only a grant adds holders"));
-                }
-                if next
-                    .holders
-                    .insert(holder.id.clone(), holder.clone())
-                    .is_some()
-                {
-                    return Err(fail("it adds someone who already holds the key"));
+                match body.op {
+                    Op::Grant => {
+                        if next
+                            .holders
+                            .insert(holder.id.clone(), holder.clone())
+                            .is_some()
+                        {
+                            return Err(fail("it adds someone who already holds the key"));
+                        }
+                    }
+                    // A new key version can carry a holder's newer keys: the
+                    // same device that now has a post-quantum key.
+                    Op::Rotate | Op::Revoke => {
+                        let current = next
+                            .holders
+                            .get(&holder.id)
+                            .ok_or_else(|| fail("only a grant adds holders"))?;
+                        if !current.same_device(holder) || holder.pq().is_none() {
+                            return Err(fail("it changes a holder's keys"));
+                        }
+                        if body.remove.contains(&holder.id) {
+                            return Err(fail("it updates someone it removes"));
+                        }
+                        next.holders.insert(holder.id.clone(), holder.clone());
+                    }
+                    Op::Create => unreachable!(),
                 }
             }
         }
@@ -461,6 +565,11 @@ impl KeyList {
 
 #[cfg(feature = "ssh-signature")]
 fn verify_signature(ed25519: &str, body: &str, signature: &str) -> bool {
+    verify_raw(ed25519, &signed_bytes(body), signature)
+}
+
+#[cfg(feature = "ssh-signature")]
+fn verify_raw(ed25519: &str, message: &[u8], signature: &str) -> bool {
     let Some(key) = decode32(ed25519) else {
         return false;
     };
@@ -472,17 +581,19 @@ fn verify_signature(ed25519: &str, body: &str, signature: &str) -> bool {
         return false;
     };
     ed25519_dalek::VerifyingKey::from_bytes(&key).is_ok_and(|key| {
-        key.verify_strict(
-            &signed_bytes(body),
-            &ed25519_dalek::Signature::from_bytes(&signature),
-        )
-        .is_ok()
+        key.verify_strict(message, &ed25519_dalek::Signature::from_bytes(&signature))
+            .is_ok()
     })
 }
 
 /// Without a signature implementation nothing verifies.
 #[cfg(not(feature = "ssh-signature"))]
 fn verify_signature(_: &str, _: &str, _: &str) -> bool {
+    false
+}
+
+#[cfg(not(feature = "ssh-signature"))]
+fn verify_raw(_: &str, _: &[u8], _: &str) -> bool {
     false
 }
 

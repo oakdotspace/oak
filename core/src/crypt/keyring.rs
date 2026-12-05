@@ -19,7 +19,8 @@ use super::{
     BLOB_FORMAT_V2,
 };
 use crate::crypt::keylist::{
-    EntryBody, Holder, HolderKey, KeyList, NewKey, Op, SignedEntry, Wrap, DEVICE_WRAP_TYPE, VERSION,
+    EntryBody, Holder, HolderKey, KeyList, NewKey, Op, SignedEntry, Wrap, CLASSIC_DEVICE_WRAP_TYPE,
+    DEVICE_WRAP_TYPE, VERSION,
 };
 use crate::{OakError, Result};
 
@@ -49,13 +50,17 @@ fn key_check(key: &FolderKey, folder: FolderId, version: u32) -> String {
 fn recipient(holder: &Holder) -> Result<Box<dyn age::Recipient + Send>> {
     let invalid = || OakError::EncryptedPath(format!("{} has no usable key", holder.name));
     match &holder.key {
+        // The key list has checked the device's signature over it.
+        HolderKey::Device { pq: Some(pq), .. } => Ok(Box::new(
+            age::pq::Recipient::from_str(pq).map_err(|_| invalid())?,
+        )),
         HolderKey::Device { x25519, .. } => {
             let text = crate::crypt::keylist::decode32(x25519)
                 .and_then(|key| recipient_string(&key))
                 .ok_or_else(invalid)?;
-            Ok(Box::new(
-                age::x25519::Recipient::from_str(&text).map_err(|_| invalid())?,
-            ))
+            #[allow(deprecated)]
+            let recipient = age::x25519::Recipient::from_str(&text).map_err(|_| invalid())?;
+            Ok(Box::new(recipient))
         }
         HolderKey::Recipient { recipient } => super::identity::recipient(recipient),
     }
@@ -81,7 +86,8 @@ fn wrap(key: &FolderKey, version: u32, holder: &Holder) -> Result<Wrap> {
         to: holder.id.clone(),
         version,
         kind: match &holder.key {
-            HolderKey::Device { .. } => DEVICE_WRAP_TYPE.to_string(),
+            HolderKey::Device { pq: Some(_), .. } => DEVICE_WRAP_TYPE.to_string(),
+            HolderKey::Device { .. } => CLASSIC_DEVICE_WRAP_TYPE.to_string(),
             HolderKey::Recipient { recipient } => recipient_kind(recipient).to_string(),
         },
         data: data_encoding::BASE64.encode(&data),
@@ -92,6 +98,9 @@ fn wrap(key: &FolderKey, version: u32, holder: &Holder) -> Result<Wrap> {
 fn recipient_kind(recipient: &str) -> &str {
     if recipient.starts_with("ssh-") {
         return "ssh";
+    }
+    if recipient.starts_with("age1pq1") {
+        return DEVICE_WRAP_TYPE;
     }
     // `age1...` is X25519; `age1<plugin>1...` names its type.
     match recipient
@@ -143,7 +152,7 @@ pub fn unlock(list: &KeyList, device: &DeviceIdentity) -> Result<Option<BTreeMap
     }
     (1..=list.key_version)
         .map(|version| {
-            let key = unwrap(list, &id, version, &[device.age_identity()])?;
+            let key = unwrap(list, &id, version, &device.age_identities())?;
             Ok((version, key))
         })
         .collect::<Result<_>>()
@@ -241,7 +250,17 @@ pub fn grant(
 
 /// Make a new key version, removing the holders in `remove` first (a plain
 /// rotation when it is empty).
-pub fn rotate(list: &KeyList, device: &DeviceIdentity, remove: Vec<String>) -> Result<SignedEntry> {
+///
+/// `newer` are holders' newer keys: devices in the list that have since got a
+/// post-quantum key, as their own device records say (with the device's
+/// signature, which the list checks). The new version is wrapped to those
+/// keys and the list records them. Anything else in it is ignored.
+pub fn rotate(
+    list: &KeyList,
+    device: &DeviceIdentity,
+    remove: Vec<String>,
+    newer: &[Holder],
+) -> Result<SignedEntry> {
     let op = if remove.is_empty() {
         Op::Rotate
     } else {
@@ -251,8 +270,18 @@ pub fn rotate(list: &KeyList, device: &DeviceIdentity, remove: Vec<String>) -> R
     let version = list.key_version + 1;
     let key = new_folder_key()?;
     for holder in list.holders.values() {
-        if !remove.contains(&holder.id) {
-            body.wraps.push(wrap(&key, version, holder)?);
+        if remove.contains(&holder.id) {
+            continue;
+        }
+        let update = (holder.pq().is_none())
+            .then(|| newer.iter().find(|h| h.id == holder.id && h.pq().is_some()))
+            .flatten();
+        match update {
+            Some(update) => {
+                body.wraps.push(wrap(&key, version, update)?);
+                body.add.push(update.clone());
+            }
+            None => body.wraps.push(wrap(&key, version, holder)?),
         }
     }
     body.new_key = Some(NewKey {
@@ -518,6 +547,7 @@ impl WorktreeCodec for Keyring {
 }
 
 #[cfg(test)]
+#[allow(deprecated)] // the tests make classical keys on purpose
 mod tests {
     use super::super::EncryptedPath;
     use super::*;
@@ -651,7 +681,7 @@ mod tests {
         let old = ring_a.seal("s/x", b"1", None).unwrap().unwrap();
         assert_eq!(ring_b.open(&old).unwrap().unwrap(), b"1");
 
-        list.push(rotate(&v, &a, vec![b.fingerprint()]).unwrap());
+        list.push(rotate(&v, &a, vec![b.fingerprint()], &[]).unwrap());
         let v = KeyList::verify(&list).unwrap();
         assert_eq!((v.key_version, v.people()), (2, 1));
         let after = Keyring::open(&state("s", folder, &list), Some(&a), &[]).unwrap();
@@ -672,8 +702,96 @@ mod tests {
                 .unlocked
         );
 
-        list.push(rotate(&v, &a, vec![]).unwrap());
+        list.push(rotate(&v, &a, vec![], &[]).unwrap());
         assert_eq!(KeyList::verify(&list).unwrap().key_version, 3);
+    }
+
+    /// A device made before post-quantum keys is wrapped to with X25519
+    /// until it has one; the next new key version moves it to the hybrid
+    /// key, and every version stays readable.
+    #[test]
+    fn older_devices_move_to_post_quantum_wraps_on_rotate() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("b");
+        DeviceIdentity::generate("b").unwrap().save(&dir).unwrap();
+        std::fs::remove_file(dir.join("pq.key")).unwrap();
+        let old_b = DeviceIdentity::load(&dir).unwrap().unwrap();
+        assert!(!old_b.has_pq());
+
+        let a = device("a");
+        let (folder, first) = create("s", &a, Some("alice")).unwrap();
+        let kinds = |entry: &SignedEntry| -> Vec<(String, String)> {
+            entry
+                .parse()
+                .unwrap()
+                .wraps
+                .into_iter()
+                .map(|w| (w.to, w.kind))
+                .collect()
+        };
+        assert_eq!(
+            kinds(&first),
+            vec![(a.fingerprint(), DEVICE_WRAP_TYPE.to_string())]
+        );
+        let mut list = vec![first];
+        let v = KeyList::verify(&list).unwrap();
+        let keys = unlock(&v, &a).unwrap().unwrap();
+        let granted = grant(&v, &a, &keys, vec![old_b.public().holder(Some("bob"))]).unwrap();
+        assert_eq!(
+            kinds(&granted),
+            vec![(old_b.fingerprint(), CLASSIC_DEVICE_WRAP_TYPE.to_string())]
+        );
+        list.push(granted);
+        let v = KeyList::verify(&list).unwrap();
+        let ring = Keyring::open(&state("s", folder, &list), Some(&a), &[]).unwrap();
+        let old = ring.seal("s/x", b"1", None).unwrap().unwrap();
+
+        let b = old_b.add_pq(&dir).unwrap();
+        let newer = b.public().holder(Some("bob"));
+        // A rotation that ignores the newer key leaves bob on X25519.
+        assert!(rotate(&v, &a, vec![], &[])
+            .unwrap()
+            .parse()
+            .unwrap()
+            .add
+            .is_empty());
+        let rotated = rotate(&v, &a, vec![], std::slice::from_ref(&newer)).unwrap();
+        let mut wraps = kinds(&rotated);
+        wraps.sort();
+        let mut expected = vec![
+            (a.fingerprint(), DEVICE_WRAP_TYPE.to_string()),
+            (b.fingerprint(), DEVICE_WRAP_TYPE.to_string()),
+        ];
+        expected.sort();
+        assert_eq!(wraps, expected);
+        list.push(rotated);
+        let v = KeyList::verify(&list).unwrap();
+        assert_eq!(v.holders[&b.fingerprint()].pq(), newer.pq());
+        assert_eq!(unlock(&v, &b).unwrap().unwrap().len(), 2);
+        let ring_b = Keyring::open(&state("s", folder, &list), Some(&b), &[]).unwrap();
+        assert_eq!(ring_b.open(&old).unwrap().unwrap(), b"1");
+        let new = ring_b.seal("s/x", b"2", None).unwrap().unwrap();
+        let ring_a = Keyring::open(&state("s", folder, &list), Some(&a), &[]).unwrap();
+        assert_eq!(ring_a.open(&new).unwrap().unwrap(), b"2");
+    }
+
+    /// A post-quantum key the device didn't sign is refused, so a server
+    /// can't slip its own key in to be wrapped to.
+    #[test]
+    fn a_post_quantum_key_needs_the_devices_signature() {
+        let a = device("a");
+        let b = device("b");
+        let mallory = device("m");
+        let (_, first) = create("s", &a, None).unwrap();
+        let mut list = vec![first];
+        let v = KeyList::verify(&list).unwrap();
+        let keys = unlock(&v, &a).unwrap().unwrap();
+        let swapped = b.public().holder(None).with_pq(
+            mallory.public().pq.as_deref().unwrap(),
+            b.public().pq_signature.as_deref().unwrap(),
+        );
+        list.push(grant(&v, &a, &keys, vec![swapped]).unwrap());
+        assert!(KeyList::verify(&list).is_err());
     }
 
     #[test]
@@ -750,7 +868,7 @@ mod tests {
         let v = KeyList::verify(std::slice::from_ref(&first)).unwrap();
         let keys = unlock(&v, &a).unwrap().unwrap();
         let granted = grant(&v, &a, &keys, vec![b.public().holder(None)]).unwrap();
-        let rotated = rotate(&v, &a, vec![]).unwrap();
+        let rotated = rotate(&v, &a, vec![], &[]).unwrap();
 
         // Reordered, forked, truncated at the start, duplicated.
         assert!(KeyList::verify(&[granted.clone(), first.clone()]).is_err());
