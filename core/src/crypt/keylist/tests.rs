@@ -703,3 +703,219 @@ fn recipients_and_fingerprints_have_one_form() {
     );
     assert_eq!(decode32(&"ab".repeat(31)), None);
 }
+
+// Post-quantum device keys. The list doesn't parse an `age1pq1…` recipient;
+// it only trusts one its device signed, so a server (or another holder)
+// can't slip in a key whose secret it holds and have new key versions
+// wrapped to it.
+
+/// A stand-in post-quantum recipient; only its prefix and length matter here.
+fn pq_recipient(tag: char) -> String {
+    format!("age1pq1{}", tag.to_string().repeat(60))
+}
+
+/// `by`'s signature over the post-quantum recipient `pq`.
+fn pq_signature(by: &Dev, pq: &str) -> String {
+    data_encoding::HEXLOWER.encode(&by.signing.sign(&pq_key_signed_bytes(pq)).to_bytes())
+}
+
+impl Dev {
+    fn holder_with_pq(&self, pq: &str) -> Holder {
+        self.holder().with_pq(pq, &pq_signature(self, pq))
+    }
+}
+
+fn set_pq(holder: &mut Holder, new_pq: Option<String>, new_signature: Option<String>) {
+    if let HolderKey::Device {
+        pq, pq_signature, ..
+    } = &mut holder.key
+    {
+        *pq = new_pq;
+        *pq_signature = new_signature;
+    }
+}
+
+#[test]
+fn verify_pq_key_wants_the_devices_signature_over_that_key() {
+    let (b, m) = (bob(), mallory());
+    let ed = encode32(&b.signing.verifying_key().to_bytes());
+    let pq = pq_recipient('q');
+    assert!(verify_pq_key(&ed, &pq, &pq_signature(&b, &pq)));
+
+    // Someone else's signature, or Bob's over another key.
+    assert!(!verify_pq_key(&ed, &pq, &pq_signature(&m, &pq)));
+    assert!(!verify_pq_key(
+        &ed,
+        &pq,
+        &pq_signature(&b, &pq_recipient('z'))
+    ));
+    // Bob's signature without the domain, or as a key-list entry: a signature
+    // made for one purpose must not pass for the other.
+    let raw = data_encoding::HEXLOWER.encode(&b.signing.sign(pq.as_bytes()).to_bytes());
+    assert!(!verify_pq_key(&ed, &pq, &raw));
+    let as_entry = data_encoding::HEXLOWER.encode(&b.signing.sign(&signed_bytes(&pq)).to_bytes());
+    assert!(!verify_pq_key(&ed, &pq, &as_entry));
+    // Not hex, or the wrong length.
+    assert!(!verify_pq_key(&ed, &pq, "zz"));
+    assert!(!verify_pq_key(&ed, &pq, &pq_signature(&b, &pq)[..126]));
+    assert!(!verify_pq_key(&ed, &pq, ""));
+
+    // Only `age1pq1…` recipients, and none longer than the bound, even
+    // when signed.
+    for other in [
+        "age1qyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqs3290gq".to_string(),
+        format!("age1pq1{}", "q".repeat(MAX_PQ_RECIPIENT_LEN)),
+    ] {
+        assert!(
+            !verify_pq_key(&ed, &other, &pq_signature(&b, &other)),
+            "{} accepted",
+            &other[..12]
+        );
+    }
+    let longest = format!("age1pq1{}", "q".repeat(MAX_PQ_RECIPIENT_LEN - 7));
+    assert!(verify_pq_key(&ed, &longest, &pq_signature(&b, &longest)));
+}
+
+#[test]
+fn a_holders_post_quantum_key_needs_its_devices_signature() {
+    let (a, b, m) = (alice(), bob(), mallory());
+    let e0 = a.sign(&create_body(&a));
+    let grant = |to: Holder| vec![e0.clone(), a.sign(&grant_body(&e0, 1, &a, to, 1))];
+    let pq = pq_recipient('q');
+
+    // Signed by Bob's device: the list keeps it.
+    let list = KeyList::verify(&grant(b.holder_with_pq(&pq))).unwrap();
+    assert_eq!(list.holders[&b.id()].pq(), Some(pq.as_str()));
+    assert_eq!(
+        list.holders[&b.id()].id,
+        b.id(),
+        "the pq key isn't in the id"
+    );
+
+    let no_match = "a holder's id does not match its keys";
+    // Without a signature, or a signature without a key.
+    let mut unsigned = b.holder();
+    set_pq(&mut unsigned, Some(pq.clone()), None);
+    refused(&grant(unsigned), no_match);
+    let mut sig_only = b.holder();
+    set_pq(&mut sig_only, None, Some(pq_signature(&b, &pq)));
+    refused(&grant(sig_only), no_match);
+    // Signed by Alice, the granter, rather than Bob's own device.
+    refused(
+        &grant(b.holder().with_pq(&pq, &pq_signature(&a, &pq))),
+        no_match,
+    );
+    // Bob's signature over a different key.
+    refused(
+        &grant(
+            b.holder()
+                .with_pq(&pq_recipient('z'), &pq_signature(&b, &pq)),
+        ),
+        no_match,
+    );
+    // Another device's signed key, under Bob's keys.
+    let theirs = m.holder_with_pq(&pq);
+    let HolderKey::Device {
+        pq: their_pq,
+        pq_signature: their_signature,
+        ..
+    } = theirs.key
+    else {
+        unreachable!()
+    };
+    let mut borrowed = b.holder();
+    set_pq(&mut borrowed, their_pq, their_signature);
+    refused(&grant(borrowed), no_match);
+
+    // The creator's key is checked the same way.
+    let mut create = create_body(&a);
+    create.add = vec![a.holder().with_pq(&pq, &pq_signature(&m, &pq))];
+    refused(&[a.sign(&create)], no_match);
+    let mut create = create_body(&a);
+    create.add = vec![a.holder_with_pq(&pq)];
+    let list = KeyList::verify(&[a.sign(&create)]).unwrap();
+    assert_eq!(list.holders[&a.id()].pq(), Some(pq.as_str()));
+}
+
+#[test]
+fn a_new_key_version_may_add_a_holders_post_quantum_key_and_nothing_else() {
+    let (a, b, entries) = alice_and_bob();
+    let m = mallory();
+    let e1 = &entries[1];
+    let with = |entry: SignedEntry| [entries.clone(), vec![entry]].concat();
+    let changes = "it changes a holder's keys";
+    let pq = pq_recipient('q');
+
+    // A rotate carries Bob's newly signed post-quantum key.
+    let mut upgrade = rotate_body(e1, 2, &a, &[&a, &b], 2);
+    upgrade.add = vec![b.holder_with_pq(&pq)];
+    let list = KeyList::verify(&with(a.sign(&upgrade))).unwrap();
+    assert_eq!(list.holders[&b.id()].pq(), Some(pq.as_str()));
+    assert_eq!(list.holders.len(), 2);
+    assert_eq!(list.key_version, 2);
+
+    // So does a revoke, for a holder it keeps.
+    let c = Dev::new(4, "carol", "carol-laptop");
+    let e2 = a.sign(&grant_body(e1, 2, &a, c.holder(), 1));
+    let mut revoke = revoke_body(&e2, 3, &a, &[&c], &[&a, &b], 2);
+    revoke.add = vec![b.holder_with_pq(&pq)];
+    let list =
+        KeyList::verify(&[entries.clone(), vec![e2.clone(), a.sign(&revoke)]].concat()).unwrap();
+    assert_eq!(list.holders[&b.id()].pq(), Some(pq.as_str()));
+    assert!(!list.holders.contains_key(&c.id()));
+    // But not for the holder it removes.
+    let mut revoke = revoke_body(&e2, 3, &a, &[&c], &[&a, &b], 2);
+    revoke.add = vec![c.holder_with_pq(&pq)];
+    refused(
+        &[entries.clone(), vec![e2, a.sign(&revoke)]].concat(),
+        "it updates someone it removes",
+    );
+
+    // A forged post-quantum key fails like any other mismatched holder.
+    let mut forged = rotate_body(e1, 2, &a, &[&a, &b], 2);
+    forged.add = vec![b.holder().with_pq(&pq, &pq_signature(&a, &pq))];
+    refused(
+        &with(a.sign(&forged)),
+        "a holder's id does not match its keys",
+    );
+
+    // Re-adding a holder unchanged, or with no post-quantum key, is not an
+    // upgrade.
+    let mut same = rotate_body(e1, 2, &a, &[&a, &b], 2);
+    same.add = vec![b.holder()];
+    refused(&with(a.sign(&same)), changes);
+
+    // Once Bob has one, a later version can't take it away.
+    let e2 = a.sign(&upgrade);
+    let mut downgrade = rotate_body(&e2, 3, &a, &[&a, &b], 3);
+    downgrade.add = vec![b.holder()];
+    refused(
+        &[entries.clone(), vec![e2.clone(), a.sign(&downgrade)]].concat(),
+        changes,
+    );
+
+    // An upgrade names a current holder; it never adds one.
+    let mut adds = rotate_body(e1, 2, &a, &[&a, &b], 2);
+    adds.add = vec![m.holder_with_pq(&pq)];
+    refused(&with(a.sign(&adds)), "only a grant adds holders");
+
+    // A recipient holder has no device keys to upgrade.
+    let recovery = Holder::recipient("age1recoverykeyexample", "recovery");
+    let e2r = a.sign(&grant_body(e1, 2, &a, recovery.clone(), 1));
+    let mut to_recipient = EntryBody {
+        new_key: new_key(2),
+        wraps: vec![wrap(&a.id(), 2), wrap(&b.id(), 2), wrap(&recovery.id, 2)],
+        ..body(Op::Rotate, 3, Some(&e2r), &a)
+    };
+    to_recipient.add = vec![recovery];
+    refused(
+        &[entries.clone(), vec![e2r, a.sign(&to_recipient)]].concat(),
+        changes,
+    );
+
+    // A grant can't be used to upgrade: Bob already holds the key.
+    refused(
+        &with(a.sign(&grant_body(e1, 2, &a, b.holder_with_pq(&pq), 1))),
+        "it adds someone who already holds the key",
+    );
+}
