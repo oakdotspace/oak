@@ -317,7 +317,7 @@ fn wire(commit: &Commit) -> oak_core::protocol::CommitData {
 
 /// A checkout that knows neither remote commit: local main is unrelated.
 async fn remote() -> Remote {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().to_path_buf();
     std::fs::create_dir(root.join(".oak")).unwrap();

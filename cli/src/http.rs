@@ -400,11 +400,11 @@ pub const USER_AGENT: &str = concat!("oak-cli/", env!("CARGO_PKG_VERSION"));
 /// the same cost as the old per-call behavior.
 /// Install the process-default rustls [`CryptoProvider`] exactly once.
 ///
-/// reqwest is built on `rustls-no-provider` (see the workspace Cargo.toml — we
-/// keep aws-lc-sys out of the build so the CLI compiles with no C/NASM
-/// toolchain, on Windows in particular). The trade-off is that constructing
-/// *any* `reqwest::Client` panics with "no process-level CryptoProvider
-/// available" unless a provider was installed first. `main()` installs it at
+/// The provider is aws-lc-rs, whose key exchange groups put X25519MLKEM768
+/// (hybrid post-quantum) first, from the `prefer-post-quantum` feature (see
+/// the workspace Cargo.toml). reqwest is built on `rustls-no-provider`, so
+/// constructing *any* `reqwest::Client` panics with "no process-level
+/// CryptoProvider available" unless a provider was installed first. `main()` installs it at
 /// startup, but library code paths and tests build clients without going
 /// through `main`, so every client constructor calls this first. Idempotent
 /// and cheap after the first call.
@@ -414,7 +414,7 @@ pub fn ensure_crypto_provider() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         // Err means a provider is already installed — fine, that's the goal.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     });
 }
 
@@ -818,6 +818,18 @@ mod view_header_tests {
 #[cfg(test)]
 mod tests {
     use super::{origin_from_location, redact_url_userinfo};
+
+    /// The provider every client uses offers hybrid post-quantum key
+    /// exchange first, so a server that supports it never falls back to a
+    /// classical-only handshake.
+    #[test]
+    fn the_crypto_provider_prefers_post_quantum_key_exchange() {
+        super::ensure_crypto_provider();
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .expect("ensure_crypto_provider installs a provider");
+        let first = provider.kx_groups.first().expect("some key exchange group");
+        assert_eq!(first.name(), rustls::NamedGroup::X25519MLKEM768);
+    }
 
     /// A view checkout's view is read by the first thing that asks for it,
     /// from anywhere in the checkout, and an explicit choice replaces it.

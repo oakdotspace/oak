@@ -46,9 +46,9 @@ serde_json.workspace = true
 blake3 = "1.8"
 tokio.workspace = true
 reqwest.workspace = true
-# reqwest is on `rustls-no-provider`, so the CLI installs `ring` as the
-# process-default CryptoProvider at startup (main.rs). See the workspace
-# Cargo.toml for why we avoid the default aws-lc-rs backend.
+# reqwest is on `rustls-no-provider`, so the CLI installs aws-lc-rs (with
+# hybrid post-quantum key exchange first) as the process-default
+# CryptoProvider at startup (main.rs). See the workspace Cargo.toml.
 rustls.workspace = true
 futures-util.workspace = true
 chrono.workspace = true

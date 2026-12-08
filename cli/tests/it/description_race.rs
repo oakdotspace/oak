@@ -4,7 +4,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stale_pull_cannot_replace_newer_successfully_published_description() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let temp = tempfile::TempDir::new().unwrap();
     std::fs::create_dir(temp.path().join(".oak")).unwrap();
     let repo = SqliteRepository::open(&temp.path().join(".oak/oak.db")).unwrap();

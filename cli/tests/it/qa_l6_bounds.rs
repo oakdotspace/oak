@@ -20,7 +20,7 @@ struct Fx {
 
 /// files: (path, main bytes, feature bytes, feature mode)
 async fn fixture(files: &[(String, Vec<u8>, Vec<u8>, FileMode)]) -> Fx {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().to_path_buf();
     std::fs::create_dir(root.join(".oak")).unwrap();

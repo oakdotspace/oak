@@ -36,18 +36,15 @@ tokio = { version = "1.54", features = ["full"] }
 futures-util = "0.3"
 
 # HTTP
-# `rustls-no-provider` (not `rustls`) keeps reqwest off the default aws-lc-rs
-# crypto backend, which pulls aws-lc-sys — a C/asm library needing NASM + CMake
-# + a C toolchain to build. That's a hard blocker for `cargo install oakvcs-cli`
-# and for the windows-msvc build. We pin `ring` instead (see the `rustls` dep
-# below) and install it as the process-default CryptoProvider at CLI startup
-# (cli/src/main.rs).
+# `rustls-no-provider`: the CLI installs the crypto provider itself (the
+# `rustls` dep below) as the process default at startup (cli/src/main.rs,
+# `http::ensure_crypto_provider`).
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "webpki-roots", "stream", "charset", "http2", "form", "query", "multipart", "gzip"] }
-# The crypto provider for reqwest's rustls. `ring` ships prebuilt assembly and
-# compiles cleanly on every release target — including windows-msvc — with no
-# C/NASM toolchain, unlike the default aws-lc-rs. Pulled into the CLI so it can
-# install the provider; see the reqwest note above.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+# The crypto provider for reqwest's rustls: aws-lc-rs, for its hybrid
+# post-quantum key exchange. `prefer-post-quantum` puts X25519MLKEM768 first,
+# so every connection to a server that supports it (oak.space does) uses it.
+# ring has no ML-KEM. Building aws-lc-sys needs a C compiler.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12", "logging"] }
 
 # CLI
 clap = { version = "4.6", features = ["derive", "env"] }

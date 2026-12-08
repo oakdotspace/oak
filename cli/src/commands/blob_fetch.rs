@@ -1546,7 +1546,7 @@ mod tests {
     async fn review_commit_error_does_not_wait_for_unbounded_response_body() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         for framing in ["Content-Length: 1073741824", "Transfer-Encoding: chunked"] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());

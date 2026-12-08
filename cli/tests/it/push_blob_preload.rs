@@ -237,7 +237,7 @@ impl Hosted {
 type Shared = Arc<Mutex<Hosted>>;
 
 async fn hosted(capabilities: Value, repo_head: Option<&Hash>) -> (MockServer, Shared) {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let state: Shared = Arc::new(Mutex::new(Hosted {
         capabilities,
         repo_head: repo_head.map(ToString::to_string),

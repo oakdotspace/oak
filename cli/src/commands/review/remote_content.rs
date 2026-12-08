@@ -343,7 +343,7 @@ mod tests {
 
     #[tokio::test]
     async fn raw_content_uses_one_cumulative_byte_budget() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b'x'; 32]))
@@ -381,7 +381,7 @@ mod tests {
 
     #[tokio::test]
     async fn raw_stream_without_content_length_enforces_64_byte_boundary() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         for size in [64, 65] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
@@ -414,7 +414,7 @@ mod tests {
 
     #[tokio::test]
     async fn raw_redirect_never_forwards_credentials_or_requests_a_second_endpoint() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/private"))
@@ -447,7 +447,7 @@ mod tests {
 
     #[tokio::test]
     async fn shared_deadline_bounds_headers_and_body() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         for stall_headers in [true, false] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();

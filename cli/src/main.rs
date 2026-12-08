@@ -498,9 +498,9 @@ fn main() {
     };
     let json_mode = imply_json(&mut cli.command) || json_mode;
 
-    // reqwest uses rustls with no built-in crypto provider (we keep aws-lc-sys
-    // out of the build — see Cargo.toml). Install `ring` as the process-default
-    // CryptoProvider before any TLS happens. Every client constructor also does
+    // reqwest uses rustls with no built-in crypto provider. Install aws-lc-rs
+    // (hybrid post-quantum key exchange first, see Cargo.toml) as the
+    // process-default CryptoProvider before any TLS happens. Every client constructor also does
     // this, so library/test paths are covered too.
     oak_cli::http::ensure_crypto_provider();
     oak_cli::crypt_state::install();

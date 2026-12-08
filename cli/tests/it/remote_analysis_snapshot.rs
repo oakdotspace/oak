@@ -103,7 +103,7 @@ fn assert_local_metadata_unchanged(repo: &SqliteRepository, local: &Commit) {
 
 #[tokio::test]
 async fn remote_triage_preserves_local_metadata_and_uses_remote_head() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let (temp, repo, _main, remote, local, _server) = fixture(false).await;
     oak_cli::output::begin_capture();
     oak_cli::commands::triage::remote_branch_triage_json(
