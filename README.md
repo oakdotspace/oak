@@ -7,10 +7,10 @@ Version control for agents.
 Google, Meta, OpenAI and Anthropic built their own version control (Piper,
 Mononoke, Pando, Scion) to scale their monorepos. Some publish a client, but none
 offers a server you can run yourself or sign up for. Oak is an open source
-client and server that you can use on oak.space or on your own.
+version control system that you can use on oak.space or host your on your own.
 
 - **[Scale](https://oak.space/oak/oak/docs/benchmarks).** One repository can hold a whole company's code and history. Clone only the files and history you need. Keep large files [as ordinary files](https://oak.space/oak/oak/docs/internals#chunks), rather than pointers or promisors.
-- **[Access control](https://oak.space/oak/oak/docs/path-permissions) inside a monorepo.** [Groups](https://oak.space/oak/oak/docs/groups) get access to a repository, and [path rules](https://oak.space/oak/oak/docs/path-permissions) narrow it folder by folder: who can read, write or own each part.
+- **[Access control](https://oak.space/oak/oak/docs/path-permissions) inside a monorepo.** [Groups](https://oak.space/oak/oak/docs/groups) get access to a repository, and [path rules](https://oak.space/oak/oak/docs/path-permissions) narrow it folder by folder: who can read, write or own each part. Built-in [encrypted paths](https://oak.space/oak/oak/docs/encrypted-paths) can be used for secrets and sensitive info.
 - **[Trunk-based development](https://oak.space/oak/oak/docs/branches).** Every branch starts from the latest `main` and lands as one squash merge. `oak commit` checkpoints without a message, and the branch description becomes the merge message. Each task gets its own worktree, so parallel agents don't collide.
 - **[Git interop](https://oak.space/oak/oak/docs/git).** Import with `oak clone <git-url>` or `oak init --import-git`, keep a GitHub repository in step, or write the history out with `oak export`.
 
