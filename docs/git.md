@@ -25,7 +25,7 @@ To connect a repository:
 - You're an owner or admin of the Oak organization, and an admin of the GitHub repository. Link your GitHub account to Oak first, so GitHub can confirm that.
 - Oak's GitHub App is installed on the GitHub repository. The page links to it.
 - Both repositories are public, or both are private.
-- No [path rule](path-permissions.md) keeps a folder from some readers. A sync reads as an owner or admin, so it would send that folder to GitHub.
+- If a [path rule](path-permissions.md) keeps a folder from some readers, Oak makes `main` (see [Hidden folders](#hidden-folders)).
 
 Syncs act as the person who connected it. If they stop being an admin on either side, syncs stop and say so until another admin connects it again. You can change where `main` is made once the two are in step. **Disconnect** stops syncing and leaves both repositories as they are.
 
@@ -49,6 +49,16 @@ Encrypted paths aren't sent. Files over 100 MB stop the sync, which names the fi
 - While GitHub makes `main`, `oak merge` asks for the branch's pull request to be squash-merged at that commit. `main` then arrives from GitHub and the Oak branch is closed. If GitHub declines, the branch stays open and the next `oak merge` says why.
 
 A repository with encrypted paths syncs `main` only, and its branches aren't sent.
+
+### Hidden folders
+
+GitHub gets what every reader of the Oak repository may read: anyone, for a public repository, or every member who can read it, for a private one. A folder a path rule keeps from some of them stays on Oak.
+
+- Each commit's files on GitHub are the ones those readers may read at that commit, so a rule that keeps a folder's history hidden is followed commit by commit.
+- A commit that changed only hidden files isn't sent. One that changed hidden files and others is sent with the message "(also changes paths outside your view)" in place of its description.
+- When a folder is opened, with or without its history, the next commit sends it whole as it is then. Commits already on GitHub stay as they were.
+- Oak makes `main`: GitHub's copy has no hidden folders, so a commit made there would delete them.
+- Branches and pull requests aren't synced, since a branch's name and description can tell what it changes in a hidden folder.
 
 ## Import with oak clone
 
