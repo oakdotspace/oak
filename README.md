@@ -20,7 +20,7 @@ version control system that you can use on oak.space or host your on your own.
 curl -fsSL https://oak.space/install | sh
 ```
 
-macOS (Apple Silicon / Intel) and Linux x86_64. Linux ARM64 binary: [oak-linux-arm64](https://oak.space/api/releases/latest/linux-arm64). No Windows build yet. Run `oak upgrade` to update.
+macOS (Apple Silicon / Intel) and Linux (x86_64 / ARM64). No Windows build yet. Run `oak upgrade` to update.
 
 ## Quick start
 
