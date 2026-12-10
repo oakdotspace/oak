@@ -4,7 +4,7 @@ Rules on folders: who owns, reads and writes them, and publishing a folder of a 
 
 [Groups](groups.md) decide who can see a repository at all. Inside a repository, path rules decide who reads and writes each folder or file. A private repository can also publish a folder to everyone.
 
-Path rules live on the server, in the repository's Settings → Access: a row per rule (owner group, readers, writers), edited in place, and a last row to add one. Organization owners and admins change them there; a group's maintainers can also change the rules their group owns with `oak` or the API. A change takes effect on the next request and is recorded in the organization's audit log. Nothing about them is in the repository's files, so a branch can't change the rules that apply to it.
+Path rules live on the server, in the repository's Settings → Access: a row per rule (its readers, writers and owner group). **Edit** opens a rule in place, and **Add rule** makes one. Organization owners and admins change them there; a group's maintainers can also change the rules their group owns with `oak` or the API. A change takes effect on the next request and is recorded in the organization's audit log. Nothing about them is in the repository's files, so a branch can't change the rules that apply to it.
 
 ## Rules
 
@@ -87,7 +87,7 @@ A rule's readers apply to every commit, past ones included, so opening a folder 
 oak access set server --read @public --history from-now
 ```
 
-Every commit up to `main`'s head keeps the readers the rule had until then; the new readers see the commits that come after. In Settings → Access, write `from now` in the rule's History field as you change Read.
+Every commit up to `main`'s head keeps the readers the rule had until then; the new readers see the commits that come after. In Settings → Access, edit the rule and pick **Old readers keep everything so far** under History as you change Read.
 
 History is a list of spans, each with its own readers. A commit in a span is read by that span's readers, not the rule's, and the first span it falls in counts. Each end of a span is a commit on `main`, a date (`YYYY-MM-DD`, UTC, the whole day) or an RFC 3339 time, and an end left out is open:
 
