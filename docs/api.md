@@ -44,7 +44,7 @@ When the server can't read its storage it answers with a 5xx, never with an empt
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/repos?sort=name\|updated\|created` | Repositories you can access. |
+| `GET` | `/repos?sort=name\|updated` | Repositories you can access, up to 5,000 at a time (`?limit=` for fewer). `next_offset` is set when there are more: pass it as `?offset=`. |
 | `POST` | `/repos` | Create one: `{"name", "description"?, "is_public"?, "organization_slug"?}`. |
 | `GET` | `/{owner}/{name}` | A repository: name, visibility, head, and more. |
 | `DELETE` | `/{owner}/{name}` | Delete a repository. It can be [restored](organizations.md) for 30 days, on the web. |
@@ -69,7 +69,8 @@ When the server can't read its storage it answers with a 5xx, never with an empt
 | `POST` | `/{owner}/{name}/branches/{branch}/sync` | Merge the parent into the branch. `409` with `code: "branch_moved"` (retryable) if it received new commits meanwhile. |
 | `POST` | `/{owner}/{name}/branches/{branch}/close` | Close a branch. Idempotent. |
 | `POST` | `/{owner}/{name}/branches/{branch}/reopen` | Reopen a closed branch. |
-| `POST` | `/{owner}/{name}/branches/{branch}/rename` | Turned off for now; answers `503`. |
+| `POST` | `/{owner}/{name}/branches/{branch}/ready` | Mark it [ready](branches.md#ready), or clear that: `{"ready": true\|false, "head"?}`. `409` if `head` is given and isn't the branch's head. |
+| `POST` | `/{owner}/{name}/branches/{branch}/rename` | Rename it: `{"new_name"}`. `409` if the name is taken. |
 
 ### Merge responses
 

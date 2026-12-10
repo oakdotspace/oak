@@ -52,7 +52,6 @@ Oak has repositories, branches, push, pull and diff, but some of git's defaults 
 - **Issues and review threads.** Review happens on the branch's page and with `oak branch review`.
 - **Submodules.** Imports leave them out.
 - **Other remotes.** You push to an Oak server. `oak export` writes a git repository you can push anywhere, and a repository on GitHub can be [kept in step](git.md).
-- **Branch rename.** `oak branch rename` is turned off for now.
 
 ## Git tools and an Oak repository
 

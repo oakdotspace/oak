@@ -103,4 +103,4 @@ Then remove those changes from the original branch (`oak restore -s <main> docs/
 
 Names can't contain whitespace, control characters, `/` or `\`, and `main` is reserved.
 
-`oak branch rename` is turned off for now (the server answers 503). To rename, start a new branch with the old one's work and close the old one.
+`oak branch rename OLD NEW` renames a branch, here and on the server. Other checkouts pick up the new name on their next `oak pull`.

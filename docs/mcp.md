@@ -20,7 +20,7 @@ then run `/mcp` in Claude Code to sign in. Other clients that support remote ser
 
 The first time a client connects, it opens an Oak page that asks whether to allow it. After you click Allow, it can read what your account can read.
 
-The page also has an "Allow changes" box, off by default. Off, the client can't change anything. On, it can also do what your account can do with the tools listed under Changes: set branch descriptions, write mark logs, create and move marks, and, where you're an admin, edit path rules and groups. It can't push files or delete repositories. A second box, "Allow merging", lets it merge branches too.
+The page also has an "Allow changes" box, off by default. Off, the client can't change anything. On, it can also do what your account can do with the tools listed under Changes: set branch descriptions, mark branches ready, write mark logs, create and move marks, and, where you're an admin, edit path rules and groups. It can't push files or delete repositories. A second box, "Allow merging", lets it merge branches too.
 
 Allowing a client adds an API key named after it to Settings → API keys: "Claude (connector)" for reading, "Claude (connector, can change)" with changes allowed, "Claude (connector, can change and merge)" with merging too. To disconnect the client, or to take changes away, remove that key and connect again. A client that can't do OAuth can send any Oak API key or `oak login` token instead, as an `Authorization: Bearer` header. A read-only key gets the reading tools only.
 
@@ -75,6 +75,7 @@ Pages:
 Only on connections allowed to make changes. Each one is checked by the API as the same request from the CLI would be.
 
 - `oak_branch_describe`: replace an open branch's description
+- `oak_branch_ready`: mark an open branch [ready](branches.md#ready), or clear that
 - `oak_merge`: merge a branch into `main`, with merging allowed. `head` refuses if the branch has moved since you looked
 - `oak_mark_log_write`: write a mark's log at a commit (what was done with it there)
 - `oak_mark_create` and `oak_mark_move`: create a mark, move it forward

@@ -78,7 +78,7 @@ Inspect/resolve in-progress merge/pull conflicts: `status [--json]`, `show --jso
 - `diff NAME [--json --hunks]` — checkout-free branch diff (`patch_omitted_reason` explains omissions).
 - `review NAME [--merge-preview] [--json]` — checkout-free review evidence (`--merge-preview` adds local uncertified prediction).
 - `triage [--against main] [--status closed|all] [--only BUCKET] [--limit N] [--analysis-depth D]` — batch analysis (always JSON).
-- `rename OLD NEW` — disabled (server returns 503).
+- `rename OLD NEW` — here and on the server; other checkouts follow on their next pull.
 - **Remote review/triage bounds:** deduplicates shared bases; max 256 commit IDs/fetch; 128 MiB response bytes + 30s cooperative deadline across prep; tree expansion budget 1M entries / 64 MiB path bytes / depth 256 / 100k unique trees. Exhaustion or missing objects yield explicit unavailable evidence, never a clean merge certification. Read-only (no branch switch or dirty-file scan).
 
 ### oak start "SUMMARY" [--name NAME] [--dir DIR] [--private PATH] [--unlock PATH]... [--no-push] [--no-build-cache] [--json]
