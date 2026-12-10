@@ -319,8 +319,11 @@ pub fn run_reporting(
         )?;
     }
 
-    let is_planned =
-        |path: &str| paths_to_restore.contains(path) || (in_scope(path) && scope.is_withheld(path));
+    let planned = PlannedPaths::new(&paths_to_restore, &files_to_delete);
+    let is_planned = |path: &str| {
+        matches_target(path)
+            && (planned.contains(path) || (scope.in_cone(path) && scope.is_withheld(path)))
+    };
     // Materialize through the shared materializer: writes every matching
     // entry, deletes untracked files (matching the path filter), prunes
     // empty dirs on a whole-tree restore, refreshes the stat cache. Withheld
@@ -333,11 +336,7 @@ pub fn run_reporting(
             repo.as_ref(),
             &manifest,
             ApplyOpts {
-                filter: if files_to_delete.is_empty() {
-                    // The files found to differ are the whole change.
-                    // Deleting is different: an untracked name can be a
-                    // tracked file under another spelling, which only a pass
-                    // over every file can tell.
+                filter: if planned.covers_everything() {
                     Some(&is_planned as &dyn Fn(&str) -> bool)
                 } else if restore_all {
                     None
@@ -390,6 +389,47 @@ pub fn run_reporting(
         &files_to_restore,
         &files_to_delete,
     ))
+}
+
+/// The paths a discard has to look at again when it writes: the files found to
+/// differ and the untracked ones to delete, instead of the whole tree.
+///
+/// An untracked name can be a tracked file under another spelling, on a file
+/// system that folds case or Unicode forms. The materializer keeps such a
+/// file, but only when it visits the tracked path too, so any tracked path
+/// that could be one is in here as well.
+pub(super) struct PlannedPaths<'a> {
+    write: &'a HashSet<&'a str>,
+    delete: HashSet<&'a str>,
+    /// The paths to delete, in lower case.
+    delete_folded: HashSet<String>,
+    covers_everything: bool,
+}
+
+impl<'a> PlannedPaths<'a> {
+    pub(super) fn new(write: &'a HashSet<&'a str>, delete: &'a [String]) -> Self {
+        PlannedPaths {
+            write,
+            delete: delete.iter().map(String::as_str).collect(),
+            delete_folded: delete.iter().map(|p| p.to_ascii_lowercase()).collect(),
+            // Which names a non-ASCII one is the same as is the file
+            // system's business: only a pass over every file tells.
+            covers_everything: delete.iter().all(|path| path.is_ascii()),
+        }
+    }
+
+    /// Whether nothing outside [`Self::contains`] needs a visit.
+    pub(super) fn covers_everything(&self) -> bool {
+        self.covers_everything
+    }
+
+    pub(super) fn contains(&self, path: &str) -> bool {
+        self.write.contains(path)
+            || !self.delete.is_empty()
+                && (!path.is_ascii()
+                    || self.delete.contains(path)
+                    || self.delete_folded.contains(&path.to_ascii_lowercase()))
+    }
 }
 
 /// How a tracked file on disk differs from the version being restored.
@@ -806,6 +846,65 @@ impl RestoreScope {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    /// A discard looks again at what differs, what it deletes, and any tracked
+    /// file an untracked name could be another spelling of.
+    #[test]
+    fn planned_paths_hold_every_path_a_discard_can_touch() {
+        let write = HashSet::from(["edited.txt"]);
+        let nothing = PlannedPaths::new(&write, &[]);
+        assert!(nothing.covers_everything());
+        assert!(nothing.contains("edited.txt"));
+        assert!(!nothing.contains("same.txt"));
+        assert!(!nothing.contains("caf\u{e9}.txt"));
+
+        let delete = ["Dir/Case.txt".to_string()];
+        let some = PlannedPaths::new(&write, &delete);
+        assert!(some.covers_everything());
+        for path in [
+            "edited.txt",
+            "Dir/Case.txt",
+            "dir/case.txt",
+            "caf\u{e9}.txt",
+        ] {
+            assert!(some.contains(path), "{path}");
+        }
+        assert!(!some.contains("same.txt"));
+
+        let delete = ["caf\u{e9}.txt".to_string()];
+        assert!(!PlannedPaths::new(&write, &delete).covers_everything());
+    }
+
+    /// A tracked file whose name on disk is spelled otherwise survives a
+    /// discard that has something else to write and something to delete.
+    #[test]
+    fn a_discard_keeps_a_tracked_file_under_another_spelling() {
+        for reset in [false, true] {
+            let temp = tempfile::TempDir::new().unwrap();
+            let root = temp.path();
+            crate::commands::init::run(root, false).unwrap();
+            fs::write(root.join("case.txt"), "tracked").unwrap();
+            fs::write(root.join("edited.txt"), "before").unwrap();
+            crate::commands::commit::run(root).unwrap();
+            fs::rename(root.join("case.txt"), root.join("Case.txt")).unwrap();
+            fs::write(root.join("edited.txt"), "after").unwrap();
+            fs::write(root.join("new.txt"), "new").unwrap();
+            if reset {
+                crate::commands::reset::run(root, None, true).unwrap();
+            } else {
+                run(root, &[], None, true).unwrap();
+            }
+            assert_eq!(
+                fs::read_to_string(root.join("case.txt")).unwrap(),
+                "tracked"
+            );
+            assert_eq!(
+                fs::read_to_string(root.join("edited.txt")).unwrap(),
+                "before"
+            );
+            assert!(!root.join("new.txt").exists());
+        }
+    }
 
     /// Reading a folder listing gives the same answer as one lstat per file,
     /// for every state a tracked path can be in.

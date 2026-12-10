@@ -6,7 +6,7 @@ use super::restore::DiscardOutcome;
 use oak_core::Repository;
 use oak_core::{IgnorePatterns, OakError, Result};
 
-use crate::materialize::{apply_manifest, ApplyOpts};
+use crate::materialize::{apply_manifest, ApplyOpts, DeleteScope};
 use crate::output;
 use crate::workdir_lock::WorkdirLock;
 
@@ -98,9 +98,11 @@ pub fn run_reporting(
         to_check.push(entry);
     }
     let found = super::restore::differences(root, repo.as_ref(), &to_check)?;
+    let mut paths_to_reset: HashSet<&str> = HashSet::new();
     for (entry, difference) in to_check.iter().zip(found) {
         if let Some(difference) = difference {
             files_to_reset.push(difference.line(&entry.path));
+            paths_to_reset.insert(&entry.path);
         }
     }
 
@@ -214,9 +216,13 @@ pub fn run_reporting(
         }
     }
 
-    // Materialize through the shared materializer: writes every matching
-    // entry, deletes untracked files (matching the target filter), prunes
-    // empty dirs on a whole-tree reset, refreshes the stat cache.
+    // Materialize through the shared materializer, as `oak restore` does:
+    // the files found to differ, and the untracked ones to delete.
+    let planned = super::restore::PlannedPaths::new(&paths_to_reset, &files_to_delete);
+    let is_planned = |path: &str| {
+        matches_target(path)
+            && (planned.contains(path) || (scope.in_cone(path) && scope.is_withheld(path)))
+    };
     super::switch::apply_skipping_withheld(repo.as_ref(), &manifest, |missing_blobs, _| {
         apply_manifest(
             &lock,
@@ -224,10 +230,19 @@ pub fn run_reporting(
             repo.as_ref(),
             &manifest,
             ApplyOpts {
-                filter: target_relative
-                    .as_ref()
-                    .map(|_| &matches_target as &dyn Fn(&str) -> bool),
-                clean_empty_dirs: target_relative.is_none(),
+                filter: if planned.covers_everything() {
+                    Some(&is_planned as &dyn Fn(&str) -> bool)
+                } else if target_relative.is_none() {
+                    None
+                } else {
+                    Some(&matches_target as &dyn Fn(&str) -> bool)
+                },
+                delete: if files_to_delete.is_empty() {
+                    DeleteScope::Nothing
+                } else {
+                    DeleteScope::Untracked
+                },
+                clean_empty_dirs: target_relative.is_none() && !files_to_delete.is_empty(),
                 missing_blobs,
                 ..ApplyOpts::default()
             },
