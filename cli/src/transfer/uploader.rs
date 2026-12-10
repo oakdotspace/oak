@@ -167,6 +167,7 @@ pub(crate) async fn send_presigned_chunk_put(
         client
             .put(url)
             .header("content-type", "application/octet-stream")
+            .header("content-length", body.len())
             .body(body),
         "presigned chunk upload",
         tokio::time::Instant::now() + remaining,
@@ -499,12 +500,27 @@ impl ChunkUploader<'_> {
         confirms: &mut Confirms,
     ) -> Result<()> {
         let hashes: Vec<String> = page.keys().cloned().collect();
-        // Sizes parallel to the hashes — sent so the server can enforce the
-        // organization storage quota before issuing presigned upload URLs.
-        let sizes: Vec<u64> = hashes
-            .iter()
-            .map(|hash| page.get(hash).map_or(0, |data| data.len() as u64))
-            .collect();
+        // Uncompressed sizes (for quota) and exact PUT body lengths after
+        // `chunk_encode` (for signed `Content-Length` on presigned R2 URLs).
+        let mut sizes: Vec<u64> = Vec::with_capacity(hashes.len());
+        let mut encoded_sizes: Vec<u64> = Vec::with_capacity(hashes.len());
+        let mut encoded_large: HashMap<String, Vec<u8>> = HashMap::new();
+        for hash in &hashes {
+            let Some(data) = page.get(hash) else {
+                sizes.push(0);
+                encoded_sizes.push(0);
+                continue;
+            };
+            let raw_len = data.len() as u64;
+            sizes.push(raw_len);
+            if data.len() >= SMALL_CHUNK_THRESHOLD {
+                let encoded = oak_core::chunk_encode(data);
+                encoded_sizes.push(encoded.len() as u64);
+                encoded_large.insert(hash.clone(), encoded);
+            } else {
+                encoded_sizes.push(raw_len);
+            }
+        }
         let api = format!("{}/api/{}", self.remote, self.endpoint_path);
 
         output::vlog(&format!(
@@ -519,6 +535,7 @@ impl ChunkUploader<'_> {
                 .json(&serde_json::json!({
                     "hashes": &hashes,
                     "sizes": sizes,
+                    "encoded_sizes": encoded_sizes,
                     "chunk_batch_protocol": oak_core::protocol::CHUNK_BATCH_PROTOCOL,
                 })),
             self.api_key,
@@ -559,16 +576,28 @@ impl ChunkUploader<'_> {
         // ship in bulk to `/chunks/batch` instead, which records them
         // server-side. Large chunks keep the presigned-direct path, where the
         // per-request round trip amortizes over megabytes.
+        struct PendingLargeChunk {
+            hash: String,
+            upload_url: Option<String>,
+            data: Vec<u8>,
+            encoded: Option<Vec<u8>>,
+        }
         let mut small_batches: Vec<Vec<(String, Vec<u8>)>> = Vec::new();
         let mut current: Vec<(String, Vec<u8>)> = Vec::new();
         let mut current_bytes = 0usize;
-        let mut large: Vec<(String, Option<String>, Vec<u8>)> = Vec::new();
+        let mut large: Vec<PendingLargeChunk> = Vec::new();
         for info in missing {
             let Some(data) = page.remove(&info.hash) else {
                 continue;
             };
             if data.len() >= SMALL_CHUNK_THRESHOLD {
-                large.push((info.hash, info.upload_url, data));
+                let encoded = encoded_large.remove(&info.hash);
+                large.push(PendingLargeChunk {
+                    hash: info.hash,
+                    upload_url: info.upload_url,
+                    data,
+                    encoded,
+                });
                 continue;
             }
             // 8 bytes of framing per entry: two u32 length prefixes.
@@ -587,6 +616,7 @@ impl ChunkUploader<'_> {
             small_batches.push(current);
         }
         drop(page);
+        drop(encoded_large);
 
         output::vlog(&format!(
             "push: uploading {} large chunk(s) + {} small-chunk batch(es) (concurrency={})",
@@ -601,16 +631,17 @@ impl ChunkUploader<'_> {
         // so a retry skips everything that reached the server.
         let stop = Arc::new(AtomicBool::new(false));
         let mut uploads: JoinSet<Result<Uploaded>> = JoinSet::new();
-        for (hash, upload_url, data) in large {
+        for chunk in large {
             uploads.spawn(upload_large_chunk(
                 self.session.clone(),
                 stop.clone(),
                 self.retry.clone(),
                 api.clone(),
                 self.api_key.map(str::to_string),
-                hash,
-                upload_url,
-                data,
+                chunk.hash,
+                chunk.upload_url,
+                chunk.data,
+                chunk.encoded,
             ));
         }
         for batch in small_batches {
@@ -716,6 +747,7 @@ async fn upload_large_chunk(
     hash: String,
     upload_url: Option<String>,
     data: Vec<u8>,
+    encoded: Option<Vec<u8>>,
 ) -> Result<Uploaded> {
     let _permit = session
         .upload_slots
@@ -732,10 +764,10 @@ async fn upload_large_chunk(
     let rate = |seconds: f64| (size as f64 / 1024.0) / seconds.max(0.001);
 
     if let Some(url) = upload_url {
-        // Direct to object storage via a presigned URL. The server never
-        // sees these bytes (so it cannot compress them for us); compress
-        // here. Download paths detect-and-decode.
-        let body = oak_core::chunk_encode(&data);
+        // Direct to object storage via a presigned URL. Use the pre-encoded
+        // bytes whose exact length was sent in `encoded_sizes` and signed into
+        // the URL's `Content-Length` header.
+        let body = encoded.unwrap_or_else(|| oak_core::chunk_encode(&data));
         drop(data);
         let response = send_presigned_chunk_put(&session.upload_client, &url, body, &retry).await?;
         if !response.status().is_success() {
