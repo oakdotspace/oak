@@ -1,6 +1,6 @@
-# Contributors
+# Maintainers
 
-Oak is made by Oakspace, a small studio in Seattle.
+Oak is made by Oakspace. A small, indie studio based in Seattle, WA.
 
 - [Zach Geier](https://www.linkedin.com/in/zdgeier/), Seattle, Washington. [zach@oak.space](mailto:zach@oak.space)
 - [Adam Morse](https://www.linkedin.com/in/mrmrs/), Los Angeles, California. [mrmrs.cc](https://mrmrs.cc/)
