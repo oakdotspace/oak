@@ -599,7 +599,14 @@ fn scan_working_dir_inner(
     };
     let mut upserts = Vec::new();
     for (f, blob_hash) in misses.into_iter().zip(hashes) {
-        if let (Some(mtime_ns), true) = (f.mtime_ns, policy.store_misses && policy.update_cache) {
+        // A scan that stores nothing can only vouch for bytes the store has:
+        // those the file's old row named. They are what a copied or touched
+        // file holds, which every status would otherwise read again.
+        let stored = policy.store_misses
+            || cache
+                .get(f.rel_path.as_str())
+                .is_some_and(|row| row.blob_hash == blob_hash);
+        if let (Some(mtime_ns), true) = (f.mtime_ns, stored && policy.update_cache) {
             upserts.push((
                 f.rel_path.clone(),
                 StatCacheEntry {
@@ -622,14 +629,19 @@ fn scan_working_dir_inner(
     // churn can write miss upserts directly (or skip the call entirely).
     if policy.update_cache {
         activity.set_message("Updating stat cache...");
-        if may_have_removed_paths {
+        let removed: Vec<String> = if may_have_removed_paths {
             for entry in &entries {
                 cache.remove(entry.path.as_str());
             }
-            let removed: Vec<String> = cache.into_keys().collect();
-            repo.update_stat_cache(&upserts, &removed)?;
+            cache.into_keys().collect()
         } else {
-            repo.update_stat_cache(&upserts, &[])?;
+            Vec::new()
+        };
+        let updated = repo.update_stat_cache(&upserts, &removed);
+        // A status only saves itself work here, so one that can't write (a
+        // read-only checkout, another command writing) still answers.
+        if policy.store_misses {
+            updated?;
         }
     }
 
@@ -3193,6 +3205,37 @@ mod tests {
         fs::remove_file(root.join("gone")).unwrap();
         assert!(!scan().contains_key("gone"));
         assert_eq!(cached(), ["a", "sub/b", "sub/deep/c"]);
+    }
+
+    /// Status remembers a file it read and found to be what its row said, as
+    /// after a checkout is copied, and never one whose bytes aren't stored.
+    #[test]
+    fn a_status_scan_remembers_only_unchanged_files() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().join("work");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("same"), "same").unwrap();
+        fs::write(root.join("edited"), "before").unwrap();
+        let repo = oak_core::SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        let ignore = IgnorePatterns::empty(&root);
+        scan_working_dir(&root, &root, &repo, &ignore).unwrap();
+        let before = repo.load_stat_cache().unwrap();
+
+        fs::write(root.join("same"), "same").unwrap();
+        fs::write(root.join("edited"), "after!").unwrap();
+        fs::write(root.join("new"), "new").unwrap();
+        for _ in 0..2 {
+            scan_working_dir_for_changes(&root, &root, &repo, &ignore).unwrap();
+        }
+        let after = repo.load_stat_cache().unwrap();
+        assert_ne!(after["same"], before["same"]);
+        assert_eq!(after["same"].blob_hash, before["same"].blob_hash);
+        assert_eq!(after["edited"], before["edited"]);
+        assert!(!after.contains_key("new"));
+        let scan = scan_working_dir_for_changes(&root, &root, &repo, &ignore).unwrap();
+        assert!(!scan
+            .ephemeral_blobs
+            .contains_key(&oak_core::hash_bytes(b"same")));
     }
 
     /// Diffing only the entries two trees disagree on finds what diffing the
