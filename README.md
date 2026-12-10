@@ -7,7 +7,7 @@ Version control for agents.
 Google, Meta, OpenAI and Anthropic built their own version control (Piper,
 Mononoke, Pando, Scion) to scale their monorepos. Some publish a client, but none
 offers a server you can run yourself or sign up for. Oak is an open source
-version control system that you can use on oak.space or host your on your own.
+version control system that you can use on oak.space or host yourself.
 
 - **[Scale](https://oak.space/oak/oak/docs/benchmarks).** One repository can hold a whole company's code and history. Clone only the files and history you need. Keep large files [as ordinary files](https://oak.space/oak/oak/docs/internals#chunks), rather than pointers or promisors.
 - **[Access control](https://oak.space/oak/oak/docs/path-permissions) inside a monorepo.** [Groups](https://oak.space/oak/oak/docs/groups) get access to a repository, and [path rules](https://oak.space/oak/oak/docs/path-permissions) narrow it folder by folder: who can read, write or own each part. Built-in [encrypted paths](https://oak.space/oak/oak/docs/encrypted-paths) can be used for secrets and sensitive info.

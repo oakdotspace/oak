@@ -103,7 +103,7 @@ What it covers: file views, trees, raw files and diffs at a commit, content aske
 - **Deleting the rule shows everything.** With no rule, nothing hides the old commits. Widen the readers with history kept hidden instead.
 - **Branches made before the cutoff stay hidden.** A commit on a branch is read by people who could read every commit on `main` it was built on, so the new readers don't see the folder on a branch made before the cutoff, even one that has since pulled `main`. They see it once it's merged.
 - **Partial clones of old commits.** When a folder is hidden from you before a cutoff and readable after, your clone's commits gain the folder at the cutoff, and a branch based on a commit from before it can't be pushed through that clone: start a new branch from `main`.
-- An encrypted path's history can't have spans, and git sync stays off while a rule hides part of its history.
+- An encrypted path's history can't have spans, and GitHub sync sends each commit as every reader of the repository may see it.
 
 ## Publishing paths with @public
 
