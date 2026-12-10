@@ -703,6 +703,67 @@ fn log_derives_missing_imported_change_index_without_rewriting_history() {
     }
 }
 
+/// Imported commits carry no file lists, so a path filter is answered from
+/// their trees: edits, adds, deletes, renames on either side, and folders.
+#[test]
+fn log_filters_imported_commits_by_path() {
+    use oak_core::{FileMode, ManifestEntry, Repository, SqliteRepository};
+    let temp = tempfile::tempdir().unwrap();
+    assert!(oak(temp.path(), &["init"]).status.success());
+    let repo = SqliteRepository::open(&temp.path().join(".oak/oak.db")).unwrap();
+    let branch = repo.get_current_branch_name().unwrap().unwrap();
+    let long = "a line long enough to be found again after a rename\n".repeat(20);
+    let versions: [&[(&str, &str)]; 6] = [
+        &[("other.txt", "0")],
+        &[("other.txt", "0"), ("dir/a.txt", &long)],
+        &[("other.txt", "1"), ("dir/a.txt", &long)],
+        &[("other.txt", "1"), ("dir/b.txt", &long)],
+        &[("other.txt", "1"), ("dir/b.txt", "edited")],
+        &[("other.txt", "1")],
+    ];
+    let mut parent = None;
+    for files in versions {
+        let entries = files
+            .iter()
+            .map(|(path, content)| ManifestEntry {
+                path: path.to_string(),
+                blob_hash: repo.put_blob(content.as_bytes().to_vec()).unwrap(),
+                mode: FileMode::Regular,
+            })
+            .collect();
+        let root = repo.put_manifest(entries).unwrap();
+        let now = chrono::Utc::now();
+        let hash = repo
+            .put_commit(
+                branch.clone(),
+                parent,
+                None,
+                root,
+                "imported".into(),
+                None,
+                now,
+                vec![],
+            )
+            .unwrap();
+        repo.set_branch_head(&branch, &hash).unwrap();
+        repo.set_head(&hash).unwrap();
+        parent = Some(hash);
+    }
+    drop(repo);
+    let count = |args: &[&str]| {
+        let out = oak(temp.path(), &[&["log", "--json"], args].concat());
+        let rows: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        rows["commits"].as_array().unwrap().len()
+    };
+    assert_eq!(count(&["other.txt"]), 2);
+    assert_eq!(count(&["dir/a.txt"]), 2);
+    assert_eq!(count(&["dir/b.txt"]), 3);
+    assert_eq!(count(&["dir"]), 4);
+    assert_eq!(count(&["dir/a.txt", "other.txt"]), 4);
+    assert_eq!(count(&["nothing"]), 0);
+    assert_eq!(count(&[]), 6);
+}
+
 #[test]
 fn log_missing_imported_parent_does_not_invent_added_files() {
     use oak_core::{FileMode, Hash, ManifestEntry, Repository, SqliteRepository};

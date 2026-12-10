@@ -78,6 +78,7 @@ pub fn run(
     let compact = (piped || oneline) && !verbose;
     let counts_only = compact && !searching && repo.codec()?.is_none();
     let mut file_counts: HashMap<Hash, usize> = HashMap::new();
+    let mut filter_entries = FilterEntries::new(repo.as_ref(), &path_filters)?;
     let mut keep = |commit: &mut Commit| -> Result<bool> {
         if counts_only && branch_name.is_some() {
             if output::commit_subject(commit).is_some() && path_filters.is_empty() {
@@ -90,7 +91,7 @@ pub fn run(
                     || repo.commit_lists_path(&commit.hash, &path_filters)?);
             }
         }
-        derive_display_files(repo.as_ref(), commit)?;
+        derive_display_files(repo.as_ref(), commit, &mut filter_entries)?;
         if !path_filters.is_empty()
             && !commit
                 .files
@@ -254,8 +255,9 @@ pub fn run_json(
     let mut pickaxe =
         searching.then(|| Pickaxe::new(repo.as_ref(), search, regex, &path_filters, true));
     let mut matched_paths: HashMap<String, Vec<String>> = HashMap::new();
+    let mut filter_entries = FilterEntries::new(repo.as_ref(), &path_filters)?;
     let mut keep = |commit: &mut Commit| -> Result<bool> {
-        derive_display_files(repo.as_ref(), commit)?;
+        derive_display_files(repo.as_ref(), commit, &mut filter_entries)?;
         if !path_filters.is_empty()
             && !commit
                 .files
@@ -332,7 +334,12 @@ pub fn run_json(
 /// Older Git imports deliberately omitted the per-commit file index. Derive
 /// that display data from the verified trees, including for repositories
 /// imported before this fix. Never rewrite stored commits or their hashes.
-fn derive_display_files(repo: &dyn Repository, commit: &mut Commit) -> Result<()> {
+/// A commit that changed nothing under the path filters keeps an empty list.
+fn derive_display_files(
+    repo: &dyn Repository,
+    commit: &mut Commit,
+    filters: &mut FilterEntries,
+) -> Result<()> {
     crate::crypt_state::readable_commit(repo, commit)?;
     if !commit.files.is_empty() {
         return Ok(());
@@ -351,6 +358,9 @@ fn derive_display_files(repo: &dyn Repository, commit: &mut Commit) -> Result<()
         },
         None => None,
     };
+    if filters.unchanged(repo, parent_root.as_ref(), &commit.manifest_hash) {
+        return Ok(());
+    }
     let changes = oak_core::diff_trees(
         parent_root.as_ref(),
         Some(&commit.manifest_hash),
@@ -368,6 +378,82 @@ fn derive_display_files(repo: &dyn Repository, commit: &mut Commit) -> Result<()
         Err(err) => return Err(err),
     }
     Ok(())
+}
+
+/// What a tree holds at each of the log's path filters. Two trees that hold
+/// the same there differ in nothing the filters match, which is far cheaper
+/// to learn than everything two commits differ in.
+struct FilterEntries<'a> {
+    /// Empty when the filters can't tell: there are none, or the repository
+    /// has encrypted paths.
+    filters: &'a [String],
+    /// The trees last looked up. A walk asks about each parent again as the
+    /// next commit.
+    seen: Vec<(Hash, Vec<FilterEntry>)>,
+}
+
+type FilterEntry = Option<(oak_core::TreeEntryKind, oak_core::FileMode, Hash)>;
+
+impl<'a> FilterEntries<'a> {
+    fn new(repo: &dyn Repository, filters: &'a [String]) -> Result<Self> {
+        Ok(Self {
+            filters: if repo.codec()?.is_none() {
+                filters
+            } else {
+                &[]
+            },
+            seen: Vec::new(),
+        })
+    }
+
+    /// Whether both trees hold the same at every filter. False when there's
+    /// no telling, such as when a tree isn't stored locally.
+    fn unchanged(&mut self, repo: &dyn Repository, parent: Option<&Hash>, root: &Hash) -> bool {
+        if self.filters.is_empty() {
+            return false;
+        }
+        let Some(new) = self.look_up(repo, root) else {
+            return false;
+        };
+        match parent {
+            Some(parent) => self.look_up(repo, parent) == Some(new),
+            None => new.iter().all(Option::is_none),
+        }
+    }
+
+    fn look_up(&mut self, repo: &dyn Repository, root: &Hash) -> Option<Vec<FilterEntry>> {
+        if let Some((_, entries)) = self.seen.iter().find(|(seen, _)| seen == root) {
+            return Some(entries.clone());
+        }
+        let entries = self
+            .filters
+            .iter()
+            .map(|path| entry_at(repo, root, path))
+            .collect::<Option<Vec<_>>>()?;
+        self.seen.truncate(1);
+        self.seen.insert(0, (root.clone(), entries.clone()));
+        Some(entries)
+    }
+}
+
+/// What the tree `root` holds at `path`, or `None` when a tree on the way
+/// isn't stored locally.
+fn entry_at(repo: &dyn Repository, root: &Hash, path: &str) -> Option<FilterEntry> {
+    let mut tree = root.clone();
+    let mut names = path.split('/').peekable();
+    while let Some(name) = names.next() {
+        let Some(entry) = repo.get_tree_entry(&tree, name).ok()?? else {
+            return Some(None);
+        };
+        if names.peek().is_none() {
+            return Some(Some((entry.kind, entry.mode, entry.hash)));
+        }
+        if entry.kind != oak_core::TreeEntryKind::Tree {
+            return Some(None);
+        }
+        tree = entry.hash;
+    }
+    Some(None)
 }
 
 /// `oak log` positionals are path filters, not revisions (fb-246). When a
