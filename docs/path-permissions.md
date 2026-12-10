@@ -96,12 +96,12 @@ oak access set server --history-span "2026-01-01..2026-03-31 @group/core" --hist
 oak access set server --history shown   # remove the spans
 ```
 
-A commit on `main` is placed by where it is on `main`. A commit on a branch is also placed by when it was made, and when that disagrees with where `main` puts it, it is read only by people every span would allow, so a doubt hides rather than shows. A rule takes at most 8 spans, and a repository's rules at most 64 combinations of them.
+A commit on `main` is placed by where it is on `main`. A commit on a branch is also placed by when it was made and by the commits on `main` it was built on, and when those disagree, it is read only by people every span would allow, so a doubt hides rather than shows. A rule takes at most 8 spans, and a repository's rules at most 64 combinations of them.
 
 What it covers: file views, trees, raw files and diffs at a commit, content asked for by hash, clones and pulls, History and commit pages, and branches. A diff is read by both of its commits' readers. A branch whose base and head fall on different sides of a span's end is judged by both. Things to know:
 
 - **Deleting the rule shows everything.** With no rule, nothing hides the old commits. Widen the readers with history kept hidden instead.
-- **Open branches carry what they started from.** A branch made before the cutoff, then pushed to after it, has the old files in its tree, and those files are shown with its new commits. Merge or close such branches before opening the folder.
+- **Branches made before the cutoff stay hidden.** A commit on a branch is read by people who could read every commit on `main` it was built on, so the new readers don't see the folder on a branch made before the cutoff, even one that has since pulled `main`. They see it once it's merged.
 - **Partial clones of old commits.** When a folder is hidden from you before a cutoff and readable after, your clone's commits gain the folder at the cutoff, and a branch based on a commit from before it can't be pushed through that clone: start a new branch from `main`.
 - An encrypted path's history can't have spans, and git sync stays off while a rule hides part of its history.
 
