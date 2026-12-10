@@ -58,3 +58,8 @@ Feedback: `oak feedback -m "..."`, zach@oak.space, or [Discord](https://discord.
 
 The CLI and core library are Apache-2.0 ([LICENSE](LICENSE)). The server in
 `server/` is AGPL-3.0-only ([server/LICENSE](server/LICENSE)).
+
+The licenses cover the code, not the Oak name or logo.
+
+Report security problems to [root@oak.space](mailto:root@oak.space)
+([SECURITY.md](SECURITY.md)).
