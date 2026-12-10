@@ -15,6 +15,7 @@ node_modules/
 .env
 .env.local
 **/*.rs.bk
+__pycache__/
 
 # Cargo.lock IS tracked — oak ships binary crates and reproducible builds
 # require a committed lockfile. Don't add Cargo.lock back here.

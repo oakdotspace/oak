@@ -35,7 +35,7 @@ Oak is version control for agents.
 - [Encrypted paths](encrypted-paths.md)
 - [How Oak works](internals.md)
 - [Benchmarks](benchmarks.md)
-- [Contributors](contributors.md)
+- [Maintainers](maintainers.md)
 
 ## Reading these docs
 
