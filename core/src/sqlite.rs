@@ -1702,6 +1702,29 @@ impl SqliteRepository {
         })
     }
 
+    /// Local Git provenance is optional on older and server-cloned stores.
+    pub fn has_git_originals(&self) -> Result<bool> {
+        self.conn
+            .lock()
+            .unwrap()
+            .table_exists(None, "git_originals")
+            .map_err(|e| OakError::Database(e.to_string()))
+    }
+
+    /// Call only when the local Git provenance table exists.
+    pub fn git_original(&self, hash: &Hash) -> Result<Option<Vec<u8>>> {
+        self.conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT raw FROM git_originals WHERE hash = ?1",
+                [hash.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| OakError::Database(e.to_string()))
+    }
+
     /// Open a [`BulkImporter`] against the same database file.
     ///
     /// The importer holds its own connection (so it can manage long-lived
@@ -2053,6 +2076,7 @@ impl PreparedBlob {
 }
 
 pub struct BulkImporter {
+    retain_git: bool,
     conn: Connection,
     /// The repository's hash format, read between batches rather than inside
     /// one. A batch is a deferred transaction: if its first statement were a
@@ -2083,6 +2107,7 @@ impl BulkImporter {
         conn.execute_batch("BEGIN;")
             .map_err(|e| OakError::Database(e.to_string()))?;
         Ok(BulkImporter {
+            retain_git: false,
             conn,
             hash_format,
             tree_cache: HashSet::new(),
@@ -2177,6 +2202,28 @@ impl BulkImporter {
             insert_tree_row_as(&self.conn, tree, self.hash_format)?;
         }
         Ok(())
+    }
+
+    /// Store exact Git bytes in the same transaction as the upcoming commit.
+    /// These are local export metadata, never part of Oak's commit hash.
+    pub fn store_git_original(&mut self, hash: &Hash, raw: &[u8]) -> Result<()> {
+        if !self.retain_git {
+            return Ok(());
+        }
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO git_originals(hash,raw) VALUES (?1,?2)",
+                params![hash.as_str(), raw],
+            )
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Start retaining Git provenance for a local conversion.
+    pub fn enable_git_originals(&mut self) -> Result<()> {
+        self.retain_git = true;
+        self.conn.execute_batch("CREATE TABLE IF NOT EXISTS git_originals(hash TEXT PRIMARY KEY, raw BLOB NOT NULL) WITHOUT ROWID;")
+            .map_err(|e| OakError::Database(e.to_string()))
     }
 
     /// Insert a commit (plus its `commit_files`, if any) and tick the batch

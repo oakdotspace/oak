@@ -13,8 +13,8 @@
 //!
 //! What comes across:
 //!   - Every commit on the branch's first-parent line, oldest first, with its
-//!     author, message and timestamp (as both author and committer, so the
-//!     same history always exports to the same git commit ids).
+//!     author, message and timestamp. Locally imported Git commits retain
+//!     their original bytes when the tree and parents are unchanged.
 //!   - Merge parents that belong to the same branch, which is what an
 //!     imported git merge looks like. A squash-merge's link to the branch it
 //!     merged (a commit on another branch) is left out, so `main` exports as
@@ -206,7 +206,29 @@ fn export_decrypting(
         branch_name,
         dest.display()
     ));
-    stream_to_fast_import(&oak_repo, &history, &dest, &git_branch, force, &decrypt)?;
+    if oak_repo.has_git_originals()? {
+        let staging = format!("refs/oak-export/{}", uuid::Uuid::new_v4());
+        let result = stream_to_fast_import(&oak_repo, &history, &dest, &staging, false, &decrypt)
+            .and_then(|()| restore_originals(&oak_repo, &history, &dest, &staging, &git_branch));
+        let cleanup = run_git(
+            Command::new("git")
+                .arg("-C")
+                .arg(&dest)
+                .args(["update-ref", "-d", &staging]),
+            "git update-ref",
+        );
+        result?;
+        cleanup?;
+    } else {
+        stream_to_fast_import(
+            &oak_repo,
+            &history,
+            &dest,
+            &format!("refs/heads/{git_branch}"),
+            force,
+            &decrypt,
+        )?;
+    }
 
     if fresh {
         // Fill the new repository's index and working tree from the branch
@@ -381,12 +403,94 @@ fn collect_history(repo: &SqliteRepository, head: &Hash) -> Result<History> {
 
 type FileMap = HashMap<String, (Hash, FileMode)>;
 
-/// Write `history` to `git fast-import` in `dest` as `refs/heads/<branch>`.
+/// fast-import builds trees from exactly the files Oak can export. Replay
+/// only commit headers afterwards: fast-import can't express arbitrary
+/// headers (notably gpgsig), raw message bytes or all date formats.
+fn restore_originals(
+    repo: &SqliteRepository,
+    history: &History,
+    dest: &Path,
+    staging: &str,
+    branch: &str,
+) -> Result<()> {
+    use gix::objs::Write as _;
+    let git = super::git_clone::open_git(dest)?;
+    let err = |e: gix::Error| OakError::Git(e.to_string());
+    let tip = git
+        .find_reference(staging)
+        .map_err(err)?
+        .peel_to_id()
+        .map_err(err)?
+        .detach();
+    let head = &history.order.last().expect("export has a head").hash;
+    let kept = history.order.iter().map(|c| c.hash.clone()).collect();
+    // Walk the generated graph backwards to pair Git ids with Oak hashes.
+    let mut ids = HashMap::from([(head, tip)]);
+    for c in history.order.iter().rev() {
+        let generated = git.find_commit(ids[&c.hash]).map_err(err)?;
+        for (parent, id) in history
+            .parents(c, &kept)
+            .into_iter()
+            .zip(generated.parent_ids())
+        {
+            ids.insert(parent, id.detach());
+        }
+    }
+    for c in &history.order {
+        let generated = git.find_commit(ids[&c.hash]).map_err(err)?;
+        let mut prefix = format!("tree {}\n", generated.tree_id().map_err(err)?);
+        for parent in history.parents(c, &kept) {
+            prefix.push_str(&format!("parent {}\n", ids[parent]));
+        }
+        // Never restore a dropped file or parent (e.g. a shallow boundary).
+        // Native descendants must refer to the restored parent ids too.
+        let original = repo.git_original(&c.hash)?;
+        let raw = match original {
+            Some(bytes)
+                if bytes
+                    .strip_prefix(prefix.as_bytes())
+                    .is_some_and(|tail| tail.starts_with(b"author ")) =>
+            {
+                if bytes == generated.data {
+                    continue;
+                }
+                bytes
+            }
+            _ if generated.data.starts_with(prefix.as_bytes()) => continue,
+            _ => {
+                let offset = generated
+                    .data
+                    .windows(8)
+                    .position(|s| s == b"\nauthor ")
+                    .ok_or_else(|| OakError::Git("missing generated author".into()))?
+                    + 1;
+                let mut bytes = prefix.into_bytes();
+                bytes.extend_from_slice(&generated.data[offset..]);
+                bytes
+            }
+        };
+        let id = git
+            .objects
+            .write_buf(gix::objs::Kind::Commit, &raw)
+            .map_err(|e| OakError::Git(e.to_string()))?;
+        ids.insert(&c.hash, id);
+    }
+    run_git(
+        Command::new("git").arg("-C").arg(dest).args([
+            "update-ref",
+            &format!("refs/heads/{branch}"),
+            &ids[head].to_string(),
+        ]),
+        "git update-ref",
+    )
+}
+
+/// Write `history` to the specified full Git ref in `dest`.
 fn stream_to_fast_import(
     repo: &SqliteRepository,
     history: &History,
     dest: &Path,
-    branch: &str,
+    refname: &str,
     force: bool,
     decrypt: &[String],
 ) -> Result<()> {
@@ -405,7 +509,7 @@ fn stream_to_fast_import(
         .map_err(git_spawn_error)?;
     let stdin = child.stdin.take().expect("piped stdin");
 
-    let written = write_stream(repo, history, branch, decrypt, BufWriter::new(stdin));
+    let written = write_stream(repo, history, refname, decrypt, BufWriter::new(stdin));
     let out = child.wait_with_output()?;
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
     match written {
@@ -424,11 +528,10 @@ fn stream_to_fast_import(
 fn write_stream(
     repo: &SqliteRepository,
     history: &History,
-    branch: &str,
+    refname: &str,
     decrypt: &[String],
     mut w: impl Write,
 ) -> Result<()> {
-    let refname = format!("refs/heads/{branch}");
     let kept: HashSet<Hash> = history.order.iter().map(|c| c.hash.clone()).collect();
 
     // How many exported children diff against each commit (as first parent),
@@ -473,7 +576,7 @@ fn write_stream(
             repo,
             &mut w,
             &mut marks,
-            &refname,
+            refname,
             commit,
             &git_parents,
             &base,

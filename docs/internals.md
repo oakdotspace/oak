@@ -48,7 +48,7 @@ Access is given to [groups](groups.md). A repository is readable by the groups a
 
 ## Git
 
-`oak clone <git-url>` and `oak import` bring a git history into Oak, and `oak export` writes an Oak history back into git with the same commit ids it was imported with. The server can keep a repository on GitHub in step with an Oak one, with open branches as pull requests. See [git](git.md).
+`oak clone <git-url>` and `oak import` bring a git history into Oak, and `oak export` writes an Oak history back into git using the original commit IDs for local Git imports whose trees and parents are unchanged. The server can keep a repository on GitHub in step with an Oak one, with open branches as pull requests. See [git](git.md).
 
 ## Compared with Mercurial and Fossil
 

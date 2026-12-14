@@ -146,7 +146,23 @@ fn rich_git_repo(sb: &Sandbox, dir: &Path) {
     write(dir, "scripts/run.sh", "#!/bin/sh\necho hi\n");
     make_executable(dir, "scripts/run.sh");
     std::os::unix::fs::symlink("README.md", dir.join("link-to-readme")).unwrap();
-    commit(sb, "first");
+    // Include a commit that fast-import cannot reconstruct from Oak's
+    // normalized author, committer time and message alone.
+    sb.git(dir, &["add", "-A"]);
+    let status = Command::new("git")
+        .current_dir(dir)
+        .env("HOME", sb.home())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "Grace Hopper")
+        .env("GIT_AUTHOR_EMAIL", "grace@example.com")
+        .env("GIT_AUTHOR_DATE", "1699900000 +0530")
+        .env("GIT_COMMITTER_NAME", "Merge Bot")
+        .env("GIT_COMMITTER_EMAIL", "bot@example.com")
+        .env("GIT_COMMITTER_DATE", "1700000000 -0800")
+        .args(["commit", "-q", "--allow-empty-message", "-m", ""])
+        .status()
+        .unwrap();
+    assert!(status.success());
 
     write(dir, "docs/a file with spaces.md", "spaces\n");
     write(dir, "docs/\"quoted\".txt", "quotes\n");
@@ -227,6 +243,33 @@ fn import_then_export_reproduces_the_same_git_commits() {
         .unwrap()
         .file_type()
         .is_symlink());
+}
+
+#[test]
+fn oak_checkpoint_descends_from_original_raw_git_commit() {
+    let sb = Sandbox::new();
+    let work = sb.path("work");
+    fs::create_dir(&work).unwrap();
+    sb.git(&work, &["init", "-q"]);
+    write(&work, "a", "before");
+    sb.git(&work, &["add", "a"]);
+    let tree = sb.git(&work, &["write-tree"]);
+    // An extra header and no trailing newline cannot be expressed by the
+    // normal fast-import writer. The original .git must not be required.
+    let raw = format!("tree {tree}\nauthor A <a@example.com> 1700000000 +0000\ncommitter B <b@example.com> 1700000001 +0100\nx-custom hello\n continuation\n\nno newline");
+    write(sb.temp.path(), "raw", &raw);
+    let id = sb.git(&work, &["hash-object", "-w", "-t", "commit", "../raw"]);
+    sb.git(&work, &["update-ref", "HEAD", &id]);
+    sb.oak_json(&work, &["init", "--import-git", "--json"]);
+    fs::rename(work.join(".git"), sb.path("original.git")).unwrap();
+    write(&work, "a", "after");
+    sb.oak_ok(&work, &["commit"]);
+    let out = sb.path("out");
+    sb.oak_ok(&work, &["export", out.to_str().unwrap()]);
+    assert_eq!(sb.git(&out, &["rev-parse", "HEAD^"]), id);
+    assert_eq!(sb.git(&out, &["show", "HEAD:a"]), "after");
+    assert_eq!(sb.git(&out, &["for-each-ref", "refs/oak-export"]), "");
+    sb.git(&out, &["fsck", "--no-dangling"]);
 }
 
 #[cfg(unix)]

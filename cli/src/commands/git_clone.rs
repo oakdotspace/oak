@@ -827,6 +827,7 @@ pub(crate) fn convert_history(
     // ~1000-commit batch and caches inserted tree hashes in memory so deeply
     // repetitive subtrees skip the `SELECT EXISTS` roundtrip on every commit.
     let mut importer = oak_repo.bulk_importer(1000)?;
+    importer.enable_git_originals()?;
 
     // Batches of commits: the blobs of a batch are read, hashed and
     // compressed on every core first, then its trees and commits are built.
@@ -944,6 +945,14 @@ pub(crate) fn convert_commit(
         Vec::new(),
         timestamp,
     )?;
+    // Never restore private notes stripped by export.
+    if commit_obj
+        .message
+        .as_deref()
+        .is_none_or(|m| oak_core::crypt::notes::split(m).1.is_empty())
+    {
+        importer.store_git_original(&commit_obj.hash, &commit.data)?;
+    }
     importer.store_commit(&commit_obj)?;
     Ok(commit_obj)
 }

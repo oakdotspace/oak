@@ -381,8 +381,8 @@ pub(super) enum Commands {
     /// Write a branch's history into a new git repository and check it out.
     ///
     /// Every commit keeps its author, message and timestamp, and merges within
-    /// the branch keep both parents, so a history imported from git exports
-    /// back to the same commits. Every tracked file is written, whatever
+    /// the branch keep both parents. Local Git imports retain original IDs
+    /// when trees and parents match. Every tracked file is written, whatever
     /// .gitignore or your git hooks say.
     Export(ExportArgs),
 
