@@ -923,6 +923,9 @@ mod tests {
         state: Arc<Mutex<FakeState>>,
     }
 
+    /// A presigned PUT's body and its `Content-Length` header.
+    type PutBody = (Vec<u8>, Option<u64>);
+
     #[derive(Default)]
     struct FakeState {
         base: String,
@@ -944,6 +947,11 @@ mod tests {
         /// When each check arrived, and when each confirmation was answered.
         check_times: Vec<std::time::Instant>,
         confirm_answered: Vec<std::time::Instant>,
+        /// Per hash, the `sizes` and `encoded_sizes` entries each check
+        /// declared for it, in arrival order.
+        declared: HashMap<String, Vec<(u64, Option<u64>)>>,
+        /// Per hash, the body and `Content-Length` of each presigned PUT.
+        put_bodies: HashMap<String, Vec<PutBody>>,
     }
 
     struct Check(FakeChunkServer);
@@ -952,6 +960,15 @@ mod tests {
             let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
             let mut state = self.0.state.lock().unwrap();
             state.check_times.push(std::time::Instant::now());
+            for (idx, hash) in body["hashes"].as_array().unwrap().iter().enumerate() {
+                let size = body["sizes"][idx].as_u64().expect("a size for every hash");
+                let encoded = body["encoded_sizes"][idx].as_u64();
+                state
+                    .declared
+                    .entry(hash.as_str().unwrap().to_string())
+                    .or_default()
+                    .push((size, encoded));
+            }
             let missing: Vec<serde_json::Value> = body["hashes"]
                 .as_array()
                 .unwrap()
@@ -978,6 +995,16 @@ mod tests {
                 return ResponseTemplate::new(403).set_body_string("denied");
             }
             state.puts.push(hash.clone());
+            let content_length = request
+                .headers
+                .get("content-length")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse().ok());
+            state
+                .put_bodies
+                .entry(hash.clone())
+                .or_default()
+                .push((request.body.clone(), content_length));
             let delay = match &state.slow_put {
                 Some((slow, extra)) if *slow == hash => state.put_delay_ms + extra,
                 _ => state.put_delay_ms,
@@ -1187,6 +1214,83 @@ mod tests {
         assert!(chunks
             .iter()
             .all(|(hash, _)| state.confirmed.contains(hash)));
+    }
+
+    /// A large chunk whose bytes don't compress: `chunk_encode` keeps them raw.
+    fn incompressible_chunk(seed: u64, len: usize) -> (String, Vec<u8>) {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let data: Vec<u8> = (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 32) as u8
+            })
+            .collect();
+        (oak_core::hash_bytes(&data).to_string(), data)
+    }
+
+    /// `chunks/check` declares each chunk's raw size (charged against the
+    /// quota) and its exact PUT body length (signed into the presigned URL's
+    /// `Content-Length`, so object storage refuses any other length). Both
+    /// must describe the bytes actually sent: a mismatch fails every direct
+    /// upload in production, and only there, since local servers have no
+    /// object storage to enforce the signature.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn declared_sizes_match_the_bytes_each_chunk_is_sent_as() {
+        let (server, fake) = fake_server().await;
+        let compressible: Vec<(String, Vec<u8>)> = (0..3)
+            .map(|i| chunk(i, SMALL_CHUNK_THRESHOLD + 100 * i as usize))
+            .collect();
+        let incompressible: Vec<(String, Vec<u8>)> = (0..3)
+            .map(|i| incompressible_chunk(i, SMALL_CHUNK_THRESHOLD + 7 * i as usize))
+            .collect();
+        let small: Vec<(String, Vec<u8>)> =
+            (0..3).map(|i| chunk(50 + i, 900 + i as usize)).collect();
+        let mut chunks = compressible.clone();
+        chunks.extend(incompressible.iter().cloned());
+        chunks.extend(small.iter().cloned());
+
+        let (result, _) = upload(&server, &chunks).await;
+        result.unwrap();
+
+        let state = fake.state.lock().unwrap();
+        for (hash, data) in &chunks {
+            let declared = &state.declared[hash];
+            assert_eq!(declared.len(), 1, "{hash} negotiated once");
+            let (size, encoded) = declared[0];
+            assert_eq!(size, data.len() as u64, "raw size declared for {hash}");
+            let encoded = encoded.expect("an encoded size for every chunk");
+            assert!(encoded <= size, "encoded {encoded} > raw {size} for {hash}");
+            if data.len() < SMALL_CHUNK_THRESHOLD {
+                assert_eq!(encoded, size, "small chunks are batched as they are");
+                assert!(!state.put_bodies.contains_key(hash), "small chunks batch");
+                continue;
+            }
+            let puts = &state.put_bodies[hash];
+            assert_eq!(puts.len(), 1, "{hash} PUT once");
+            let (body, content_length) = &puts[0];
+            assert_eq!(
+                body.len() as u64,
+                encoded,
+                "PUT body length equals the declared encoded size for {hash}"
+            );
+            assert_eq!(*content_length, Some(encoded), "Content-Length for {hash}");
+            assert_eq!(
+                oak_core::chunk_decode(body.clone(), &oak_core::Hash(hash.clone())),
+                *data,
+                "the PUT body decodes to the chunk {hash}"
+            );
+        }
+        // The pattern chunks shrink; random bytes are sent raw, at exactly
+        // their own length rather than as a larger zstd frame.
+        for (hash, data) in &compressible {
+            assert!(state.declared[hash][0].1.unwrap() < data.len() as u64);
+        }
+        for (hash, data) in &incompressible {
+            assert_eq!(state.declared[hash][0].1, Some(data.len() as u64));
+            assert_eq!(&state.put_bodies[hash][0].0, data);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
