@@ -32,7 +32,7 @@ diffy = "0.5"
 # Local client-side storage, gated behind
 # the default `local-repo` feature so server-side consumers can take just the
 # data model with `default-features = false`.
-rusqlite = { version = "0.39", features = ["bundled", "blob", "fallible_uint"], optional = true }
+rusqlite = { version = "0.41", features = ["bundled", "blob", "fallible_uint"], optional = true }
 # At-rest compression for the local SQLite store (tree content + blob content).
 # Local-repo only; the server brings its own zstd.
 zstd = { version = "0.14", optional = true }

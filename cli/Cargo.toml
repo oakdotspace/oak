@@ -67,7 +67,7 @@ sha2 = "0.11"
 # Opens another checkout's database directly (`oak worktree`); integrity tests
 # also construct storage states no public API can produce.
 # Same version + features oak-core already links, so this adds no second build.
-rusqlite = { version = "0.39", features = ["bundled", "fallible_uint"] }
+rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"] }
 rayon = { workspace = true }
 # `oak log -G <regex>`: compiled once per invocation and matched against the
 # added/removed lines of each commit's diff.
