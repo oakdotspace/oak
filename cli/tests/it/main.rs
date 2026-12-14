@@ -29,6 +29,7 @@ mod description_ack_fence;
 mod description_race;
 mod diff_evidence;
 mod diff_patch_fidelity;
+mod discard_and_status_cache;
 mod file_inspect;
 mod git_interop;
 mod help_surface;
