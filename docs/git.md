@@ -35,7 +35,7 @@ Oak keeps no GitHub token. Each sync uses one that reaches that repository only 
 
 Each Oak commit on `main` is one commit on GitHub and the other way round. The ids are the ones `oak export` and `oak import` give, so a GitHub repository you imported earlier is taken up as it is. Neither side is rewritten: if the two have different histories, the sync stops and changes nothing.
 
-Encrypted paths aren't sent. Files over 100 MB stop the sync, which names the file. What an import leaves out (see [What's preserved](#whats-preserved)) is left out of Oak here too.
+Encrypted paths aren't sent. A file over 100 MiB (104857600 bytes) on `main` stops the sync. On a branch it blocks that branch while others can still sync. Settings shows **Blocked** and the reason until the branch syncs or closes. A new branch with no changes does not count as blocked. What an import leaves out (see [What's preserved](#whats-preserved)) is left out of Oak here too.
 
 ### Branches as pull requests
 
