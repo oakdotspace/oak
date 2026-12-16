@@ -10,7 +10,7 @@ On **macOS** (Apple Silicon or Intel) and **Linux** (x86_64 or ARM64):
 curl -fsSL https://oak.space/install | sh
 ```
 
-The installer picks the native binary for your machine, verifies its minisign signature (on Linux ARM64 without `minisign` installed, it may ask you to install it first), and puts it at `~/.local/bin/oak`. If that directory isn't on your `PATH`, the installer prints the line to add.
+The installer uses OpenSSH (`ssh-keygen -Y verify`) to verify the signed release manifest, then checks the native binary with `sha256sum` or `shasum` before installing it at `~/.local/bin/oak`. If that directory isn't on your `PATH`, the installer prints the line to add.
 
 | Installer variable | Effect |
 |---|---|
@@ -58,7 +58,7 @@ Every command that talks to a server takes `--server <URL>` (default `https://oa
 oak upgrade
 ```
 
-Upgrades are signature-checked like the installer. The CLI checks for a new version at most once a day and prints a one-line notice; `OAK_NO_UPDATE_CHECK=1` turns that off.
+Upgrades verify the signed manifest inside Oak. For versions 0.107.0 through 0.123.0, run `oak upgrade` twice. The first upgrade installs 0.138.0, which can verify newer releases. For 0.106.0 and earlier, rerun the installer. Those versions still check GitHub. The CLI checks for a new version at most once a day and prints a one-line notice; `OAK_NO_UPDATE_CHECK=1` turns that off.
 
 ## Shell completion
 

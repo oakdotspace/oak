@@ -203,11 +203,12 @@ Public endpoints the installer and `oak upgrade` use to fetch and verify binarie
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/releases` | Published CLI versions. |
-| `GET` | `/releases/latest` | The latest version. |
+| `GET` | `/releases/latest` | The latest version. CLIs from 0.107.0 through 0.123.0 receive v0.138.0 for compatibility. |
+| `GET` | `/releases/{version}/manifest` | Version, commit and binary hashes. Append `.sig` for the SSH signature. |
 | `GET` | `/releases/{version}/{platform}` | Download a binary. |
 | `GET` | `/releases/{version}/{platform}/sha256` | Its SHA-256. |
-| `GET` | `/releases/{version}/{platform}/minisig` | Its minisign signature. |
-| `GET` | `/releases/latest/{platform}` | Redirects (302) to the latest version's binary for `platform`, such as `darwin-arm64`. `/sha256` and `/minisig` after it redirect the same way. |
+| `GET` | `/releases/{version}/{platform}/minisig` | Legacy signature through v0.138.0. |
+| `GET` | `/releases/latest/{platform}` | Redirects (302) to the latest version's binary for `platform`, such as `darwin-arm64`. `/sha256` after it redirects the same way. |
 
 ## Sync protocol
 
