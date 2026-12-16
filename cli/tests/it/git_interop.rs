@@ -790,3 +790,243 @@ fn export_force_overwrites_the_branch_in_an_existing_repository() {
         "theirs\n"
     );
 }
+
+/// Commit everything in `dir` as an identity and clock `git fast-import`
+/// can't rebuild from what Oak keeps (a separate committer, non-UTC offsets,
+/// different author and committer times), so an export only reproduces the
+/// commit's id when it restores the original bytes.
+fn commit_unrebuildable(sb: &Sandbox, dir: &Path, n: i64, message: &str) -> String {
+    sb.git(dir, &["add", "-A", "-f"]);
+    let msg_file = sb.path(&format!("msg-{n}"));
+    fs::write(&msg_file, message).unwrap();
+    let out = Command::new("git")
+        .current_dir(dir)
+        .env("HOME", sb.home())
+        .env("GIT_CONFIG_GLOBAL", sb.home().join(".gitconfig"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "Grace Hopper")
+        .env("GIT_AUTHOR_EMAIL", "grace@example.com")
+        .env("GIT_AUTHOR_DATE", format!("{} +0530", 1_699_900_000 + n))
+        .env("GIT_COMMITTER_NAME", "Merge Bot")
+        .env("GIT_COMMITTER_EMAIL", "bot@example.com")
+        .env("GIT_COMMITTER_DATE", format!("{} -0800", 1_700_000_000 + n))
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "--cleanup=verbatim",
+        ])
+        .arg("-F")
+        .arg(&msg_file)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    sb.git(dir, &["rev-parse", "HEAD"])
+}
+
+/// The export holds a complete, consistent history: every object reachable,
+/// and no staging ref left behind by the restore pass.
+fn assert_clean_export(sb: &Sandbox, out: &Path) {
+    sb.git(out, &["fsck", "--no-dangling", "--strict"]);
+    assert_eq!(sb.git(out, &["for-each-ref", "refs/oak-export"]), "");
+}
+
+/// A line only key holders can read, in the stored form a branch description
+/// carries it (a sealed blob header is all `notes::split` needs).
+fn sealed_note_line() -> String {
+    use oak_core::crypt::{notes::SealedNote, BlobHeader, FolderId, BLOB_FORMAT_V2};
+    let header = BlobHeader {
+        format: BLOB_FORMAT_V2,
+        folder: FolderId([7; 16]),
+        key_version: 1,
+        file_id: [9; 32],
+    };
+    let mut sealed = header.to_bytes().to_vec();
+    sealed.extend_from_slice(b"ciphertext that only key holders open");
+    SealedNote(sealed).to_line()
+}
+
+/// An imported Git commit whose message carries an encrypted note keeps no
+/// original bytes, so export writes it without the note instead of restoring
+/// it verbatim. Its descendants then name a new parent, so they are rebuilt
+/// too; the commits before it keep their ids.
+#[test]
+fn export_never_restores_an_imported_commit_carrying_a_private_note() {
+    let sb = Sandbox::new();
+    let dir = sb.path("repo");
+    fs::create_dir_all(&dir).unwrap();
+    sb.git(&dir, &["init", "-q"]);
+    write(&dir, "a.txt", "a\n");
+    let first = commit_unrebuildable(&sb, &dir, 1, "first\n");
+    write(&dir, "b.txt", "b\n");
+    let note = sealed_note_line();
+    let noted = commit_unrebuildable(&sb, &dir, 2, &format!("public text\n\n{note}\n"));
+    write(&dir, "c.txt", "c\n");
+    let third = commit_unrebuildable(&sb, &dir, 3, "third\n");
+
+    let receipt = sb.oak_json(&dir, &["init", "--import-git", "--json"]);
+    assert_eq!(receipt["imported_commit_count"], 3);
+
+    let out = sb.path("out");
+    sb.oak_ok(
+        &dir,
+        &["export", out.to_str().unwrap(), "--git-branch", "main"],
+    );
+    let ids = git_log(&sb, &out);
+    assert_eq!(ids.len(), 3, "{ids:?}");
+    assert_eq!(ids[2], first, "the commit before the note keeps its id");
+    assert_ne!(ids[1], noted, "the noted commit is not restored verbatim");
+    assert_ne!(ids[0], third, "its descendant names the rebuilt parent");
+    assert_eq!(sb.git(&out, &["rev-parse", "HEAD~1^"]), first);
+
+    let message = sb.git(&out, &["log", "-1", "--format=%B", "HEAD~1"]);
+    assert!(message.starts_with("public text"), "{message:?}");
+    assert!(!message.contains("oak-encrypted-note"), "{message:?}");
+    let everything = sb.git(&out, &["log", "--format=%B", "--all"]);
+    assert!(!everything.contains("oak-encrypted-note"), "{everything:?}");
+    // No object in the export, reachable or not, holds the note.
+    let objects = sb.git(&out, &["cat-file", "--batch-all-objects", "--batch"]);
+    assert!(!objects.contains("oak-encrypted-note"));
+    assert_eq!(sb.git(&out, &["log", "-1", "--format=%s"]), "third");
+    assert_eq!(
+        sb.git(&out, &["rev-parse", "HEAD^{tree}"]),
+        sb.git(&dir, &["rev-parse", "HEAD^{tree}"])
+    );
+    assert_clean_export(&sb, &out);
+}
+
+/// A commit whose tree Oak couldn't keep whole (a path Oak can't track) is
+/// rebuilt from what Oak has, never restored. A later commit with the very
+/// same tree as its original still names the rebuilt parent, so it is
+/// rebuilt too, and the export never points at an object it doesn't hold.
+#[test]
+fn a_commit_whose_tree_changed_on_import_is_rebuilt_with_its_descendants() {
+    let sb = Sandbox::new();
+    let dir = sb.path("repo");
+    fs::create_dir_all(&dir).unwrap();
+    sb.git(&dir, &["init", "-q"]);
+    write(&dir, "ok.txt", "fine\n");
+    write(&dir, "nested/.oak/oak.db", "not a repository\n");
+    let first = commit_unrebuildable(&sb, &dir, 1, "plants a store\n");
+    sb.git(&dir, &["rm", "-q", "-r", "nested"]);
+    let second = commit_unrebuildable(&sb, &dir, 2, "removes it\n");
+    write(&dir, "more.txt", "more\n");
+    let third = commit_unrebuildable(&sb, &dir, 3, "more\n");
+
+    let receipt = sb.oak_json(&dir, &["init", "--import-git", "--json"]);
+    assert_eq!(receipt["imported_commit_count"], 3);
+
+    let out = sb.path("out");
+    sb.oak_ok(
+        &dir,
+        &["export", out.to_str().unwrap(), "--git-branch", "main"],
+    );
+    let ids = git_log(&sb, &out);
+    assert_eq!(ids.len(), 3, "{ids:?}");
+    for (exported, original) in ids.iter().zip([&third, &second, &first]) {
+        assert_ne!(exported, original, "{ids:?}");
+    }
+    assert_eq!(
+        sb.git(&out, &["ls-tree", "-r", "--name-only", "HEAD~2"]),
+        "ok.txt"
+    );
+    for rev in ["HEAD", "HEAD~1"] {
+        assert_eq!(
+            sb.git(&out, &["rev-parse", &format!("{rev}^{{tree}}")]),
+            sb.git(&dir, &["rev-parse", &format!("{rev}^{{tree}}")]),
+            "{rev} has the original tree"
+        );
+    }
+    assert_eq!(
+        sb.git(&out, &["log", "--format=%s"]),
+        "more\nremoves it\nplants a store"
+    );
+    assert_clean_export(&sb, &out);
+}
+
+/// `oak clone <git-url>` keeps the original commit bytes as
+/// `oak init --import-git` does, so commits fast-import can't rebuild come
+/// back with their ids.
+#[test]
+fn clone_of_a_git_url_keeps_ids_fast_import_cannot_rebuild() {
+    let sb = Sandbox::new();
+    let source = sb.path("source");
+    fs::create_dir_all(&source).unwrap();
+    sb.git(&source, &["init", "-q"]);
+    write(&source, "a.txt", "a\n");
+    commit_unrebuildable(&sb, &source, 1, "one\n");
+    write(&source, "b.txt", "b\n");
+    commit_unrebuildable(&sb, &source, 2, "two\n\nwith a body");
+
+    let dest = sb.path("dest");
+    let url = format!("file://{}/.git", source.display());
+    sb.oak_ok(sb.temp.path(), &["clone", &url, dest.to_str().unwrap()]);
+
+    let out = sb.path("out");
+    sb.oak_ok(
+        &dest,
+        &["export", out.to_str().unwrap(), "--git-branch", "main"],
+    );
+    assert_eq!(git_log(&sb, &out), git_log(&sb, &source));
+    assert_clean_export(&sb, &out);
+}
+
+/// Restored history plus Oak checkpoints on top exports to the same ids every
+/// time, and `--force` over an earlier export leaves its branch where it was.
+#[test]
+fn exports_of_restored_history_with_checkpoints_are_deterministic() {
+    let sb = Sandbox::new();
+    let dir = sb.path("repo");
+    fs::create_dir_all(&dir).unwrap();
+    sb.git(&dir, &["init", "-q"]);
+    write(&dir, "a.txt", "a\n");
+    commit_unrebuildable(&sb, &dir, 1, "one\n");
+    write(&dir, "b.txt", "b\n");
+    let imported_tip = commit_unrebuildable(&sb, &dir, 2, "two\n");
+    sb.oak_json(&dir, &["init", "--import-git", "--json"]);
+    write(&dir, "a.txt", "changed in oak\n");
+    sb.oak_ok(&dir, &["commit"]);
+    write(&dir, "c.txt", "c\n");
+    sb.oak_ok(&dir, &["commit"]);
+
+    let one = sb.path("one");
+    let two = sb.path("two");
+    sb.oak_ok(
+        &dir,
+        &["export", one.to_str().unwrap(), "--git-branch", "main"],
+    );
+    sb.oak_ok(
+        &dir,
+        &["export", two.to_str().unwrap(), "--git-branch", "main"],
+    );
+    let ids = git_log(&sb, &one);
+    assert_eq!(ids.len(), 4, "{ids:?}");
+    assert_eq!(ids, git_log(&sb, &two), "deterministic");
+    assert_eq!(
+        ids[2], imported_tip,
+        "checkpoints descend from the original"
+    );
+
+    sb.oak_ok(
+        &dir,
+        &[
+            "export",
+            one.to_str().unwrap(),
+            "--git-branch",
+            "main",
+            "--force",
+        ],
+    );
+    assert_eq!(
+        git_log(&sb, &one),
+        ids,
+        "a forced re-export changes nothing"
+    );
+    assert_clean_export(&sb, &one);
+    assert_clean_export(&sb, &two);
+}
