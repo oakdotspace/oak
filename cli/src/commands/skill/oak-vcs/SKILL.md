@@ -23,7 +23,9 @@ description: >-
 6. **No stash:** `oak switch -c` carries dirty files that `main` didn't touch (exits `4` if `main` changed one); `--clean` discards them and starts from fresh `main`.
 7. **Worktree per task:** `oak start "<summary>"` creates a sibling checkout on a new branch from latest `main` without touching the current checkout. `cd` into the receipt's `worktree` field; `oak finish` deletes it once published.
 
-## Start, work, finish
+## Start a task
+
+For local-only work, skip `oak start` (it pushes) and use `oak switch -c NAME` in a clean checkout. Otherwise:
 
 ```bash
 oak start "fix the auth redirect" --json  # sibling worktree, branch from main, described, pushed
@@ -36,7 +38,19 @@ oak pull                                  # fetch branch, then merge main
 oak log --remote --json -n 20             # remote main history
 ```
 
-Finish in one step:
+## Checkpoint and push as you work
+
+Save working progress before a risky rewrite, after a coherent change passes its checks, and before a handoff. Inspect status and the diff first. Use `oak commit [PATHS]` for a local recovery point. Push useful milestones with `oak commit --push` or `oak push` if already committed. A small fix may need just one final push. Respect local-only requests and keep unrelated edits and secrets out of the branch.
+
+## Decide whether to merge
+
+**Merge your own completed task branch by default** when the change is routine, scoped, and verified. No separate merge request is needed. Honor user and repository limits such as review first, push only, or required approval. Leave high-impact changes with unresolved risk (such as irreversible migrations) for review and explain the decision needed.
+
+1. Checkpoint remaining work, run `oak pull`, review `oak diff --branch --print`, and run relevant local checks on the synced result. Update `oak desc` with what changed and why.
+2. With a clean worktree, run `oak merge --dry-run --json`. Require `merge_would_succeed: true` even on exit 0. Fix conflicts or failures and repeat affected checks. If blocked, report the specific blocker and keep unfinished work off main.
+3. Run `oak merge --json` from the task worktree. It pushes and squashes. Verify the result and report the merge commit. See [landing and cleanup](references/merging.md#landing-sequence).
+
+For a completed branch that needs review, publish it without merging:
 
 ```bash
 cat > /tmp/oak-desc.txt <<'EOF'
@@ -47,8 +61,6 @@ oak finish --desc-file /tmp/oak-desc.txt --json
 ```
 
 `oak finish` preflights, saves the description, checkpoints, publishes, marks the branch ready (`oak ready`; the next push clears it, `--off` clears it by hand; never required to merge), and deletes the worktree (kept on conflict or `--keep-worktree`), recommending `cd` back. On failure, run the command named in its JSON.
-
-**Do not `oak merge` your own branch unless explicitly asked.**
 
 ## Keeping a branch mergeable
 

@@ -30,7 +30,8 @@ cd <worktree>                        # receipt's first field; run all task comma
 oak status --json --compact
 oak diff --print                     # working tree vs HEAD
 oak diff --branch --stat             # whole branch vs main
-oak commit                           # local checkpoint
+oak commit                           # save working progress before a risky change
+oak push                             # publish coherent milestones
 oak pull                             # merge main; on CONFLICT: oak conflict status, fix, oak pull --continue
 oak log --remote --json -n 20        # remote main history
 ```
@@ -38,6 +39,15 @@ oak log --remote --json -n 20        # remote main history
 Report the worktree path with every branch and validation result.
 
 ## Finishing a task
+
+Merge your own completed, routine changes by default unless the user or repo
+requires review or a branch-only handoff. After pulling, review
+`oak diff --branch --print`, run relevant local checks, and set `oak desc`.
+With a clean worktree, check `oak merge --dry-run --json` for
+`merge_would_succeed: true`. Resolve blockers and repeat affected checks.
+When verified and safe, run `oak merge --json` and confirm the merge commit.
+
+For a completed branch that needs review, publish without merging.
 
 ```bash
 oak diff --branch --stat             # confirm only your files changed
@@ -47,8 +57,7 @@ oak finish --desc-file /tmp/oak-branch-desc.txt --json
 `oak finish --json` preflights, sets the description, checkpoints, publishes once,
 and deletes the worktree (follow its recommended `cd` back). If a phase stops, run
 the command named in its JSON; if publication is unconfirmed, check the server
-with `oak branch show <branch> --remote --json` before pushing again. Do not run
-`oak merge` unless asked.
+with `oak branch show <branch> --remote --json` before pushing again.
 
 ## Working on Oak source
 

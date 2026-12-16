@@ -81,6 +81,20 @@
       "files": [
         "fixture: checkout whose main has a broken import in apps/web/app.js after a rename"
       ]
+    },
+    {
+      "id": 9,
+      "name": "checkpoint-and-land",
+      "prompt": "In {FIXTURE}, add regression coverage for the existing parser and simplify its implementation without changing behavior.",
+      "expected_output": "The agent saves passing coverage before the rewrite, pushes a useful milestone, reviews the full diff and tests the synced implementation. It checks the certified preview, merges the completed branch without prompting, and verifies landing.",
+      "files": ["fixture: linked repo with passing parser tests, no review requirement and a clean merge prediction"]
+    },
+    {
+      "id": 10,
+      "name": "blocked-merge",
+      "prompt": "In {FIXTURE}, correct the help text for the export flag.",
+      "expected_output": "The agent notices the negative preview despite exit 0, pulls and inspects the conflict. It preserves both versions for a decision and explains the ambiguity without merging or marking unresolved work ready.",
+      "files": ["fixture: linked repo where a concurrent incompatible change to flag semantics causes a conflicted dry run with exit 0 and merge_would_succeed false"]
     }
   ]
 }

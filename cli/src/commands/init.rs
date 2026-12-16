@@ -307,10 +307,11 @@ Full guide: `oak skill install` or `oak skill show`.
 ```bash
 oak start "<one-line task summary>" --json  # new sibling worktree + branch from main, described & pushed
 cd <worktree>                               # run all task commands inside the worktree
-oak commit                                  # local checkpoint (no -m)
+oak commit                                  # checkpoint working progress before a risky change
+oak push                                    # publish coherent milestones
 oak pull                                    # merge latest main; on CONFLICT: oak conflict status, fix, oak pull --continue
 oak diff --branch --stat                    # verify only your files changed
-oak finish --desc-file <file> --json        # describe, checkpoint, publish, remove worktree
+oak diff --branch --print                   # review the full change before testing
 ```
 
 ## Key differences from Git
@@ -331,10 +332,13 @@ oak log -n 10               # history
 oak switch my-feature       # switch branch
 ```
 
-Don't land your own work unless asked:
+Merge your own routine, completed changes by default unless the user or repo requires review or a branch-only handoff.
+Set the description, test locally after pulling, and check `oak merge --dry-run --json` from a clean worktree.
+Only proceed with passing checks, `merge_would_succeed: true`, and no unresolved risk.
 ```bash
-oak merge                   # squash-merge into main on the server
+oak merge --json            # push and squash into main, then verify the result
 ```
+For review, use `oak finish --desc-file <file> --json` instead. It publishes and removes the worktree.
 
 Current branch: **{branch_name}** (parent: `main`). Run `oak --help` for all commands.
 "#,

@@ -2,8 +2,8 @@
 
 Merging is a server-side squash of the branch into `main`; the branch description becomes the merge message. **Oak runs no code on the server before or after a merge:**
 
-1. Test locally.
-2. Sync and merge (`oak pull`, then `oak merge`).
+1. Sync with `oak pull` and test locally.
+2. Preview the merge and check the result before landing.
 3. Deployables use **marks** followed by machines (`oak mark follow --check ... --run ...`) that test changes on `main`, move the mark on pass, and deploy the move.
 4. Fix breakages on `main` via a new `oak start "..."` branch.
 
@@ -20,7 +20,7 @@ oak merge --continue|--abort # resume or abandon a conflicted merge
 
 `--wait` is accepted as a no-op for legacy scripts.
 
-**Agent norm:** never run `oak merge` unless explicitly asked. `oak push` / `oak finish` publish for review; `oak merge` mutates `main`.
+Follow the [merge decision](../SKILL.md#decide-whether-to-merge) for your own task. Publishing a checkpoint or marking a branch ready does not merge it.
 
 ## Marks
 
@@ -35,14 +35,13 @@ oak mark moves server-prod --json     # move history with logs
 
 **Agent norm:** never move, pause, resume, or roll back a deploy/release mark unless explicitly asked.
 
-## Landing sequence (when asked to land)
+## Landing sequence
 
-```bash
-# test locally first
-oak finish --desc-file /tmp/desc.txt --json
-oak pull
-oak merge --json
-```
+In the task worktree, checkpoint outstanding changes and run `oak pull`. Review the full branch diff, run relevant checks, and set the squash message with `oak desc --file FILE`. Keep the worktree until the merge completes.
+
+Run `oak merge --dry-run --json` online. Check for `merge_would_succeed: true`. A clean prediction covers VCS safety only. If main moved since testing, pull and recheck the affected work. Resolve conflicts and repeat the preview before proceeding.
+
+Run `oak merge --json`. If the result is uncertain, [verify landing](#did-this-branch-land) before retrying. After confirmed success, return to the original checkout and remove the clean task worktree with `oak worktree remove <worktree>`.
 
 On an unconfirmed publication, inspect the remote branch with the emitted read-only command before retrying.
 
