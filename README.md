@@ -34,7 +34,7 @@ Land on `main` with `oak merge <branch>`. Teach your agent with `oak skill insta
 
 ## Docs
 
-[`docs/`](docs/) · [oak.space/oak/oak/docs](https://oak.space/oak/oak/docs) · `oak docs` · `oak <command> --help`
+[`docs/`](https://oak.space/oak/oak/docs/) or `oak docs` 
 
 ## This repository
 
