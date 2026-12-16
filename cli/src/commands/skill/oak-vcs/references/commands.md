@@ -326,7 +326,7 @@ oak retention remove build/out             # restores expired versions unless re
 oak retention run                          # apply the rules now, not on the server's next pass
 ```
 
-- **Expired versions:** clone/pull send `retention_protocol=expired_v1`, skip `retention_expired` blobs with a warning; `switch`/`restore -s` skip them; `diff` notes they're unstored. Policy, not corruption: never `oak pull -f` or re-clone. Legacy clients get HTTP 409 (upgrade or `--shallow`).
+- **Expired versions:** clone/pull send `retention_protocol=expired_v1`, silently skip `retention_expired` blobs; `switch`/`restore -s` skip them; `diff` notes they're unstored. Policy, not corruption: never `oak pull -f` or re-clone. Legacy clients get HTTP 409 (upgrade or `--shallow`).
 
 ## Repo health
 

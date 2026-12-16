@@ -25,7 +25,7 @@ Commits on branches don't count as versions, but their content under a rule expi
 ## What happens to an expired version
 
 - **History is untouched.** Commits, trees and hashes stay as they were, so `oak log` and every hash check work as before. Only the old version's bytes go.
-- **Clone and pull skip it.** They report the versions they skipped (`N historical file version(s) are no longer stored on the server`), and checking out an old commit leaves those files out. `oak clone --shallow` never needs them.
+- **Clone and pull skip it.** Checking out an old commit leaves those files out. `oak clone --shallow` never needs them.
 - **The web and raw API say so.** Opening an expired version shows that it expired; `GET /api/:owner/:name/raw/:commit/*path` answers `410 Gone`.
 - **Storage is reclaimed after 7 days.** Until then, removing or loosening the rule brings the versions back. After that, the bytes are gone for good.
 

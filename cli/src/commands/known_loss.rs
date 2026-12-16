@@ -78,6 +78,20 @@ pub fn known_lost_paths_in_manifest(repo: &dyn Repository, manifest: &Manifest) 
     paths
 }
 
+/// Called after validating the response and checking the selected head.
+pub fn report_history(items: &[oak_core::protocol::MissingContentData]) {
+    let lost = items
+        .iter()
+        .filter(|item| item.reason_code == OPERATOR_LOSS_REASON)
+        .count();
+    if lost > 0 {
+        let suffix = if lost == 1 { "" } else { "s" };
+        crate::output::warning(&format!(
+            "The server reported data loss affecting {lost} historical file version{suffix}. Oak kept the commit history."
+        ));
+    }
+}
+
 pub fn warning(count: usize) -> String {
     format!(
         "{count} historical file version(s) are no longer stored on the server (expired by the repository's retention rules, or lost); Oak kept the history and skipped only that content"
@@ -88,6 +102,30 @@ pub fn warning(count: usize) -> String {
 mod tests {
     use super::*;
     use oak_core::{FileMode, Hash, Manifest, ManifestEntry, SqliteRepository};
+
+    #[test]
+    fn known_loss_warns_only_for_non_retention_items() {
+        use oak_core::protocol::{MissingContentData, RETENTION_EXPIRED_REASON};
+
+        let mut items: Vec<_> = (0..11)
+            .map(|i| MissingContentData {
+                kind: "blob".into(),
+                hash: format!("{i:064x}"),
+                reason_code: RETENTION_EXPIRED_REASON.into(),
+            })
+            .collect();
+        crate::output::begin_capture();
+        report_history(&items);
+        assert!(crate::output::end_capture().is_empty());
+
+        items[0].reason_code = OPERATOR_LOSS_REASON.into();
+        crate::output::begin_capture();
+        report_history(&items);
+        let mixed = crate::output::end_capture();
+        assert_eq!(mixed.lines().count(), 1);
+        assert!(mixed.contains("warning:"));
+        assert!(mixed.contains("data loss affecting 1 historical file version."));
+    }
 
     #[test]
     fn known_loss_round_trips_and_maps_to_missing_manifest_paths() {

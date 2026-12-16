@@ -3159,9 +3159,7 @@ pub(crate) async fn pull_async_with_stats(
                 }
             }
         }
-        if !known_lost_hashes.is_empty() {
-            output::warning(&super::known_loss::warning(known_lost_hashes.len()));
-        }
+        super::known_loss::report_history(&pull_resp.missing_content);
         // Nothing new upstream, but the working tree may still be missing
         // files by design: in-cone content a sparse checkout never downloaded,
         // or content withheld under path permissions that an admin has since
@@ -3324,9 +3322,7 @@ pub(crate) async fn pull_async_with_stats(
             published.renames_applied
         ));
     }
-    if !known_lost_hashes.is_empty() {
-        output::warning(&super::known_loss::warning(known_lost_hashes.len()));
-    }
+    super::known_loss::report_history(&pull_resp.missing_content);
     if let Some(orphan) = published.orphaned_branch {
         if emit_human_output {
             output::info(&format!(

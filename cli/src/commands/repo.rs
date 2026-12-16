@@ -1456,9 +1456,7 @@ async fn get_single_repo(
     )
     .inspect_err(|_| cleanup())?;
     super::known_loss::record_known_lost_blobs(&repo, &known_lost).inspect_err(|_| cleanup())?;
-    if !known_lost.is_empty() {
-        output::warning(&super::known_loss::warning(known_lost.len()));
-    }
+    super::known_loss::report_history(&pull_resp.missing_content);
 
     // Path permissions: remember which blobs the server withheld as
     // restricted BEFORE materializing, so `write_working_directory` (and
