@@ -14,6 +14,7 @@ pub mod push_body;
 pub mod push_refusal;
 #[cfg(feature = "ssh-signature")]
 pub mod release_signature;
+pub mod shell;
 /// Sparse-checkout cone matching (Perforce-style partial clones). Pure path
 /// logic with no I/O, so it is available to both the CLI client and any
 /// server-side consumer without the `local-repo` feature.

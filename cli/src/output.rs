@@ -1849,20 +1849,7 @@ pub fn format_log_more_hint_with_mode(
     format!("... more commits: {cmd}")
 }
 
-/// Quote one argument for POSIX shells: plain-safe strings pass through
-/// untouched, anything else is single-quoted (with embedded single quotes
-/// spliced as `'\''`).
-pub fn shell_quote(arg: &str) -> String {
-    let plain = !arg.is_empty()
-        && arg
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':' | '@'));
-    if plain {
-        arg.to_string()
-    } else {
-        format!("'{}'", arg.replace('\'', r"'\''"))
-    }
-}
+pub use oak_core::shell::shell_quote;
 
 /// Format diff output with colors.
 ///

@@ -310,7 +310,10 @@ pub(crate) async fn merge_to_main_with_reply(
             .as_deref()
             == Some("merge_requested_in_git");
         if requested_in_git {
-            let wait = format!("oak branch wait {branch_name} --json");
+            let wait = format!(
+                "oak branch wait {} --json",
+                output::shell_quote(branch_name)
+            );
             if json {
                 return output::print_json(&serde_json::json!({
                     "schema_version": 1,
