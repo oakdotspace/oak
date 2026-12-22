@@ -952,7 +952,7 @@ fn conflict_take_ours_errors_when_content_contains_ambiguous_separator_line() {
     std::fs::write(dir.join("tracked.txt"), ours).unwrap();
     assert!(oak(dir, &["commit"]).status.success());
     advance_main_with_tracked_txt(dir, base, "theirs\n");
-    std::fs::write(dir.join(".oak/MERGE_HEAD"), "main\nfeature-marker").unwrap();
+    std::fs::write(dir.join(".oak/SYNC_HEAD"), "main\nfeature-marker").unwrap();
     std::fs::write(
         dir.join("tracked.txt"),
         "<<<<<<< mrmrs-f7276c\nTitle\n=======\nours body\n=======\ntheirs\n>>>>>>> main\n",
@@ -987,7 +987,7 @@ fn conflict_take_ours_json_errors_when_content_contains_ambiguous_theirs_marker_
     std::fs::write(dir.join("tracked.txt"), ours).unwrap();
     assert!(oak(dir, &["commit"]).status.success());
     advance_main_with_tracked_txt(dir, base, ">>>>>>> weird content\nB\n");
-    std::fs::write(dir.join(".oak/MERGE_HEAD"), "main\nfeature-theirs-marker").unwrap();
+    std::fs::write(dir.join(".oak/SYNC_HEAD"), "main\nfeature-theirs-marker").unwrap();
     std::fs::write(
         dir.join("tracked.txt"),
         "<<<<<<< mrmrs-f7276c\nours\n=======\n>>>>>>> weird content\nB\n>>>>>>> main\n",
@@ -1064,7 +1064,7 @@ fn conflict_take_ours_json_reports_remaining_state() {
         json["remaining_conflict_paths"].as_array().unwrap().len(),
         0
     );
-    assert_eq!(json["recommended_next_commands"][0], "oak merge --continue");
+    assert_eq!(json["recommended_next_commands"][0], "oak pull --continue");
     assert_eq!(
         std::fs::read_to_string(dir.join("tracked.txt")).unwrap(),
         "A ours\nB theirs\nC ours\n"
@@ -1126,7 +1126,7 @@ fn setup_hunk_conflict(dir: &Path) {
     assert!(oak(dir, &["commit"]).status.success());
 
     advance_main_with_tracked_txt(dir, base, "A base\nB theirs\nC theirs\n");
-    std::fs::write(dir.join(".oak/MERGE_HEAD"), "main\nfeature-hunks").unwrap();
+    std::fs::write(dir.join(".oak/SYNC_HEAD"), "main\nfeature-hunks").unwrap();
     std::fs::write(
         dir.join("tracked.txt"),
         "A ours\nB theirs\n<<<<<<< feature-hunks\nC ours\n=======\nC theirs\n>>>>>>> main\n",

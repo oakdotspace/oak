@@ -7,7 +7,7 @@ use oak_core::{Repository, SqliteRepository};
 /// Context for repo operations.
 ///
 /// `oak_dir` is the repository's `.oak/` directory: the SQLite database plus
-/// Oak-internal sidecar files (workdir lock, MERGE_HEAD, etc.).
+/// Oak-internal sidecar files (workdir lock, SYNC_HEAD, etc.).
 #[derive(Debug, Clone)]
 pub struct RepoContext {
     pub oak_dir: PathBuf,

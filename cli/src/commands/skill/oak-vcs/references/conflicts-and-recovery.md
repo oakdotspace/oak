@@ -66,7 +66,7 @@ An interrupted `oak switch` is tracked separately (also exits `4`): re-run the e
 
 ## Resolving conflicts
 
-When `oak merge` or `oak pull` stops on conflicts (exit `5`), resolve before continuing:
+When `oak pull` stops on conflicts (exit `5`), resolve before continuing:
 
 ```bash
 oak conflict status              # operation + path count
@@ -75,8 +75,8 @@ oak conflict show --json         # per-path facts
 oak conflict take PATH --ours    # current branch
 oak conflict take PATH --theirs  # parent/remote
 # Resume or abandon:
-oak merge --continue   # or: oak pull --continue
-oak merge --abort      # or: oak pull --abort
+oak pull --continue
+oak pull --abort
 ```
 
 Conflict blocks are diff3: `<<<<<<< <branch>`, ours, `||||||| original`, base, `=======`, theirs, `>>>>>>> <parent>`. Delete the base section and all markers. Any remaining column-0 marker sets `has_marker_lines: true` in `oak conflict show --json` and blocks `--continue`.

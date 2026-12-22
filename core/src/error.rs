@@ -215,9 +215,6 @@ pub enum OakError {
     #[error("Integrity proof not admitted: {0}")]
     IntegrityAdmissionBusy(String),
 
-    #[error("A merge is already in progress. Use 'oak merge --continue' or 'oak merge --abort'.")]
-    MergeInProgress,
-
     /// A working-tree update (pull, sync, reset, ...) was killed part-way and
     /// its record is still in `.oak/WORKTREE_UPDATE`. `next_commands` are the
     /// exact recovery invocations.
@@ -251,9 +248,6 @@ pub enum OakError {
         /// in case): it has to be moved aside first.
         in_the_way: bool,
     },
-
-    #[error("No merge in progress.")]
-    NoMergeInProgress,
 
     /// `oak pull --continue` / `--abort` with no paused parent sync.
     #[error("Merge failed: No sync in progress.")]
@@ -520,8 +514,6 @@ closed_vocabulary! {
         WorktreeCaptureRaced => "worktree_capture_raced",
         // History, merges and conflicts.
         ConflictDetected => "conflict_detected",
-        MergeInProgress => "merge_in_progress",
-        NoMergeInProgress => "no_merge_in_progress",
         NoSyncInProgress => "no_sync_in_progress",
         MergeFailed => "merge_failed",
         MergeInvariantViolation => "merge_invariant_violation",
@@ -561,7 +553,6 @@ closed_vocabulary! {
     /// (`error.finish.blocker`).
     pub enum FinishBlocker {
         InvalidDescription => "invalid_description",
-        MergeInProgress => "merge_in_progress",
         SyncInProgress => "sync_in_progress",
         NoCurrentBranch => "no_current_branch",
         BranchNotFound => "branch_not_found",
@@ -744,9 +735,7 @@ closed_vocabulary! {
         IntegrityInconclusive => "IntegrityInconclusive",
         CloneAdmissionTokenTooLarge => "CloneAdmissionTokenTooLarge",
         IntegrityAdmissionBusy => "IntegrityAdmissionBusy",
-        MergeInProgress => "MergeInProgress",
         InterruptedWorktreeUpdate => "InterruptedWorktreeUpdate",
-        NoMergeInProgress => "NoMergeInProgress",
         Io => "Io",
         Database => "Database",
         Serialization => "Serialization",
@@ -837,12 +826,10 @@ impl OakError {
                 OakErrorKind::CloneAdmissionTokenTooLarge
             }
             OakError::IntegrityAdmissionBusy(_) => OakErrorKind::IntegrityAdmissionBusy,
-            OakError::MergeInProgress => OakErrorKind::MergeInProgress,
             OakError::InterruptedWorktreeUpdate { .. } => OakErrorKind::InterruptedWorktreeUpdate,
             OakError::LocalChangesWouldBeOverwritten { .. } => {
                 OakErrorKind::LocalChangesWouldBeOverwritten
             }
-            OakError::NoMergeInProgress => OakErrorKind::NoMergeInProgress,
             OakError::Io(_) => OakErrorKind::Io,
             OakError::Database(_) => OakErrorKind::Database,
             OakError::Serialization(_) => OakErrorKind::Serialization,

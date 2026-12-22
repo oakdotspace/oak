@@ -3219,7 +3219,7 @@ async fn test_merge_no_parent_fails() {
     // The default local branch is parented onto `main`, but local merges
     // into `main` are rejected (only the server can squash-merge onto
     // main). So `oak merge` from the default branch should fail.
-    let result = oak_cli::commands::merge::run(temp.path(), false, false, None, false).await;
+    let result = oak_cli::commands::merge::run(temp.path(), None, false).await;
     assert!(
         result.is_err(),
         "Merging the default branch (parented onto main) should fail locally"
@@ -3233,7 +3233,7 @@ async fn test_merge_no_parent_fails() {
     repo.set_current_branch("orphan").unwrap();
     drop(repo);
 
-    let result = oak_cli::commands::merge::run(temp.path(), false, false, None, false).await;
+    let result = oak_cli::commands::merge::run(temp.path(), None, false).await;
     assert!(
         result.is_err(),
         "Merging a parentless branch should also fail"

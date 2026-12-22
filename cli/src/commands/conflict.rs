@@ -57,9 +57,9 @@ struct ConflictPathJson {
     exists: bool,
     has_conflict_markers: bool,
     /// Any column-0 `<<<<<<<`, `|||||||`, `=======` or `>>>>>>>` line — what
-    /// `oak pull --continue` / `oak merge --continue` refuse to commit. Can be
-    /// true while `has_conflict_markers` is false (e.g. a stray separator or a
-    /// leftover diff3 base section).
+    /// `oak pull --continue` refuses to commit. Can be true while
+    /// `has_conflict_markers` is false (e.g. a stray separator or a leftover
+    /// diff3 base section).
     has_marker_lines: bool,
     resolution_state: String,
     can_take: bool,
@@ -79,17 +79,9 @@ struct ConflictTakeJson {
 #[derive(Debug, Default, Serialize, Clone)]
 struct ConflictStateFactsJson {
     #[serde(skip_serializing_if = "Option::is_none")]
-    merge_head: Option<MergeHeadJson>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     sync_head: Option<SyncHeadJson>,
     #[serde(skip_serializing_if = "Option::is_none")]
     sync_state: Option<SyncStateFactsJson>,
-}
-
-#[derive(Debug, Serialize, Clone)]
-struct MergeHeadJson {
-    parent_branch: String,
-    branch: String,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -202,7 +194,7 @@ fn take_inner(
     })?;
     if !crate::commands::merge::content_has_conflict_markers(&content) {
         return Err(OakError::MergeFailed(format!(
-            "'{rel}' no longer has conflict markers; run `oak pull --continue` or `oak merge --continue`"
+            "'{rel}' no longer has conflict markers; run `oak pull --continue`"
         )));
     }
 
@@ -263,7 +255,6 @@ struct ConflictSnapshot {
 
 fn checkout_snapshot(path: &Path) -> Result<ConflictSnapshot> {
     let ctx = crate::resolve::resolve(path)?;
-    let merge_head_path = ctx.oak_dir.join("MERGE_HEAD");
     let sync_head_path = state_file_path(&ctx, "SYNC_HEAD");
     let sync_state_path = state_file_path(&ctx, "SYNC_STATE");
 
@@ -278,17 +269,6 @@ fn checkout_snapshot(path: &Path) -> Result<ConflictSnapshot> {
         // done here?" — and until it is recovered nothing else can proceed.
         kind = Some("interrupted_update".to_string());
         next_commands = interrupted.next_commands;
-    } else if merge_head_path.exists() {
-        let merge_head = read_merge_head(&merge_head_path)?;
-        state.merge_head = Some(merge_head);
-        kind = Some("merge".to_string());
-        let ignore = oak_core::IgnorePatterns::new(&ctx.work_tree)?;
-        conflict_paths =
-            crate::commands::merge::find_conflict_markers(&ctx.work_tree, &ctx.work_tree, &ignore)?;
-        next_commands = vec![
-            "oak merge --continue".to_string(),
-            "oak merge --abort".to_string(),
-        ];
     } else if sync_head_path.exists() {
         let sync_head = read_sync_head(&sync_head_path)?;
         state.sync_head = Some(sync_head);
@@ -325,23 +305,6 @@ fn checkout_snapshot(path: &Path) -> Result<ConflictSnapshot> {
         conflicts,
         next_commands,
         state,
-    })
-}
-
-fn read_merge_head(path: &Path) -> Result<MergeHeadJson> {
-    let raw = fs::read_to_string(path)?;
-    let mut lines = raw.lines();
-    let parent_branch = lines
-        .next()
-        .ok_or_else(|| OakError::MergeFailed("corrupt MERGE_HEAD".to_string()))?
-        .to_string();
-    let branch = lines
-        .next()
-        .ok_or_else(|| OakError::MergeFailed("corrupt MERGE_HEAD".to_string()))?
-        .to_string();
-    Ok(MergeHeadJson {
-        parent_branch,
-        branch,
     })
 }
 

@@ -941,6 +941,252 @@ fn sync_abort_preserves_untracked_files_and_removes_recorded_merge_additions() {
 }
 
 #[test]
+fn sync_abort_clears_state_when_head_manifest_is_missing() {
+    let temp = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir_all(temp.path().join(".oak")).unwrap();
+    let repo = oak_core::SqliteRepository::open(&temp.path().join(".oak/oak.db")).unwrap();
+
+    let missing_manifest = Hash("55".repeat(32));
+    let head_commit = Commit::with_timestamp(
+        "feature".to_string(),
+        None,
+        None,
+        missing_manifest,
+        "tester".to_string(),
+        None,
+        Vec::new(),
+        chrono::Utc::now(),
+    )
+    .unwrap();
+    let head = head_commit.hash.clone();
+    repo.store_commit(&head_commit).unwrap();
+    repo.store_branch(&oak_core::Branch::new(
+        "feature".to_string(),
+        None,
+        Some("main".to_string()),
+    ))
+    .unwrap();
+    repo.set_branch_head("feature", &head).unwrap();
+    repo.set_head(&head).unwrap();
+    std::fs::write(temp.path().join("tracked.txt"), "conflict markers stay\n").unwrap();
+    std::fs::write(temp.path().join(".oak/SYNC_HEAD"), "main\nfeature\n").unwrap();
+    std::fs::write(temp.path().join(".oak/SYNC_MSG"), "sync\n").unwrap();
+    std::fs::write(
+        temp.path().join(".oak/SYNC_STATE"),
+        serde_json::to_string(&SyncState {
+            merged_manifest_hash: Hash("56".repeat(32)).to_string(),
+            conflict_paths: Vec::new(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+
+    output::begin_capture();
+    sync_abort(temp.path()).expect("abort should clear sync state even if HEAD is incomplete");
+    let captured = output::end_capture();
+
+    assert!(
+        captured.contains("working directory left unchanged"),
+        "expected explicit partial abort message, got {captured:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("tracked.txt")).unwrap(),
+        "conflict markers stay\n"
+    );
+    assert!(!temp.path().join(".oak/SYNC_HEAD").exists());
+    assert!(!temp.path().join(".oak/SYNC_MSG").exists());
+    assert!(!temp.path().join(".oak/SYNC_STATE").exists());
+}
+
+#[test]
+fn sync_abort_clears_state_when_head_commit_row_is_missing() {
+    let temp = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir_all(temp.path().join(".oak")).unwrap();
+    let repo = oak_core::SqliteRepository::open(&temp.path().join(".oak/oak.db")).unwrap();
+
+    let head = Hash("57".repeat(32));
+    repo.store_branch(&oak_core::Branch::new(
+        "feature".to_string(),
+        None,
+        Some("main".to_string()),
+    ))
+    .unwrap();
+    repo.set_current_branch("feature").unwrap();
+    repo.set_foreign_keys(false).unwrap();
+    repo.set_branch_head("feature", &head).unwrap();
+    repo.set_head(&head).unwrap();
+    repo.set_foreign_keys(true).unwrap();
+    std::fs::write(temp.path().join("tracked.txt"), "conflict markers stay\n").unwrap();
+    std::fs::write(temp.path().join(".oak/SYNC_HEAD"), "main\nfeature\n").unwrap();
+    std::fs::write(temp.path().join(".oak/SYNC_MSG"), "sync\n").unwrap();
+
+    output::begin_capture();
+    sync_abort(temp.path()).expect("abort should clear sync state even if HEAD row is missing");
+    let captured = output::end_capture();
+
+    assert!(
+        captured.contains("working directory left unchanged"),
+        "expected honest unchanged-worktree message, got {captured:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("tracked.txt")).unwrap(),
+        "conflict markers stay\n"
+    );
+    assert!(!temp.path().join(".oak/SYNC_HEAD").exists());
+    assert!(!temp.path().join(".oak/SYNC_MSG").exists());
+}
+
+#[test]
+fn sync_abort_clears_state_when_head_blob_is_missing() {
+    let temp = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir_all(temp.path().join(".oak")).unwrap();
+    let repo = oak_core::SqliteRepository::open(&temp.path().join(".oak/oak.db")).unwrap();
+
+    let missing_blob = Hash("58".repeat(32));
+    repo.set_foreign_keys(false).unwrap();
+    let head_manifest = repo
+        .put_manifest(vec![ManifestEntry {
+            path: "tracked.txt".to_string(),
+            blob_hash: missing_blob,
+            mode: oak_core::FileMode::Regular,
+        }])
+        .unwrap();
+    repo.set_foreign_keys(true).unwrap();
+    let head = repo
+        .put_commit(
+            "feature".to_string(),
+            None,
+            None,
+            head_manifest,
+            "tester".to_string(),
+            None,
+            chrono::Utc::now(),
+            Vec::new(),
+        )
+        .unwrap();
+    repo.store_branch(&oak_core::Branch::new(
+        "feature".to_string(),
+        None,
+        Some("main".to_string()),
+    ))
+    .unwrap();
+    repo.set_branch_head("feature", &head).unwrap();
+    repo.set_head(&head).unwrap();
+    std::fs::write(temp.path().join("tracked.txt"), "conflict markers stay\n").unwrap();
+    std::fs::write(temp.path().join(".oak/SYNC_HEAD"), "main\nfeature\n").unwrap();
+    std::fs::write(temp.path().join(".oak/SYNC_MSG"), "sync\n").unwrap();
+
+    output::begin_capture();
+    sync_abort(temp.path()).expect("abort should clear sync state even if HEAD blob is missing");
+    let captured = output::end_capture();
+
+    assert!(
+        captured.contains("working directory left unchanged"),
+        "expected honest unchanged-worktree message, got {captured:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("tracked.txt")).unwrap(),
+        "conflict markers stay\n"
+    );
+    assert!(!temp.path().join(".oak/SYNC_HEAD").exists());
+    assert!(!temp.path().join(".oak/SYNC_MSG").exists());
+}
+
+#[test]
+fn sync_abort_clears_truncated_sync_head() {
+    let temp = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir_all(temp.path().join(".oak")).unwrap();
+    let _repo = oak_core::SqliteRepository::open(&temp.path().join(".oak/oak.db")).unwrap();
+    std::fs::write(temp.path().join("tracked.txt"), "conflict markers stay\n").unwrap();
+    std::fs::write(temp.path().join(".oak/SYNC_HEAD"), "main\n").unwrap();
+    std::fs::write(temp.path().join(".oak/SYNC_MSG"), "sync\n").unwrap();
+
+    output::begin_capture();
+    sync_abort(temp.path()).expect("abort should clear corrupt sync state");
+    let captured = output::end_capture();
+
+    assert!(
+        captured.contains("working directory left unchanged"),
+        "expected honest unchanged-worktree message, got {captured:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("tracked.txt")).unwrap(),
+        "conflict markers stay\n"
+    );
+    assert!(!temp.path().join(".oak/SYNC_HEAD").exists());
+    assert!(!temp.path().join(".oak/SYNC_MSG").exists());
+}
+
+#[test]
+fn sync_abort_with_corrupt_sync_state_reports_partial_restore() {
+    let temp = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir_all(temp.path().join(".oak")).unwrap();
+    let repo = oak_core::SqliteRepository::open(&temp.path().join(".oak/oak.db")).unwrap();
+
+    let head_blob = repo.put_blob(b"head\n".to_vec()).unwrap();
+    let head_manifest = repo
+        .put_manifest(vec![ManifestEntry {
+            path: "tracked.txt".to_string(),
+            blob_hash: head_blob,
+            mode: oak_core::FileMode::Regular,
+        }])
+        .unwrap();
+    let head = repo
+        .put_commit(
+            "feature".to_string(),
+            None,
+            None,
+            head_manifest,
+            "tester".to_string(),
+            None,
+            chrono::Utc::now(),
+            Vec::new(),
+        )
+        .unwrap();
+    repo.store_branch(&oak_core::Branch::new(
+        "feature".to_string(),
+        None,
+        Some("main".to_string()),
+    ))
+    .unwrap();
+    repo.set_branch_head("feature", &head).unwrap();
+    repo.set_head(&head).unwrap();
+
+    std::fs::write(temp.path().join("tracked.txt"), "conflicted\n").unwrap();
+    std::fs::write(
+        temp.path().join("parent-added.txt"),
+        format!(
+            "{}\nours\n=======\ntheirs\n{}\n",
+            crate::commands::merge::OURS_MARKER,
+            crate::commands::merge::THEIRS_MARKER
+        ),
+    )
+    .unwrap();
+    std::fs::write(temp.path().join(".oak/SYNC_HEAD"), "main\nfeature\n").unwrap();
+    std::fs::write(temp.path().join(".oak/SYNC_MSG"), "sync\n").unwrap();
+    std::fs::write(temp.path().join(".oak/SYNC_STATE"), "{not json").unwrap();
+
+    output::begin_capture();
+    sync_abort(temp.path()).expect("abort should clear corrupt sync state");
+    let captured = output::end_capture();
+
+    assert!(
+        captured.contains("partially restored"),
+        "expected partial restore message, got {captured:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("tracked.txt")).unwrap(),
+        "head\n"
+    );
+    assert!(
+        temp.path().join("parent-added.txt").exists(),
+        "without recorded sync state, merge-added paths must be preserved"
+    );
+    assert!(!temp.path().join(".oak/SYNC_HEAD").exists());
+    assert!(!temp.path().join(".oak/SYNC_STATE").exists());
+}
+
+#[test]
 fn sync_abort_without_head_reports_worktree_left_unchanged() {
     let temp = TempDir::new().unwrap();
     let repo = open_linked_worktree_repo(&temp, "http://unused.example");

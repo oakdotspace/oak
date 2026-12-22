@@ -310,7 +310,7 @@ fn commands_that_gained_json_fail_with_one_specific_document() {
         (&["pull", "--abort", "--json"], "no_sync_in_progress", 1),
         (&["reset", "--json"], "invalid_argument", 2),
         (&["restore", "--json"], "invalid_argument", 2),
-        (&["merge", "--abort", "--json"], "no_merge_in_progress", 1),
+        (&["merge", "--abort", "--json"], "invalid_argument", 2),
     ] {
         let context = format!("oak {}", args.join(" "));
         let output = oak(repo.path(), args);

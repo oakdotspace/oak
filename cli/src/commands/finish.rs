@@ -122,14 +122,6 @@ async fn run_inner(path: &Path, description: &str) -> Result<FinishJson> {
     // Before the description is staged: finishing would commit a tree an
     // interrupted update left half-written.
     crate::worktree_update::refuse_if_pending(&ctx.oak_dir)?;
-    if ctx.oak_dir.join("MERGE_HEAD").exists() {
-        return Err(finish_preflight_error(
-            oak_core::FinishBlocker::MergeInProgress,
-            "A merge is already in progress. Resolve or abort it before `oak finish`.",
-            None,
-            &["oak merge --continue", "oak merge --abort"],
-        ));
-    }
     if ctx.oak_dir.join("SYNC_HEAD").exists() || ctx.work_tree.join(".oak/SYNC_HEAD").exists() {
         return Err(finish_preflight_error(
             oak_core::FinishBlocker::SyncInProgress,

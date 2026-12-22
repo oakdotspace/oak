@@ -686,7 +686,7 @@ async fn merge_guard_proves_clean_without_reading_head() {
         .expect_err("status still requires HEAD complete locally");
 
     // Past the guard, the merge needs the remote that holds `main`.
-    let err = oak_cli::commands::merge::run(temp.path(), false, false, None, false)
+    let err = oak_cli::commands::merge::run(temp.path(), None, false)
         .await
         .expect_err("no remote to land on");
     assert!(
@@ -721,7 +721,7 @@ async fn merge_guard_refuses_untracked_and_edited_files() {
 
     for (path, content) in [("scratch.txt", "untracked\n"), ("d3/f1.txt", "edited\n")] {
         fs::write(temp.path().join(path), content).unwrap();
-        let err = oak_cli::commands::merge::run(temp.path(), false, false, None, false)
+        let err = oak_cli::commands::merge::run(temp.path(), None, false)
             .await
             .expect_err("a dirty tree refuses the merge");
         assert!(matches!(err, OakError::DirtyWorkingTree(_)), "got {err:?}");

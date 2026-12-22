@@ -1,5 +1,5 @@
-//! Tree-level merges for the CLI's local merge flows: `oak merge` into a
-//! local parent, `oak pull`'s parent sync, and the divergence re-parent.
+//! Tree-level merges for the CLI's local merge flows: `oak pull`'s parent
+//! sync and the divergence re-parent.
 //!
 //! These flows used to flatten the base, branch and parent manifests, merge
 //! them path by path, rebuild the result's whole tree, and rewrite the working

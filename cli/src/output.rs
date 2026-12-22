@@ -1192,6 +1192,8 @@ pub struct StatusJson {
     /// means none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub encrypted_paths: Vec<crate::crypt_state::EncryptedPathJson>,
+    /// Always false: merges happen on the server. Kept for scripts that read
+    /// it.
     pub merge_in_progress: bool,
     pub sync_in_progress: bool,
     pub progress_state: ProgressStateJson,
@@ -1267,8 +1269,6 @@ pub struct StatusCompactJson {
     /// `StatusJson::restricted`; run `oak status --json` for the paths).
     #[serde(skip_serializing_if = "usize_is_zero")]
     pub restricted_count: usize,
-    #[serde(skip_serializing_if = "bool_is_false")]
-    pub merge_in_progress: bool,
     #[serde(skip_serializing_if = "bool_is_false")]
     pub sync_in_progress: bool,
     #[serde(skip_serializing_if = "progress_state_is_idle")]

@@ -37,7 +37,7 @@ A merge to `main` fires the `merge` [webhook](webhooks.md) event.
 
 ## Resolving conflicts
 
-A conflict can come up during `oak pull` (merging `main` into your branch) or during `oak merge`. Both work the same way.
+A conflict comes up during `oak pull`, which merges `main` into your branch.
 
 ```bash
 oak pull
@@ -53,7 +53,7 @@ oak pull --continue              # finish
 oak pull --abort                 # …or back out; the branch is left as it was
 ```
 
-During a merge, the same commands finish or cancel it: `oak merge --continue`, `oak merge --abort`.
+`oak merge` never leaves a conflict in your files. If the branch conflicts with `main`, the merge is refused: run `oak pull`, resolve, `oak push`, then merge again.
 
 - Markers wrap only the lines that differ, not whole files.
 - `--ours` keeps your branch's side; `--theirs` keeps `main`'s (or the remote's).

@@ -103,7 +103,7 @@ fn kind_for_command(command: &str) -> ActionKind {
         "oak push" => ActionKind::Push,
         _ if command.starts_with("oak push ") => ActionKind::Push,
         "oak pull" | "oak pull --continue" | "oak pull --abort" => ActionKind::Pull,
-        "oak merge" | "oak merge --continue" | "oak merge --abort" => ActionKind::Merge,
+        "oak merge" => ActionKind::Merge,
         "oak status --json" | "oak status --porcelain" => ActionKind::Inspect,
         _ if command.starts_with("oak merge ") => ActionKind::Merge,
         _ if command.starts_with("oak switch ") => ActionKind::ResolveConflict,

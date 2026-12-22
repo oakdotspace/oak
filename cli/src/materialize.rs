@@ -25,7 +25,7 @@ pub enum DeleteScope<'a> {
     /// a fast-forward (pull) that must preserve the user's untracked files
     /// while still applying upstream deletions.
     TrackedRemoved { old: &'a Manifest },
-    /// Delete nothing (`oak merge` conflict write-out).
+    /// Delete nothing.
     Nothing,
 }
 
@@ -1251,9 +1251,9 @@ fn delete_untracked(
 /// target is indexed by the identity (device and inode) of the entry each of
 /// its paths resolves to on disk, built once, for the first deletion
 /// candidate that exists, with one `lstat` per target path. Every candidate
-/// is then one `lstat` and a lookup, never a scan of the target. `oak merge
-/// --continue` and `oak pull --continue`, which delete a conflicted merge's
-/// dropped paths themselves, use it the same way through
+/// is then one `lstat` and a lookup, never a scan of the target. `oak
+/// pull --continue`, which deletes a conflicted merge's dropped paths itself,
+/// uses it the same way through
 /// [`Self::rename_kept`].
 pub(crate) struct CaseRenames<'a> {
     target: &'a Manifest,

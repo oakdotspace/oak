@@ -2,7 +2,7 @@ use std::path::Path;
 
 #[cfg(test)]
 use oak_core::{
-    BranchStatus, Commit, Hash, Manifest, ManifestEntry, MergeConflict, MetadataKey, Repository,
+    BranchStatus, Hash, Manifest, ManifestEntry, MergeConflict, MetadataKey, Repository,
 };
 use oak_core::{OakError, Result};
 #[cfg(test)]
@@ -29,9 +29,6 @@ pub(crate) use conflicts::{
     resolve_conflicts_with_markers, respell_dropped_paths, AbortRestoreStatus, ConflictResolution,
     BASE_MARKER, OURS_MARKER, THEIRS_MARKER,
 };
-use conflicts::{merge_abort, merge_continue};
-#[cfg(test)]
-use conflicts::{recompute_merge_state, MergeState};
 #[cfg(test)]
 use merge_base::nearby_ancestor_base;
 pub(crate) use merge_base::{
@@ -72,51 +69,21 @@ pub(crate) use server::{
 /// first attempt fails on its first request (the pre-merge push's HEAD
 /// GET), before anything is mutated, so the retry re-runs the whole flow
 /// safely.
-pub async fn run(
-    path: &Path,
-    continue_merge: bool,
-    abort_merge: bool,
-    branch: Option<&str>,
-    json: bool,
-) -> Result<()> {
-    match run_once(path, continue_merge, abort_merge, branch, json).await {
+pub async fn run(path: &Path, branch: Option<&str>, json: bool) -> Result<()> {
+    match run_once(path, branch, json).await {
         Err(OakError::RemoteMoved { origin }) if crate::http::is_trusted_origin(&origin) => {
             let old = super::stored_remote_url(path)?.unwrap_or_default();
             super::follow_remote_move(path, &old, &origin)?;
-            run_once(path, continue_merge, abort_merge, branch, json).await
+            run_once(path, branch, json).await
         }
         result => result,
     }
 }
 
-async fn run_once(
-    path: &Path,
-    continue_merge: bool,
-    abort_merge: bool,
-    branch: Option<&str>,
-    json: bool,
-) -> Result<()> {
-    if branch.is_some() && (continue_merge || abort_merge) {
-        return Err(OakError::InvalidArgument(
-            "`oak merge <branch>` cannot be combined with --continue or --abort".to_string(),
-        ));
-    }
-    if continue_merge {
-        return merge_continue(path);
-    }
-    if abort_merge {
-        return merge_abort(path);
-    }
-
+async fn run_once(path: &Path, branch: Option<&str>, json: bool) -> Result<()> {
     let ctx = crate::resolve::resolve(path)?;
     let lock = WorkdirLock::acquire(&ctx.oak_dir)?;
     let root = &ctx.work_tree;
-
-    // Check if a merge is already in progress. The merge state files live in
-    // `.oak/`.
-    if ctx.oak_dir.join("MERGE_HEAD").exists() {
-        return Err(OakError::MergeInProgress);
-    }
 
     let repo = ctx.open()?;
 

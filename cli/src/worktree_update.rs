@@ -1062,9 +1062,7 @@ impl Pending {
 }
 
 fn conflict_state_present(oak_dir: &Path) -> bool {
-    ["SYNC_HEAD", "MERGE_HEAD"]
-        .iter()
-        .any(|name| oak_dir.join(name).exists())
+    oak_dir.join("SYNC_HEAD").exists()
 }
 
 fn interrupted_error(oak_dir: &Path, record: &Record) -> OakError {
@@ -2434,7 +2432,7 @@ mod tests {
             ("commands/reset.rs", "apply_manifest(", 2, "oak reset: the user asks to discard"),
             ("commands/reset.rs", "reset_to_manifest(", 1, "definition"),
             ("commands/restore.rs", "apply_manifest(", 1, "oak restore: the user asks to discard"),
-            ("commands/merge/conflicts.rs", "apply_manifest(", 1, "merge/pull --abort: undoes exactly the paths the conflict write-out changed"),
+            ("commands/merge/conflicts.rs", "apply_manifest(", 1, "pull --abort: undoes exactly the paths the conflict write-out changed"),
             ("commands/sync.rs", "reset_to_manifest(", 1, "pull --continue of a sync paused by an older binary: commits and resets to the user's resolved whole-tree snapshot"),
             // Only where nothing is on disk.
             ("commands/hydrate.rs", "apply_manifest(", 1, "hydration writes files that are absent"),

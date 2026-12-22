@@ -323,8 +323,6 @@ pub(crate) fn finish(cwd: &Path, rt: &Runtime, args: FinishArgs) -> oak_core::Re
 
 pub(crate) fn merge(cwd: &Path, rt: &Runtime, args: MergeArgs) -> oak_core::Result<()> {
     let MergeArgs {
-        r#continue,
-        abort,
         dry_run,
         offline,
         branch,
@@ -336,29 +334,15 @@ pub(crate) fn merge(cwd: &Path, rt: &Runtime, args: MergeArgs) -> oak_core::Resu
     if dry_run {
         // `--dry-run` implies `--json` (see `imply_json`).
         debug_assert!(json);
-        if r#continue || abort {
-            Err(oak_core::OakError::InvalidArgument(
-                "`oak merge --dry-run` cannot be combined with --continue or --abort".to_string(),
-            ))
-        } else if wait.is_some() {
+        if wait.is_some() {
             Err(oak_core::OakError::InvalidArgument(
                 "`oak merge --wait` cannot be combined with --dry-run".to_string(),
             ))
         } else {
             commands::review::merge_preview_branch_json(cwd, branch.as_deref(), offline, rt)
         }
-    } else if wait.is_some() && (r#continue || abort) {
-        Err(oak_core::OakError::InvalidArgument(
-            "`oak merge --wait` cannot be combined with --continue or --abort".to_string(),
-        ))
     } else {
-        rt.block_on(commands::merge::run(
-            cwd,
-            r#continue,
-            abort,
-            branch.as_deref(),
-            json,
-        ))
+        rt.block_on(commands::merge::run(cwd, branch.as_deref(), json))
     }
 }
 

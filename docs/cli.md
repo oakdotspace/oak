@@ -295,7 +295,6 @@ The JSON names the phase that completed. A step that was clearly rejected may na
 
 ```text
 oak merge [BRANCH] [--dry-run [--offline]] [--json]
-oak merge --continue | --abort
 ```
 
 Squash-merge a branch (default: the current one) onto `main` and close it. The branch description becomes the commit message. See [Merging and conflicts](merging.md).
@@ -304,7 +303,6 @@ Squash-merge a branch (default: the current one) onto `main` and close it. The b
 |---|---|
 | `--dry-run` | With `--json`: predict the merge and change nothing. The prediction is certified against the server's current `main`; exit 7 means it couldn't be certified. |
 | `--offline` | With `--dry-run`: make no network request. The prediction uses your local `main` and is reported uncertified (exit 7). |
-| `--continue` / `--abort` | Finish or cancel a merge after resolving conflicts. |
 
 ### oak conflict
 
@@ -314,7 +312,7 @@ oak conflict show [--json]
 oak conflict take <PATH> (--ours | --theirs) [--json]
 ```
 
-Inspect an in-progress merge or pull conflict, and resolve a file by taking one side of every conflict block. See [Resolving conflicts](merging.md).
+Inspect a conflict from `oak pull`, and resolve a file by taking one side of every conflict block. See [Resolving conflicts](merging.md).
 
 ## Syncing
 

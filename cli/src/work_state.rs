@@ -167,13 +167,11 @@ pub fn status_next_commands(
 
 #[derive(Debug)]
 pub struct CheckoutProgressState {
-    pub merge_in_progress: bool,
     pub sync_in_progress: bool,
     pub json: output::ProgressStateJson,
 }
 
 pub fn checkout_progress_state(ctx: &crate::resolve::RepoContext) -> CheckoutProgressState {
-    let merge_in_progress = ctx.oak_dir.join("MERGE_HEAD").exists();
     let sync_in_progress =
         ctx.oak_dir.join("SYNC_HEAD").exists() || ctx.work_tree.join(".oak/SYNC_HEAD").exists();
     let mut json = output::ProgressStateJson::default();
@@ -185,13 +183,6 @@ pub fn checkout_progress_state(ctx: &crate::resolve::RepoContext) -> CheckoutPro
         json.interrupted_operation = Some(interrupted.operation.clone());
         json.detail = Some(interrupted.message);
         json.next_commands = interrupted.next_commands;
-    } else if merge_in_progress {
-        json.in_progress = true;
-        json.kind = Some("merge".to_string());
-        json.next_commands = vec![
-            "oak merge --continue".to_string(),
-            "oak merge --abort".to_string(),
-        ];
     } else if sync_in_progress {
         json.in_progress = true;
         json.kind = Some("sync".to_string());
@@ -202,7 +193,6 @@ pub fn checkout_progress_state(ctx: &crate::resolve::RepoContext) -> CheckoutPro
         ];
     }
     CheckoutProgressState {
-        merge_in_progress,
         sync_in_progress,
         json,
     }
@@ -318,17 +308,6 @@ pub(crate) fn conflict_paths_for_path(path: &Path) -> Vec<String> {
     let Ok(ctx) = crate::resolve::resolve(path) else {
         return Vec::new();
     };
-    if ctx.oak_dir.join("MERGE_HEAD").exists() {
-        let Ok(ignore) = oak_core::IgnorePatterns::new(&ctx.work_tree) else {
-            return Vec::new();
-        };
-        return crate::commands::merge::find_conflict_markers(
-            &ctx.work_tree,
-            &ctx.work_tree,
-            &ignore,
-        )
-        .unwrap_or_default();
-    }
     if ctx.oak_dir.join("SYNC_HEAD").exists() || ctx.work_tree.join(".oak/SYNC_HEAD").exists() {
         return sync_conflict_paths(&ctx.work_tree);
     }
@@ -377,8 +356,8 @@ mod tests {
     #[test]
     fn checkout_next_commands_preserve_progress_commands_for_closed_branch() {
         let progress_commands = vec![
-            "oak merge --continue".to_string(),
-            "oak merge --abort".to_string(),
+            "oak pull --continue".to_string(),
+            "oak pull --abort".to_string(),
         ];
         let commands = checkout_next_commands(
             false,

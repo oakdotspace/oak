@@ -94,15 +94,12 @@ async fn sync_from(
     let ctx = crate::resolve::resolve(path)?;
     let root = &ctx.work_tree;
 
-    // Check if a sync or merge is already in progress
+    // Check if a sync is already in progress
     if root.join(".oak/SYNC_HEAD").exists() {
         return Err(OakError::MergeFailed(
             "A sync is already in progress. Use 'oak pull --continue' or 'oak pull --abort'."
                 .to_string(),
         ));
-    }
-    if root.join(".oak/MERGE_HEAD").exists() {
-        return Err(OakError::MergeInProgress);
     }
 
     let db_path = ctx.db_path()?;

@@ -506,14 +506,6 @@ pub(super) struct CommitArgs {
 
 #[derive(Args)]
 pub(super) struct MergeArgs {
-    /// Continue a merge after resolving conflicts
-    #[arg(long)]
-    pub(super) r#continue: bool,
-
-    /// Abort a merge in progress
-    #[arg(long)]
-    pub(super) abort: bool,
-
     /// Preview the merge without pushing or changing files or branches.
     /// Verifies main's head against the remote first (one request; main
     /// is fetched only when it moved) so the verdict is certified

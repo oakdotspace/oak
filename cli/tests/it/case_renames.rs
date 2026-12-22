@@ -377,33 +377,26 @@ fn switch_across_a_normalization_rename_keeps_the_files() {
 #[tokio::test(flavor = "current_thread")]
 async fn continue_keeps_normalization_renames() {
     for (old, new) in [(NFC_OLD, NFD_NEW), (NFD_NEW, NFC_OLD)] {
-        for sync in [true] {
-            let temp = TempDir::new().unwrap();
-            conflicted_rename(temp.path(), &old, &new);
-            let err = oak_cli::commands::sync::sync_from_local_branch(temp.path(), "dev")
-                .await
-                .unwrap_err();
-            assert!(matches!(err, OakError::MergeConflict(1)), "got {err}");
-            fs::write(temp.path().join("conflict.txt"), "resolved\n").unwrap();
-            let args: &[&str] = if sync {
-                &["pull", "--continue"]
-            } else {
-                &["merge", "--continue"]
-            };
-            let printed = oak(temp.path(), args);
+        let temp = TempDir::new().unwrap();
+        conflicted_rename(temp.path(), &old, &new);
+        let err = oak_cli::commands::sync::sync_from_local_branch(temp.path(), "dev")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OakError::MergeConflict(1)), "got {err}");
+        fs::write(temp.path().join("conflict.txt"), "resolved\n").unwrap();
+        let printed = oak(temp.path(), &["pull", "--continue"]);
 
-            let merged = with_conflict(&new, "resolved\n");
-            let want = expected_spelled(temp.path(), &old, &new, &[("conflict.txt", "resolved\n")]);
-            assert_eq!(on_disk(temp.path()), want, "sync={sync}");
-            if want == expected(&merged) {
-                assert!(!printed.contains("local changes unrelated"), "{printed}");
-                assert_stat_cache(temp.path(), &merged);
-                assert_clean(temp.path());
-            } else {
-                // Kept under the old spelling: said so, and reported as
-                // local changes rather than folded into the merge.
-                assert!(printed.contains("keeps its spelling on disk"), "{printed}");
-            }
+        let merged = with_conflict(&new, "resolved\n");
+        let want = expected_spelled(temp.path(), &old, &new, &[("conflict.txt", "resolved\n")]);
+        assert_eq!(on_disk(temp.path()), want);
+        if want == expected(&merged) {
+            assert!(!printed.contains("local changes unrelated"), "{printed}");
+            assert_stat_cache(temp.path(), &merged);
+            assert_clean(temp.path());
+        } else {
+            // Kept under the old spelling: said so, and reported as
+            // local changes rather than folded into the merge.
+            assert!(printed.contains("keeps its spelling on disk"), "{printed}");
         }
     }
 }

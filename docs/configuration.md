@@ -6,7 +6,7 @@ The files Oak reads in a repository and in your home directory, and every enviro
 
 | Path | Versioned? | Purpose |
 |---|---|---|
-| `.oak/` | No | The local repository: its database (`.oak/oak.db`), in-progress merge state, and hooks. |
+| `.oak/` | No | The local repository: its database (`.oak/oak.db`), in-progress conflict state, and hooks. |
 | `.oak/hooks/pre-commit`, `post-commit` | No | Local [hooks](making-changes.md). |
 | `.oakignore` | Yes | Files Oak should ignore, in `.gitignore` syntax. |
 | `.gitignore` | Yes | Used only when there's no `.oakignore`. |

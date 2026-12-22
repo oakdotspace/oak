@@ -49,7 +49,7 @@ pub fn scan_working_dir(
 
 /// Scan WITHOUT trusting the stat cache: every file is re-read and re-hashed,
 /// and the cache is rebuilt from what's actually on disk. Used by the
-/// conflict-resolution scans (`oak pull --continue` / `oak merge --continue`),
+/// conflict-resolution scans (`oak pull --continue`),
 /// which run rarely but at high stakes. Re-hashing there guarantees the
 /// recorded manifest reflects on-disk content and can never echo a stale
 /// cache row left behind by a branch-switch/sync that materialized another
@@ -470,7 +470,7 @@ fn scan_working_dir_inner(
         // ctime, AND size all match. ctime is the forgery guard: an edit
         // that reuses an old mtime at the same size still bumps ctime, so
         // it misses here and gets re-hashed below (see `StatCacheEntry`).
-        // `oak pull/merge --continue` pass `use_cache = false` to force a
+        // `oak pull --continue` passes `use_cache = false` to force a
         // re-hash regardless (see `scan_working_dir_no_cache`).
         if !policy.use_cache {
             return None;

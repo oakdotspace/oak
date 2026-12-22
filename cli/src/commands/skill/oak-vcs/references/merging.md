@@ -15,7 +15,6 @@ Merging is a server-side squash of the branch into `main`; the branch descriptio
 oak merge [BRANCH]           # squash-merge into main (default: current branch)
 oak merge --dry-run --json   # certified merge prediction vs remote main (no push/writes; --offline skips check, exit 7)
 oak merge --json             # machine-readable server merge result
-oak merge --continue|--abort # resume or abandon a conflicted merge
 ```
 
 `--wait` is accepted as a no-op for legacy scripts.

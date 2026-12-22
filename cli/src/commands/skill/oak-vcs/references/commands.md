@@ -69,7 +69,7 @@ Restore files to HEAD (or `-s` commit). `-f` skips prompt (required with `--json
 Discard uncommitted changes (whole tree or path). `-f` skips prompt (required with `--json`; emits `kind: reset`, `changed`, `reverted`, `deleted`).
 
 ### oak conflict status|show|take
-Inspect/resolve in-progress merge/pull conflicts: `status [--json]`, `show --json`, `take PATH --ours|--theirs [--json]`. See [conflicts-and-recovery.md](conflicts-and-recovery.md).
+Inspect/resolve `oak pull` conflicts: `status [--json]`, `show --json`, `take PATH --ours|--theirs [--json]`. See [conflicts-and-recovery.md](conflicts-and-recovery.md).
 
 ## Branches & tasks
 
@@ -120,7 +120,7 @@ Wait until pushed branch is `merged`, `closed`, or `conflicts` (exit `5`). Repor
 ## Review & merge
 
 ### oak merge [BRANCH]
-Server-side squash-merge into `main` (nothing runs on the server; test locally first). See [merging.md](merging.md) for `--dry-run --json`, `--continue`, `--abort`.
+Server-side squash-merge into `main` (nothing runs on the server; test locally first). See [merging.md](merging.md) for `--dry-run --json`.
 
 ## History & inspection
 

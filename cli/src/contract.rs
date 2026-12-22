@@ -42,10 +42,6 @@ pub enum NextCommand {
     StatusJson,
     /// `oak status --json --compact`
     StatusJsonCompact,
-    /// `oak merge --continue`
-    MergeContinue,
-    /// `oak merge --abort`
-    MergeAbort,
     /// `oak conflict status --json`
     ConflictStatusJson,
     /// `oak conflict show --json`
@@ -102,8 +98,6 @@ oak_core::closed_vocabulary! {
         ClonePlaceholder => "clone_placeholder",
         StatusJson => "status_json",
         StatusJsonCompact => "status_json_compact",
-        MergeContinue => "merge_continue",
-        MergeAbort => "merge_abort",
         ConflictStatusJson => "conflict_status_json",
         ConflictShowJson => "conflict_show_json",
         Commit => "commit",
@@ -133,8 +127,6 @@ impl NextCommand {
             NextCommand::ClonePlaceholder => NextCommandKind::ClonePlaceholder,
             NextCommand::StatusJson => NextCommandKind::StatusJson,
             NextCommand::StatusJsonCompact => NextCommandKind::StatusJsonCompact,
-            NextCommand::MergeContinue => NextCommandKind::MergeContinue,
-            NextCommand::MergeAbort => NextCommandKind::MergeAbort,
             NextCommand::ConflictStatusJson => NextCommandKind::ConflictStatusJson,
             NextCommand::ConflictShowJson => NextCommandKind::ConflictShowJson,
             NextCommand::Commit => NextCommandKind::Commit,
@@ -167,8 +159,6 @@ impl NextCommand {
             NextCommand::ClonePlaceholder,
             NextCommand::StatusJson,
             NextCommand::StatusJsonCompact,
-            NextCommand::MergeContinue,
-            NextCommand::MergeAbort,
             NextCommand::ConflictStatusJson,
             NextCommand::ConflictShowJson,
             NextCommand::Commit,
@@ -200,8 +190,6 @@ impl NextCommand {
             NextCommand::ClonePlaceholder => "oak clone <repo>".to_string(),
             NextCommand::StatusJson => "oak status --json".to_string(),
             NextCommand::StatusJsonCompact => "oak status --json --compact".to_string(),
-            NextCommand::MergeContinue => "oak merge --continue".to_string(),
-            NextCommand::MergeAbort => "oak merge --abort".to_string(),
             NextCommand::ConflictStatusJson => "oak conflict status --json".to_string(),
             NextCommand::ConflictShowJson => "oak conflict show --json".to_string(),
             NextCommand::Commit => "oak commit".to_string(),
@@ -543,9 +531,6 @@ pub fn classify_in(err: &OakError, context: &AdviceContext) -> ErrorContract {
         }
 
         // ---- history, merges, conflicts -------------------------------------
-        // The conflict advice is not state-aware yet (it names the pull flow
-        // even for a merge conflict); workstream F4 derives it from the
-        // operation in progress.
         OakError::MergeConflict(_) | OakError::ConflictDetected => {
             contract(Code::ConflictDetected, Exit::Conflict).next([
                 Next::ConflictStatusJson,
@@ -553,11 +538,6 @@ pub fn classify_in(err: &OakError, context: &AdviceContext) -> ErrorContract {
                 Next::PullContinue,
                 Next::PullAbort,
             ])
-        }
-        OakError::MergeInProgress => contract(Code::MergeInProgress, Exit::Conflict)
-            .next([Next::MergeContinue, Next::MergeAbort]),
-        OakError::NoMergeInProgress => {
-            contract(Code::NoMergeInProgress, Exit::Failure).next([Next::ConflictStatusJson])
         }
         OakError::NoSyncInProgress => {
             contract(Code::NoSyncInProgress, Exit::Failure).next([Next::ConflictStatusJson])
@@ -717,8 +697,7 @@ fn finish_blocker_exit(blocker: oak_core::FinishBlocker) -> ExitCode {
         | Blocker::AuthFailed
         | Blocker::RemoteUnreachable
         | Blocker::RemoteRepoMissing => ExitCode::Remote,
-        Blocker::MergeInProgress
-        | Blocker::SyncInProgress
+        Blocker::SyncInProgress
         | Blocker::NoCurrentBranch
         | Blocker::BranchNotFound
         | Blocker::BranchClosed
@@ -840,7 +819,6 @@ pub fn sample_errors() -> Vec<OakError> {
             recommended_next_commands: vec![s("oak clone --shallow 'acme/app' 'dest dir'")],
         },
         OakError::IntegrityAdmissionBusy(s("busy")),
-        OakError::MergeInProgress,
         OakError::InterruptedWorktreeUpdate {
             message: s("interrupted"),
             next_commands: vec![s("oak pull --abort"), s("oak pull")],
@@ -869,7 +847,6 @@ pub fn sample_errors() -> Vec<OakError> {
             total: 1,
             in_the_way: true,
         },
-        OakError::NoMergeInProgress,
         OakError::Io(std::io::Error::other("io")),
         OakError::Io(std::io::Error::new(std::io::ErrorKind::StorageFull, "full")),
         OakError::Database(s("db")),
@@ -1040,7 +1017,6 @@ mod tests {
         let s = |text: &str| text.to_string();
         expect(OakError::RepoNotFound, "repo_not_found", 1);
         expect(OakError::RepoLocked, "repo_locked", 3);
-        expect(OakError::MergeInProgress, "merge_in_progress", 5);
         expect(OakError::MergeConflict(1), "conflict_detected", 5);
         expect(OakError::ConflictDetected, "conflict_detected", 5);
         expect(OakError::UncommittedChanges, "dirty_worktree", 4);
@@ -1118,7 +1094,6 @@ mod tests {
         assert_eq!(exit_of(OakError::RemoteRepoNotFound(s("x"))), 6);
         assert_eq!(exit_of(OakError::RemoteRepoAlreadyExists(s("x"))), 6);
         assert_eq!(exit_of(OakError::BranchNotFound(s("x"))), 1);
-        assert_eq!(exit_of(OakError::NoMergeInProgress), 1);
         assert_eq!(exit_of(OakError::MergeFailed(s("x"))), 1);
     }
 
