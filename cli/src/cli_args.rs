@@ -42,7 +42,7 @@ Partial clones:
 
 #[derive(Parser)]
 #[command(name = "oak")]
-#[command(about = "Oak: version control for agents")]
+#[command(about = "Oak: a version control system")]
 #[command(version)]
 #[command(styles = help_styles())]
 // Wrap help to the terminal, but no wider than this: long lines are hard to
@@ -1051,7 +1051,8 @@ pub(super) enum AccessCommands {
     /// The folder's owner group runs the rule. Readers and writers default
     /// to everyone who can read the repo; name people (`@user`) or groups
     /// (`@group/web`, `@public`) to narrow them. An empty `--read ""` leaves
-    /// only org owners and admins. Org owners and admins only.
+    /// only org owners and admins. Takes an org owner or admin, or, inside a
+    /// folder a group owns, a maintainer of that group.
     Add {
         /// The folder, relative to the repo root (`/` for the whole repo).
         path: String,
@@ -1653,7 +1654,7 @@ pub(super) struct FeedbackArgs {
     pub(super) remote: Option<String>,
 
     /// Emit a machine-readable JSON result:
-    /// {"id": ..., "ref": "fb-N", "status": ...}
+    /// {"status": "ok"}
     #[arg(long)]
     pub(super) json: bool,
 }

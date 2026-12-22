@@ -20,7 +20,7 @@ Everything is addressed by its BLAKE3 hash. Storing the same content twice costs
 
 Files are split into variable-length chunks with [FastCDC](https://www.usenix.org/system/files/conference/atc16/atc16-paper-xia.pdf). The content decides where a chunk ends, so an edit near the top of a large file changes only the chunks around it. Each chunk is hashed, each file records its list of chunks, and push and pull send only the chunks the other side doesn't have. Small files are sent and stored together in packs, which a clone downloads in ranges.
 
-On the server, an organization's repositories share chunk storage, but a repository can only read content that was published to it or sent to it. Knowing a file's hash doesn't get you its content.
+On the server, each repository stores its own chunks, and nothing is shared between repositories. Knowing a file's hash doesn't get you its content.
 
 ## Your checkout
 

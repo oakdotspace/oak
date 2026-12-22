@@ -2,7 +2,7 @@
 
 Merging is the only way work reaches `main`. A merge lands a whole branch on `main` as one squash commit whose message is the [branch description](branches.md).
 
-The agent skill teaches agents to push their branch and leave the merge to you unless you ask them to merge. Nothing on the server enforces that.
+The [agent skill](agents.md) teaches agents to merge their own routine work once it's finished and checked, and to push without merging when you or the repository ask for a review first. An agent working under your login can merge; one with its own [key](api-keys.md) can't.
 
 ## The merge, step by step
 

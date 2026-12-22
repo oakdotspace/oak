@@ -32,7 +32,7 @@ pub(crate) fn print_help() {
 
     // Plain wordmark banner: the Oak mark is an SVG a terminal can't
     // render, so the banner leads with the name.
-    help_line(&format!("{BOLD}Oak{RESET}  version control for agents"));
+    help_line(&format!("{BOLD}Oak{RESET}  a version control system"));
     help_line(&format!("{DIM}v{version}{RESET}\n"));
     help_line(&format!(
         "{WHITE}{BOLD}Usage:{RESET} oak {DIM}[--timings]{RESET} <command> {DIM}[args]{RESET}\n"

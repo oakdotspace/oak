@@ -1,9 +1,8 @@
 # Oak CLI
 
-`oak` is the command-line client for [Oak](https://oak.space), version
-control for agents. It has branch-per-session work, local
-checkpoints, explicit publishing, content-addressed storage, and large-file
-support.
+`oak` is the command-line client for [Oak](https://oak.space), a
+version control system with large files, path-based permissions, and agentic
+workflows.
 
 This folder is the `oakvcs-cli` package, the crate that defines the `oak`
 binary. It sits in the workspace at the repository root next to the library
@@ -25,11 +24,12 @@ workspace (and by version on crates.io). The storage it provides is
 Oak is in **public beta**. Install the prebuilt `oak` binary:
 
 ```bash
-curl -fsSL oak.space/install | sh
+curl -fsSL https://oak.space/install | sh
 ```
 
 The installer supports **macOS (Apple Silicon and Intel)** and **Linux
-(x86_64)**. There is no Windows build at the moment. After install, run `oak upgrade` to update in place.
+(x86_64 and ARM64)**. There is no Windows build at the moment. After install, run
+`oak upgrade` to update in place.
 
 ### From source
 

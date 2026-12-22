@@ -11,7 +11,7 @@ Oak is free while it's in beta, and every organization gets the same allowances.
 | Repositories | 1,000 |
 | Members | No limit |
 
-Storage and files are counted after deduplication: content shared between repositories, or between versions of a file, counts once, and each distinct version of a file is one file. An organization's usage is on its Settings page, and at `GET /api/orgs/{slug}/storage`.
+Storage and files are counted after deduplication within each repository: content shared between files, or between versions of a file, counts once. A small file counts as one file for each distinct version, and a large one is stored in [chunks](internals.md#chunks) of about 1 MB that each count as a file. The same file in two repositories counts in both. An organization's usage is on its Settings page, and at `GET /api/orgs/{slug}/storage`.
 
 A push that would go over either allowance is refused, and nothing it carried is stored. For an organization's first 7 days the allowances are 10 GiB and 200,000 files.
 

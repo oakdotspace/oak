@@ -59,7 +59,7 @@ Or open **For an agent** under **Settings → API keys**.
 
 Inside a repository, [path rules](path-permissions.md) treat the key as a member of those groups and the groups above them, and as nobody else:
 
-- It isn't you. A boundary that lists `@you` doesn't reach it, and it never has an owner's or admin's full access, whoever made it.
+- It isn't you. A path rule that lists `@you` doesn't reach it, and it never has an owner's or admin's full access, whoever made it.
 - It follows your membership. Leave a group and your keys lose it on their next request.
 - It does an agent's work: clone, pull, push branches, describe and close them, move the [marks](marks.md) its groups own and write their logs. Merging and anything under settings take your own credential.
 - If its groups can't read every directory, it's a [restricted reader](path-permissions.md) like any other. It gets a checkout without those directories and doesn't see branches that touch them.

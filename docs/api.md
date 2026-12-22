@@ -134,7 +134,7 @@ Outside the JSON API, `https://oak.space/{owner}/{name}/docs/llms.txt` is the sa
 | `GET` | `/orgs/{slug}/groups` | Groups, with their `kind` (`public`, `members` or `custom`), members, maintainers, `agents` (organization agents) and `repos`. (`/orgs/{slug}/teams` is the old name.) |
 | `POST` | `/orgs/{slug}/groups` | Create a group: `{"slug", "parent"?, "description"?}`. |
 | `PATCH` | `/orgs/{slug}/groups/{group}` | Change a group's `description` or `parent`. |
-| `DELETE` | `/orgs/{slug}/groups/{group}` | Delete a group with no sub-groups and no boundaries. |
+| `DELETE` | `/orgs/{slug}/groups/{group}` | Delete a group with no sub-groups that owns no path rules. |
 | `PUT` | `/orgs/{slug}/groups/{group}/members/{username}` | Add someone, or set `{"maintainer": true}`. |
 | `DELETE` | `/orgs/{slug}/groups/{group}/members/{username}` | Remove someone. |
 | `PUT` | `/orgs/{slug}/groups/{group}/agents/{name}` | Put one of the organization's agents on a custom group. |
@@ -171,6 +171,7 @@ An agent reaches what its groups reach. Scopes are explained in [API keys and to
 |---|---|---|
 | `GET` | `/{owner}/{name}/webhooks` | A repo's webhooks. |
 | `POST` | `/{owner}/{name}/webhooks` | Create one: `{"url", "secret"?, "events"?: ["push", "merge", …]}`, using the names in [Webhooks](webhooks.md). |
+| `PATCH` | `/{owner}/{name}/webhooks/{id}` | Change who reads it: `{"audience": "<group>"}`, or `null` for every reader. |
 | `DELETE` | `/{owner}/{name}/webhooks/{id}` | Delete one. |
 
 Payloads and signatures: [Webhooks](webhooks.md).

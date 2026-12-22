@@ -3,7 +3,7 @@
 Oak is free while it's in beta. This is what we plan to charge once the beta ends. We'll email organization owners well before anything is billed.
 
 - Every organization keeps the free allowances on [Plans and limits](limits.md).
-- There's no charge per member. People, agents and service accounts are all free.
+- There's no charge per member. People and agents are free.
 - Clones and pulls are free.
 - Past the free allowances, you pay for what you use:
 
