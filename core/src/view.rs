@@ -151,27 +151,6 @@ impl ViewSpec {
         &self.spine_files
     }
 
-    /// True when the view selects the whole repository.
-    pub fn is_full(&self) -> bool {
-        self.include == [""] && self.exclude.is_empty()
-    }
-
-    /// A new view with this one's includes and spine files plus `other`'s,
-    /// keeping an exclude only where both views excluded it or `other`
-    /// doesn't reach it — the union of what the two views select.
-    pub fn union(&self, other: &ViewSpec) -> Result<ViewSpec> {
-        let exclude = self
-            .exclude
-            .iter()
-            .filter(|e| !other.covers(e))
-            .chain(other.exclude.iter().filter(|e| !self.covers(e)));
-        ViewSpec::new(
-            self.include.iter().chain(&other.include),
-            exclude,
-            self.spine_files.iter().chain(&other.spine_files),
-        )
-    }
-
     /// The canonical text form: one line per entry, `+prefix` for includes,
     /// `-prefix` for excludes, `=name` for spine files, in that order. A bare
     /// `+` includes the whole repo. Round-trips with [`ViewSpec::parse`] and
@@ -669,18 +648,6 @@ mod tests {
         assert_ne!(view(&["apps/web"], &[], &[]).id(), v.id());
         assert_eq!(ViewSpec::parse("+").unwrap(), ViewSpec::full());
         assert!(ViewSpec::parse("apps").is_err());
-    }
-
-    #[test]
-    fn union_keeps_only_shared_exclusions() {
-        let a = view(&["apps"], &["apps/web/config"], &[]);
-        let b = view(&["apps/web", "libs/ui"], &[], &["AGENTS.md"]);
-        let u = a.union(&b).unwrap();
-        assert_eq!(u.include(), &["apps", "libs/ui"]);
-        assert!(u.exclude().is_empty());
-        assert_eq!(u.spine_files(), &["AGENTS.md"]);
-        let c = view(&["libs"], &[], &[]);
-        assert_eq!(a.union(&c).unwrap().exclude(), &["apps/web/config"]);
     }
 
     #[test]

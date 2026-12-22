@@ -31,9 +31,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::access::RepoTarget;
-use super::branch_target::bounded_body;
 use super::mark_live::{LineSplitter, Live, Reporter, RunTimes};
 use super::mark_log::{post_log, LogArgs};
+use crate::http::bounded_body;
 use crate::output;
 
 pub const SCHEMA_VERSION: u32 = 1;

@@ -11,7 +11,7 @@ use std::time::Duration;
 use oak_core::{OakError, Result};
 use serde_json::Value;
 
-use super::branch_target::bounded_body;
+use crate::http::bounded_body;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 

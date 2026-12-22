@@ -1823,17 +1823,14 @@ fn file_count(n: usize) -> String {
 /// The "there's more history" trailer printed after a truncated piped log.
 /// Always tells the reader how to widen the window, so truncation never costs
 /// an exploratory extra command.
-pub fn format_log_more_hint(shown: usize) -> String {
-    format_log_more_hint_with_mode(shown, false, &[], None, None)
-}
-
+///
 /// The suggested command reproduces the reader's *whole* query — `--oneline`
 /// mode, any `-S`/`-G` pickaxe, and the path filters as originally given —
 /// with a doubled `-n`. Dropping a filter here would hand whoever follows
 /// the hint a different, unrelated history. Arguments are shell-quoted so
 /// the hint is copy-pasteable even when the pattern has regex metacharacters
 /// or spaces.
-pub fn format_log_more_hint_with_mode(
+pub fn format_log_more_hint(
     shown: usize,
     oneline: bool,
     paths: &[String],
@@ -2231,13 +2228,19 @@ mod tests {
 
     #[test]
     fn log_more_hint_doubles_the_window() {
-        assert_eq!(format_log_more_hint(20), "... more commits: oak log -n 40");
         assert_eq!(
-            format_log_more_hint_with_mode(20, true, &[], None, None),
+            format_log_more_hint(20, false, &[], None, None),
+            "... more commits: oak log -n 40"
+        );
+        assert_eq!(
+            format_log_more_hint(20, true, &[], None, None),
             "... more commits: oak log --oneline -n 40"
         );
         // Degenerate window still suggests something actionable.
-        assert_eq!(format_log_more_hint(0), "... more commits: oak log -n 1");
+        assert_eq!(
+            format_log_more_hint(0, false, &[], None, None),
+            "... more commits: oak log -n 1"
+        );
     }
 
     /// The hint reproduces the reader's exact query — pickaxe and path
@@ -2247,15 +2250,15 @@ mod tests {
     fn log_more_hint_preserves_filters_and_quotes_them() {
         let paths = vec!["src/a.txt".to_string(), "docs dir/x.md".to_string()];
         assert_eq!(
-            format_log_more_hint_with_mode(20, false, &paths, None, Some(r"fn \w+")),
+            format_log_more_hint(20, false, &paths, None, Some(r"fn \w+")),
             r"... more commits: oak log -G 'fn \w+' -n 40 src/a.txt 'docs dir/x.md'"
         );
         assert_eq!(
-            format_log_more_hint_with_mode(20, false, &[], Some("it's"), None),
+            format_log_more_hint(20, false, &[], Some("it's"), None),
             r"... more commits: oak log -S 'it'\''s' -n 40"
         );
         assert_eq!(
-            format_log_more_hint_with_mode(20, true, &["src".to_string()], Some("plain"), None),
+            format_log_more_hint(20, true, &["src".to_string()], Some("plain"), None),
             "... more commits: oak log --oneline -S plain -n 40 src"
         );
     }

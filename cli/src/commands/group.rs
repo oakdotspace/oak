@@ -26,7 +26,7 @@ use oak_core::{OakError, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::branch_target::bounded_body;
+use crate::http::bounded_body;
 use crate::output;
 
 /// 2: `oak team` became `oak group` (`team`/`teams` keys are `group`/`groups`,

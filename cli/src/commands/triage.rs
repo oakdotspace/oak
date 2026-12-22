@@ -8,9 +8,7 @@ use oak_core::{
 };
 use serde::Serialize;
 
-use crate::agent_action::{
-    AgentActionContext, AgentActionDetailInput, AgentActionState, RemoteFreshnessInput,
-};
+use crate::agent_action::{AgentActionDetailInput, AgentActionState, RemoteFreshnessInput};
 use crate::commands::branch::{
     fetch_remote_branches_with_status, RemoteBranchData, RemoteIdentity, RemoteWorkspace,
 };
@@ -370,9 +368,7 @@ fn recommended_action_detail(
     };
 
     crate::agent_action::build(AgentActionDetailInput {
-        context: AgentActionContext::BranchTriage {
-            remote: input.remote,
-        },
+        remote_branch: input.remote,
         command,
         kind: Some(kind),
         state: AgentActionState::default(),

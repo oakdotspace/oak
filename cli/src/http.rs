@@ -733,6 +733,35 @@ pub async fn server_error(resp: reqwest::Response) -> OakError {
     OakError::Server(error_text(resp).await)
 }
 
+/// The most of a JSON API response the CLI reads.
+const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+/// A response body, refused past [`MAX_RESPONSE_BYTES`].
+pub(crate) async fn bounded_body(mut response: reqwest::Response) -> oak_core::Result<Vec<u8>> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_RESPONSE_BYTES as u64)
+    {
+        return Err(OakError::Server(
+            "server response exceeds the 4 MiB budget".to_string(),
+        ));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| OakError::Http(e.to_string()))?
+    {
+        if chunk.len() > MAX_RESPONSE_BYTES.saturating_sub(bytes.len()) {
+            return Err(OakError::Server(
+                "server response exceeds the 4 MiB budget".to_string(),
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
 /// The message body for [`server_error`], for call sites that wrap it in
 /// their own context (`format!("Failed to check chunks: {}", ...)`).
 pub async fn error_text(resp: reqwest::Response) -> String {

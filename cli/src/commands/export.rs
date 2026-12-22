@@ -109,18 +109,7 @@ fn absolute(cwd: &Path, path: &Path) -> std::path::PathBuf {
     }
 }
 
-/// [`run`] without the narration, leaving encrypted paths out.
-pub fn export(
-    cwd: &Path,
-    dest: &Path,
-    branch_override: Option<&str>,
-    branch_name_override: Option<&str>,
-    force: bool,
-) -> Result<ExportOutcome> {
-    export_decrypting(cwd, dest, branch_override, branch_name_override, force, &[])
-}
-
-/// [`export`], writing the encrypted paths in `decrypt` as plaintext.
+/// [`run`] without the narration, writing the encrypted paths in `decrypt` as plaintext.
 fn export_decrypting(
     cwd: &Path,
     dest: &Path,

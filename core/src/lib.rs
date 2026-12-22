@@ -136,11 +136,6 @@ impl Blob {
         Self::new(Vec::new())
     }
 
-    /// The zero-byte blob under an explicit [`HashFormat`].
-    pub fn empty_for(format: HashFormat) -> Self {
-        Self::new_with_format(format, Vec::new())
-    }
-
     /// Hash of zero-byte content (`af1349b9…`, BLAKE3 of the empty input).
     ///
     /// Under the v1 content-addressing format this value is *also*

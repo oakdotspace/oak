@@ -18,7 +18,7 @@ use oak_core::{OakError, Repository, Result, SqliteRepository};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::branch_target::bounded_body;
+use crate::http::bounded_body;
 use crate::output;
 
 /// 2: `path_rules` / `path_rule` and `owner_group` (were `boundaries` /

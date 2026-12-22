@@ -10,9 +10,6 @@ pub enum HashKind {
     Blake3,
     /// 20-byte SHA-1 (git default object id, 40 hex chars).
     GitSha1,
-    /// 32-byte SHA-256 (git's sha256 object format, 64 hex chars).
-    /// Indistinguishable from BLAKE3 by length alone — backends disambiguate by context.
-    GitSha256,
     /// Not a recognized canonical hash length.
     Unknown,
 }

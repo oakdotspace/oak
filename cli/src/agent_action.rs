@@ -7,22 +7,6 @@
 
 use crate::output::{AgentRecommendedActionJson, AgentRecommendedActionKindJson as ActionKind};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AgentActionContext {
-    Checkout,
-    BranchTriage { remote: bool },
-}
-
-impl AgentActionContext {
-    fn is_checkout(self) -> bool {
-        matches!(self, Self::Checkout)
-    }
-
-    fn remote_branch_mode(self) -> bool {
-        matches!(self, Self::BranchTriage { remote: true })
-    }
-}
-
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AgentActionState {
     pub dirty: bool,
@@ -44,7 +28,8 @@ pub struct RemoteFreshnessInput<'a> {
 
 #[derive(Debug)]
 pub struct AgentActionDetailInput<'a> {
-    pub context: AgentActionContext,
+    /// The action is about a branch listed from the remote, not a local one.
+    pub remote_branch: bool,
     pub command: String,
     pub kind: Option<ActionKind>,
     pub state: AgentActionState,
@@ -71,11 +56,10 @@ pub fn build(input: AgentActionDetailInput<'_>) -> AgentRecommendedActionJson {
             .unwrap_or_else(|| kind_for_command(&input.command))
     };
     let mutates = mutates(&input.command, kind);
-    let needs_network = needs_network(&input.command, kind, input.context, input.remote);
+    let needs_network = needs_network(&input.command, kind, input.remote_branch, input.remote);
     let confidence = confidence(
         input.confidence_hint,
         needs_network,
-        input.context,
         input.remote,
         &remote_freshness,
     );
@@ -154,17 +138,15 @@ fn mutates(command: &str, kind: ActionKind) -> bool {
 fn needs_network(
     command: &str,
     kind: ActionKind,
-    context: AgentActionContext,
+    remote_branch: bool,
     remote: RemoteFreshnessInput<'_>,
 ) -> bool {
     let command = command.trim();
     if command.starts_with("oak branch review ") {
-        return context.remote_branch_mode() || has_flag(command, "--remote");
+        return remote_branch || has_flag(command, "--remote");
     }
     if command.starts_with("oak close ") {
-        return context.remote_branch_mode()
-            || has_flag(command, "--remote")
-            || remote.remote_configured;
+        return remote_branch || has_flag(command, "--remote") || remote.remote_configured;
     }
     if command.starts_with("oak switch ") {
         // Creating a branch verifies main's head against the remote; moving
@@ -200,7 +182,6 @@ fn has_flag(command: &str, flag: &str) -> bool {
 fn confidence(
     hint: Option<&str>,
     needs_network: bool,
-    context: AgentActionContext,
     remote: RemoteFreshnessInput<'_>,
     remote_freshness: &str,
 ) -> String {
@@ -213,15 +194,7 @@ fn confidence(
         }
         return hint.to_string();
     }
-    if needs_network
-        && context.is_checkout()
-        && !remote.refresh_requested
-        && !matches!(remote_freshness, "fresh")
-    {
-        "medium".to_string()
-    } else {
-        "high".to_string()
-    }
+    "high".to_string()
 }
 
 fn noop_candidate(
@@ -303,9 +276,9 @@ mod tests {
         }
     }
 
-    fn detail(command: &str, context: AgentActionContext) -> AgentRecommendedActionJson {
+    fn detail(command: &str, remote_branch: bool) -> AgentRecommendedActionJson {
         build(AgentActionDetailInput {
-            context,
+            remote_branch,
             command: command.to_string(),
             kind: None,
             state: AgentActionState::default(),
@@ -318,10 +291,7 @@ mod tests {
 
     #[test]
     fn named_merge_mutates_and_needs_network() {
-        let action = detail(
-            "oak merge feature-branch",
-            AgentActionContext::BranchTriage { remote: true },
-        );
+        let action = detail("oak merge feature-branch", true);
 
         assert_eq!(action.kind, ActionKind::Merge);
         assert!(action.mutates);
@@ -330,10 +300,7 @@ mod tests {
 
     #[test]
     fn switch_mutates_without_network() {
-        let action = detail(
-            "oak switch feature-branch",
-            AgentActionContext::BranchTriage { remote: true },
-        );
+        let action = detail("oak switch feature-branch", true);
 
         assert_eq!(action.kind, ActionKind::ResolveConflict);
         assert!(action.mutates);
@@ -342,10 +309,7 @@ mod tests {
 
     #[test]
     fn remote_review_is_read_only_but_networked() {
-        let action = detail(
-            "oak branch review feature --merge-preview --json",
-            AgentActionContext::BranchTriage { remote: true },
-        );
+        let action = detail("oak branch review feature --merge-preview --json", true);
 
         assert_eq!(action.kind, ActionKind::ReviewBranch);
         assert!(!action.mutates);
@@ -353,9 +317,9 @@ mod tests {
     }
 
     #[test]
-    fn local_and_remote_close_network_use_depends_on_context() {
+    fn local_and_remote_close_network_use_depends_on_the_branch() {
         let local = build(AgentActionDetailInput {
-            context: AgentActionContext::BranchTriage { remote: false },
+            remote_branch: false,
             command: "oak close local-branch --reason stale --json".to_string(),
             kind: Some(ActionKind::CloseBranch),
             state: AgentActionState::default(),
@@ -365,7 +329,7 @@ mod tests {
             confidence_hint: None,
         });
         let remote = build(AgentActionDetailInput {
-            context: AgentActionContext::BranchTriage { remote: true },
+            remote_branch: true,
             command: "oak close remote-branch --remote --reason stale --json".to_string(),
             kind: Some(ActionKind::CloseBranch),
             state: AgentActionState::default(),
@@ -382,28 +346,21 @@ mod tests {
     }
 
     #[test]
-    fn checkout_and_triage_share_merge_command_contract() {
-        let contexts = [
-            AgentActionContext::Checkout,
-            AgentActionContext::BranchTriage { remote: true },
-        ];
+    fn merge_mutates_over_the_network_and_keeps_the_hinted_confidence() {
+        let action = build(AgentActionDetailInput {
+            remote_branch: true,
+            command: "oak merge feature-branch".to_string(),
+            kind: Some(ActionKind::Merge),
+            state: AgentActionState::default(),
+            remote: fresh_remote(),
+            blocking_reason: None,
+            risk_hints: Vec::new(),
+            confidence_hint: Some("medium"),
+        });
 
-        for context in contexts {
-            let action = build(AgentActionDetailInput {
-                context,
-                command: "oak merge feature-branch".to_string(),
-                kind: Some(ActionKind::Merge),
-                state: AgentActionState::default(),
-                remote: fresh_remote(),
-                blocking_reason: None,
-                risk_hints: Vec::new(),
-                confidence_hint: Some("medium"),
-            });
-
-            assert_eq!(action.kind, ActionKind::Merge);
-            assert!(action.mutates);
-            assert!(action.needs_network);
-            assert_eq!(action.confidence, "medium");
-        }
+        assert_eq!(action.kind, ActionKind::Merge);
+        assert!(action.mutates);
+        assert!(action.needs_network);
+        assert_eq!(action.confidence, "medium");
     }
 }

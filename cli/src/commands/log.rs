@@ -187,7 +187,7 @@ pub fn run(
             // original cwd-relative `paths` arguments and any `-S`/`-G`
             // filter — with a doubled window. A hint that dropped the
             // filters would send whoever follows it to unrelated commits.
-            output::print_line(&output::format_log_more_hint_with_mode(
+            output::print_line(&output::format_log_more_hint(
                 shown,
                 oneline,
                 paths,

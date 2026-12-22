@@ -814,10 +814,6 @@ pub async fn doctor(
     }
 }
 
-pub async fn blob_info(remote: &str, repo: &str, hash: &str, json: bool) -> Result<()> {
-    blob_info_scoped(remote, repo, hash, None, None, json).await
-}
-
 pub async fn blob_info_scoped(
     remote: &str,
     repo: &str,
@@ -906,7 +902,8 @@ pub struct CloneIntegrityPolicy {
     pub allow_unverified_budget: bool,
 }
 
-pub async fn preflight_clone_with_policy(
+#[cfg(test)]
+async fn preflight_clone_with_policy(
     remote: &str,
     repo: &str,
     shallow: bool,
@@ -928,7 +925,8 @@ pub async fn preflight_clone_with_policy(
     .map(|_| ())
 }
 
-pub(crate) async fn preflight_clone_with_policy_and_token(
+#[cfg(test)]
+async fn preflight_clone_with_policy_and_token(
     remote: &str,
     repo: &str,
     shallow: bool,
@@ -1606,9 +1604,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        blob_info(&server.uri(), "oak/repo", &"a".repeat(64), false)
-            .await
-            .expect("history-only truncation is a successful bounded inspection");
+        blob_info_scoped(
+            &server.uri(),
+            "oak/repo",
+            &"a".repeat(64),
+            None,
+            None,
+            false,
+        )
+        .await
+        .expect("history-only truncation is a successful bounded inspection");
     }
 
     #[tokio::test]
@@ -2194,7 +2199,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let error = blob_info(&server.uri(), "oak/repo", &"a".repeat(64), true)
+        let error = blob_info_scoped(&server.uri(), "oak/repo", &"a".repeat(64), None, None, true)
             .await
             .expect_err("metadata cannot satisfy a byte-verification request");
         assert!(error.to_string().contains("invalid integrity response"));
