@@ -6,7 +6,7 @@ Oak doesn't run agents; bring your own (Claude Code, Codex, Cursor, or a script)
 
 - **One branch per session:** `oak start "<summary>"` creates a worktree on a new branch. Unused sessions can be closed without touching `main`.
 - **Branch descriptions as history:** commits have no message; the agent records what it did in `oak desc`, which becomes the squash-merge message on `main`.
-- **Agent publishes, human merges:** `oak finish` pushes the branch for you to [review](reviewing.md) and [merge](merging.md) (or ask the agent to merge).
+- **Agents land routine work:** an agent merges its own finished, checked branch unless you or the repository ask for review first. Otherwise `oak finish` publishes the branch for you to [review](reviewing.md) and [merge](merging.md).
 
 ## Install the agent skill
 
@@ -32,7 +32,7 @@ This repo uses Oak (`oak` CLI), not git. Never run git commands here.
 - `oak commit` takes no message. Describe the branch with `oak desc "..."` (becomes the squash-merge message on main).
 - Finish with `oak finish --desc-file <file> --json`.
 - On `oak pull` conflicts: `oak conflict status`, edit listed files, `oak pull --continue`.
-- Don't run `oak merge` unless asked to land the branch.
+- Merge your own routine, finished work after local checks and a clean `oak merge --dry-run --json`. Publish without merging when review is required.
 - Prefer `--json`. Avoid interactive commands: use `oak diff --print`/`--stat`/`--json`, and pass names to `oak switch` and `oak clone`.
 - `oak reset` / `oak restore` prompt; pass `-f` only after `oak status` confirms what will be discarded.
 - First push of a new repo: `oak push --repo <org>/<name>` (ask for the org if unknown).

@@ -61,7 +61,7 @@ In `oak diff`, Tab or the arrow keys move between the file tree and the diff, an
 
 ## In the browser
 
-The repository's Branches page on oak.space lists the open branches: title, who pushed last, and when. A branch's page has:
+The repository's Branches page on oak.space lists open or closed branches: title, who pushed last, and when. Each row has Update and Merge. Click a row to preview its description and first changed file beside the list; the title opens the branch's page, which has:
 
 - its changed files and each file's diff;
 - Seen by, the people who have opened the page;
