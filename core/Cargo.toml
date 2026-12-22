@@ -42,7 +42,7 @@ sha2 = { version = "0.11", optional = true }
 rayon = { workspace = true, optional = true }
 # Ed25519 for release signatures (SSH signatures from a security key) and key
 # lists.
-ed25519-dalek = { version = "2", default-features = false, features = ["alloc"], optional = true }
+ed25519-dalek = { version = "3", default-features = false, features = ["alloc"], optional = true }
 data-encoding = "2.11"
 # Encrypted paths (feature `crypt`): age wraps folder keys to devices,
 # AES-SIV encrypts names, ChaCha20-Poly1305 encrypts contents.
