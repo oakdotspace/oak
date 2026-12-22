@@ -36,6 +36,7 @@ A path belongs to its deepest rule.
 - **Ownership** comes from that rule alone.
 - **Access only narrows going down.** You can read a path only if every rule above it lets you. A nested rule can close its path further, but can't reopen what an enclosing rule closed.
 - `@public` is the exception: a rule that names it opens its path to everyone, whatever encloses it. Only organization owners and admins can set it.
+- The same goes for any other change that lets people who aren't signed in read a folder they couldn't before: in a public repository, going back to the default readers, deleting the rule, or showing hidden history takes an organization owner or admin.
 
 A rule on a directory covers it and everything in it. A rule on a file covers just that file: one on `config/prod.yaml` doesn't cover `config/prod.yaml.bak`. Rules are exact paths, not patterns; `*.pem` or `secrets/**` is refused.
 
@@ -49,7 +50,7 @@ A rule can also be [encrypted](encrypted-paths.md): its files are encrypted befo
 | Add a rule inside one you control | The same. It can go to that group or any group under it |
 | Give a rule to a group outside that tree | Also a maintainer of the receiving group |
 | Add a rule where none covers the path | An organization owner or admin |
-| Open a path to `@public` | An organization owner or admin |
+| Open a path to `@public`, or otherwise to everyone | An organization owner or admin |
 
 So the maintainers of `eng` can split `apps/` among eng's sub-groups, and each sub-group's maintainers can split their own directory further.
 
