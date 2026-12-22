@@ -372,6 +372,52 @@ pub fn is_metadata_dir_component(component: &str, dir: &str) -> bool {
         .eq_ignore_ascii_case(dir)
 }
 
+/// Why Windows can't hold a file or directory called `component` under exactly
+/// that name, or `None` when it can. Some of these only fail, but others reach
+/// a different place than the path says: `\` is a separator, `:` starts a
+/// drive or an alternate data stream, trailing dots and spaces are dropped,
+/// `NUL` is a device in every directory, and `OAK~1` is the short name NTFS
+/// gives `.oak`.
+pub fn windows_name_problem(component: &str) -> Option<&'static str> {
+    if component.contains(['\\', ':']) || component.ends_with(['.', ' ']) {
+        return Some(
+            "'\\', ':', or a trailing '.' or space in a path component is unsafe on Windows",
+        );
+    }
+    if component
+        .chars()
+        .any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*') || c < ' ')
+    {
+        return Some("Windows file names can't contain <, >, \", |, ?, * or control characters");
+    }
+    let upper = component.to_ascii_uppercase();
+    // A device name keeps its meaning with an extension (`nul.txt`), and
+    // with spaces before it.
+    let stem = upper.split('.').next().unwrap_or_default();
+    let stem = stem.trim_end_matches(' ');
+    let port = |prefix: &str| {
+        stem.strip_prefix(prefix).is_some_and(|n| {
+            let mut n = n.chars();
+            matches!(n.next(), Some('0'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}'))
+                && n.next().is_none()
+        })
+    };
+    if matches!(stem, "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || port("COM")
+        || port("LPT")
+    {
+        return Some("this is a reserved device name on Windows");
+    }
+    let short_name_of_metadata = ["OAK~", "GIT~", "OAKROO~"].iter().any(|prefix| {
+        stem.strip_prefix(prefix)
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    });
+    if short_name_of_metadata {
+        return Some("this can be the Windows short name of .oak, .git or .oakroot");
+    }
+    None
+}
+
 /// Why a manifest path must not be written into a working tree, or `None`
 /// when it's safe. Trees arrive from servers and other users, so this is the
 /// boundary between repository content and the machine it's checked out on:
@@ -387,23 +433,18 @@ pub fn is_metadata_dir_component(component: &str, dir: &str) -> bool {
 ///   which would also change which repository a subdirectory resolves to.
 /// - No component may be `.oakroot`, a local state file older CLIs read
 ///   to decide where a root directory pulls from and pushes to.
-/// - On Windows, `\` and `:` would be path separators or drive prefixes.
+/// - On Windows, no component may be a name Windows reads as something else
+///   (see [`windows_name_problem`]).
 pub fn worktree_path_problem(path: &str) -> Option<String> {
     let components: Vec<&str> = path.split('/').collect();
     for (index, component) in components.iter().enumerate() {
         if let Some(problem) = entry_name_problem(component) {
             return Some(problem.to_string());
         }
-        if cfg!(windows)
-            && (component.contains('\\')
-                || component.contains(':')
-                || component.ends_with('.')
-                || component.ends_with(' '))
-        {
-            return Some(
-                "'\\', ':', or a trailing '.' or space in a path component is unsafe on Windows"
-                    .to_string(),
-            );
+        if cfg!(windows) {
+            if let Some(problem) = windows_name_problem(component) {
+                return Some(problem.to_string());
+            }
         }
         if is_metadata_dir_component(component, ".git") {
             return Some("'.git' path component is reserved".to_string());
@@ -1956,6 +1997,51 @@ mod tests {
                 Tree::from_canonical_bytes(hash_string("k"), good.as_bytes()).is_ok(),
                 "should accept {good:?}"
             );
+        }
+    }
+
+    #[test]
+    fn windows_names_that_reach_another_place_are_refused() {
+        for bad in [
+            "a\\b",
+            "c:",
+            "file.txt:stream",
+            "dot.",
+            "space ",
+            "what?",
+            "a|b",
+            "bell\u{7}",
+            "NUL",
+            "nul.txt",
+            "Aux.c",
+            "con .log",
+            "com1",
+            "LPT9.tar.gz",
+            "com\u{b2}",
+            "conin$",
+            "OAK~1",
+            "oak~12",
+            "git~1",
+            "OAKROO~1",
+        ] {
+            assert!(windows_name_problem(bad).is_some(), "should refuse {bad:?}");
+        }
+        for good in [
+            "null",
+            "console.rs",
+            "com",
+            "com10",
+            "common",
+            "auxiliary",
+            "lpt",
+            "oak~",
+            "oak~x",
+            "oak",
+            ".gitignore",
+            "caf\u{e9}.txt",
+            "a b.c",
+        ] {
+            assert_eq!(windows_name_problem(good), None, "should accept {good:?}");
         }
     }
 

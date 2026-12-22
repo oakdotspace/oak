@@ -660,10 +660,81 @@ fn scan_working_dir_inner(
         }
     }
 
+    if !cfg!(unix) {
+        let branch = repo.get_current_branch_name()?;
+        let head = clean_check_head(repo, branch.as_deref())?;
+        let commit = match head {
+            Some(head) => repo.get_commit_links(&head)?,
+            None => None,
+        };
+        if let Some(commit) = commit {
+            let special = special_modes(repo, &commit.manifest_hash)?;
+            carry_modes(root, &mut entries, |path| special.get(path).copied());
+        }
+    }
+
     Ok(WorkingDirScan {
         entries,
         ephemeral_blobs,
     })
+}
+
+/// Give scanned files the mode `tracked` has for their path. For working trees
+/// that can't hold one (Windows): there a script has no executable bit and a
+/// symlink is checked out as a file holding its target, so the disk says
+/// "regular" for both, and committing that would turn every script and link in
+/// the repository into a plain file. A real symlink on disk is the user's and
+/// stays one.
+pub(crate) fn carry_tracked_modes(root: &Path, entries: &mut [ManifestEntry], tracked: &Manifest) {
+    let modes: HashMap<&str, FileMode> = tracked
+        .entries
+        .iter()
+        .map(|entry| (entry.path.as_str(), entry.mode))
+        .collect();
+    carry_modes(root, entries, |path| modes.get(path).copied());
+}
+
+/// The scripts and symlinks of the tree at `root`: every file whose mode isn't
+/// the regular one. A folder that isn't stored locally is left out rather than
+/// an error, so a scan needs no more of HEAD here than on other platforms.
+fn special_modes(repo: &dyn Repository, root: &Hash) -> Result<HashMap<String, FileMode>> {
+    let mut found = HashMap::new();
+    let mut folders = vec![(String::new(), root.clone())];
+    while let Some((prefix, hash)) = folders.pop() {
+        let Some(tree) = repo.get_tree(&hash)? else {
+            continue;
+        };
+        for entry in tree.entries {
+            let path = format!("{prefix}{}", entry.name);
+            if entry.kind == oak_core::TreeEntryKind::Tree {
+                folders.push((path + "/", entry.hash));
+            } else if entry.mode != FileMode::Regular {
+                found.insert(path, entry.mode);
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn carry_modes(
+    root: &Path,
+    entries: &mut [ManifestEntry],
+    tracked: impl Fn(&str) -> Option<FileMode>,
+) {
+    for entry in entries {
+        let Some(mode) = tracked(&entry.path) else {
+            continue;
+        };
+        if mode == entry.mode {
+            continue;
+        }
+        let real_link = entry.mode == FileMode::Symlink
+            && fs::symlink_metadata(root.join(&entry.path))
+                .is_ok_and(|md| md.file_type().is_symlink());
+        if !real_link {
+            entry.mode = mode;
+        }
+    }
 }
 
 /// Replace the sources under encrypted paths with their encrypted blobs, so
@@ -3236,6 +3307,40 @@ mod tests {
         assert!(!scan
             .ephemeral_blobs
             .contains_key(&oak_core::hash_bytes(b"same")));
+    }
+
+    /// Off unix the disk can't say that a file is a script or a link.
+    #[test]
+    fn carried_modes_come_from_the_tracked_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let entry = |path: &str, mode| ManifestEntry {
+            path: path.into(),
+            blob_hash: oak_core::hash_bytes(path.as_bytes()),
+            mode,
+        };
+        let tracked = Manifest::new(vec![
+            entry("run.sh", FileMode::Executable),
+            entry("link", FileMode::Symlink),
+            entry("plain", FileMode::Regular),
+        ]);
+        let mut scanned = vec![
+            entry("run.sh", FileMode::Regular),
+            entry("link", FileMode::Regular),
+            // An earlier pass, for another tree, said executable.
+            entry("plain", FileMode::Executable),
+            entry("new.sh", FileMode::Regular),
+        ];
+        carry_tracked_modes(temp.path(), &mut scanned, &tracked);
+        let modes: Vec<_> = scanned.iter().map(|entry| entry.mode).collect();
+        assert_eq!(
+            modes,
+            [
+                FileMode::Executable,
+                FileMode::Symlink,
+                FileMode::Regular,
+                FileMode::Regular
+            ]
+        );
     }
 
     /// Diffing only the entries two trees disagree on finds what diffing the

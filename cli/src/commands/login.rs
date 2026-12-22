@@ -121,7 +121,7 @@ fn open_browser(url: &str) -> std::io::Result<()> {
     let Some(program) = words.next() else {
         return crate::system_open::that(url);
     };
-    let status = std::process::Command::new(program)
+    let status = crate::programs::command(program)
         .args(words)
         .arg(url)
         .status()?;

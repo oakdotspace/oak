@@ -129,7 +129,7 @@ fn pre_commit_runs_at_work_tree_root_and_its_edits_are_committed() {
     let out = oak(&dir.join("sub"), &["commit"]);
 
     assert!(out.status.success(), "stderr:\n{}", stderr(&out));
-    let root = dir.canonicalize().unwrap();
+    let root = oak_cli::pathutil::canonicalize(dir).unwrap();
     let cwd = std::fs::read_to_string(dir.join("hook-cwd.txt")).unwrap();
     assert_eq!(Path::new(cwd.trim()), root);
     let event = std::fs::read_to_string(dir.join("hook-event.txt")).unwrap();

@@ -315,6 +315,7 @@ mod tests {
             linked.review_url.as_deref(),
             Some("https://oak.space/acme/web/branches/feature%2Fx")
         );
+        #[cfg(unix)]
         assert_eq!(linked.repository_root.as_deref(), Some("/tmp/checkout"));
 
         for (remote, owner, name) in [

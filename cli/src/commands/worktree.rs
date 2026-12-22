@@ -100,7 +100,7 @@ fn save_registry(_lock: &RegistryLock, registry: &Registry) -> Result<()> {
 }
 
 fn canonical(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+    crate::pathutil::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Which repository a checkout belongs to: its remote, owner and name, or —

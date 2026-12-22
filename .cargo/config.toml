@@ -12,6 +12,11 @@ XDG_CONFIG_HOME = { value = "", force = true }
 # real login, and never migrates ~/.oak. See cli/src/config_dir.rs.
 OAK_TEST_ISOLATE_REAL_HOME = { value = "1", force = true }
 
+# Link the C runtime into Windows builds. A clean Windows doesn't have the
+# VCRUNTIME140.dll they would otherwise need.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
 # Repo tasks (cli/xtask): `cargo xtask ci`.
 [alias]
 xtask = "run --quiet --package xtask --"

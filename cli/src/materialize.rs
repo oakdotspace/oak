@@ -8,6 +8,7 @@
 //! behavior differences between callers are expressed as [`ApplyOpts`], not
 //! forks.
 
+use crate::entry_identity::{same_directory, same_file, single_file, EntryId};
 use crate::output;
 use crate::workdir_lock::WorkdirLock;
 use oak_core::{FileMode, IgnorePatterns, Manifest, ManifestEntry, OakError, Repository, Result};
@@ -782,8 +783,8 @@ fn materialize_path_inner(
                 let can_replace = match replaceable_dir_context {
                     Some((root, replaceable_paths)) => {
                         let relative = file_path.strip_prefix(root).unwrap_or(file_path);
-                        let tracked = match relative.to_str() {
-                            Some(dir) => replaceable_paths.under(dir)?,
+                        let tracked = match crate::pathutil::tree_path(relative) {
+                            Some(dir) => replaceable_paths.under(&dir)?,
                             None => HashSet::new(),
                         };
                         directory_contains_only_replaceable_paths(file_path, root, &tracked)?
@@ -915,7 +916,8 @@ impl<'a> ReplaceablePaths<'a> {
             return Ok(entry.mode == FileMode::Symlink
                 && fs::read_link(&path)?.as_os_str().as_encoded_bytes() == expected);
         }
-        if !md.is_file() || entry.mode == FileMode::Symlink {
+        // Off unix a symlink is checked out as a file holding its target.
+        if !md.is_file() || (entry.mode == FileMode::Symlink && cfg!(unix)) {
             return Ok(false);
         }
         #[cfg(unix)]
@@ -1154,10 +1156,10 @@ fn directory_contains_only_replaceable_paths(
         }
         let relative = path.strip_prefix(root).unwrap();
         // A non-UTF-8 name is never a tracked path.
-        let Some(rel_str) = relative.to_str() else {
+        let Some(rel_str) = crate::pathutil::tree_path(relative) else {
             return Ok(false);
         };
-        if !replaceable_paths.contains(rel_str) {
+        if !replaceable_paths.contains(rel_str.as_ref()) {
             return Ok(false);
         }
     }
@@ -1197,7 +1199,7 @@ fn delete_untracked(
         if ignore.is_ignored(relative, is_real_dir) {
             continue;
         }
-        let Some(rel_str) = relative.to_str() else {
+        let Some(rel_str) = crate::pathutil::tree_path(relative) else {
             let display = relative.display().to_string();
             output::warning(&format!(
                 "leaving non-UTF-8 path '{display}' while removing untracked files"
@@ -1216,11 +1218,11 @@ fn delete_untracked(
                 report,
             )?;
         } else {
-            if !target_paths.contains(rel_str) && matches(rel_str) {
-                if !case_renames.claims(root, rel_str) {
+            if !target_paths.contains(rel_str.as_ref()) && matches(&rel_str) {
+                if !case_renames.claims(root, &rel_str) {
                     fs::remove_file(&path)?;
                 }
-                report.deleted.push(rel_str.to_string());
+                report.deleted.push(rel_str.into_owned());
             }
         }
     }
@@ -1310,7 +1312,7 @@ impl<'a> CaseRenames<'a> {
         let on_disk = root.join(path);
         // Nothing there, a directory, or a file with several names: not one
         // entry that a target spelling could be.
-        let Some(id) = single_entry_id(&on_disk) else {
+        let Some(id) = single_file(&on_disk) else {
             return false;
         };
         let target = self.target;
@@ -1321,7 +1323,7 @@ impl<'a> CaseRenames<'a> {
                 if eligible.is_some_and(|eligible| !eligible.contains(entry.path.as_str())) {
                     continue;
                 }
-                if let Some(id) = single_entry_id(&root.join(&entry.path)) {
+                if let Some(id) = single_file(&root.join(&entry.path)) {
                     by_identity.entry(id).or_default().push(entry);
                 }
             }
@@ -1336,7 +1338,7 @@ impl<'a> CaseRenames<'a> {
         // not a second spelling of it.
         let Some(entry) = candidates.iter().copied().find(|entry| {
             entry.path != path
-                && same_file_entry(&on_disk, &root.join(&entry.path))
+                && same_file(&on_disk, &root.join(&entry.path))
                 && real_directory_chain(
                     root,
                     Path::new(&entry.path).parent().unwrap_or(Path::new("")),
@@ -1461,7 +1463,7 @@ fn respell_path(
                 None => {
                     let current = dir.join(old);
                     let same = if i == last {
-                        same_file_entry(&current, &wanted)
+                        same_file(&current, &wanted)
                     } else {
                         same_directory(&current, &wanted)
                     };
@@ -1500,62 +1502,6 @@ fn rename_spelling(dir: &Path, old: &str, new: &str) -> std::io::Result<bool> {
         }
     }
     Ok(false)
-}
-
-/// The identity of the single-named non-directory at `path` (lstat, so a
-/// symlink is itself): what two spellings of one entry share and two
-/// distinct files, hard links included, never do.
-#[cfg(unix)]
-type EntryId = (u64, u64);
-#[cfg(not(unix))]
-type EntryId = ();
-
-#[cfg(unix)]
-fn single_entry_id(path: &Path) -> Option<EntryId> {
-    use std::os::unix::fs::MetadataExt;
-    let md = fs::symlink_metadata(path).ok()?;
-    (!md.is_dir() && md.nlink() == 1).then_some((md.dev(), md.ino()))
-}
-
-// No stable inode identity in std off unix: nothing is claimed, and dropped
-// paths are deleted as they always were there.
-#[cfg(not(unix))]
-fn single_entry_id(_path: &Path) -> Option<EntryId> {
-    None
-}
-
-/// Whether `a` and `b` are one directory entry: the same non-directory inode
-/// (lstat, so a symlink is compared as itself) with a single link, so two
-/// names reaching it are spellings of one name, not hard links.
-#[cfg(unix)]
-fn same_file_entry(a: &Path, b: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    match (fs::symlink_metadata(a), fs::symlink_metadata(b)) {
-        (Ok(a), Ok(b)) => !a.is_dir() && a.dev() == b.dev() && a.ino() == b.ino() && a.nlink() == 1,
-        _ => false,
-    }
-}
-
-/// Whether `a` and `b` are the same real directory (lstat: a symlink to one
-/// is not). Directories can't be hard-linked, so one inode is one entry.
-#[cfg(unix)]
-fn same_directory(a: &Path, b: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    match (fs::symlink_metadata(a), fs::symlink_metadata(b)) {
-        (Ok(a), Ok(b)) => a.is_dir() && a.dev() == b.dev() && a.ino() == b.ino(),
-        _ => false,
-    }
-}
-
-// No stable inode identity in std off unix: keep deleting dropped paths.
-#[cfg(not(unix))]
-fn same_file_entry(_a: &Path, _b: &Path) -> bool {
-    false
-}
-
-#[cfg(not(unix))]
-fn same_directory(_a: &Path, _b: &Path) -> bool {
-    false
 }
 
 /// `.oak/KEPT_SPELLINGS`: the `(on-disk path, tracked path)` pairs an update
@@ -1644,13 +1590,7 @@ fn spelled_on_disk(root: &Path, rel: &str) -> bool {
 /// real rename no longer resolves, and a hard link has two links, so neither
 /// is mistaken for a kept spelling.
 pub(crate) fn is_kept_spelling(root: &Path, on_disk: &str, tracked: &str) -> bool {
-    on_disk != tracked && same_file_entry(&root.join(on_disk), &root.join(tracked))
-}
-
-/// Whether two paths name one filesystem entry (two spellings of a file or
-/// of a directory), as opposed to two entries.
-pub(crate) fn same_entry(a: &Path, b: &Path) -> bool {
-    same_file_entry(a, b) || same_directory(a, b)
+    on_disk != tracked && same_file(&root.join(on_disk), &root.join(tracked))
 }
 
 /// Remove empty directories (except ignored ones like .oak)
@@ -2422,12 +2362,9 @@ mod tests {
         fn walk(dir: &Path, root: &Path, out: &mut Vec<String>) {
             for entry in fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
-                let rel = path
-                    .strip_prefix(root)
+                let rel = crate::pathutil::tree_path(path.strip_prefix(root).unwrap())
                     .unwrap()
-                    .to_str()
-                    .unwrap()
-                    .to_string();
+                    .into_owned();
                 if rel == ".oak" {
                     continue;
                 }

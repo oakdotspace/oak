@@ -197,7 +197,7 @@ pub fn global_state_marker_root(path: &Path) -> Option<(PathBuf, &'static str)> 
 /// home directory (`None` marker) or its `.oak/` holds the global-only
 /// entry `Some(marker)`. Shared by discovery and `oak init`.
 pub fn global_state_reason(dir: &Path) -> Option<Option<&'static str>> {
-    let dir = fs::canonicalize(dir).ok()?;
+    let dir = crate::pathutil::canonicalize(dir).ok()?;
     if global_state_homes().contains(&dir) {
         return Some(None);
     }
@@ -273,7 +273,7 @@ fn global_state_homes() -> Vec<PathBuf> {
     let mut homes: Vec<PathBuf> = Vec::new();
     let candidates = dirs::home_dir().into_iter().chain(account_homes());
     for home in candidates {
-        if let Ok(home) = fs::canonicalize(home) {
+        if let Ok(home) = crate::pathutil::canonicalize(home) {
             if !homes.contains(&home) {
                 homes.push(home);
             }
@@ -291,7 +291,7 @@ fn global_state_homes() -> Vec<PathBuf> {
 /// compared with `$HOME`. (A `.oak/` left by an older Oak in such a home is
 /// still recognized by its contents; see [`global_state_marker`].)
 fn is_global_state_home(dir: &Path) -> bool {
-    let env_home = dirs::home_dir().and_then(|home| fs::canonicalize(home).ok());
+    let env_home = dirs::home_dir().and_then(|home| crate::pathutil::canonicalize(home).ok());
     if env_home.as_deref() == Some(dir) {
         return true;
     }
@@ -313,12 +313,12 @@ fn may_be_macos_account_home(dir: &Path) -> bool {
 /// Whether `path` is the real or effective user's home directory from the OS
 /// account database (not merely `$HOME`). Always false off unix.
 pub(crate) fn is_account_home(path: &Path) -> bool {
-    let Ok(path) = fs::canonicalize(path) else {
+    let Ok(path) = crate::pathutil::canonicalize(path) else {
         return false;
     };
     account_homes()
         .into_iter()
-        .filter_map(|home| fs::canonicalize(home).ok())
+        .filter_map(|home| crate::pathutil::canonicalize(home).ok())
         .any(|home| home == path)
 }
 
@@ -376,7 +376,7 @@ fn account_home(uid: libc::uid_t) -> Option<PathBuf> {
 }
 
 fn canonical_resolution_start(path: &Path) -> Result<PathBuf> {
-    if let Ok(path) = fs::canonicalize(path) {
+    if let Ok(path) = crate::pathutil::canonicalize(path) {
         return Ok(path);
     }
 
@@ -388,13 +388,13 @@ fn canonical_resolution_start(path: &Path) -> Result<PathBuf> {
 
     for ancestor in absolute.ancestors().skip(1) {
         if ancestor.exists() {
-            return fs::canonicalize(ancestor).map_err(OakError::Io);
+            return crate::pathutil::canonicalize(ancestor).map_err(OakError::Io);
         }
     }
 
     std::env::current_dir()
         .map_err(OakError::Io)
-        .and_then(|cwd| fs::canonicalize(cwd).map_err(OakError::Io))
+        .and_then(|cwd| crate::pathutil::canonicalize(cwd).map_err(OakError::Io))
 }
 
 #[cfg(test)]
@@ -498,7 +498,7 @@ mod tests {
     #[test]
     fn plain_git_checkout_is_not_a_repo_and_stops_the_walk() {
         let temp = tempfile::TempDir::new().unwrap();
-        let outer = std::fs::canonicalize(temp.path()).unwrap();
+        let outer = crate::pathutil::canonicalize(temp.path()).unwrap();
         std::fs::create_dir(outer.join(".oak")).unwrap();
         std::fs::write(outer.join(".oak").join("oak.db"), b"x").unwrap();
         let inner = outer.join("vendor");
@@ -518,7 +518,7 @@ mod tests {
     #[test]
     fn global_state_dir_is_skipped_by_marker_and_by_home() {
         let temp = tempfile::TempDir::new().unwrap();
-        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let root = crate::pathutil::canonicalize(temp.path()).unwrap();
         let oak_dir = root.join(".oak");
         std::fs::create_dir(&oak_dir).unwrap();
         std::fs::write(oak_dir.join("oak.db"), b"x").unwrap();
@@ -552,7 +552,7 @@ mod tests {
         // one it must be an absolute path and must be in the skip set.
         if let Some(home) = account_home(uid) {
             assert!(home.is_absolute());
-            if let Ok(home) = std::fs::canonicalize(home) {
+            if let Ok(home) = crate::pathutil::canonicalize(home) {
                 assert!(global_state_homes().contains(&home));
             }
         }
@@ -572,7 +572,7 @@ mod tests {
             assert!(is_global_state_home(&home), "{}", home.display());
         }
         let temp = tempfile::TempDir::new().unwrap();
-        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let root = crate::pathutil::canonicalize(temp.path()).unwrap();
         assert!(!is_global_state_home(&root));
         // Having a `Library` only means the account database is asked.
         std::fs::create_dir(root.join("Library")).unwrap();
@@ -587,6 +587,6 @@ mod tests {
         std::fs::create_dir(&real).unwrap();
         let start = canonical_resolution_start(&real.join("missing/child")).unwrap();
 
-        assert_eq!(start, std::fs::canonicalize(&real).unwrap());
+        assert_eq!(start, crate::pathutil::canonicalize(&real).unwrap());
     }
 }

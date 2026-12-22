@@ -15,8 +15,6 @@
 //!   move writes the tree (the pull used to write every file first).
 
 use std::fs;
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
-use std::os::unix::net::UnixListener;
 use std::path::Path;
 
 use oak_cli::commands::switch::WorktreePolicy;
@@ -228,17 +226,27 @@ impl Fixture {
     }
 
     /// Untracked content the dirty guard doesn't see, so it never refuses
-    /// over it: an empty directory and a socket (say, a dev server's). The
-    /// whole-tree rewrite deleted both.
-    fn add_unseen_extras(&self) -> UnixListener {
+    /// over it: an empty directory and, on unix, a socket (say, a dev
+    /// server's). The whole-tree rewrite deleted both.
+    #[cfg(unix)]
+    fn add_unseen_extras(&self) -> std::os::unix::net::UnixListener {
         fs::create_dir(self.dir().join("scratch")).unwrap();
-        UnixListener::bind(self.dir().join("dev.sock")).unwrap()
+        std::os::unix::net::UnixListener::bind(self.dir().join("dev.sock")).unwrap()
+    }
+
+    #[cfg(not(unix))]
+    fn add_unseen_extras(&self) -> impl Sized {
+        fs::create_dir(self.dir().join("scratch")).unwrap();
     }
 
     fn assert_unseen_extras_survive(&self) {
         assert!(self.dir().join("scratch").is_dir(), "empty dir kept");
-        let socket = fs::symlink_metadata(self.dir().join("dev.sock")).unwrap();
-        assert!(socket.file_type().is_socket(), "socket kept");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileTypeExt;
+            let socket = fs::symlink_metadata(self.dir().join("dev.sock")).unwrap();
+            assert!(socket.file_type().is_socket(), "socket kept");
+        }
     }
 
     /// What every move here leaves alone: the untouched directories' files
@@ -615,10 +623,15 @@ fn switch_to_a_remote_branch_writes_only_what_differs_from_head() {
     fx.assert_untouched(&d5);
     let after = fs::metadata(fx.dir().join("d0/f0.txt")).unwrap();
     assert_eq!(
-        (after.ino(), after.mtime(), after.mtime_nsec()),
-        (shared.ino(), shared.mtime(), shared.mtime_nsec()),
+        after.modified().unwrap(),
+        shared.modified().unwrap(),
         "a file both snapshots share isn't rewritten"
     );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(after.ino(), shared.ino(), "nor replaced");
+    }
     assert!(
         oak_cli::commands::commit::worktree_is_clean_without_storing_blobs(&repo, fx.dir())
             .unwrap()

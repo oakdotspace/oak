@@ -171,6 +171,31 @@ pub(crate) fn sync_ordered(file: &File) -> io::Result<()> {
     file.sync_all()
 }
 
+/// Open a file that is already in place, to flush it to the disk.
+///
+/// Unix flushes through any descriptor; Windows only through one that can
+/// write. There, `None` for a file that won't open that way because it is
+/// marked read-only or another program holds it: the flush only guards
+/// against a power loss, which is no reason to fail what is otherwise done.
+pub(crate) fn open_to_sync(path: &Path) -> io::Result<Option<File>> {
+    #[cfg(not(windows))]
+    return File::open(path).map(Some);
+    #[cfg(windows)]
+    {
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        match fs::OpenOptions::new().write(true).open(path) {
+            Ok(file) => Ok(Some(file)),
+            Err(e)
+                if e.kind() == io::ErrorKind::PermissionDenied
+                    || e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
 fn write_atomic_impl(path: &Path, contents: impl AsRef<[u8]>, private: bool) -> Result<()> {
     write_atomic_synced(path, contents, private, File::sync_all)
 }

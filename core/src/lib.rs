@@ -63,8 +63,8 @@ pub use sparse::SparseCone;
 pub use tree::{
     build_tree, collect_tree_objects, diff_tree_entries, diff_trees, edit_tree, flatten_tree,
     is_metadata_dir_component, normalize_path, resolve_path, subtree_at_path, validate_entry_name,
-    validate_tree_path, validate_worktree_path, worktree_path_problem, BuiltTree, Tree, TreeEntry,
-    TreeEntryKind,
+    validate_tree_path, validate_worktree_path, windows_name_problem, worktree_path_problem,
+    BuiltTree, Tree, TreeEntry, TreeEntryKind,
 };
 pub use view::{
     derive_view_commit, graft_tree, prune_tree, DerivedViewCommit, ViewSpec, VIEW_PROTOCOL,

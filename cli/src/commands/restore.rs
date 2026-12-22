@@ -711,7 +711,7 @@ fn new_files_below(
         if is_real_dir {
             subdirs.push(entry_path);
         } else {
-            let relative_str = relative.to_string_lossy();
+            let relative_str = crate::pathutil::tree_path_lossy(relative);
             if !head_files.contains(relative_str.as_ref()) && matches_target(&relative_str) {
                 new_files.push(relative_str.into_owned());
             }

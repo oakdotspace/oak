@@ -148,7 +148,9 @@ fn move_file(old: &Path, new: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{dir, move_file};
+    #[cfg(unix)]
+    use super::dir;
+    use super::move_file;
 
     // `cargo test` sets OAK_TEST_ISOLATE_REAL_HOME, so a unit test running
     // with the developer's real HOME never resolves their real config dir.

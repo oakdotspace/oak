@@ -897,6 +897,7 @@ async fn api_key_environment_selects_and_sends_the_authenticated_clone_proof() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "HOME doesn't move the home folder on Windows")]
 async fn blank_api_key_environment_falls_back_to_the_stored_remote_credential() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))

@@ -10,7 +10,76 @@
 //! `/private/tmp` symlink (resolved via `canonicalize`) and paths that don't
 //! exist yet (canonicalize the parent and re-attach the leaf).
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+
+/// [`std::fs::canonicalize`], in the spelling people and other programs use.
+///
+/// On Windows the standard library answers `\\?\C:\work`, which `cmd` can't
+/// `cd` to, git and most editors don't take, and never starts with a path the
+/// user typed. This gives `C:\work` (and `\\server\share` for a network
+/// share). The standard library puts the prefix back itself for a path that
+/// is too long without it. Every canonical path in the CLI comes from here, so
+/// they compare with each other.
+pub fn canonicalize(path: impl AsRef<Path>) -> std::io::Result<PathBuf> {
+    let path = std::fs::canonicalize(path)?;
+    #[cfg(windows)]
+    let path = without_verbatim_prefix(path);
+    Ok(path)
+}
+
+#[cfg(windows)]
+fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+    use std::path::{Component, Prefix};
+    let mut components = path.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return path;
+    };
+    // Only the prefix makes a name like `nul` or `dir.` mean itself.
+    let needs_prefix = components.clone().any(|component| match component {
+        Component::Normal(name) => name
+            .to_str()
+            .is_none_or(|name| oak_core::windows_name_problem(name).is_some()),
+        _ => false,
+    });
+    if needs_prefix {
+        return path;
+    }
+    let mut plain = match prefix.kind() {
+        Prefix::VerbatimDisk(drive) => PathBuf::from(format!("{}:", char::from(drive))),
+        Prefix::VerbatimUNC(server, share) => {
+            let mut root = std::ffi::OsString::from(r"\\");
+            root.push(server);
+            root.push(r"\");
+            root.push(share);
+            PathBuf::from(root)
+        }
+        _ => return path,
+    };
+    plain.push(components.as_path());
+    plain
+}
+
+/// A path relative to the work tree, spelled as trees store it: with `/`,
+/// where Windows joins with `\`. Comparing the two spellings makes every
+/// tracked file in a folder look untracked. `None` for a name that isn't
+/// UTF-8, which is never a tracked path.
+pub fn tree_path(relative: &Path) -> Option<Cow<'_, str>> {
+    relative.to_str().map(|path| slashed(path.into()))
+}
+
+/// [`tree_path`] for showing: a name that isn't UTF-8 comes out approximate.
+pub fn tree_path_lossy(relative: &Path) -> Cow<'_, str> {
+    slashed(relative.to_string_lossy())
+}
+
+fn slashed(path: Cow<'_, str>) -> Cow<'_, str> {
+    if cfg!(windows) && path.contains('\\') {
+        path.replace('\\', "/").into()
+    } else {
+        path
+    }
+}
 
 /// Resolve `input` against `cwd`, then strip `work_tree` to yield a
 /// repo-root-relative path. Falls back to a best-effort `PathBuf` if the
@@ -50,11 +119,11 @@ fn absolutize(cwd: &Path, p: &Path) -> PathBuf {
 /// `/tmp` → `/private/tmp`) for paths that point at not-yet-created files
 /// (e.g., the destination of `oak mv`).
 fn canonicalize_lenient(p: &Path) -> PathBuf {
-    if let Ok(c) = std::fs::canonicalize(p) {
+    if let Ok(c) = canonicalize(p) {
         return c;
     }
     if let (Some(parent), Some(leaf)) = (p.parent(), p.file_name()) {
-        if let Ok(c) = std::fs::canonicalize(parent) {
+        if let Ok(c) = canonicalize(parent) {
             return c.join(leaf);
         }
     }
@@ -77,12 +146,12 @@ fn normalize_lexically(p: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::{repo_relative, repo_relative_str};
+    use super::{canonicalize, repo_relative, repo_relative_str};
 
     #[test]
     fn repo_relative_str_rejects_escape_through_missing_parent() {
         let temp = tempfile::TempDir::new().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+        let root = canonicalize(temp.path()).unwrap();
 
         let err = repo_relative_str(&root, &root, "missing-parent/../../outside-the-repo.txt")
             .unwrap_err();
@@ -104,7 +173,7 @@ mod tests {
         let outside_dir = temp.path().join("outside-dir");
         std::fs::create_dir(&outside_dir).unwrap();
         symlink(&outside_dir, root.join("link")).unwrap();
-        let root = root.canonicalize().unwrap();
+        let root = canonicalize(root).unwrap();
 
         let err = repo_relative_str(&root, &root, "link/../outside-the-repo.txt").unwrap_err();
 
@@ -117,7 +186,7 @@ mod tests {
     #[test]
     fn repo_relative_str_resolves_relative_and_absolute_inputs_from_a_subdirectory() {
         let temp = tempfile::TempDir::new().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+        let root = canonicalize(temp.path()).unwrap();
         std::fs::create_dir_all(root.join("a/b")).unwrap();
         let cwd = root.join("a/b");
 
@@ -132,7 +201,7 @@ mod tests {
     #[test]
     fn repo_relative_str_rejects_a_sibling_directory_sharing_the_root_prefix() {
         let temp = tempfile::TempDir::new().unwrap();
-        let base = temp.path().canonicalize().unwrap();
+        let base = canonicalize(temp.path()).unwrap();
         let root = base.join("repo");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::create_dir_all(base.join("repo-evil")).unwrap();
@@ -148,7 +217,7 @@ mod tests {
     #[test]
     fn repo_relative_falls_back_to_the_resolved_path_outside_the_repo() {
         let temp = tempfile::TempDir::new().unwrap();
-        let base = temp.path().canonicalize().unwrap();
+        let base = canonicalize(temp.path()).unwrap();
         let root = base.join("repo");
         std::fs::create_dir_all(&root).unwrap();
 

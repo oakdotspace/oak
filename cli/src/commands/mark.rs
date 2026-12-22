@@ -949,7 +949,7 @@ fn run_script(
     } else {
         dir.join(program_path)
     };
-    let mut cmd = Command::new(&resolved);
+    let mut cmd = crate::programs::command(&resolved);
     cmd.args(args).current_dir(dir);
     // Never let a stale value from the follower's own environment through.
     for name in FOLLOW_ENV_NAMES.iter().chain(OWN_FOLLOW_ENV_NAMES.iter()) {

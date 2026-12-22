@@ -737,10 +737,13 @@ mod tests {
                 repo.tree_read_count() - before.1,
             )
         };
+        // Off unix the scan reads HEAD's trees too, for the modes a disk there
+        // can't hold.
+        let passes = if cfg!(unix) { 2 } else { 3 };
         let assert_one_flatten = |what: &str, (flattens, tree_reads): (u64, u64)| {
             assert_eq!(flattens, 1, "{what}: must flatten exactly one tree");
             assert!(
-                (HEAD_TREES - 2..2 * (HEAD_TREES - 2)).contains(&tree_reads),
+                (HEAD_TREES - 2..passes * (HEAD_TREES - 2)).contains(&tree_reads),
                 "{what}: {tree_reads} tree reads is not one flatten of a \
                  ~{HEAD_TREES}-directory tree plus a tree-to-tree diff"
             );

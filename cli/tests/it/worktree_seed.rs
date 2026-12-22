@@ -20,7 +20,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+        let root = oak_cli::pathutil::canonicalize(temp.path()).unwrap();
         let src = root.join("src");
         fs::create_dir_all(root.join("home")).unwrap();
         fs::create_dir_all(&src).unwrap();

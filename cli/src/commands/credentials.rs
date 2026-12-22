@@ -315,7 +315,7 @@ impl CredentialFileLock {
         let deadline = Instant::now() + credential_lock_timeout();
         let mut backoff = crate::workdir_lock::LockBackoff::new();
         loop {
-            match create_lock_file(&lock_path) {
+            match crate::workdir_lock::while_being_deleted(|| create_lock_file(&lock_path)) {
                 Ok(mut file) => {
                     let pid = std::process::id();
                     if let Err(e) = writeln!(file, "{pid}") {

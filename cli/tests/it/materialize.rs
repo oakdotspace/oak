@@ -415,6 +415,7 @@ async fn sync_from_parent_carries_executable_bit_flip() {
         FileMode::Executable,
         "the parent's chmod must survive the sync merge"
     );
+    #[cfg(unix)]
     assert_eq!(
         oak_cli::file_permissions::current_file_mode(&temp.path().join("script.sh")),
         Some(FileMode::Executable),

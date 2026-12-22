@@ -19,7 +19,6 @@
 
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use oak_core::{OakError, Result};
 use serde::{Deserialize, Serialize};
@@ -203,7 +202,8 @@ fn acquire_message(
 }
 
 /// Git-style editor flow: pre-fill a markdown temp file with a commented
-/// template, run `$VISUAL` → `$EDITOR` → `vi`, then strip comment lines.
+/// template, run `$VISUAL` → `$EDITOR` → `vi` (Notepad on
+/// Windows), then strip comment lines.
 /// An unsuccessful editor exit or an empty result aborts with exit 1.
 fn edit_message_interactively(name: Option<&str>, email: Option<&str>) -> Result<String> {
     let temp = tempfile::Builder::new()
@@ -215,9 +215,9 @@ fn edit_message_interactively(name: Option<&str>, email: Option<&str>) -> Result
 
     let editor = std::env::var("VISUAL")
         .or_else(|_| std::env::var("EDITOR"))
-        .unwrap_or_else(|_| "vi".to_string());
+        .unwrap_or_else(|_| if cfg!(windows) { "notepad" } else { "vi" }.to_string());
 
-    let status = Command::new(&editor)
+    let status = crate::programs::command(&editor)
         .arg(temp.path())
         .status()
         .map_err(|e| OakError::Config(format!("Failed to launch editor '{editor}': {e}")))?;

@@ -223,15 +223,20 @@ fn sync_settled(root: &Path, path: &str) -> Result<Option<std::path::PathBuf>> {
     if md.file_type().is_symlink() {
         return Ok(None);
     }
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
     if md.is_file() {
-        let file = options.open(&full)?;
+        #[cfg(unix)]
+        let file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&full)?
+        };
+        #[cfg(not(unix))]
+        let Some(file) = crate::atomic_file::open_to_sync(&full)?
+        else {
+            return Ok(None);
+        };
         if file.metadata()?.is_file() {
             sync_inode(&file)?;
             return Ok(None);
@@ -404,14 +409,18 @@ impl Journal {
         // reach the disk before the next does. When they get there is up to
         // the drive, as for any other commit to the database; a journal that
         // outlives a power loss is replayed onto the same references.
-        let journal = fs::File::open(ctx.oak_dir.join(FILE))?;
-        crate::atomic_file::sync_ordered(&journal)?;
+        let journal = crate::atomic_file::open_to_sync(&ctx.oak_dir.join(FILE))?;
+        if let Some(journal) = &journal {
+            crate::atomic_file::sync_ordered(journal)?;
+        }
         repo.move_checkout(
             self.create_branch.as_ref(),
             &self.target_name,
             self.target_head.as_ref(),
         )?;
-        crate::atomic_file::sync_ordered(&journal)?;
+        if let Some(journal) = &journal {
+            crate::atomic_file::sync_ordered(journal)?;
+        }
         drop(journal);
         fs::remove_file(ctx.oak_dir.join(FILE))?;
         Ok(())
@@ -453,21 +462,10 @@ impl Journal {
                     {
                         return false;
                     }
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::MetadataExt;
-                        match (
-                            fs::symlink_metadata(ctx.work_tree.join(&path.path)),
-                            fs::symlink_metadata(ctx.work_tree.join(&other.path)),
-                        ) {
-                            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
-                            _ => false,
-                        }
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        false
-                    }
+                    crate::entry_identity::same_entry(
+                        &ctx.work_tree.join(&path.path),
+                        &ctx.work_tree.join(&other.path),
+                    )
                 });
             if current != path.before
                 && current != path.after

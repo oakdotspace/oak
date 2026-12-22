@@ -111,7 +111,7 @@ fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
     let mut rest = Vec::new();
     let mut cursor = path;
     loop {
-        if let Ok(canonical) = std::fs::canonicalize(cursor) {
+        if let Ok(canonical) = crate::pathutil::canonicalize(cursor) {
             return rest
                 .iter()
                 .rev()
@@ -131,7 +131,7 @@ impl CloneSeedSource {
     /// Validate `from` as a seed for cloning `owner/name` from `remote` into
     /// `dest`. Runs before any network request or destination mutation.
     pub fn open(from: &Path, remote: &str, owner: &str, name: &str, dest: &Path) -> Result<Self> {
-        let root = std::fs::canonicalize(from).map_err(|error| {
+        let root = crate::pathutil::canonicalize(from).map_err(|error| {
             identity_error(format!(
                 "source '{}' is not readable ({error})",
                 from.display()
@@ -462,7 +462,7 @@ mod tests {
 
     fn fixture() -> Fixture {
         let temp = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let root = crate::pathutil::canonicalize(temp.path()).unwrap();
         std::fs::create_dir_all(root.join("src/.oak")).unwrap();
         let source_db = root.join("src/.oak/oak.db");
         let source = SqliteRepository::open(&source_db).unwrap();

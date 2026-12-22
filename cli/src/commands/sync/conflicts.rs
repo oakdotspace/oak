@@ -223,7 +223,19 @@ pub fn sync_continue(path: &Path) -> Result<SyncContinued> {
     // path-keyed stat-cache row from another branch's version of a file
     // (the foreign-blob bug). This path runs once per conflicted pull, so
     // the extra hashing is cheap.
-    let entries = crate::commands::commit::scan_working_dir_no_cache(root, root, &repo, &ignore)?;
+    let mut entries =
+        crate::commands::commit::scan_working_dir_no_cache(root, root, &repo, &ignore)?;
+    if !cfg!(unix) {
+        // The files on disk are the merge's, modes included.
+        let merged = state
+            .as_ref()
+            .map(|state| repo.get_manifest(&Hash(state.merged_manifest_hash.clone())))
+            .transpose()?
+            .flatten();
+        if let Some(merged) = merged {
+            crate::commands::commit::carry_tracked_modes(root, &mut entries, &merged);
+        }
+    }
     let scanned = repo.manifest_of(entries)?;
 
     let branch_head = repo.get_branch_head(&branch_name)?;

@@ -722,9 +722,8 @@ pub(super) fn merge_continue(path: &Path) -> Result<()> {
 
     // Re-hash the working tree from disk, then scope the merge commit to the
     // recorded merge result plus the user's conflict resolutions.
-    let entries =
+    let mut entries =
         crate::commands::commit::scan_working_dir_no_cache(root, root, repo.as_ref(), &ignore)?;
-    let scanned = repo.manifest_of(entries)?;
 
     let parent_head = repo.get_branch_head(&parent_name)?;
     let branch_head = repo.get_branch_head(&branch_name)?;
@@ -736,6 +735,11 @@ pub(super) fn merge_continue(path: &Path) -> Result<()> {
                 merge_state.merged_manifest_hash
             ))
         })?;
+    if !cfg!(unix) {
+        // The files on disk are the merge's, modes included.
+        crate::commands::commit::carry_tracked_modes(root, &mut entries, &recorded);
+    }
+    let scanned = repo.manifest_of(entries)?;
     let merged_manifest = scope_merge_commit_to_recorded_merge(
         &lock,
         repo.as_ref(),
@@ -1084,7 +1088,7 @@ pub(crate) fn find_conflict_markers(
         } else if file_type.is_file() {
             if let Ok(content) = fs::read_to_string(&path) {
                 if content_has_conflict_markers(&content) {
-                    conflicted.push(relative.to_string_lossy().to_string());
+                    conflicted.push(crate::pathutil::tree_path_lossy(relative).into_owned());
                 }
             }
         }
@@ -1119,7 +1123,7 @@ pub(crate) fn find_conflict_marker_delimiters(
         } else if file_type.is_file() {
             if let Ok(content) = fs::read_to_string(&path) {
                 if content_has_conflict_marker_delimiter(&content) {
-                    conflicted.push(relative.to_string_lossy().to_string());
+                    conflicted.push(crate::pathutil::tree_path_lossy(relative).into_owned());
                 }
             }
         }

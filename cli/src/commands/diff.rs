@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use oak_core::Repository;
 use oak_core::{
@@ -279,7 +279,7 @@ fn run_external_difftool(
     let program = parts
         .next()
         .ok_or_else(|| OakError::InvalidArgument("OAK_DIFF_TOOL is empty".to_string()))?;
-    let status = Command::new(program)
+    let status = crate::programs::command(program)
         .args(parts)
         .arg(&old_root)
         .arg(&new_root)
@@ -1282,7 +1282,11 @@ pub(crate) fn print_formatted(formatted: &str) {
             args.push("-RF");
         }
 
-        if let Ok(mut child) = Command::new(cmd).args(&args).stdin(Stdio::piped()).spawn() {
+        if let Ok(mut child) = crate::programs::command(cmd)
+            .args(&args)
+            .stdin(Stdio::piped())
+            .spawn()
+        {
             if let Some(ref mut stdin) = child.stdin {
                 // Ignore broken pipe (user quit pager early)
                 let _ = stdin.write_all(formatted.as_bytes());

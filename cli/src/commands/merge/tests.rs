@@ -1435,7 +1435,7 @@ fn find_conflict_markers_does_not_follow_symlinked_dirs() {
     .unwrap();
     symlink(outside.path(), temp.path().join("linked-outside")).unwrap();
 
-    let ignore = IgnorePatterns::new(temp.path()).unwrap();
+    let ignore = oak_core::IgnorePatterns::new(temp.path()).unwrap();
     let conflicted = find_conflict_markers(temp.path(), temp.path(), &ignore).unwrap();
     assert!(
         conflicted.is_empty(),

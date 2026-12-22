@@ -359,7 +359,7 @@ struct KeyFilesJson {
 
 /// `oak device use FILE`.
 pub fn use_file(cwd: &std::path::Path, file: &std::path::Path, json: bool) -> Result<()> {
-    let key = KeyFile::open(&cwd.join(file).canonicalize()?)?;
+    let key = KeyFile::open(&crate::pathutil::canonicalize(cwd.join(file))?)?;
     let mut files = crate::crypt_state::key_files()?;
     files.retain(|f| f.path != key.path);
     files.push(key.clone());
@@ -384,7 +384,7 @@ pub fn use_file(cwd: &std::path::Path, file: &std::path::Path, json: bool) -> Re
 /// `oak device forget FILE`.
 pub fn forget(cwd: &std::path::Path, file: &std::path::Path, json: bool) -> Result<()> {
     let path = cwd.join(file);
-    let path = path.canonicalize().unwrap_or(path);
+    let path = crate::pathutil::canonicalize(&path).unwrap_or(path);
     let mut files = crate::crypt_state::key_files()?;
     let before = files.len();
     files.retain(|f| f.path != path);

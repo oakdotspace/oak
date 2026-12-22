@@ -354,7 +354,7 @@ pub async fn run(options: &ImportOptions) -> Result<ImportOutcome> {
         None => default_scratch_dir(&remote, &spec)?,
     };
     let state = ImportState {
-        git_path: fs::canonicalize(&options.git_path)
+        git_path: crate::pathutil::canonicalize(&options.git_path)
             .unwrap_or_else(|_| options.git_path.clone())
             .display()
             .to_string(),

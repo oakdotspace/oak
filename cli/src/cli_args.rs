@@ -42,6 +42,8 @@ Partial clones:
 
 #[derive(Parser)]
 #[command(name = "oak")]
+// Not the file name, which is `oak.exe` on Windows.
+#[command(bin_name = "oak")]
 #[command(about = "Oak: a version control system")]
 #[command(version)]
 #[command(styles = help_styles())]

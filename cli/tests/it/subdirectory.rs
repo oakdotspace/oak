@@ -94,7 +94,7 @@ fn resolve_walks_up_to_find_oak_dir() {
     let ctx = oak_cli::resolve::resolve(&nested).unwrap();
 
     // work_tree should be the canonicalized repo root, not the nested path.
-    let expected = fs::canonicalize(temp.path()).unwrap();
+    let expected = oak_cli::pathutil::canonicalize(temp.path()).unwrap();
     assert_eq!(ctx.work_tree, expected);
     assert_eq!(ctx.oak_dir, expected.join(".oak"));
 }
@@ -121,7 +121,7 @@ fn resolve_picks_nearest_oak_when_nested_repos_exist() {
 
     let ctx = oak_cli::resolve::resolve(&sub).unwrap();
 
-    let expected_inner = fs::canonicalize(&inner).unwrap();
+    let expected_inner = oak_cli::pathutil::canonicalize(&inner).unwrap();
     assert_eq!(ctx.work_tree, expected_inner);
 }
 
@@ -139,7 +139,7 @@ fn plain_git_repo_is_not_an_oak_repo() {
     );
     assert_eq!(
         oak_cli::resolve::git_checkout_root(&sub),
-        Some(fs::canonicalize(temp.path()).unwrap())
+        Some(oak_cli::pathutil::canonicalize(temp.path()).unwrap())
     );
     assert!(!temp.path().join(".git/oak").exists());
     assert!(!temp.path().join(".oak").exists());
@@ -291,5 +291,8 @@ fn init_does_not_walk_up() {
     assert!(nested.join(".oak").exists());
     // resolve from the nested dir picks the nested repo, not the outer one.
     let ctx = oak_cli::resolve::resolve(&nested).unwrap();
-    assert_eq!(ctx.work_tree, fs::canonicalize(&nested).unwrap());
+    assert_eq!(
+        ctx.work_tree,
+        oak_cli::pathutil::canonicalize(&nested).unwrap()
+    );
 }

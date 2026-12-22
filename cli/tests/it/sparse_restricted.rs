@@ -130,7 +130,7 @@ async fn blob_info(server: &MockServer, inline: &[&[u8]], withheld: &[&Hash]) {
 #[test]
 fn disable_refuses_out_of_cone_edits_and_untracked_files() {
     let temp = TempDir::new().unwrap();
-    let root = &temp.path().canonicalize().unwrap();
+    let root = &oak_cli::pathutil::canonicalize(temp.path()).unwrap();
     sparse_fixture(root);
 
     // Someone works outside the cone: edits a tracked file, creates a new one.
@@ -154,7 +154,7 @@ fn disable_refuses_out_of_cone_edits_and_untracked_files() {
 #[test]
 fn add_refuses_edits_under_the_added_prefix() {
     let temp = TempDir::new().unwrap();
-    let root = &temp.path().canonicalize().unwrap();
+    let root = &oak_cli::pathutil::canonicalize(temp.path()).unwrap();
     sparse_fixture(root);
     write_file(root, "docs/d.txt", "mine\n");
 
@@ -175,7 +175,7 @@ fn add_refuses_edits_under_the_added_prefix() {
 #[test]
 fn set_refuses_dirty_files_leaving_the_cone() {
     let temp = TempDir::new().unwrap();
-    let root = &temp.path().canonicalize().unwrap();
+    let root = &oak_cli::pathutil::canonicalize(temp.path()).unwrap();
     sparse_fixture(root);
     sparse(root, add(&["docs"])).unwrap();
     write_file(root, "docs/d.txt", "edited\n");
@@ -192,7 +192,7 @@ fn set_refuses_dirty_files_leaving_the_cone() {
 #[test]
 fn add_without_content_or_remote_refuses_and_leaves_status_working() {
     let temp = TempDir::new().unwrap();
-    let root = &temp.path().canonicalize().unwrap();
+    let root = &oak_cli::pathutil::canonicalize(temp.path()).unwrap();
     sparse_fixture(root);
     forget_blob(root, b"d\n");
 
@@ -214,7 +214,7 @@ fn add_downloads_entering_content_and_skips_withheld_files() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let server = rt.block_on(MockServer::start());
     let temp = TempDir::new().unwrap();
-    let root = &temp.path().canonicalize().unwrap();
+    let root = &oak_cli::pathutil::canonicalize(temp.path()).unwrap();
     init_repo(root);
     write_file(root, "src/a.txt", "a\n");
     write_file(root, "docs/d.txt", "d\n");
@@ -248,7 +248,7 @@ fn add_downloads_entering_content_and_skips_withheld_files() {
 #[tokio::test(flavor = "current_thread")]
 async fn pull_with_nothing_new_hydrates_a_fresh_grant() {
     let temp = TempDir::new().unwrap();
-    let root = &temp.path().canonicalize().unwrap();
+    let root = &oak_cli::pathutil::canonicalize(temp.path()).unwrap();
     init_repo(root);
     write_file(root, "src/a.txt", "a\n");
     write_file(root, "secret/key.txt", "s3cret\n");
@@ -328,7 +328,7 @@ async fn pull_with_nothing_new_hydrates_a_fresh_grant() {
 #[test]
 fn restore_and_reset_skip_withheld_content_with_the_access_hint() {
     let temp = TempDir::new().unwrap();
-    let root = &temp.path().canonicalize().unwrap();
+    let root = &oak_cli::pathutil::canonicalize(temp.path()).unwrap();
     init_repo(root);
     write_file(root, "src/a.txt", "a\n");
     write_file(root, "secret/key.txt", "s3cret\n");
@@ -359,7 +359,7 @@ fn restore_and_reset_skip_withheld_content_with_the_access_hint() {
 #[test]
 fn restore_stays_inside_the_cone() {
     let temp = TempDir::new().unwrap();
-    let root = &temp.path().canonicalize().unwrap();
+    let root = &oak_cli::pathutil::canonicalize(temp.path()).unwrap();
     sparse_fixture(root);
     write_file(root, "docs/d.txt", "outside\n");
 
@@ -382,7 +382,7 @@ fn restore_stays_inside_the_cone() {
 #[test]
 fn commit_of_an_out_of_cone_path_is_an_error() {
     let temp = TempDir::new().unwrap();
-    let root = &temp.path().canonicalize().unwrap();
+    let root = &oak_cli::pathutil::canonicalize(temp.path()).unwrap();
     sparse_fixture(root);
     write_file(root, "docs/new.txt", "new\n");
 

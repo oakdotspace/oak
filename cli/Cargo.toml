@@ -85,10 +85,12 @@ gix = { workspace = true, features = ["max-performance", "index"] }
 [target.'cfg(unix)'.dependencies]
 signal-hook = "0.3"
 
-# Win32 bindings, Windows only: process liveness for the work-dir lock.
+# Win32 bindings, Windows only: process liveness for the work-dir lock, and
+# which file a path names (`entry_identity`).
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62", features = [
     "Win32_Foundation",
+    "Win32_Storage_FileSystem",
     "Win32_System_Threading",
 ] }
 

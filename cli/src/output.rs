@@ -1481,8 +1481,19 @@ pub fn stdout_colors_enabled() -> bool {
             std::env::var_os("NO_COLOR").as_deref(),
             std::env::var_os("CLICOLOR_FORCE").as_deref(),
             std::io::stdout().is_terminal(),
-        )
+        ) && terminal_takes_escapes()
     })
+}
+
+/// Whether escape codes are colors here and not text. A Windows console only
+/// interprets them once a program asks it to, which this does. `true` when
+/// output is redirected: there is no console to ask.
+fn terminal_takes_escapes() -> bool {
+    #[cfg(windows)]
+    if std::io::stdout().is_terminal() || std::io::stderr().is_terminal() {
+        return crossterm::ansi_support::supports_ansi();
+    }
+    true
 }
 
 /// Whether ANSI colors should be written to stderr. Computed once per process.
@@ -1493,7 +1504,7 @@ pub fn stderr_colors_enabled() -> bool {
             std::env::var_os("NO_COLOR").as_deref(),
             std::env::var_os("CLICOLOR_FORCE").as_deref(),
             std::io::stderr().is_terminal(),
-        )
+        ) && terminal_takes_escapes()
     })
 }
 

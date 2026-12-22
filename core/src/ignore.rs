@@ -169,6 +169,9 @@ impl IgnorePatterns {
     /// Check if a path should be ignored
     pub fn is_ignored(&self, path: &Path, is_dir: bool) -> bool {
         let path_str = path.to_string_lossy();
+        // The rules below are written with `/`, where Windows joins with `\`.
+        #[cfg(windows)]
+        let path_str = std::borrow::Cow::<str>::Owned(path_str.replace('\\', "/"));
 
         // Allow version-controlled files inside .oak/. These live in the repo
         // metadata directory but are tracked like any other file:
@@ -193,7 +196,7 @@ impl IgnorePatterns {
             return true;
         }
         // Always ignore .git directory
-        if path.starts_with(".git") || path.to_string_lossy().contains("/.git/") {
+        if path.starts_with(".git") || path_str.contains("/.git/") {
             return true;
         }
         if path

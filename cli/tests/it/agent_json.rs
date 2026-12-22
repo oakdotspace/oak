@@ -2400,7 +2400,7 @@ fn global_state_dir_under_overridden_home_is_never_a_repo() {
         json["repository_root"]
             .as_str()
             .map(std::path::PathBuf::from),
-        Some(std::fs::canonicalize(&nested).unwrap())
+        Some(oak_cli::pathutil::canonicalize(&nested).unwrap())
     );
     assert_eq!(global_entries(&global), entries_before);
 }
@@ -2456,7 +2456,7 @@ fn repo_skipped_for_stray_global_file_explains_recovery() {
     let json: Value = serde_json::from_str(&stdout(&out)).expect("stdout should be valid JSON");
     assert_eq!(json["error"]["code"], "repo_not_found", "{json}");
     let err = stderr(&out);
-    let canonical = std::fs::canonicalize(&repo).unwrap();
+    let canonical = oak_cli::pathutil::canonicalize(&repo).unwrap();
     assert!(err.contains(&canonical.display().to_string()), "{err}");
     assert!(
         err.contains("config.json") && err.contains("remove"),
@@ -4502,6 +4502,7 @@ fn held_workdir_lock_exits_with_retryable_lock_code() {
 /// delimiter) is a usage error, not a generic failure: exit code 2 so an
 /// unattended agent can tell "fix your input" from "something broke".
 #[test]
+#[cfg_attr(windows, ignore = "Windows has no such file names")]
 fn hostile_filename_commit_exits_with_usage_code() {
     let temp = fixture_repo();
     std::fs::write(temp.path().join("a\nb.txt"), "x\n").unwrap();
@@ -5676,7 +5677,7 @@ fn incomplete_oak_dir_guidance_is_safe_and_init_completes_it() {
     std::fs::create_dir_all(root.join(".oak")).unwrap();
     std::fs::write(root.join(".oak/attributes"), "x\n").unwrap();
     std::fs::create_dir(root.join("sub")).unwrap();
-    let canonical = std::fs::canonicalize(root).unwrap();
+    let canonical = oak_cli::pathutil::canonicalize(root).unwrap();
 
     for cwd in [root.to_path_buf(), root.join("sub")] {
         let out = oak(&cwd, &["status"]);
@@ -5707,6 +5708,7 @@ fn incomplete_oak_dir_guidance_is_safe_and_init_completes_it() {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "HOME doesn't move the home folder on Windows")]
 fn home_directory_is_never_a_repository_root() {
     // `$HOME/.oak` is global state; a stray `~/.oak/oak.db` must not make
     // `$HOME` (or anything below it without its own repo) look like a repo.

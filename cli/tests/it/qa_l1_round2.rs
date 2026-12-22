@@ -43,6 +43,7 @@ fn sh_words(command: &str) -> Vec<String> {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "reads the retry command back with sh")]
 async fn qa_inline_retry_command_round_trips_dash_leading_text() {
     let reject = MockServer::builder().start().await;
     Mock::given(method("POST"))

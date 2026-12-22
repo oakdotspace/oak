@@ -156,11 +156,12 @@ fn oak_async(home: &Path, cwd: &Path) -> tokio::process::Command {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(windows, ignore = "reads the retry command back with sh")]
 async fn oversized_admission_token_is_a_compact_typed_error_with_a_working_retry() {
     let server = MockServer::start().await;
     mount_list_form_server(&server).await;
     let temp = tempfile::tempdir().unwrap();
-    let root = std::fs::canonicalize(temp.path()).unwrap();
+    let root = oak_cli::pathutil::canonicalize(temp.path()).unwrap();
     let (home, work) = (root.join("home"), root.join("work"));
     std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(&work).unwrap();
@@ -247,7 +248,7 @@ async fn oversized_admission_token_text_error_is_bounded_and_keeps_every_flag() 
     let server = MockServer::start().await;
     mount_list_form_server(&server).await;
     let temp = tempfile::tempdir().unwrap();
-    let root = std::fs::canonicalize(temp.path()).unwrap();
+    let root = oak_cli::pathutil::canonicalize(temp.path()).unwrap();
     let uri = server.uri();
 
     // Human output, a deprecated `--full`, and a sparse cone.

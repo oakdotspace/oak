@@ -29,13 +29,65 @@ fn hooks_dir(ctx: &RepoContext) -> PathBuf {
 /// Resolve the executable path for an event. Returns `None` when no hook is
 /// installed (the common case). Files ending in `.sample` are intentionally
 /// ignored so users can drop disabled templates next to active hooks.
+///
+/// Windows has no executable bit and picks how to run a file by its
+/// extension, so there `<event>.exe`, `.cmd`, `.bat` and `.ps1` count too.
 pub fn hook_path(ctx: &RepoContext, event: &str) -> Option<PathBuf> {
-    let candidate = hooks_dir(ctx).join(event);
-    if candidate.is_file() && is_executable(&candidate) {
-        Some(candidate)
+    let extensions: &[&str] = if cfg!(windows) {
+        &["", ".exe", ".cmd", ".bat", ".ps1"]
     } else {
-        None
+        &[""]
+    };
+    extensions
+        .iter()
+        .map(|extension| hooks_dir(ctx).join(format!("{event}{extension}")))
+        .find(|candidate| candidate.is_file() && is_executable(candidate))
+}
+
+/// The command that runs the hook at `path`.
+#[cfg(not(windows))]
+fn hook_command(path: &Path) -> Result<Command> {
+    Ok(Command::new(path))
+}
+
+/// The command that runs the hook at `path`: a script without an extension
+/// (`#!/bin/sh`, what works everywhere else) with the `sh` that comes with Git
+/// for Windows, as git itself runs hooks.
+#[cfg(windows)]
+fn hook_command(path: &Path) -> Result<Command> {
+    match path.extension().and_then(|extension| extension.to_str()) {
+        Some("ps1") => {
+            let mut command = Command::new("powershell");
+            command
+                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+                .arg(path);
+            Ok(command)
+        }
+        Some(_) => Ok(Command::new(path)),
+        None => {
+            let sh = git_for_windows_sh().ok_or_else(|| {
+                OakError::Config(format!(
+                    "{} is a shell script, and running it on Windows needs Git for Windows (https://git-scm.com). Install it, or use a .cmd, .ps1 or .exe hook. `oak commit --no-verify` skips hooks.",
+                    path.display()
+                ))
+            })?;
+            let mut command = Command::new(sh);
+            command.arg(path);
+            Ok(command)
+        }
     }
+}
+
+/// `bin\sh.exe` of the Git for Windows whose `git` is on `PATH`. (Plain `sh`
+/// usually isn't on `PATH`, and could be WSL's, which sees other paths.)
+#[cfg(windows)]
+fn git_for_windows_sh() -> Option<PathBuf> {
+    let out = Command::new("git").arg("--exec-path").output().ok()?;
+    let exec_path = PathBuf::from(String::from_utf8(out.stdout).ok()?.trim());
+    exec_path
+        .ancestors()
+        .map(|dir| dir.join("bin").join("sh.exe"))
+        .find(|sh| sh.is_file())
 }
 
 /// Whether `path`, inside a work tree that also has a `.git`, is tracked by
@@ -73,15 +125,11 @@ fn is_executable(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+// NTFS has no executable bit: a hook under one of the names `hook_path` looks
+// for is meant to run.
 #[cfg(not(unix))]
-fn is_executable(path: &Path) -> bool {
-    // On Windows the OS picks the right interpreter from the file extension
-    // (`.exe`, `.cmd`, `.bat`, `.ps1`). We don't gate on the exec bit since
-    // NTFS doesn't carry one in the Unix sense.
-    matches!(
-        path.extension().and_then(|s| s.to_str()),
-        Some("exe") | Some("cmd") | Some("bat") | Some("ps1")
-    )
+fn is_executable(_path: &Path) -> bool {
+    true
 }
 
 /// Run the hook for `event` if one is installed. Streams the hook's output to
@@ -109,7 +157,7 @@ pub fn run_hook(ctx: &RepoContext, event: &str, blocking: bool) -> Result<()> {
     output::vlog(&format!("hooks: running {event}"));
     output::info(&format!("Running {event} hook"));
 
-    let status = Command::new(&path)
+    let status = hook_command(&path)?
         .current_dir(work_tree)
         .env("OAK_HOOK", event)
         .stdout(std::io::stderr())

@@ -302,6 +302,7 @@ async fn persisted_foreign_remote_never_receives_repository_key_from_any_family(
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "HOME doesn't move the home folder on Windows")]
 async fn foreign_remote_uses_its_own_account_login_not_the_repository_key() {
     let origin_a = server_answering(404).await;
     let other = server_answering(404).await;

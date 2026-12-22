@@ -112,10 +112,7 @@ pub(crate) fn detect_platform() -> Result<&'static str> {
         ("macos", "x86_64") => Ok("darwin-x86_64"),
         ("linux", "aarch64") => Ok("linux-arm64"),
         ("linux", "x86_64") => Ok("linux-x86_64"),
-        ("windows", _) => Err(OakError::Server(
-            "There is no Windows build of Oak at the moment, so this one can't be upgraded."
-                .to_string(),
-        )),
+        ("windows", "x86_64") => Ok("windows-x86_64"),
         _ => Err(OakError::Server(format!(
             "Unsupported platform: {os}-{arch}"
         ))),
@@ -200,6 +197,11 @@ async fn download_binary(
         .await
         .map_err(|e| OakError::Http(e.to_string()))?;
 
+    if download_resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err(OakError::Server(format!(
+            "Release {release} has no build for this platform ({platform}), so there is nothing to upgrade to."
+        )));
+    }
     if !download_resp.status().is_success() {
         return Err(OakError::Server(format!(
             "Failed to download release {release} for platform {platform} (HTTP {})",
@@ -218,7 +220,7 @@ const MAX_RELEASE_BINARY_BYTES: u64 = 512 * 1024 * 1024;
 /// failure). The bytes must already be signature-verified.
 fn install_in_place(binary_data: &[u8]) -> Result<()> {
     let current_exe = env::current_exe().map_err(OakError::Io)?;
-    let backup_path = current_exe.with_extension("old");
+    let backup_path = backup_path(&current_exe);
     let temp_path = current_exe.with_extension("new");
 
     output::info("Installing new version...");
@@ -249,6 +251,17 @@ fn install_in_place(binary_data: &[u8]) -> Result<()> {
     // Remove backup
     let _ = fs::remove_file(&backup_path);
     Ok(())
+}
+
+/// Where the running binary is moved. Windows can't delete a program while it
+/// runs, so there the last upgrade left its backup behind: that one goes now,
+/// or, if something still runs it, this upgrade's gets another name.
+fn backup_path(current_exe: &std::path::Path) -> std::path::PathBuf {
+    let usual = current_exe.with_extension("old");
+    if cfg!(windows) && usual.exists() && fs::remove_file(&usual).is_err() {
+        return current_exe.with_extension(format!("{}.old", std::process::id()));
+    }
+    usual
 }
 
 /// Prompt for confirmation unless `force`. Returns `true` to proceed.

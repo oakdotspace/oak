@@ -2,8 +2,7 @@ use std::path::Path;
 
 #[cfg(test)]
 use oak_core::{
-    BranchStatus, Commit, Hash, IgnorePatterns, Manifest, ManifestEntry, MergeConflict,
-    MetadataKey, Repository,
+    BranchStatus, Commit, Hash, Manifest, ManifestEntry, MergeConflict, MetadataKey, Repository,
 };
 use oak_core::{OakError, Result};
 #[cfg(test)]

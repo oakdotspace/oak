@@ -57,11 +57,12 @@ impl WorkdirLock {
         let pid = std::process::id();
 
         loop {
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&lock_path)
-            {
+            match while_being_deleted(|| {
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&lock_path)
+            }) {
                 Ok(mut file) => {
                     // Not synced: the owner's pid means nothing after a
                     // power loss, and a lock file that survives one with or
@@ -119,6 +120,26 @@ impl WorkdirLock {
                 }
                 Err(err) => return Err(err),
             }
+        }
+    }
+}
+
+/// Run `open` on a lock file, waiting out its deletion. Windows answers
+/// "access denied" for a name whose file is being deleted, for the moment
+/// until the last handle closes, which is what a waiter sees when the owner
+/// lets go. One that stays denied is a real refusal and is returned.
+pub(crate) fn while_being_deleted<T>(
+    mut open: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let mut backoff = LockBackoff::new();
+    loop {
+        match open() {
+            Err(e)
+                if cfg!(windows)
+                    && e.kind() == ErrorKind::PermissionDenied
+                    && backoff.sleep_before(deadline) => {}
+            result => return result,
         }
     }
 }
@@ -302,12 +323,12 @@ fn stale_lock_snapshot(lock_path: &Path) -> Result<Option<LockSnapshot>> {
         modified: None,
         identity: None,
     };
-    let meta = match fs::metadata(lock_path) {
+    let meta = match while_being_deleted(|| fs::metadata(lock_path)) {
         Ok(meta) => meta,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Some(vanished())),
         Err(e) => return Err(OakError::Io(e)),
     };
-    let contents = match fs::read_to_string(lock_path) {
+    let contents = match while_being_deleted(|| fs::read_to_string(lock_path)) {
         Ok(contents) => contents,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Some(vanished())),
         Err(e) => return Err(OakError::Io(e)),

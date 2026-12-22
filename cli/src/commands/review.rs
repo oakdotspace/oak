@@ -1593,7 +1593,7 @@ fn worktree_diff_json_with_scope(
             append_hunk_flags(&mut flags, true, None, context, force_text);
             let flags = hunk_followup_flags(&flags, line_numbers);
             let mut command_files = changed_files.clone();
-            if path.canonicalize()? != ctx.work_tree {
+            if crate::pathutil::canonicalize(path)? != ctx.work_tree {
                 for file in &mut command_files {
                     file.path = ctx
                         .work_tree

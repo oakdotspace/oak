@@ -1648,12 +1648,20 @@ fn external_difftool_still_surfaces_predicted_conflicts() {
     let dir = temp.path();
     // `true` exits 0 and ignores the two tree paths — a difftool that shows
     // nothing. The predicted conflict must still reach the user afterwards.
+    let tools = tempfile::TempDir::new().unwrap();
+    let tool = if cfg!(windows) {
+        let script = tools.path().join("true.cmd");
+        std::fs::write(&script, "@exit /b 0\r\n").unwrap();
+        script.to_str().unwrap().to_string()
+    } else {
+        "true".to_string()
+    };
     let out = Command::new(env!("CARGO_BIN_EXE_oak"))
         .args(["diff", "conf-a", "conf-b", "--mode", "net-merge"])
         .current_dir(dir)
         .env("OAK_NO_UPDATE_CHECK", "1")
         .env("USER", "tester")
-        .env("OAK_DIFF_TOOL", "true")
+        .env("OAK_DIFF_TOOL", &tool)
         .env_remove("NO_COLOR")
         .env_remove("CLICOLOR_FORCE")
         .stdin(std::process::Stdio::null())

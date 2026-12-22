@@ -555,6 +555,10 @@ fn test_diff_stat_and_name_only_do_not_store_dirty_blobs() {
 /// See `oak_core::StatCacheEntry` (the ctime guard) and
 /// `commands::diff::render` (diff sharing status's change set).
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "needs a change time, which the stat cache has only on unix"
+)]
 fn test_status_diff_commit_agree_under_stat_cache_trap() {
     use std::collections::BTreeSet;
     use std::time::SystemTime;
@@ -3559,7 +3563,10 @@ fn test_export_from_subdirectory_resolves_repo_root() {
         .unwrap();
 
     assert_eq!(
-        fs::read_to_string(dest.join("README.md")).unwrap(),
+        // Git for Windows checks text out with CRLF by default.
+        fs::read_to_string(dest.join("README.md"))
+            .unwrap()
+            .replace("\r\n", "\n"),
         "hello export\n"
     );
 }
@@ -3576,7 +3583,7 @@ fn test_resolve_finds_oak_dir() {
     let ctx = oak_cli::resolve::resolve(temp.path()).unwrap();
     // resolve() canonicalizes the path during its parent walk — on macOS
     // `/tmp` resolves to `/private/tmp`, so compare against the canonical form.
-    let expected = fs::canonicalize(temp.path()).unwrap();
+    let expected = oak_cli::pathutil::canonicalize(temp.path()).unwrap();
     assert_eq!(ctx.work_tree, expected);
     assert_eq!(ctx.oak_dir, expected.join(".oak"));
     assert!(ctx.db_path().unwrap().ends_with("oak.db"));
@@ -3821,6 +3828,7 @@ fn test_prepare_personal_branch_regenerates_on_collision() {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "Windows has no such file names")]
 fn test_commit_rejects_newline_in_filename() {
     // `\n` is a legal POSIX filename byte but the canonical tree preimage's
     // line separator — committing it must fail with one clear early error
@@ -3844,6 +3852,7 @@ fn test_commit_rejects_newline_in_filename() {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "Windows has no such file names")]
 fn test_commit_rejects_tab_in_filename() {
     // `\t` is the canonical tree preimage's field separator.
     let temp = TempDir::new().unwrap();
@@ -3879,6 +3888,7 @@ fn test_commit_rejects_literal_backslash_before_path_normalization() {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "Windows has no such file names")]
 fn test_commit_rejects_newline_in_directory_name() {
     // A hostile *directory* name corrupts every path beneath it; the scan
     // must catch it before descending.

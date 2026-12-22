@@ -306,6 +306,7 @@ fn import_leaves_the_working_tree_and_uncommitted_work_alone() {
 }
 
 /// Paths `oak status --json` reports changed, with their status.
+#[cfg(unix)]
 fn status_changes(sb: &Sandbox, dir: &Path) -> Vec<(String, String)> {
     let status = sb.oak_json(dir, &["status", "--json"]);
     status["working_changes"]["changes"]
@@ -700,7 +701,8 @@ fn export_is_not_swayed_by_ignore_rules_hooks_or_signing() {
         sb.home().join(".gitconfig"),
         format!(
             "[core]\n\thooksPath = {}\n[commit]\n\tgpgsign = true\n",
-            hooks.display()
+            // Git reads `\` in a config value as an escape.
+            hooks.display().to_string().replace('\\', "/")
         ),
     )
     .unwrap();

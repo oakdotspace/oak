@@ -116,13 +116,13 @@ pub(crate) fn prepare_output_path(cwd: &Path, work_tree: &Path, output: &Path) -
         )));
     }
     let parent = absolute.parent().unwrap_or(Path::new("."));
-    let canonical_parent = std::fs::canonicalize(parent).map_err(|error| {
+    let canonical_parent = crate::pathutil::canonicalize(parent).map_err(|error| {
         OakError::InvalidArgument(format!(
             "--output parent {} is not an existing directory: {error}",
             parent.display()
         ))
     })?;
-    let metadata = std::fs::canonicalize(work_tree)
+    let metadata = crate::pathutil::canonicalize(work_tree)
         .unwrap_or_else(|_| work_tree.to_path_buf())
         .join(".oak");
     if canonical_parent.starts_with(&metadata) {
@@ -507,7 +507,7 @@ mod output_path_tests {
     #[test]
     fn output_path_refuses_empty_root_existing_and_missing_parent() {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+        let root = crate::pathutil::canonicalize(temp.path()).unwrap();
         std::fs::create_dir(root.join(".oak")).unwrap();
         std::fs::write(root.join("taken.txt"), b"keep").unwrap();
 
@@ -531,7 +531,7 @@ mod output_path_tests {
     #[test]
     fn output_path_refuses_the_metadata_directory_even_through_dots_and_symlinks() {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+        let root = crate::pathutil::canonicalize(temp.path()).unwrap();
         std::fs::create_dir_all(root.join(".oak/inner")).unwrap();
         std::fs::create_dir(root.join("sub")).unwrap();
 

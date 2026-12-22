@@ -92,9 +92,7 @@ impl Fixture {
 
     /// The process cwd is canonical (macOS `/var` -> `/private/var`).
     fn root(&self) -> String {
-        self.repo_dir
-            .path()
-            .canonicalize()
+        oak_cli::pathutil::canonicalize(self.repo_dir.path())
             .unwrap()
             .display()
             .to_string()

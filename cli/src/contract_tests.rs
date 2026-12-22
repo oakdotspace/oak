@@ -230,11 +230,10 @@ fn static_command_literals() -> Vec<(String, usize, String)> {
             continue;
         }
         let source = std::fs::read_to_string(&path).unwrap();
-        let file = path
-            .strip_prefix(env!("CARGO_MANIFEST_DIR"))
-            .unwrap()
-            .display()
-            .to_string();
+        let file = oak_cli::pathutil::tree_path_lossy(
+            path.strip_prefix(env!("CARGO_MANIFEST_DIR")).unwrap(),
+        )
+        .into_owned();
         for (line_number, line) in production_lines(&source) {
             let mut rest = line;
             while let Some(start) = rest.find("\"oak ") {
@@ -365,11 +364,10 @@ fn no_direct_process_exit_outside_the_epilogue() {
             })
             .sum::<usize>();
         if calls > 0 {
-            let file = path
-                .strip_prefix(env!("CARGO_MANIFEST_DIR"))
-                .unwrap()
-                .display()
-                .to_string();
+            let file = oak_cli::pathutil::tree_path_lossy(
+                path.strip_prefix(env!("CARGO_MANIFEST_DIR")).unwrap(),
+            )
+            .into_owned();
             found.insert(file, calls);
         }
     }

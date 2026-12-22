@@ -76,6 +76,7 @@ mod sparse_restricted;
 mod stalled_server;
 mod subdirectory;
 mod tree_merge;
+mod windows;
 mod worktree_moves;
 mod worktree_seed;
 mod zero_byte_blobs;

@@ -51,6 +51,7 @@ fn init_repo(dir: &Path) -> SqliteRepository {
     repo
 }
 
+#[cfg(unix)]
 fn open_repo(dir: &Path) -> SqliteRepository {
     SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap()
 }
@@ -105,12 +106,9 @@ fn on_disk(dir: &Path) -> Vec<(String, String)> {
     fn walk(path: &Path, root: &Path, out: &mut Vec<(String, String)>) {
         for entry in fs::read_dir(path).unwrap() {
             let path = entry.unwrap().path();
-            let rel = path
-                .strip_prefix(root)
+            let rel = oak_cli::pathutil::tree_path(path.strip_prefix(root).unwrap())
                 .unwrap()
-                .to_str()
-                .unwrap()
-                .to_string();
+                .into_owned();
             if rel == ".oak" {
                 continue;
             }

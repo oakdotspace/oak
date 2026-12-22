@@ -144,7 +144,8 @@ fn plan(shell: Shell, env: &Env) -> Result<Plan> {
 /// `path` with the home directory written as `~`.
 fn tilde(path: &Path, home: &Path) -> String {
     match path.strip_prefix(home) {
-        Ok(rest) => format!("~/{}", rest.display()),
+        // A shell reads this line, so with `/` on Windows too.
+        Ok(rest) => format!("~/{}", crate::pathutil::tree_path_lossy(rest)),
         Err(_) => path.display().to_string(),
     }
 }

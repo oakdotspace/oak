@@ -1349,7 +1349,7 @@ impl<'a> Disk<'a> {
                     .ok()?
                     .flatten()
                     .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                    .find(|name| crate::materialize::same_entry(&dir.join(name), &spelled))?;
+                    .find(|name| crate::entry_identity::same_entry(&dir.join(name), &spelled))?;
                 differs = true;
                 found
             };
@@ -1722,7 +1722,7 @@ mod tests {
 
     fn fixture() -> Fixture {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+        let root = crate::pathutil::canonicalize(temp.path()).unwrap();
         let oak_dir = root.join(".oak");
         fs::create_dir_all(&oak_dir).unwrap();
         let repo = SqliteRepository::open(&oak_dir.join("oak.db")).unwrap();
@@ -1757,11 +1757,8 @@ mod tests {
         fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
             for item in fs::read_dir(dir).unwrap().flatten() {
                 let path = item.path();
-                let relative = path
-                    .strip_prefix(root)
-                    .unwrap()
-                    .to_string_lossy()
-                    .into_owned();
+                let relative =
+                    crate::pathutil::tree_path_lossy(path.strip_prefix(root).unwrap()).into_owned();
                 if relative == ".oak" {
                     continue;
                 }
@@ -1816,6 +1813,7 @@ mod tests {
 
     // ---- The transition planner -------------------------------------
 
+    #[cfg(unix)]
     fn entry_with_mode(f: &Fixture, path: &str, content: &str, mode: FileMode) -> ManifestEntry {
         ManifestEntry {
             mode,

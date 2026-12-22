@@ -85,6 +85,12 @@ Put gitignore patterns in `.oakignore` at the repository root. Without one, Oak 
 
 Always ignored: `.oak/`, `.git/`, and OS files such as `.DS_Store`, `._*`, `Thumbs.db` and `desktop.ini`.
 
+## Scripts and symlinks on Windows
+
+Windows has no executable bit, and Oak checks a symlink out there as a file holding its target. Both keep their mode in the repository when you edit and commit them. A file you add or rename on Windows is recorded as a plain file.
+
+A tree with a name Windows can't hold, such as `aux.c` or `what?.txt`, isn't checked out there.
+
 ## Hooks
 
 Executable files at `.oak/hooks/<event>` run at fixed points, like Git hooks:
@@ -95,6 +101,8 @@ Executable files at `.oak/hooks/<event>` run at fixed points, like Git hooks:
 | `post-commit` | After a successful commit | Prints a warning |
 
 Hooks run from the repository root with `OAK_HOOK` set to the event name. They're local and never pushed; files ending in `.sample` are ignored. `oak commit --no-verify` skips them once.
+
+On Windows a hook can also be `<event>.exe`, `.cmd`, `.bat` or `.ps1`. One without an extension is run as a shell script by the `sh` that comes with [Git for Windows](https://git-scm.com).
 
 A typical Rust `pre-commit`:
 
