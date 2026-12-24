@@ -478,8 +478,11 @@ pub(super) fn with_auth(
     }
 }
 
-pub(super) fn branch_to_push_data(branch: &oak_core::Branch) -> BranchData {
-    BranchData {
+pub(super) fn branch_to_push_data(
+    repo: &dyn oak_core::Repository,
+    branch: &oak_core::Branch,
+) -> oak_core::Result<BranchData> {
+    Ok(BranchData {
         name: branch.name.clone(),
         description: branch.description.clone(),
         parent_branch: branch.parent_branch.clone(),
@@ -489,5 +492,6 @@ pub(super) fn branch_to_push_data(branch: &oak_core::Branch) -> BranchData {
             .close_reason
             .as_ref()
             .map(|reason| reason.as_str().to_string()),
-    }
+        description_unedited: !repo.branch_description_pending(&branch.name)?,
+    })
 }

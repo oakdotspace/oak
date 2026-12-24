@@ -268,6 +268,12 @@ pub struct BranchPushData {
     pub created_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub close_reason: Option<String>,
+    /// The description hasn't been edited here since it last matched the
+    /// server's, so one the branch already has there stays: it may have been
+    /// written elsewhere since. Peers that predate this leave it out and
+    /// ignore it, and the description sent replaces the stored one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub description_unedited: bool,
 }
 
 /// Push response.

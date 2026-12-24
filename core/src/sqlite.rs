@@ -3203,6 +3203,10 @@ impl Repository for SqliteRepository {
         tx.commit()
     }
 
+    fn branch_description_pending(&self, name: &str) -> Result<bool> {
+        SqliteRepository::branch_description_pending(self, name)
+    }
+
     fn description_publication_generation(&self) -> Result<Option<i64>> {
         self.description_generation().map(Some)
     }

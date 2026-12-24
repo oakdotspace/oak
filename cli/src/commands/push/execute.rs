@@ -4,8 +4,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use oak_core::protocol::{
-    BlobCheckRequest, BlobCheckResponse, BlobData, BranchPushData as BranchData,
-    ChunkRefData as ChunkRef, CommitData, PushRequest, PushResponse, TreeData,
+    BlobCheckRequest, BlobCheckResponse, BlobData, ChunkRefData as ChunkRef, CommitData,
+    PushRequest, PushResponse, TreeData,
 };
 use oak_core::{Hash, OakError, Repository, Result, SqliteRepository};
 
@@ -82,14 +82,7 @@ pub async fn push_branch_metadata(
         expected_head: None,
         expected_branch_head: None,
         force: false,
-        branch: Some(BranchData {
-            name: branch.name,
-            description: branch.description,
-            parent_branch: branch.parent_branch,
-            status: branch.status.to_string(),
-            created_at: branch.created_at.to_rfc3339(),
-            close_reason: branch.close_reason.as_ref().map(|r| r.as_str().to_string()),
-        }),
+        branch: Some(branch_to_push_data(repo, &branch)?),
         commits: Vec::new(),
         blobs: Vec::new(),
         trees: Vec::new(),
@@ -662,7 +655,7 @@ pub(super) async fn push_async_with_endpoint_outcome(
                         push_operation_totals(
                             &main_refs,
                             &objects,
-                            &[branch_to_push_data(&main_branch)],
+                            &[branch_to_push_data(repo, &main_branch)?],
                             crate::http::push_body_is_framed(remote, endpoint_path),
                         ),
                         &objects,
@@ -901,7 +894,7 @@ pub(super) async fn push_async_with_endpoint_outcome(
             let totals = push_operation_totals(
                 &refs,
                 &objects,
-                &[branch_to_push_data(&branch)],
+                &[branch_to_push_data(repo, &branch)?],
                 crate::http::push_body_is_framed(remote, endpoint_path),
             );
             let phase_one_bootstrap = repo_head.is_none()
@@ -1422,7 +1415,9 @@ pub(super) async fn push_async_with_endpoint_outcome(
     // Build branch data if we have a current branch
     let description_generation = repo.description_publication_generation()?;
     let branch_data = if let Some(name) = branch_name {
-        repo.get_branch(name)?.as_ref().map(branch_to_push_data)
+        repo.get_branch(name)?
+            .map(|branch| branch_to_push_data(repo, &branch))
+            .transpose()?
     } else {
         None
     };

@@ -1079,7 +1079,7 @@ pub(crate) async fn plan_json_for_repo(
         let totals = push_operation_totals(
             &refs,
             &objects,
-            &[branch_to_push_data(&branch_row)],
+            &[branch_to_push_data(repo, &branch_row)?],
             crate::http::push_body_is_framed(remote_url, &endpoint_path),
         );
         let selected = if staged_protocol_required(totals) {

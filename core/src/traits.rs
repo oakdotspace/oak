@@ -595,6 +595,12 @@ pub trait Repository: Send + Sync {
     fn edit_branch_description(&self, name: &str, description: &str) -> Result<()> {
         self.update_branch_description(name, description)
     }
+    /// Whether the local description may hold an edit the server doesn't have.
+    /// Backends without local synchronization tracking can't rule it out.
+    fn branch_description_pending(&self, name: &str) -> Result<bool> {
+        let _ = name;
+        Ok(true)
+    }
     /// Capture before reading description text for publication. Backends without
     /// local synchronization tracking return no token and do not acknowledge.
     fn description_publication_generation(&self) -> Result<Option<i64>> {
