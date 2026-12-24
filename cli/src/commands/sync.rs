@@ -8,6 +8,7 @@ use crate::workdir_lock::WorkdirLock;
 
 mod commit_meta;
 mod conflicts;
+mod history_repair;
 mod parent_fetch;
 mod reparent;
 #[cfg(test)]
@@ -18,6 +19,9 @@ pub(crate) use commit_meta::{
 };
 pub(crate) use conflicts::write_sync_conflict_state;
 pub use conflicts::{sync_abort, sync_continue, sync_continue_with, SyncContinued};
+pub(crate) use history_repair::{
+    fetch_merge_base, link_branch_history, repair_current_branch, BaseFiles, HistoryRemote,
+};
 pub(crate) use parent_fetch::{
     ask_remote_head_ahead, entries_from_trees, fetch_parent_from_server,
     fetch_parent_from_server_with_remote, fetch_parent_from_server_with_remote_quiet,
@@ -165,6 +169,16 @@ async fn sync_from(
         return Ok(None);
     }
 
+    // The branch's own history can have gaps too: main's refresh above only
+    // fills in main's.
+    let history_remote = match source {
+        SyncParent::Remote { remote_override } => Some(HistoryRemote::of(&repo, remote_override)?),
+        SyncParent::LocalBranch(_) => None,
+    };
+    if let (Some(from), Some(branch_head)) = (&history_remote, &branch_head) {
+        link_branch_history(&repo, from, std::slice::from_ref(branch_head)).await?;
+    }
+
     let parent_commit = if let Some(ref ph) = parent_head {
         Some(
             repo.get_commit(ph)?
@@ -251,15 +265,6 @@ async fn sync_from(
     let branch_root = branch_commit.manifest_hash.clone();
     merge_tree::require_root(&repo, &branch_root, &branch_name, &parent_name)?;
 
-    // The merge base's root, resolved with the parent head just fetched from
-    // the server: `main` has no local branch row, so the LCA walk needs it.
-    let base_root = super::merge::find_lca_root_with_parent(
-        &repo,
-        &branch_name,
-        &parent_name,
-        parent_head.as_ref(),
-    )?;
-
     // Tree-level 3-way merge with the same per-path rules as `oak merge` and
     // the server, so a file's merge identity is `(content, mode)` everywhere
     // (comparing blob hashes alone once reset executable bits on every pull
@@ -269,15 +274,39 @@ async fn sync_from(
     // CLI resolver. Sparse checkouts keep complete tree identities but only
     // in-cone bytes: the merge reads blobs only for real content conflicts,
     // and the working-tree update below only for in-cone files it writes.
-    let merge = merge_tree::merge_roots(
-        &repo,
-        &base_root,
-        &branch_root,
-        &parent_root,
-        &branch_name,
-        &parent_name,
-        (Some(&branch_head), parent_head.as_ref()),
-    )?;
+    //
+    // The merge base's root is resolved with the parent head just fetched from
+    // the server: `main` has no local branch row, so the LCA walk needs it.
+    let merge_with_parent = || {
+        let base_root = super::merge::find_lca_root_with_parent(
+            &repo,
+            &branch_name,
+            &parent_name,
+            parent_head.as_ref(),
+        )?;
+        merge_tree::merge_roots(
+            &repo,
+            &base_root,
+            &branch_root,
+            &parent_root,
+            &branch_name,
+            &parent_name,
+            (Some(&branch_head), parent_head.as_ref()),
+        )
+    };
+    let merge = match (&history_remote, &parent_head) {
+        (Some(from), Some(parent_head)) => {
+            history_repair::with_merge_base(
+                &repo,
+                from,
+                &branch_head,
+                parent_head,
+                merge_with_parent,
+            )
+            .await?
+        }
+        _ => merge_with_parent()?,
+    };
     let conflict_paths = &merge.conflict_paths;
     let binary_conflict_paths = &merge.binary_conflict_paths;
     let total_conflicts = merge.conflict_count();
@@ -310,6 +339,11 @@ async fn sync_from(
     // and break idempotency (`oak pull` twice should be a no-op the second
     // time).
     if merge.merged.root == branch_root {
+        // The branch still starts from an older main, whose files comparing
+        // the branch with main reads.
+        if let (Some(from), Some(parent_head)) = (&history_remote, &parent_head) {
+            fetch_merge_base(&repo, from, &branch_head, parent_head, BaseFiles::All).await?;
+        }
         output::info("Already up to date with parent.");
         return Ok(None);
     }

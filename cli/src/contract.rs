@@ -408,7 +408,7 @@ pub fn classify_in(err: &OakError, context: &AdviceContext) -> ErrorContract {
     use NextCommand as Next;
 
     let contract = ErrorContract::new;
-    let repair_history = || [Next::Fetch, Next::PullForce, Next::StatusJson];
+    let repair_history = || [Next::Fetch, Next::StatusJson];
     let in_checkout = |commands: Vec<Next>| {
         if context.in_checkout {
             commands

@@ -2356,11 +2356,7 @@ mod tests {
         assert_eq!(envelope.error.code, "incomplete_ancestry");
         assert_eq!(
             envelope.error.recommended_next_commands,
-            vec![
-                "oak fetch".to_string(),
-                "oak pull --force".to_string(),
-                "oak status --json".to_string()
-            ]
+            vec!["oak fetch".to_string(), "oak status --json".to_string()]
         );
 
         let envelope = JsonErrorEnvelope::from_error(&oak_core::OakError::IncompleteManifestData {
@@ -2382,11 +2378,7 @@ mod tests {
         assert!(envelope.error.message.contains("Missing commit(s): abc123"));
         assert_eq!(
             envelope.error.recommended_next_commands,
-            vec![
-                "oak fetch".to_string(),
-                "oak pull --force".to_string(),
-                "oak status --json".to_string()
-            ]
+            vec!["oak fetch".to_string(), "oak status --json".to_string()]
         );
 
         let envelope =
@@ -2397,11 +2389,7 @@ mod tests {
         assert_eq!(envelope.error.code, "no_verified_common_ancestor");
         assert_eq!(
             envelope.error.recommended_next_commands,
-            vec![
-                "oak fetch".to_string(),
-                "oak pull --force".to_string(),
-                "oak status --json".to_string()
-            ]
+            vec!["oak fetch".to_string(), "oak status --json".to_string()]
         );
     }
 

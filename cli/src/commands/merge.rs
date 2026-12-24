@@ -31,9 +31,10 @@ use merge_base::nearby_ancestor_base;
 pub(crate) use merge_base::{
     active_cone, ambiguous_merge_base_conflicts, certify_common_ancestor,
     find_lca_root_with_parent, incomplete_blob_error, incomplete_manifest_error,
-    manifest_for_commit_or_unavailable_in_cone, manifest_for_root_or_unavailable, open_stored,
-    resolve_merge_base_from_heads, resolve_merge_base_identity_from_heads, virtual_merge_base,
-    CommonAncestorCertificate, MergeBaseIdentity, MergeBaseResolution, MergeBaseUnavailable,
+    manifest_for_commit_or_unavailable_in_cone, manifest_for_root_or_unavailable,
+    merge_base_commits, missing_blobs, open_stored, resolve_merge_base_from_heads,
+    resolve_merge_base_identity_from_heads, virtual_merge_base, CommonAncestorCertificate,
+    MergeBaseIdentity, MergeBaseResolution, MergeBaseUnavailable,
 };
 pub(crate) use reconcile::{
     apply_remote_merge_reconcile, plan_remote_merge_reconcile, print_pruned_branches,

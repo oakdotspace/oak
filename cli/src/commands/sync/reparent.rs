@@ -5,6 +5,7 @@ use std::path::Path;
 use oak_core::{Commit, Hash, OakError, Repository, Result, SqliteRepository};
 
 use super::commit_meta::fetch_commit_metadata;
+use super::history_repair::{link_branch_history, with_merge_base, HistoryRemote};
 use super::parent_fetch::{
     ensure_branch_row, fetch_parent_from_server, reconcile_synthetic_main, AncestryNeed,
 };
@@ -216,17 +217,26 @@ pub(crate) async fn prepare_reparent(
     // 3-way overlay: base = fork-point snapshot, ours = branch tip, theirs
     // = the seed snapshot. Same tree merge + conflict policy as `oak merge`
     // and the parent-sync phase, so a file's merge identity can't drift.
-    let base_root =
-        merge::find_lca_root_with_parent(repo, branch_name, oak_core::DEFAULT_BRANCH, Some(&seed))?;
-    let merge = merge_tree::merge_roots(
-        repo,
-        &base_root,
-        &old_tip_root,
-        &seed_root,
-        branch_name,
-        &seed_commit.branch_name,
-        (Some(&old_tip), Some(&seed)),
-    )?;
+    let from = HistoryRemote::new(remote, owner, repo_name, api_key);
+    link_branch_history(repo, &from, &[old_tip.clone(), seed.clone()]).await?;
+    let merge = with_merge_base(repo, &from, &old_tip, &seed, || {
+        let base_root = merge::find_lca_root_with_parent(
+            repo,
+            branch_name,
+            oak_core::DEFAULT_BRANCH,
+            Some(&seed),
+        )?;
+        merge_tree::merge_roots(
+            repo,
+            &base_root,
+            &old_tip_root,
+            &seed_root,
+            branch_name,
+            &seed_commit.branch_name,
+            (Some(&old_tip), Some(&seed)),
+        )
+    })
+    .await?;
 
     Ok(ReparentCheck::Ready(Box::new(ReparentPlan {
         seed,
@@ -253,7 +263,9 @@ pub(crate) struct ReparentResult {
 /// edges, using local rows where present and fetching missing ones from
 /// `/commits/info`. Every fetched row must reproduce its hash
 /// (`Commit::rehydrate_verified`) before its edges are trusted; verified rows
-/// are stored (content-addressed, inert). Bounded; running out of budget or
+/// are stored (content-addressed, inert). A failed request is an error: taking
+/// it for "no" would re-parent a branch that only had to move forward.
+/// Bounded; running out of budget or
 /// hitting an unverifiable row answers `false`, which keeps the caller on the
 /// safe re-parent path.
 async fn remote_head_contains_tip(
@@ -296,8 +308,7 @@ async fn remote_head_contains_tip(
         let meta = fetch_commit_metadata(
             &client, remote, owner, repo_name, &hash, api_key, true, None,
         )
-        .await
-        .unwrap_or_default();
+        .await?;
         let (Some(manifest_hash), Some(files), Some(author), Some(timestamp), Some(branch)) = (
             meta.manifest_hash,
             meta.files,

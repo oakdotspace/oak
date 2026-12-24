@@ -138,7 +138,7 @@ pub enum OakError {
     MergeFailed(String),
 
     #[error(
-        "Incomplete ancestry while finding common ancestor between '{left}' and '{right}'. Missing commit(s): {missing}. Run 'oak fetch' or 'oak pull --force' to repair local history."
+        "Incomplete ancestry while finding common ancestor between '{left}' and '{right}'. Missing commit(s): {missing}. Run 'oak fetch' to repair local history."
     )]
     IncompleteAncestry {
         left: String,
@@ -147,7 +147,7 @@ pub enum OakError {
     },
 
     #[error(
-        "Incomplete manifest data while merging '{left}' with '{right}'. Missing manifest(s): {missing}. Run 'oak fetch' or 'oak pull --force' to repair local history."
+        "Incomplete manifest data while merging '{left}' with '{right}'. Missing manifest(s): {missing}. Run 'oak fetch' to repair local history."
     )]
     IncompleteManifestData {
         left: String,
@@ -156,17 +156,17 @@ pub enum OakError {
     },
 
     #[error(
-        "Incomplete commit data while reading {context}. Missing commit(s): {missing}. Run 'oak fetch' or 'oak pull --force' to repair local history."
+        "Incomplete commit data while reading {context}. Missing commit(s): {missing}. Run 'oak fetch' to repair local history."
     )]
     IncompleteCommitData { context: String, missing: String },
 
     #[error(
-        "Incomplete blob data while reading {context}. Missing blob(s): {missing}. Run 'oak fetch' or 'oak pull --force' to repair local history."
+        "Incomplete blob data while reading {context}. Missing blob(s): {missing}. Run 'oak fetch' to repair local history."
     )]
     IncompleteBlobData { context: String, missing: String },
 
     #[error(
-        "No verified common ancestor found between '{left}' and '{right}'. Run 'oak fetch' or 'oak pull --force' to repair local history."
+        "No verified common ancestor found between '{left}' and '{right}'. Run 'oak fetch' to repair local history."
     )]
     NoVerifiedCommonAncestor { left: String, right: String },
 

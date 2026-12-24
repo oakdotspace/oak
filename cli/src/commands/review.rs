@@ -3447,7 +3447,7 @@ fn branch_comparison_with<S>(
             return Err(OakError::Server(format!(
                 "Last fetch of '{DEFAULT_BRANCH}' failed integrity verification: {message}. \
                  Refusing checkout-free branch comparison against potentially stale data. \
-                 Repair the remote data, then run `oak fetch` or `oak pull --force` before reviewing."
+                 Repair the remote data, then run `oak fetch` before reviewing."
             )));
         }
     }
@@ -3525,7 +3525,7 @@ fn branch_comparison_with<S>(
                 ForkPointResolution::Found(hash) => Some(hash),
                 ForkPointResolution::Unavailable { missing } => {
                     caveats.push(format!(
-                    "Local lineage is incomplete; fork point is unavailable because commit(s) {} are missing. Run 'oak fetch' or 'oak pull --force' to repair local history.",
+                    "Local lineage is incomplete; fork point is unavailable because commit(s) {} are missing. Run 'oak fetch' to repair local history.",
                     format_missing_hashes(&missing)
                 ));
                     None
@@ -3679,16 +3679,23 @@ fn count_remote_branch_commits(
     Ok(count)
 }
 
-/// The manifest of what [`branch_fork_base_root`] found.
+/// The manifest of what [`branch_fork_base_root`] found for `branch` and
+/// `against`.
 pub(crate) fn fork_base_manifest(
     repo: &dyn Repository,
+    branch: &str,
+    against: &str,
     fork: Option<&Hash>,
     root: &Hash,
 ) -> Result<Manifest> {
     match fork {
         Some(_) => repo
             .get_manifest(root)?
-            .ok_or_else(|| OakError::ManifestNotFound(root.to_string())),
+            .ok_or_else(|| OakError::IncompleteManifestData {
+                left: branch.to_string(),
+                right: against.to_string(),
+                missing: root.to_string(),
+            }),
         None => Ok(Manifest::empty()),
     }
 }

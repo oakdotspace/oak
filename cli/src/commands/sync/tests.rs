@@ -1979,6 +1979,77 @@ async fn backfill_asks_for_a_merged_tip_by_hash_when_main_is_local() {
     );
 }
 
+/// Completing a branch's history follows both parents of its commits and
+/// stops at the first `main` commit on each path: a shallow clone doesn't
+/// download all of `main` to open a branch. A failed request is an error, not
+/// history the server doesn't have.
+#[tokio::test(flavor = "current_thread")]
+async fn linking_a_branch_stops_at_main_and_reports_a_failed_request() {
+    use crate::commands::sync::history_repair::{link_branch_history, HistoryRemote};
+
+    let temp = TempDir::new().unwrap();
+    let server = MockServer::start().await;
+    let repo = open_linked_repo(&temp, &server.uri());
+    let manifest = Manifest::empty().hash;
+    let main = main_chain(None, &manifest, 5, "remote");
+    let topic = |parent: &Commit, merge_parent: Option<&Commit>, text: &str| {
+        Commit::with_timestamp(
+            "topic".into(),
+            Some(parent.hash.clone()),
+            merge_parent.map(|commit| commit.hash.clone()),
+            manifest.clone(),
+            "tester".into(),
+            Some(text.into()),
+            Vec::new(),
+            chrono::DateTime::from_timestamp(1_700_000_100, 0).unwrap(),
+        )
+        .unwrap()
+    };
+    let first = topic(&main[2], None, "first");
+    let second = topic(&first, None, "second");
+    let tip = topic(&main[4], Some(&second), "re-parented");
+    repo.store_commit(&tip).unwrap();
+    let from = HistoryRemote::new(&server.uri(), "oak", "oak", None);
+    let heads = [tip.hash.clone()];
+
+    let failing = Mock::given(method("POST"))
+        .and(urlpath("/api/oak/oak/commits/info"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount_as_scoped(&server)
+        .await;
+    let error = link_branch_history(&repo, &from, &heads).await.unwrap_err();
+    assert!(
+        matches!(error, OakError::Http(_) | OakError::Server(_)),
+        "{error:?}"
+    );
+    drop(failing);
+
+    Mock::given(method("POST"))
+        .and(urlpath("/api/oak/oak/commits/info"))
+        .respond_with(HonestCommitInfo {
+            commits: main
+                .iter()
+                .chain([&first, &second, &tip])
+                .map(|commit| (commit.hash.to_string(), commit.clone()))
+                .collect(),
+            refuse_walk: true,
+        })
+        .mount(&server)
+        .await;
+    link_branch_history(&repo, &from, &heads).await.unwrap();
+    for commit in [&first, &second, &main[2], &main[4]] {
+        assert!(repo.get_commit(&commit.hash).unwrap().is_some());
+    }
+    for commit in [&main[0], &main[1], &main[3]] {
+        assert!(repo.get_commit(&commit.hash).unwrap().is_none());
+    }
+
+    // Nothing is missing now, so nothing is asked for.
+    let before = commit_info_request_count(&server).await;
+    link_branch_history(&repo, &from, &heads).await.unwrap();
+    assert_eq!(commit_info_request_count(&server).await, before);
+}
+
 /// Backfills `main_commits` squash merges of two-commit branches and
 /// returns how many `commits/info` requests it took.
 async fn backfill_deep_history(main_commits: i64, refuse_walk: bool) -> usize {

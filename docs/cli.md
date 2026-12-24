@@ -339,7 +339,7 @@ Fetch new commits on your branch, then merge the latest `main` into it. `--branc
 oak fetch [-r URL]
 ```
 
-Refresh your copy of `main` without touching your branch or files.
+Refresh your copy of `main` without touching your branch or files. It also fetches any history of your branch that is missing from this clone.
 
 ### oak sparse
 

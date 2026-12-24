@@ -473,6 +473,26 @@ fn fetch_remote_branch(
         repo.set_branch_head(name, &head)?;
     }
 
+    // The branch may start from a main commit older than any snapshot stored
+    // here, which comparing the branch with main reads.
+    if let (Some(head), Some(main)) = (
+        repo.get_branch_head(name)?,
+        repo.get_branch_head(oak_core::DEFAULT_BRANCH)?,
+    ) {
+        let from = super::sync::HistoryRemote::new(&remote, &owner, &repo_name, api_key.as_deref());
+        if let Err(e) = rt.block_on(super::sync::fetch_merge_base(
+            &repo,
+            &from,
+            &head,
+            &main,
+            super::sync::BaseFiles::Changed,
+        )) {
+            output::warning(&format!(
+                "Could not fetch the snapshot '{name}' starts from: {e}. Run `oak fetch` before comparing it with main."
+            ));
+        }
+    }
+
     if let Some(head) = repo.get_branch_head(name)? {
         let mut fetched = fetched_branches(&repo)?;
         fetched.insert(name.to_string(), head.to_string());

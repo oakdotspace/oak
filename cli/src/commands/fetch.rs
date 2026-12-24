@@ -10,7 +10,8 @@ use crate::output;
 ///
 /// This is the read-only counterpart to `oak pull`: it downloads the
 /// parent branch's HEAD commit, manifest, and any missing blobs into
-/// local storage so subsequent offline operations (status, diff, log,
+/// local storage, and any commits missing between the current branch and
+/// main with the snapshot they share, so subsequent offline operations (status, diff, log,
 /// merge previews) see the current server state. The user's current
 /// branch and working tree are left untouched unless the refreshed main
 /// history proves the current branch was already squash-merged on the
@@ -71,7 +72,8 @@ async fn run_once(path: &Path, remote_url: Option<&str>) -> Result<()> {
     activity.set_message("Fetching main from remote...");
     // `oak fetch` is the history repair that review/diff/merge errors name
     // for incomplete local lineage, so it keeps the complete ancestry
-    // backfill (head-only refreshes live in `switch -c`).
+    // backfill (head-only refreshes live in `switch -c`), and fills in the
+    // current branch's history below.
     let after = match super::sync::fetch_parent_from_server_with_remote(
         &repo,
         "main",
@@ -86,6 +88,9 @@ async fn run_once(path: &Path, remote_url: Option<&str>) -> Result<()> {
             return Err(err);
         }
     };
+    if let Some(main) = &after {
+        super::sync::repair_current_branch(&repo, remote_url, main).await?;
+    }
     activity.finish_and_clear();
 
     match (before.as_ref(), after.as_ref()) {

@@ -414,9 +414,7 @@ pub(super) fn restore_abort_worktree(
                 "Current branch HEAD commit {} is missing locally; state was cleared, but the working tree was left unchanged.",
                 head_hash.short()
             ));
-            output::warning(
-                "Run `oak fetch` or `oak pull --force` to repair local history before committing.",
-            );
+            output::warning("Run `oak fetch` to repair local history before committing.");
             return AbortRestoreStatus::LeftUnchanged;
         }
         Err(err) => {
@@ -451,9 +449,7 @@ pub(super) fn restore_abort_worktree(
             output::warning(&format!(
                 "Current branch snapshot is incomplete locally; state was cleared, but the working tree was left unchanged: {err}"
             ));
-            output::warning(
-                "Run `oak fetch` or `oak pull --force` to repair local history before committing.",
-            );
+            output::warning("Run `oak fetch` to repair local history before committing.");
             return AbortRestoreStatus::LeftUnchanged;
         }
         Err(err) => {

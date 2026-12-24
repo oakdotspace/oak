@@ -280,9 +280,7 @@ pub(crate) async fn fetch_parent_with_bounds(
                 true,
                 None,
             )
-            .await
-            // Best effort: the local edges below still seed the repair.
-            .unwrap_or_default();
+            .await?;
             let report = backfill_parent_ancestor_chain(
                 repo,
                 &client,
@@ -619,6 +617,9 @@ async fn fetch_raw_files(
 /// the server omits fields required by the commit hash, the remaining gap stays
 /// missing and the merge path reports `IncompleteAncestry` instead of
 /// fabricating a base.
+///
+/// A request that fails is an error, so an unreachable server is never
+/// reported as history the server doesn't have.
 pub(super) async fn backfill_parent_ancestor_chain(
     repo: &dyn Repository,
     client: &reqwest::Client,
@@ -628,6 +629,45 @@ pub(super) async fn backfill_parent_ancestor_chain(
     roots: Vec<Option<Hash>>,
     api_key: Option<&str>,
 ) -> Result<BackfillReport> {
+    backfill_ancestors(
+        repo,
+        client,
+        remote,
+        owner,
+        repo_name,
+        roots,
+        api_key,
+        BackfillScope::Everything,
+    )
+    .await
+}
+
+/// How far back [`backfill_ancestors`] follows history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BackfillScope {
+    /// To the first commit of the repository.
+    Everything,
+    /// A branch's own commits, down to the `main` commits they start from or
+    /// merged. `main`'s history has its own refresh, and a shallow clone
+    /// shouldn't download all of it to open a branch.
+    Branch,
+}
+
+/// [`backfill_parent_ancestor_chain`] over `scope`.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn backfill_ancestors(
+    repo: &dyn Repository,
+    client: &reqwest::Client,
+    remote: &str,
+    owner: &str,
+    repo_name: &str,
+    roots: Vec<Option<Hash>>,
+    api_key: Option<&str>,
+    scope: BackfillScope,
+) -> Result<BackfillReport> {
+    let ends_scope = |commit: &Commit| {
+        scope == BackfillScope::Branch && commit.branch_name == oak_core::DEFAULT_BRANCH
+    };
     const MAX_CHAIN_BACKFILL: usize = 100_000;
     // The server's per-request caps: `hashes` per `commits/info`, and
     // commits per `first_parent` walk.
@@ -672,6 +712,9 @@ pub(super) async fn backfill_parent_ancestor_chain(
             // A cached commit may itself be the boundary of a shallow clone.
             // Its presence proves this row, not the closure of either parent edge.
             if let Some(commit) = repo.get_commit(&ancestor_hash)? {
+                if ends_scope(&commit) {
+                    continue;
+                }
                 frontier.extend(
                     [commit.parent_hash, commit.merge_parent_hash]
                         .into_iter()
@@ -748,21 +791,15 @@ pub(super) async fn backfill_parent_ancestor_chain(
         // Where the main line continues: the first parent of the oldest
         // commit returned (answers are newest first). If it's missing, the
         // next round walks from it.
-        if let Ok(walked) = &spine_answer {
-            next_spine = walked
-                .last()
-                .and_then(|oldest| oldest.parent_hash.clone())
-                .map(Hash);
-        }
+        let spine_answer = spine_answer?;
+        next_spine = spine_answer
+            .last()
+            .and_then(|oldest| oldest.parent_hash.clone())
+            .map(Hash);
+        let batch_answers = batch_answers.into_iter().collect::<Result<Vec<_>>>()?;
 
         let mut returned = std::collections::HashSet::new();
-        for entry in std::iter::once(spine_answer)
-            .chain(batch_answers)
-            // A failed request leaves its commits missing, as an omitted
-            // commit does, and the report says the ancestry is incomplete.
-            .filter_map(|answer| answer.ok())
-            .flatten()
-        {
+        for entry in std::iter::once(spine_answer).chain(batch_answers).flatten() {
             let ancestor_hash = Hash(entry.hash.clone());
             if !returned.insert(entry.hash.clone()) {
                 continue;
@@ -781,7 +818,9 @@ pub(super) async fn backfill_parent_ancestor_chain(
                     ];
                     repo.store_commit(&ancestor_commit)?;
                     report.linked += 1;
-                    frontier.extend(parents.into_iter().flatten());
+                    if !ends_scope(&ancestor_commit) {
+                        frontier.extend(parents.into_iter().flatten());
+                    }
                 }
                 // Without every field of the hash preimage the row can't be
                 // stored faithfully; leave this edge missing rather than
@@ -789,8 +828,8 @@ pub(super) async fn backfill_parent_ancestor_chain(
                 None => report.incomplete = true,
             }
         }
-        // A commit asked for and not returned (unknown, hidden, or a failed
-        // request) stays missing.
+        // A commit asked for and not returned (unknown or hidden) stays
+        // missing.
         if std::iter::once(&spine)
             .chain(wanted.iter())
             .any(|hash| !returned.contains(hash.as_str()))
@@ -903,7 +942,7 @@ fn report_parent_backfill(parent_name: &str, report: &BackfillReport) {
     }
     if report.incomplete {
         output::warning(&format!(
-            "Parent ancestry for '{parent_name}' is still incomplete; run 'oak pull --force' if a merge reports incomplete ancestry."
+            "Parent ancestry for '{parent_name}' is still incomplete: the server didn't send every commit."
         ));
     }
 }

@@ -3251,6 +3251,20 @@ pub(crate) async fn pull_async_with_stats(
     .await?;
 
     let branch_heads_seen = stage_pull_objects_with_output(repo, &pull_resp, emit_human_output)?;
+    // The server may not send every parent of the commits it sends (the merge
+    // parent of a re-parented commit was left out). Fetch those before any ref
+    // names the commits, so a failure here is a pull to run again.
+    let received: Vec<Hash> = pull_resp
+        .commits
+        .iter()
+        .map(|commit| Hash(commit.hash.clone()))
+        .collect();
+    super::sync::link_branch_history(
+        repo,
+        &super::sync::HistoryRemote::new(remote, &owner_pull, &repo_pull, api_key),
+        &received,
+    )
+    .await?;
     let response_head = resolve_response_head(repo, response_head, &branch_heads_seen)?;
 
     // Determine the head to advance the current branch / global head to.

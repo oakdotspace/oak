@@ -362,16 +362,39 @@ pub(super) fn missing_blobs_in_manifest(
     if repo.get_metadata(MetadataKey::HydratedTree)?.as_deref() == Some(manifest.hash.as_str()) {
         return Ok(Vec::new());
     }
-    let restricted = restricted::load_restricted_blobs(repo);
-    let known_lost = known_loss::load_known_lost_blobs(repo);
     // The empty blob is reconstructible from its hash, so a snapshot missing
     // only that is not torn — it's a repo whose server never shipped the
     // zero-byte object. Materialize it instead of blocking status/commit/merge
     // with `IncompleteBlobData`, which is what left users unable to commit
     // even after recreating the empty file by hand.
     oak_core::ensure_empty_blobs_in_manifest(repo, manifest)?;
-    let candidates: Vec<&Hash> = manifest
-        .entries
+    let (missing, checked_every_entry) = missing_blobs_checked(repo, &manifest.entries, cone)?;
+    if missing.is_empty() && checked_every_entry {
+        // Best effort: a read-only connection just checks again next time.
+        let _ = repo.set_metadata(MetadataKey::HydratedTree, manifest.hash.as_str());
+    }
+    Ok(missing)
+}
+
+/// The blobs of `entries` that should be local and aren't: those outside the
+/// sparse cone, withheld by a path rule, or known to be lost are left out.
+pub(crate) fn missing_blobs(
+    repo: &dyn Repository,
+    entries: &[ManifestEntry],
+    cone: Option<&oak_core::SparseCone>,
+) -> Result<Vec<Hash>> {
+    missing_blobs_checked(repo, entries, cone).map(|(missing, _)| missing)
+}
+
+/// [`missing_blobs`], and whether no entry was left out.
+fn missing_blobs_checked(
+    repo: &dyn Repository,
+    entries: &[ManifestEntry],
+    cone: Option<&oak_core::SparseCone>,
+) -> Result<(Vec<Hash>, bool)> {
+    let restricted = restricted::load_restricted_blobs(repo);
+    let known_lost = known_loss::load_known_lost_blobs(repo);
+    let candidates: Vec<&Hash> = entries
         .iter()
         .filter(|entry| {
             !(cone.is_some_and(|cone| !cone.covers(&entry.path))
@@ -380,7 +403,7 @@ pub(super) fn missing_blobs_in_manifest(
         })
         .map(|entry| &entry.blob_hash)
         .collect();
-    let checked_every_entry = candidates.len() == manifest.entries.len();
+    let checked_every_entry = candidates.len() == entries.len();
     let present = repo.has_blobs(&candidates)?;
     let missing: Vec<Hash> = candidates
         .into_iter()
@@ -388,11 +411,7 @@ pub(super) fn missing_blobs_in_manifest(
         .filter(|(_, present)| !present)
         .map(|(hash, _)| hash.clone())
         .collect();
-    if missing.is_empty() && checked_every_entry {
-        // Best effort: a read-only connection just checks again next time.
-        let _ = repo.set_metadata(MetadataKey::HydratedTree, manifest.hash.as_str());
-    }
-    Ok(missing)
+    Ok((missing, checked_every_entry))
 }
 
 fn declared_root_base_with_parent(
@@ -517,6 +536,53 @@ fn best_base_set(a: &AncestorWalk, b: &AncestorWalk) -> Vec<Hash> {
         .collect();
     best.sort_by(|a, b| a.as_str().cmp(b.as_str()));
     best
+}
+
+/// The commits whose snapshots the merge base of two heads is read from: the
+/// base itself, or for a criss-cross history every base merged into the
+/// virtual one. Empty while missing commits keep the base from being certain.
+pub(crate) fn merge_base_commits(
+    repo: &dyn Repository,
+    left: &Hash,
+    right: &Hash,
+) -> Result<Vec<Hash>> {
+    if let Some(base) = nearby_ancestor_base(repo, left, right)? {
+        return Ok(vec![base]);
+    }
+    let a = collect_ancestors_from_head(repo, left)?;
+    let b = collect_ancestors_from_head(repo, right)?;
+    let best = best_base_set(&a, &b);
+    if best.len() < 2 {
+        return Ok(match certify_common_ancestor_from_walks(&a, &b) {
+            CommonAncestorCertificate::Certified(base) => vec![base],
+            CommonAncestorCertificate::Uncertified { .. }
+            | CommonAncestorCertificate::NoCommonAncestor => Vec::new(),
+        });
+    }
+    if !a.missing_edges.is_empty() || !b.missing_edges.is_empty() {
+        return Ok(Vec::new());
+    }
+    // The base sets `combine_base_set` reads, each merged one at a time.
+    let mut commits = Vec::new();
+    let mut groups = vec![best];
+    let mut seen = HashSet::new();
+    while let Some(heads) = groups.pop() {
+        if !seen.insert(heads.iter().map(ToString::to_string).collect::<Vec<_>>()) {
+            continue;
+        }
+        for (i, head) in heads.iter().enumerate() {
+            if !commits.contains(head) {
+                commits.push(head.clone());
+            }
+            if i > 0 {
+                groups.push(best_base_set(
+                    &union_ancestors(repo, &heads[..i])?,
+                    &union_ancestors(repo, std::slice::from_ref(head))?,
+                ));
+            }
+        }
+    }
+    Ok(commits)
 }
 
 pub(crate) fn virtual_merge_base(
