@@ -288,10 +288,9 @@ fn checkout_snapshot(path: &Path) -> Result<ConflictSnapshot> {
             )?;
         }
         kind = Some("sync".to_string());
-        next_commands = vec![
-            "oak pull --continue".to_string(),
-            "oak pull --abort".to_string(),
-        ];
+        next_commands = crate::work_state::checkout_progress_state(&ctx)
+            .json
+            .next_commands;
     }
 
     conflict_paths.sort();

@@ -823,6 +823,11 @@ pub(super) struct PullArgs {
     /// `oak status` keeps showing that the branch still needs `oak pull`.
     #[arg(long, conflicts_with_all = ["continue", "abort"])]
     pub(super) branch_only: bool,
+
+    /// With --continue: commit the resolved files even if a line in them
+    /// looks like a conflict marker. For files that really contain such text.
+    #[arg(long, requires = "continue")]
+    pub(super) allow_markers: bool,
 }
 
 #[derive(Args)]

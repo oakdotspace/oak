@@ -770,6 +770,7 @@ fn sync_continue_fails_closed_when_recorded_merge_manifest_is_missing() {
         serde_json::to_string(&SyncState {
             merged_manifest_hash: missing_merged_manifest.to_string(),
             conflict_paths: Vec::new(),
+            branch_head: None,
         })
         .unwrap(),
     )
@@ -915,6 +916,7 @@ fn sync_abort_preserves_untracked_files_and_removes_recorded_merge_additions() {
         serde_json::to_string(&SyncState {
             merged_manifest_hash: merged_manifest.to_string(),
             conflict_paths: vec!["tracked.txt".to_string()],
+            branch_head: None,
         })
         .unwrap(),
     )
@@ -967,6 +969,7 @@ fn sync_abort_clears_state_when_head_manifest_is_missing() {
     ))
     .unwrap();
     repo.set_branch_head("feature", &head).unwrap();
+    repo.set_current_branch("feature").unwrap();
     repo.set_head(&head).unwrap();
     std::fs::write(temp.path().join("tracked.txt"), "conflict markers stay\n").unwrap();
     std::fs::write(temp.path().join(".oak/SYNC_HEAD"), "main\nfeature\n").unwrap();
@@ -976,6 +979,7 @@ fn sync_abort_clears_state_when_head_manifest_is_missing() {
         serde_json::to_string(&SyncState {
             merged_manifest_hash: Hash("56".repeat(32)).to_string(),
             conflict_paths: Vec::new(),
+            branch_head: None,
         })
         .unwrap(),
     )
@@ -1071,6 +1075,7 @@ fn sync_abort_clears_state_when_head_blob_is_missing() {
     ))
     .unwrap();
     repo.set_branch_head("feature", &head).unwrap();
+    repo.set_current_branch("feature").unwrap();
     repo.set_head(&head).unwrap();
     std::fs::write(temp.path().join("tracked.txt"), "conflict markers stay\n").unwrap();
     std::fs::write(temp.path().join(".oak/SYNC_HEAD"), "main\nfeature\n").unwrap();
@@ -1150,6 +1155,7 @@ fn sync_abort_with_corrupt_sync_state_reports_partial_restore() {
     ))
     .unwrap();
     repo.set_branch_head("feature", &head).unwrap();
+    repo.set_current_branch("feature").unwrap();
     repo.set_head(&head).unwrap();
 
     std::fs::write(temp.path().join("tracked.txt"), "conflicted\n").unwrap();

@@ -28,6 +28,10 @@ use crate::workdir_lock::WorkdirLock;
 pub(super) struct SyncState {
     pub(super) merged_manifest_hash: String,
     pub(super) conflict_paths: Vec<String>,
+    /// The branch's head when the pull paused; absent in a record from an
+    /// older version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) branch_head: Option<String>,
 }
 
 /// Persist a paused (conflicted) sync: write the conflicted tree to the
@@ -94,6 +98,7 @@ pub(crate) fn write_sync_conflict_state(
             .chain(binary_conflict_paths.iter())
             .cloned()
             .collect(),
+        branch_head: repo.get_branch_head(branch_name)?.map(|head| head.0),
     };
     let state_json =
         serde_json::to_string_pretty(&state).map_err(|e| OakError::Io(std::io::Error::other(e)))?;
@@ -133,8 +138,7 @@ pub(crate) fn write_sync_conflict_state(
 }
 
 /// What a completed `oak pull --continue` did: the branch the paused sync
-/// belonged to (not necessarily the one checked out now), the parent it was
-/// synced from, and that branch's head after the sync commit — read back
+/// belonged to, the parent it was synced from, and that branch's head after the sync commit — read back
 /// under the same working-directory lock that wrote it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncContinued {
@@ -146,8 +150,14 @@ pub struct SyncContinued {
 /// Continue a sync after conflicts have been resolved.
 /// Called by `oak pull --continue`.
 pub fn sync_continue(path: &Path) -> Result<SyncContinued> {
+    sync_continue_with(path, false)
+}
+
+/// [`sync_continue`]; `allow_markers` commits conflicted files even where a
+/// line looks like a conflict marker (`oak pull --continue --allow-markers`).
+pub fn sync_continue_with(path: &Path, allow_markers: bool) -> Result<SyncContinued> {
     let ctx = crate::resolve::resolve(path)?;
-    let lock = WorkdirLock::acquire(&ctx.oak_dir)?;
+    let lock = WorkdirLock::acquire_during_paused_pull(&ctx.oak_dir)?;
     let root = &ctx.work_tree;
     let db_path = ctx.db_path()?;
     let repo = SqliteRepository::open(&db_path)?;
@@ -158,6 +168,7 @@ pub fn sync_continue(path: &Path) -> Result<SyncContinued> {
     if !sync_head_path.exists() {
         return Err(OakError::NoSyncInProgress);
     }
+    crate::paused_pull::ensure_can_continue(&ctx.oak_dir, root, &repo)?;
 
     // Read sync state. Line 3 (`parent_head`) is optional — older SYNC_HEAD
     // files written before this field existed only have two lines; we
@@ -200,6 +211,7 @@ pub fn sync_continue(path: &Path) -> Result<SyncContinued> {
     // conflict blocks.
     let ignore = IgnorePatterns::new(root)?;
     let conflicted = match &state {
+        _ if allow_markers => Vec::new(),
         Some(state) => {
             merge::find_conflict_marker_delimiters_in_paths(root, &state.conflict_paths)?
         }
@@ -215,6 +227,9 @@ pub fn sync_continue(path: &Path) -> Result<SyncContinued> {
             output::info(&format!("  {p}"));
         }
         output::info("Edit these files to resolve conflicts, then run 'oak pull --continue'");
+        output::info(
+            "If those lines belong in the files, run 'oak pull --continue --allow-markers'",
+        );
         return Err(OakError::MergeConflict(conflicted.len()));
     }
 
@@ -493,7 +508,7 @@ fn scope_sync_commit_to_merge(
 /// Called by `oak pull --abort`.
 pub fn sync_abort(path: &Path) -> Result<()> {
     let ctx = crate::resolve::resolve(path)?;
-    let lock = WorkdirLock::acquire(&ctx.oak_dir)?;
+    let lock = WorkdirLock::acquire_during_paused_pull(&ctx.oak_dir)?;
     let root = &ctx.work_tree;
     let db_path = ctx.db_path()?;
     let repo = SqliteRepository::open(&db_path)?;
@@ -503,6 +518,14 @@ pub fn sync_abort(path: &Path) -> Result<()> {
 
     if !sync_head_path.exists() {
         return Err(OakError::NoSyncInProgress);
+    }
+    match crate::paused_pull::how_to_abort(&ctx.oak_dir, root, &repo)? {
+        crate::paused_pull::Abort::Restore => {}
+        crate::paused_pull::Abort::Forget => {
+            crate::paused_pull::clear(&ctx.oak_dir)?;
+            output::success("Ended the paused pull; no file or commit was changed");
+            return Ok(());
+        }
     }
 
     let sync_state_path = root.join(".oak/SYNC_STATE");

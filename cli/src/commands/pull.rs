@@ -1351,6 +1351,7 @@ pub async fn run(
         PullOptions {
             force,
             branch_only: false,
+            allow_markers: false,
         },
         continue_after_conflict,
         abort,
@@ -1366,6 +1367,8 @@ pub struct PullOptions {
     /// Refresh only the current branch head + metadata; skip the parent
     /// sync (phase 3) and the merged-branch sweep (phase 4) (fb-314).
     pub branch_only: bool,
+    /// With `--continue`: commit files whose lines look like conflict markers.
+    pub allow_markers: bool,
 }
 
 /// Human `oak pull` with options. Output and exit codes match the historical
@@ -1851,9 +1854,9 @@ async fn abort_interrupted_or_sync(path: &Path) -> Result<Aborted> {
 
 /// Complete the paused parent sync (`oak pull --continue`) and report what
 /// it committed and where.
-fn continue_paused_sync(path: &Path) -> Result<super::sync::SyncContinued> {
+fn continue_paused_sync(path: &Path, allow_markers: bool) -> Result<super::sync::SyncContinued> {
     let branch = observe_pull_state(path)?.branch;
-    let continued = super::sync::sync_continue(path)?;
+    let continued = super::sync::sync_continue_with(path, allow_markers)?;
     // This branch's paused parent sync is now complete.
     clear_parent_sync_deferred(path, &[branch.as_deref()])?;
     Ok(continued)
@@ -1878,14 +1881,14 @@ struct PullContinueJson {
 
 /// `oak pull --continue --json`: complete the paused parent sync and print
 /// one receipt of what the sync committed. Narration goes to stderr.
-pub async fn run_continue_json(path: &Path) -> Result<()> {
+pub async fn run_continue_json(path: &Path, allow_markers: bool) -> Result<()> {
     output::route_narration_to_stderr();
     // A working-tree update that was killed part-way is recovered first,
     // exactly as the human command does.
     if let Some(recovered) = recover_interrupted(path).await? {
         output::success(&recovered.message());
     }
-    let continued = continue_paused_sync(path)?;
+    let continued = continue_paused_sync(path, allow_markers)?;
     output::print_json(&PullContinueJson {
         schema_version: crate::work_state::SCHEMA_VERSION,
         kind: "pull_continue",
@@ -1964,9 +1967,10 @@ async fn run_once(
         output::success(&recovered.message());
     }
     if continue_after_conflict {
-        continue_paused_sync(path)?;
+        continue_paused_sync(path, options.allow_markers)?;
         return Ok(None);
     }
+    crate::paused_pull::refuse(&crate::resolve::resolve(path)?.oak_dir)?;
     let branch_open_at_pull_start = current_open_branch_name(path)?;
     let before = observe_pull_state(path)?;
 

@@ -27,6 +27,16 @@ impl WorkdirLock {
         // Recovers its own journal, not another operation's interrupted
         // update: switching would carry that torn tree to another branch.
         crate::worktree_update::ensure_none(oak_dir)?;
+        crate::paused_pull::refuse_if_here(oak_dir)?;
+        Ok(lock)
+    }
+
+    /// Acquire for a command that may run while a pull is paused on
+    /// conflicts: one that finishes it, or that neither moves its branch nor
+    /// touches files other than its conflicts.
+    pub(crate) fn acquire_during_paused_pull(oak_dir: &Path) -> Result<Self> {
+        let lock = Self::acquire_for_update_recovery(oak_dir)?;
+        crate::worktree_update::ensure_none(oak_dir)?;
         Ok(lock)
     }
 
@@ -77,6 +87,7 @@ impl WorkdirLock {
                         // Nothing may read or rewrite a tree an interrupted
                         // update left half-written until it is recovered.
                         crate::worktree_update::ensure_none(oak_dir)?;
+                        crate::paused_pull::refuse_if_here(oak_dir)?;
                     }
                     return Ok(lock);
                 }

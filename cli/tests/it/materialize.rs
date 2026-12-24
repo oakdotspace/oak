@@ -986,7 +986,7 @@ async fn merge_explicit_main_child_without_switching_checkout() {
 /// (which the feature branch also edited — the conflict), cleanly edits
 /// `clean.txt`, and deletes `gone.txt`; `mine.txt` is untouched.
 /// Returns the temp dir with the sync paused on the conflict.
-async fn setup_conflicted_sync() -> TempDir {
+pub(crate) async fn setup_conflicted_sync() -> TempDir {
     use oak_core::FileMode;
 
     let temp = TempDir::new().unwrap();

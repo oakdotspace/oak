@@ -41,10 +41,14 @@ pub fn run(path: &Path, reconcile: bool) -> Result<()> {
                         output::blank();
                     }
                 }
-                Err(OakError::RepoLocked | OakError::InterruptedWorktreeUpdate { .. }) => {
+                Err(
+                    OakError::RepoLocked
+                    | OakError::InterruptedWorktreeUpdate { .. }
+                    | OakError::PullPaused { .. },
+                ) => {
                     // `oak status` should remain inspectable while another Oak
-                    // process owns the workdir, or after one was killed
-                    // mid-update. Skip the repair for this run and print the
+                    // process owns the workdir, after one was killed
+                    // mid-update, or while a pull is paused. Skip the repair for this run and print the
                     // current state below.
                 }
                 Err(e) => return Err(e),
@@ -75,6 +79,11 @@ pub fn run(path: &Path, reconcile: bool) -> Result<()> {
         // interrupted update had written; say so before anyone commits it.
         output::blank();
         output::warning(&interrupted.message);
+    } else if let Some((_, advice)) =
+        crate::paused_pull::pending(&ctx.oak_dir, &ctx.work_tree, repo.as_ref())?
+    {
+        output::blank();
+        output::warning(&advice.message);
     }
 
     // Last line on purpose: tracked files whose deletions above exist only

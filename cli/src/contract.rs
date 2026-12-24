@@ -571,6 +571,9 @@ pub fn classify_in(err: &OakError, context: &AdviceContext) -> ErrorContract {
         OakError::NoSyncInProgress => {
             contract(Code::NoSyncInProgress, Exit::Failure).next([Next::ConflictStatusJson])
         }
+        OakError::PullPaused { next_commands, .. } => {
+            contract(Code::PullPaused, Exit::Conflict).next(Next::carried(next_commands))
+        }
         OakError::MergeFailed(_) => contract(Code::MergeFailed, Exit::Failure),
         // Both merge verdicts carry the advice the assessment derived from
         // its evidence, so the document that embeds the error and the error
@@ -916,6 +919,10 @@ pub fn sample_errors() -> Vec<OakError> {
         OakError::Usage(s("unexpected argument '--bogus' found")),
         OakError::DetachedHeadCommit(s("HEAD is detached")),
         OakError::NoSyncInProgress,
+        OakError::PullPaused {
+            message: s("paused"),
+            next_commands: vec![s("oak pull --continue"), s("oak pull --abort")],
+        },
         OakError::TrunkIsServerOnly(s("`main` only exists on the server")),
         OakError::NotLoggedIn {
             remote: s("https://oak.example"),
@@ -1098,6 +1105,7 @@ mod tests {
         for error in sample_errors() {
             let (code, exit) = match error.kind() {
                 OakErrorKind::InterruptedWorktreeUpdate => ("interrupted_worktree_update", 4),
+                OakErrorKind::PullPaused => ("pull_paused", 5),
                 OakErrorKind::PathOutsideView => ("path_outside_view", 4),
                 OakErrorKind::EncryptedPathLocked => ("encrypted_path_locked", 4),
                 OakErrorKind::LeavesEncryptedPath => ("leaves_encrypted_path", 4),

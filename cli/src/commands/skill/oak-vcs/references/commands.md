@@ -172,7 +172,7 @@ Unreadable directories are omitted in view clones. In older full checkouts, with
 - `--repo ORG/REPO` (env `OAK_REPO`): links unlinked repo non-interactively (creates repo if missing).
 - `--plan --json`: read-only preview (`transport`, `publication_blocked`).
 
-### oak pull [-f] [--continue|--abort] [--branch-only] [--json] [-r URL]
+### oak pull [-f] [--continue [--allow-markers]|--abort] [--branch-only] [--json] [-r URL]
 Fetch current branch, refresh remote descriptions (preserving unsynced local edits; upgraded checkouts warn on mismatch, resolved via `oak branch list --remote --json` + `oak desc`), then merge `main`.
 - `-f` discards unpushed local commits and syncs to remote HEAD.
 - `--branch-only` skips merging `main` (`parent_sync_deferred`).

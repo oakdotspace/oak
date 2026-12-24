@@ -151,7 +151,7 @@ async fn run_inner(path: &Path, new_description: Option<&str>) -> Result<FinishJ
     // Before the description is staged: finishing would commit a tree an
     // interrupted update left half-written.
     crate::worktree_update::refuse_if_pending(&ctx.oak_dir)?;
-    if ctx.oak_dir.join("SYNC_HEAD").exists() || ctx.work_tree.join(".oak/SYNC_HEAD").exists() {
+    if crate::paused_pull::is_here(&ctx.oak_dir)? {
         return Err(finish_preflight_error(
             oak_core::FinishBlocker::SyncInProgress,
             "sync is in progress; run `oak pull --continue` after resolving conflicts, \

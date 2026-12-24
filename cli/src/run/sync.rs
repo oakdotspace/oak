@@ -43,13 +43,18 @@ pub(crate) fn pull(cwd: &Path, rt: &Runtime, args: PullArgs) -> oak_core::Result
         abort,
         json,
         branch_only,
+        allow_markers,
     } = args;
 
-    let options = commands::pull::PullOptions { force, branch_only };
+    let options = commands::pull::PullOptions {
+        force,
+        branch_only,
+        allow_markers,
+    };
     if json && abort {
         rt.block_on(commands::pull::run_abort_json(cwd))
     } else if json && r#continue {
-        rt.block_on(commands::pull::run_continue_json(cwd))
+        rt.block_on(commands::pull::run_continue_json(cwd, allow_markers))
     } else if abort || r#continue {
         rt.block_on(commands::pull::run_with_options(
             cwd,

@@ -45,6 +45,7 @@ mod merge_json_framing;
 mod metadata_sync_outcomes;
 mod name_completion;
 mod pages_site;
+mod paused_pull;
 mod pinned_detached_clone;
 mod piped_output;
 mod pull;

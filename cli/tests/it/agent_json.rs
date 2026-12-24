@@ -483,6 +483,17 @@ fn stored_remote(dir: &Path) -> Option<String> {
 }
 
 fn write_sync_conflict_fixture(dir: &Path) {
+    // A pull pauses on the checked-out branch.
+    let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
+    let head = repo.get_branch_head(&current_branch(dir)).unwrap().unwrap();
+    repo.store_branch(&oak_core::Branch::new(
+        "tester-branch".to_string(),
+        None,
+        Some("main".to_string()),
+    ))
+    .unwrap();
+    repo.set_branch_head("tester-branch", &head).unwrap();
+    repo.set_current_branch("tester-branch").unwrap();
     std::fs::write(
         dir.join("tracked.txt"),
         "before\n<<<<<<< tester-branch\nours\n=======\ntheirs\n>>>>>>> main\nafter\n",

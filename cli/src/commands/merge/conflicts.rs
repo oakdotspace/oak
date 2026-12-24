@@ -711,7 +711,7 @@ pub(crate) fn content_has_conflict_marker_delimiter(content: &str) -> bool {
     content.lines().any(|line| {
         line.starts_with(OURS_MARKER)
             || line.starts_with(BASE_MARKER)
-            || line.starts_with("=======")
+            || line == "======="
             || line.starts_with(THEIRS_MARKER)
     })
 }

@@ -236,6 +236,15 @@ pub enum OakError {
         next_commands: Vec<String>,
     },
 
+    /// A pull is paused on conflicts, and the command would record or replace
+    /// its files, move its branch, or finish it from somewhere else. Refused
+    /// before anything changed. `next_commands` are the exact next steps.
+    #[error("{message}")]
+    PullPaused {
+        message: String,
+        next_commands: Vec<String>,
+    },
+
     /// A working-tree transition (branch creation, pull, sync, switch, ...)
     /// would have overwritten uncommitted work: a path it writes holds
     /// content that is neither the snapshot it moves from nor the one it
@@ -538,6 +547,7 @@ closed_vocabulary! {
         // History, merges and conflicts.
         ConflictDetected => "conflict_detected",
         NoSyncInProgress => "no_sync_in_progress",
+        PullPaused => "pull_paused",
         MergeFailed => "merge_failed",
         MergeInvariantViolation => "merge_invariant_violation",
         MergePredictionUncertified => "merge_prediction_uncertified",
@@ -797,6 +807,7 @@ closed_vocabulary! {
         Usage => "Usage",
         DetachedHeadCommit => "DetachedHeadCommit",
         NoSyncInProgress => "NoSyncInProgress",
+        PullPaused => "PullPaused",
         TrunkIsServerOnly => "TrunkIsServerOnly",
         NotLoggedIn => "NotLoggedIn",
         LoginCancelled => "LoginCancelled",
@@ -894,6 +905,7 @@ impl OakError {
             OakError::Usage(_) => OakErrorKind::Usage,
             OakError::DetachedHeadCommit(_) => OakErrorKind::DetachedHeadCommit,
             OakError::NoSyncInProgress => OakErrorKind::NoSyncInProgress,
+            OakError::PullPaused { .. } => OakErrorKind::PullPaused,
             OakError::TrunkIsServerOnly(_) => OakErrorKind::TrunkIsServerOnly,
             OakError::NotLoggedIn { .. } => OakErrorKind::NotLoggedIn,
             OakError::LoginCancelled { .. } => OakErrorKind::LoginCancelled,

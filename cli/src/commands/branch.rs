@@ -1816,6 +1816,11 @@ pub fn rename_branch(path: &Path, old_name: &str, new_name: &str) -> Result<()> 
         return Err(OakError::BranchAlreadyExists(new_name.to_string()));
     }
 
+    // A paused pull names its branch; renaming it would strand the pull.
+    if repo.get_current_branch_name()?.as_deref() == Some(old_name) {
+        crate::paused_pull::refuse_if_here(&ctx.oak_dir)?;
+    }
+
     let remote_url = repo.get_metadata(MetadataKey::RemoteUrl).ok().flatten();
 
     let mut remote_branch_missing = false;

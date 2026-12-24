@@ -63,7 +63,7 @@ pub fn run_reporting(
     // branch selection, unborn repositories, output, and ignored-path warnings.
     let source = source.filter(|src| *src != "HEAD");
     let ctx = crate::resolve::resolve(cwd)?;
-    let lock = WorkdirLock::acquire(&ctx.oak_dir)?;
+    let lock = WorkdirLock::acquire_during_paused_pull(&ctx.oak_dir)?;
     let root = ctx.work_tree.clone();
     let root = root.as_path();
     let repo = ctx.open()?;
@@ -130,6 +130,14 @@ pub fn run_reporting(
         .iter()
         .map(|p| crate::pathutil::repo_relative_str(cwd, root, &p.to_string_lossy()))
         .collect::<Result<_>>()?;
+
+    // While a pull is paused, putting a conflicted file at one side's version
+    // resolves it. Any other file holds main's changes, and restoring it
+    // would drop them from the merge.
+    let conflicts = crate::work_state::sync_conflict_paths(root);
+    if restore_all || !target_relatives.iter().all(|path| conflicts.contains(path)) {
+        crate::paused_pull::refuse_if_here(&ctx.oak_dir)?;
+    }
 
     let matches_target = |file_path: &str| -> bool {
         if restore_all {

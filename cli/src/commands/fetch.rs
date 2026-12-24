@@ -59,10 +59,11 @@ async fn run_once(path: &Path, remote_url: Option<&str>) -> Result<()> {
     let activity = output::activity("Preparing fetch...");
     let ctx = crate::resolve::resolve(path)?;
     // Fetching touches only stored history, so it runs even while an
-    // interrupted working-tree update is waiting to be recovered; the one
+    // interrupted working-tree update or a paused pull is waiting; the one
     // step below that rewrites the tree is skipped then.
     let lock = crate::workdir_lock::WorkdirLock::acquire_leaving_worktree(&ctx.oak_dir)?;
-    let worktree_interrupted = crate::worktree_update::recorded(&ctx.oak_dir);
+    let worktree_interrupted = crate::worktree_update::recorded(&ctx.oak_dir)
+        || crate::paused_pull::is_here(&ctx.oak_dir)?;
     let db_path = ctx.db_path()?;
     let repo = SqliteRepository::open(&db_path)?;
 

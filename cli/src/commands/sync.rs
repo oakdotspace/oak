@@ -17,7 +17,7 @@ pub(crate) use commit_meta::{
     fetch_verified_commit, files_for_remote_commit, store_verified_commit,
 };
 pub(crate) use conflicts::write_sync_conflict_state;
-pub use conflicts::{sync_abort, sync_continue, SyncContinued};
+pub use conflicts::{sync_abort, sync_continue, sync_continue_with, SyncContinued};
 #[cfg(test)]
 use parent_fetch::{
     backfill_parent_ancestor_chain, changed_since_hydrated_head, parent_snapshot_is_hydrated,
@@ -94,13 +94,7 @@ async fn sync_from(
     let ctx = crate::resolve::resolve(path)?;
     let root = &ctx.work_tree;
 
-    // Check if a sync is already in progress
-    if root.join(".oak/SYNC_HEAD").exists() {
-        return Err(OakError::MergeFailed(
-            "A sync is already in progress. Use 'oak pull --continue' or 'oak pull --abort'."
-                .to_string(),
-        ));
-    }
+    crate::paused_pull::refuse(&ctx.oak_dir)?;
 
     let db_path = ctx.db_path()?;
     let repo = SqliteRepository::open(&db_path)?;

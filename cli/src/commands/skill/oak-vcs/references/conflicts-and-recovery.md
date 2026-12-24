@@ -79,7 +79,11 @@ oak pull --continue
 oak pull --abort
 ```
 
-Conflict blocks are diff3: `<<<<<<< <branch>`, ours, `||||||| original`, base, `=======`, theirs, `>>>>>>> <parent>`. Delete the base section and all markers. Any remaining column-0 marker sets `has_marker_lines: true` in `oak conflict show --json` and blocks `--continue`.
+Conflict blocks are diff3: `<<<<<<< <branch>`, ours, `||||||| original`, base, `=======`, theirs, `>>>>>>> <parent>`. Delete the base section and all markers. Any remaining column-0 marker sets `has_marker_lines: true` in `oak conflict show --json` and blocks `--continue`. Only when the file really contains such text (a fixture, a `=======` heading rule), use `oak pull --continue --allow-markers`.
+
+While a pull is paused, `oak commit`, `switch`, `reset`, `merge`, `sparse`, renaming the branch, and a second `oak pull` exit `5` with `error.code: "pull_paused"`; `oak finish` refuses too. Run the `recommended_next_commands`. `oak start`, `push`, and `fetch` work; `oak restore PATH` works on a conflicted path.
+- Paused pull's branch not checked out (left with an older Oak): `oak switch BRANCH` ends the paused pull and keeps every commit; then `oak pull` again.
+- Branch has commits made since the pull paused: `oak pull --abort` changes no file or commit; then `oak pull` again.
 
 ## Discarding and restoring work
 

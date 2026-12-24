@@ -534,7 +534,9 @@ pub(crate) fn prepare(ctx: &RepoContext, cwd: &Path, dir: &Path) -> Result<Prepa
 /// working-directory lock keeps cooperating CLI writers out, and a SQLite
 /// write transaction keeps out everything else. Returns how it was copied.
 fn copy_database(source_oak: &Path, target_oak: &Path) -> Result<&'static str> {
-    let _lock = WorkdirLock::acquire(source_oak)?;
+    // Only the source's database is read, so a paused pull there is no
+    // reason to refuse a new checkout.
+    let _lock = WorkdirLock::acquire_during_paused_pull(source_oak)?;
     let db = source_oak.join("oak.db");
     let conn = rusqlite::Connection::open(&db).map_err(|e| OakError::Database(e.to_string()))?;
     conn.busy_timeout(std::time::Duration::from_secs(5))
@@ -1086,7 +1088,12 @@ async fn delete_worktree(target: &Path, force: bool) -> Result<()> {
         if !force {
             check_nothing_to_lose(target).await?;
         }
-        let lock = WorkdirLock::acquire(&target.join(".oak"))?;
+        let oak_dir = target.join(".oak");
+        let lock = if force {
+            WorkdirLock::acquire_during_paused_pull(&oak_dir)?
+        } else {
+            WorkdirLock::acquire(&oak_dir)?
+        };
         let registry = lock_registry()?;
         if crate::removed_worktrees::set_aside(target).is_some() {
             forget(&registry, target)?;

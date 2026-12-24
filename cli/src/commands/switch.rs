@@ -114,6 +114,12 @@ pub fn run_with_policy(
         ));
     }
 
+    if !detach && crate::paused_pull::ended_by_switch(&ctx.oak_dir, name)? {
+        output::info(&format!(
+            "Ended the pull that was paused on conflicts in '{name}'; every commit is kept. Run `oak pull` there to merge main again"
+        ));
+    }
+
     if detach {
         // --detach: treat name as a commit hash or a unique prefix of one
         let hash = resolve_commit_ref(repo.as_ref(), name)?;

@@ -21,6 +21,7 @@ pub mod output;
 mod pack_ranges;
 mod path_hash;
 pub mod pathutil;
+mod paused_pull;
 mod programs;
 pub mod remote_head;
 pub mod removed_worktrees;

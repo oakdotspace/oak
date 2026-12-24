@@ -248,6 +248,13 @@ pub fn checkout_progress_state(ctx: &crate::resolve::RepoContext) -> CheckoutPro
             "oak pull --continue".to_string(),
             "oak pull --abort".to_string(),
         ];
+        let advice = ctx.open().and_then(|repo| {
+            crate::paused_pull::pending(&ctx.oak_dir, &ctx.work_tree, repo.as_ref())
+        });
+        if let Ok(Some((_, advice))) = advice {
+            json.detail = Some(advice.message);
+            json.next_commands = advice.next_commands;
+        }
     }
     CheckoutProgressState {
         sync_in_progress,

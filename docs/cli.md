@@ -328,10 +328,10 @@ Publish the current branch. `--repo` (or `OAK_REPO`) links a new repo on its fir
 
 ```text
 oak pull [--branch-only] [-f] [--json] [-r URL]
-oak pull --continue | --abort
+oak pull --continue [--allow-markers] | --abort
 ```
 
-Fetch new commits on your branch, then merge the latest `main` into it. `--branch-only` skips the merge; `-f` discards local commits the server doesn't have.
+Fetch new commits on your branch, then merge the latest `main` into it. `--branch-only` skips the merge; `-f` discards local commits the server doesn't have. `--allow-markers` commits resolved files even where a line looks like a conflict marker.
 
 ### oak fetch
 
