@@ -204,9 +204,11 @@ oak group list|show NAME [--org ORG] --json
 oak group create CHILD --parent PARENT
 oak group set NAME [--parent P|""] [--description T]
 oak group delete NAME
-oak group add|remove GROUP USER [--maintainer]  # GROUP=members adds/removes org membership
+oak group add GROUP USER [--maintainer]          # GROUP=members adds them to the org
+oak group remove GROUP USER                     # GROUP=members removes them from the org
 oak group invite GROUP USER                     # adds to org + group (owners/admins)
-oak group grant|revoke GROUP [ORG/]REPO [--role write] # grant/revoke public REPO toggles visibility
+oak group grant GROUP [ORG/]REPO [--role write] # granting public REPO makes it public
+oak group revoke GROUP [ORG/]REPO               # revoking public REPO makes it private
 oak group agent list --json
 oak group agent add|remove GROUP AGENT          # org agents reach only their groups (never built-ins)
 ```
@@ -286,7 +288,8 @@ oak mark paths MARK PATH...                # update watched paths (admins)
 oak mark set MARK [--description T] [--owner-group G|--writers] [--follower A|--no-followers]  # admins
 oak mark move MARK COMMIT [--note TEXT] --json    # forward along main only (same commit = redeploy)
 oak mark rollback MARK COMMIT --json       # owners or admins (pauses if paths set)
-oak mark pause|resume MARK [--note TEXT]   # stop/restart change events (owners)
+oak mark pause MARK [--note TEXT]          # stop change events (owners)
+oak mark resume MARK                       # restart them (owners)
 oak mark moves MARK [-n 20] --json         # move history with logs
 oak mark log MARK [COMMIT] [-n N] [--body TEXT|--body-file F] [--url U] [--move-id ID] --json
 oak mark follow MARK|--match 'PAT' [--jobs N] [--check S] [--run S] [--dir D] [--once] [-- ARGS]
@@ -311,7 +314,10 @@ oak page create docs --dir public --spa
 oak page set docs --password-user ann --password-file pw.txt  # or --no-password
 oak page rollback docs [--to ID]
 oak open --page docs
-oak page domain add|verify|list|primary|rm SITE DOMAIN [--off] [--yes]
+oak page domain add|verify SITE DOMAIN
+oak page domain list SITE
+oak page domain primary SITE DOMAIN [--off]
+oak page domain rm SITE DOMAIN --yes
 ```
 
 Custom domains (org owners/admins, ≤5/site): `add` prints TXT (`_oak-pages.DOMAIN`, re-checked daily, dropped if absent 7 days) + CNAME (`domains.oak.page`; ALIAS/flattened for apex). `verify` exits `1` until TXT is live; `primary` redirects other addresses.
