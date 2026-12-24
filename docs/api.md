@@ -68,7 +68,7 @@ When the server can't read its storage it answers with a 5xx, never with an empt
 | `POST` | `/{owner}/{name}/branches/{branch}/merge` | Squash-merge onto the parent. See below. |
 | `POST` | `/{owner}/{name}/branches/{branch}/sync` | Merge the parent into the branch. `409` with `code: "branch_moved"` (retryable) if it received new commits meanwhile. |
 | `POST` | `/{owner}/{name}/branches/{branch}/close` | Close a branch. Idempotent. |
-| `POST` | `/{owner}/{name}/branches/{branch}/reopen` | Reopen a closed branch. |
+| `POST` | `/{owner}/{name}/branches/{branch}/reopen` | Reopen a closed branch. `409` if [retention](retention.md) has deleted content it needs. |
 | `POST` | `/{owner}/{name}/branches/{branch}/ready` | Mark it [ready](branches.md#ready), or clear that: `{"ready": true\|false, "head"?}`. `409` if `head` is given and isn't the branch's head. |
 | `POST` | `/{owner}/{name}/branches/{branch}/rename` | Rename it: `{"new_name"}`. `409` if the name is taken. |
 

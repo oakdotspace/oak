@@ -18,7 +18,7 @@ Commits on branches don't count as versions, but their content under a rule expi
 
 ## What is always kept
 
-- **Everything an open branch points at.** The current tree of `main` and of every open branch is complete. A closed branch's old content can expire like any other history.
+- **Everything an open branch points at.** The current tree of `main` and of every open branch is complete. A closed branch's old content can expire like any other history, and once it's deleted the branch can't be reopened.
 - **Content a file outside the rule uses.** If the same bytes are also in a directory without a rule, they stay.
 - **Recent content.** A version newer than 24 hours keeps its bytes even if it's past the limit.
 
@@ -27,7 +27,7 @@ Commits on branches don't count as versions, but their content under a rule expi
 - **History is untouched.** Commits, trees and hashes stay as they were, so `oak log` and every hash check work as before. Only the old version's bytes go.
 - **Clone and pull skip it.** Checking out an old commit leaves those files out. `oak clone --shallow` never needs them.
 - **The web and raw API say so.** Opening an expired version shows that it expired; `GET /api/:owner/:name/raw/:commit/*path` answers `410 Gone`.
-- **Storage is reclaimed after 7 days.** Until then, removing or loosening the rule brings the versions back. After that, the bytes are gone for good.
+- **Storage is reclaimed after 7 days.** Until then, removing or loosening the rule brings the versions back. After that, the bytes are gone for good: those versions keep showing as expired even if the rule is removed.
 
 Older CLIs can't skip expired versions, so a full clone or pull that needs them fails and asks you to upgrade or clone `--shallow`.
 
