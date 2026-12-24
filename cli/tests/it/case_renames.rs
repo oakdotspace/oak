@@ -653,14 +653,32 @@ fn edited_kept_spellings_still_refuse_whole_tree_commits() {
 /// deleted the other.
 #[test]
 fn names_that_fold_together_are_never_committed_as_deleted() {
-    for twins in [
-        [
-            ("README", "upper\n"),
-            ("plain.txt", "p\n"),
-            ("readme", "lower\n"),
-        ],
-        [("Docs/a", "a\n"), ("docs/b", "b\n"), ("plain.txt", "p\n")],
-    ] {
+    type Case<'a> = (&'a [(&'a str, &'a str)], &'a [&'a str]);
+    // Each tree, with paths that would commit one of the pair.
+    let cases: [Case; 3] = [
+        (
+            &[
+                ("README", "upper\n"),
+                ("plain.txt", "p\n"),
+                ("readme", "lower\n"),
+            ],
+            &[".", "README", "readme"],
+        ),
+        (
+            &[("Docs/a", "a\n"), ("docs/b", "b\n"), ("plain.txt", "p\n")],
+            &[".", "Docs", "docs"],
+        ),
+        (
+            &[
+                ("Docs/only", "only\n"),
+                ("Docs/same", "upper\n"),
+                ("docs/same", "lower\n"),
+                ("plain.txt", "p\n"),
+            ],
+            &[".", "Docs", "docs", "Docs/same", "docs/same"],
+        ),
+    ];
+    for (twins, unsafe_paths) in cases {
         let temp = TempDir::new().unwrap();
         let dir = temp.path();
         let folds = {
@@ -671,7 +689,7 @@ fn names_that_fold_together_are_never_committed_as_deleted() {
         };
         let repo = init_repo(dir);
         let base = commit(&repo, "dev", None, &[("plain.txt", "p\n")]);
-        commit(&repo, "dev", Some(&base), &twins);
+        commit(&repo, "dev", Some(&base), twins);
         commit(&repo, "feature", Some(&base), &[("plain.txt", "p\n")]);
         check_out_feature(dir, &repo);
         drop(repo);
@@ -683,6 +701,14 @@ fn names_that_fold_together_are_never_committed_as_deleted() {
         if folds {
             assert_ne!(code, 0, "{receipt}");
             assert_eq!(receipt["error"]["code"], "dirty_worktree", "{receipt}");
+            for path in unsafe_paths {
+                let (code, receipt, _) = oak_json(dir, &["commit", path, "--json"]);
+                assert_ne!(code, 0, "{path}: {receipt}");
+                assert_eq!(
+                    receipt["error"]["code"], "dirty_worktree",
+                    "{path}: {receipt}"
+                );
+            }
             // The way out it names: committing the work itself.
             let (code, receipt, _) = oak_json(dir, &["commit", "plain.txt", "--json"]);
             assert_eq!(code, 0, "{receipt}");

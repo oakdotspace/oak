@@ -1263,22 +1263,9 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
 
     // Two tracked names that are one file here can't both be on disk, so the
     // scan reads one as deleted and the other as edited. Nobody made those
-    // changes, and committing them would lose a file for everyone.
-    if opts.paths.is_empty() {
-        let folded = folded_twins(&work_tree, &old_manifest, &changes);
-        if let Some((missing, twin)) = folded.first() {
-            return Err(OakError::DirtyWorkingTree(format!(
-                "Nothing committed: '{missing}' and '{twin}' are both tracked, but this filesystem \
-                 can't tell the two names apart and holds only one of them{}. Committing would \
-                 record the other as deleted. Commit your work with `oak commit <paths>`, or \
-                 rename one of them where both can exist",
-                match folded.len() {
-                    1 => String::new(),
-                    more => format!(" ({} such paths)", more),
-                }
-            )));
-        }
-    }
+    // changes, and committing them would lose a file for everyone. Checked
+    // below, against what this commit takes in.
+    let folded = folded_twins(&work_tree, &old_manifest, &changes);
 
     // Check if there are any changes
     if changes.is_empty() {
@@ -1318,6 +1305,20 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
         changes = super::diff::filter_changes(changes, &filters);
         total - changes.len()
     };
+
+    let folded = folded_in(&work_tree, folded, &changes);
+    if let Some((missing, twin)) = folded.first() {
+        return Err(OakError::DirtyWorkingTree(format!(
+            "Nothing committed: '{missing}' and '{twin}' are both tracked, but this filesystem \
+             can't tell the two names apart and holds only one of them{}. Committing would \
+             record a change nobody made. Commit other work by naming only its files with \
+             `oak commit <paths>`, or rename one of the two where both can exist",
+            match folded.len() {
+                1 => String::new(),
+                more => format!(" ({more} such paths)"),
+            }
+        )));
+    }
 
     // Sparse checkout: out-of-cone files aren't materialized, so the working-
     // tree scan can't see them and the diff above reports each one as a
@@ -2082,6 +2083,39 @@ pub(crate) fn kept_spellings(
         .collect();
     kept.sort();
     kept
+}
+
+/// The `folded` pairs (see [`folded_twins`]) that committing `changes` would
+/// record: a change to the missing path, or to what stands in its place under
+/// another spelling, whose bytes may be either file's.
+fn folded_in(
+    work_tree: &Path,
+    folded: Vec<(String, String)>,
+    changes: &[FileChange],
+) -> Vec<(String, String)> {
+    if folded.is_empty() {
+        return folded;
+    }
+    let touched: Vec<&str> = changes
+        .iter()
+        .flat_map(|change| [Some(change.path.as_str()), change.old_path.as_deref()])
+        .flatten()
+        .collect();
+    folded
+        .into_iter()
+        .filter(|(missing, _)| {
+            touched.iter().any(|path| {
+                **path == *missing
+                    || ((!path.is_ascii()
+                        || !missing.is_ascii()
+                        || path.eq_ignore_ascii_case(missing))
+                        && crate::entry_identity::same_entry(
+                            &work_tree.join(path),
+                            &work_tree.join(missing),
+                        ))
+            })
+        })
+        .collect()
 }
 
 /// Tracked paths `changes` takes for gone though something is there on disk:
