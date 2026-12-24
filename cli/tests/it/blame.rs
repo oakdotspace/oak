@@ -2,13 +2,13 @@
 use std::path::Path;
 use std::process::{Command, Output};
 
-struct Fixture {
+pub(crate) struct Fixture {
     dir: tempfile::TempDir,
     home: tempfile::TempDir,
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let fixture = Fixture {
             dir: tempfile::tempdir().unwrap(),
             home: tempfile::tempdir().unwrap(),
@@ -17,17 +17,17 @@ impl Fixture {
         fixture
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         self.dir.path()
     }
 
-    fn write(&self, path: &str, text: impl AsRef<[u8]>) {
+    pub(crate) fn write(&self, path: &str, text: impl AsRef<[u8]>) {
         let path = self.path().join(path);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
     }
 
-    fn run_in(&self, dir: &Path, args: &[&str]) -> Output {
+    pub(crate) fn run_in(&self, dir: &Path, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_oak"))
             .args(args)
             .current_dir(dir)
@@ -43,11 +43,11 @@ impl Fixture {
             .unwrap()
     }
 
-    fn run(&self, args: &[&str]) -> Output {
+    pub(crate) fn run(&self, args: &[&str]) -> Output {
         self.run_in(self.path(), args)
     }
 
-    fn ok(&self, args: &[&str]) -> String {
+    pub(crate) fn ok(&self, args: &[&str]) -> String {
         let out = self.run(args);
         assert!(
             out.status.success(),
@@ -58,11 +58,11 @@ impl Fixture {
         String::from_utf8(out.stdout).unwrap()
     }
 
-    fn json(&self, args: &[&str]) -> serde_json::Value {
+    pub(crate) fn json(&self, args: &[&str]) -> serde_json::Value {
         serde_json::from_str(&self.ok(args)).unwrap()
     }
 
-    fn refused(&self, args: &[&str]) -> (i32, String) {
+    pub(crate) fn refused(&self, args: &[&str]) -> (i32, String) {
         let out = self.run(args);
         assert!(!out.status.success(), "{args:?} succeeded");
         let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -72,7 +72,7 @@ impl Fixture {
         )
     }
 
-    fn commit(&self, path: &str, text: &str) -> String {
+    pub(crate) fn commit(&self, path: &str, text: &str) -> String {
         self.write(path, text);
         self.ok(&["commit"]);
         self.ok(&["hash"]).trim().to_string()

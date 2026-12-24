@@ -56,6 +56,7 @@ Creates a sibling worktree on a new branch off `main`, sets the description, and
 | `oak diff --json --hunks --max-bytes N` | Diff with a byte budget. |
 | `oak commit --json`, `oak push --json`, `oak pull --json` | Receipts with next commands. |
 | `oak finish --desc-file <file> --json` | Describe, checkpoint, and publish in one step. |
+| `oak why FILE:LINE --json` | The tasks that shaped a line, with their descriptions. Useful before changing code whose reason isn't clear. |
 | `oak conflict status`, `oak conflict show --json` | Per-file conflict state. |
 | `oak mark list --json` | All [marks](marks.md) (e.g. `server-prod`) and how far behind `main` they are. |
 | `oak ls`, `oak cat` with `--remote` | Read remote paths without cloning ([remote-inspection](remote-inspection.md)). |

@@ -672,9 +672,14 @@ pub trait Repository: Send + Sync {
             .map(|commit| commit.files)
             .unwrap_or_default();
         Ok(PathRecord::find(
-            files
-                .into_iter()
-                .map(|file| (file.path, file.change_type, file.old_path)),
+            files.into_iter().map(|file| {
+                (
+                    file.path,
+                    file.change_type,
+                    file.old_path,
+                    file.old_blob_hash,
+                )
+            }),
             path,
             limit,
         ))

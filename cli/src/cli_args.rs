@@ -190,6 +190,15 @@ pub(super) enum Commands {
     // Args in their own struct, like `Diff` (debug stack frame).
     Blame(BlameArgs),
 
+    /// Show the tasks that shaped a line, and why
+    ///
+    /// Follows a line back through every task that changed it, not only the
+    /// last one, and shows each task's description and the line as that task
+    /// left it. A line that was rewritten beyond recognition is where the
+    /// trail ends. Older versions of the file that aren't stored here are
+    /// downloaded.
+    Why(WhyArgs),
+
     /// Publish this branch's commits
     ///
     /// The first push of a new repo names where it goes: `oak push --repo
@@ -2584,6 +2593,21 @@ pub(super) struct BlameArgs {
 
     /// Emit machine-readable JSON: at most 2000 lines, with the command for
     /// the rest in recommended_next_commands
+    #[arg(long)]
+    pub(super) json: bool,
+}
+
+#[derive(clap::Args)]
+pub(super) struct WhyArgs {
+    /// The file and line: src/auth.rs:40, or src/auth.rs:40-45 (at most 100)
+    #[arg(value_name = "FILE:LINE")]
+    pub(super) target: oak_cli::commands::why::Target,
+
+    /// Show at most this many tasks, newest first
+    #[arg(short = 'n', long, default_value_t = 10)]
+    pub(super) limit: usize,
+
+    /// Emit machine-readable JSON
     #[arg(long)]
     pub(super) json: bool,
 }

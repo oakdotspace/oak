@@ -38,6 +38,20 @@ Lines you haven't committed are marked `Not committed`. A line that reached `mai
 
 Blame uses the history you have. In a shallow clone, lines from before its oldest commit are marked `^` and carry that commit; a clone without `--shallow` has the rest.
 
+### Why a line is the way it is
+
+```bash
+oak why src/auth.rs:40          # every task that changed line 40, and its description
+oak why src/auth.rs:40-45       # several lines, at most 100
+oak why src/auth.rs:40 --json   # machine-readable
+```
+
+`oak blame` names the last commit to touch a line. `oak why` goes on from there: it finds the line that one replaced, then what changed that, back to where the line began. Each task is shown with its description and the line as that task left it, newest first, ten at a time (`-n` for more). A commit on `main` is one task; so is your own unmerged branch, with its description and any uncommitted edits.
+
+It follows a line through edits, renames of the file, and moves within the file or from another file of the same type. A line that was rewritten beyond recognition, or copied from code that stayed where it was, is where the trail ends.
+
+`oak pull` keeps `main`'s history but not every old version of every file, so `oak why` downloads the versions it needs, and keeps them. Offline, it shows what it can and says older changes are missing.
+
 ### Read a remote branch's history without fetching it
 
 ```bash

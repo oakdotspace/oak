@@ -166,6 +166,7 @@ webhook list	json
 webhook rm	json	
 webhook set	json	
 whoami	json	
+why	json	
 worktree add	json	
 worktree list	json	
 worktree prune	json	

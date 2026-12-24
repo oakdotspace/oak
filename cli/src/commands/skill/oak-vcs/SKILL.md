@@ -86,6 +86,7 @@ On `event: conflicts` (exit `5`), run `recommended_next_commands` (reopen a work
 | `git switch -c foo` | `oak switch -c foo` |
 | `git diff` / `git diff main...HEAD` | `oak diff --print` / `oak diff --branch` |
 | `git log -S term` / `git blame` | `oak log -S term` / `oak blame FILE [-L 10,20] --json` |
+| why is this line here? | `oak why FILE:LINE --json` (descriptions of every task that changed it) |
 | `git push` | `oak push` (new repo: `oak push --repo ORG/REPO`) |
 | `git pull` / `git fetch` | `oak pull` / `oak fetch` (`main` only) |
 | merge PR | `oak merge` (server-side squash) |

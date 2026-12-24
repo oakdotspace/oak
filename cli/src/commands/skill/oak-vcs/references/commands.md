@@ -8,7 +8,7 @@
 - [Working tree](#working-tree): status, diff, commit, restore, reset, conflict
 - [Branches & tasks](#branches--tasks): branch, start, worktree, switch, desc, finish, close, ready
 - [Review & merge](#review--merge): merge
-- [History & inspection](#history--inspection): log, blame, hash, doctor file
+- [History & inspection](#history--inspection): log, blame, why, hash, doctor file
 - [Sparse checkouts](#sparse-checkouts): sparse, restricted content
 - [Sync with the server](#sync-with-the-server): push, pull, fetch
 - [Account & repos](#account--repos): login/logout/whoami, auth status, repo list, repo visibility
@@ -133,6 +133,9 @@ Arguments are paths, not revisions: a revision, a range, or a path not in the hi
 
 ### oak blame FILE [--rev HASH] [-L START,END|START,+COUNT] [--json]
 Line-level commit/author/date (working tree by default, uncommitted lines have `commit: null`; `main` carries author, branch commits don't). Follows renames and squash merges. Local only (`boundary` / `^` / `history_incomplete` on shallow clones). JSON: `kind: blame`, `hunks[]`, `commits[]` (capped at 2000 lines or 512 KiB; `truncated` + next `-L` in `recommended_next_commands`). Binary/missing exits `2`.
+
+### oak why FILE:LINE|FILE:START-END [-n N] [--json]
+Follows a line back through every task that changed it (not only the last), newest first, default `-n 10`, at most 100 lines. Use it before changing code whose reason isn't clear. JSON: `kind: why`, `lines[]`, `tasks[]` (`commit`, `timestamp`, `author`, `branch`, `description`, `path`, `lines[]` as that task left them), `truncated` (+ larger `-n` in `recommended_next_commands`), `history_incomplete` (+ `fetch_error`). An unmerged branch is one task; `commit: null` means uncommitted edits. Downloads older versions of the file when they aren't local. Follows renames and moved lines, also from another file of the same type.
 
 ### oak hash
 Print current HEAD commit hash.

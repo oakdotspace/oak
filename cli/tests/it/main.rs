@@ -81,6 +81,7 @@ mod stalled_server;
 mod subdirectory;
 mod tree_merge;
 mod unmarked_conflicts;
+mod why;
 mod windows;
 mod worktree_moves;
 mod worktree_seed;

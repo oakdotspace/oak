@@ -648,6 +648,7 @@ fn main() {
                 | Commands::Switch(_)
                 | Commands::Branch(_)
                 | Commands::Blame(_)
+                | Commands::Why(_)
         );
         if usually_local {
             oak_cli::http::read_view_on_first_request(&cwd);
@@ -678,6 +679,7 @@ fn main() {
         Commands::Hash => run::inspect::hash(&cwd),
         Commands::Log(args) => run::inspect::log(&cwd, &rt, args),
         Commands::Blame(args) => run::inspect::blame(&cwd, args),
+        Commands::Why(args) => commands::why::run(&cwd, &rt, &args.target, args.limit, args.json),
         Commands::Push(args) => run::sync::push(&cwd, &rt, args),
         Commands::Pull(args) => run::sync::pull(&cwd, &rt, args),
         Commands::Fetch(args) => run::sync::fetch(&cwd, &rt, args),

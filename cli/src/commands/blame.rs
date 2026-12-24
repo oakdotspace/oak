@@ -201,7 +201,7 @@ pub fn run(cwd: &Path, request: &Request) -> Result<()> {
     Ok(())
 }
 
-fn not_a_file(path: &str) -> OakError {
+pub(super) fn not_a_file(path: &str) -> OakError {
     OakError::InvalidArgument(format!("'{path}' is not a regular file"))
 }
 
@@ -213,7 +213,7 @@ fn resolve_rev(repo: &dyn Repository, rev: &str) -> Result<Hash> {
 }
 
 /// The file's bytes on disk, or `None` when it is not there.
-fn read_working(work_tree: &Path, path: &str) -> Result<Option<Vec<u8>>> {
+pub(super) fn read_working(work_tree: &Path, path: &str) -> Result<Option<Vec<u8>>> {
     let full = work_tree.join(path);
     let metadata = match std::fs::symlink_metadata(&full) {
         Ok(metadata) => metadata,

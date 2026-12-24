@@ -480,3 +480,207 @@ fn tree_entries_are_found_by_name_in_any_order() {
         Some(None)
     ));
 }
+
+/// Follows lines, fetching from `kept` what was deleted from the store.
+struct Follower<'a> {
+    repo: &'a SqliteRepository,
+    kept: Vec<&'a str>,
+    fetches: Vec<usize>,
+    limit: usize,
+    seen: Vec<LineChange>,
+}
+
+impl LineVisitor for Follower<'_> {
+    fn fetch(&mut self, blobs: &[Hash]) {
+        self.fetches.push(blobs.len());
+        for text in &self.kept {
+            let blob = Blob::new(text.as_bytes().to_vec());
+            if blobs.contains(&blob.hash) {
+                self.repo.put_blob(blob.content).unwrap();
+            }
+        }
+    }
+
+    fn visit(&mut self, change: LineChange) -> bool {
+        self.seen.push(change);
+        self.seen.len() < self.limit
+    }
+}
+
+fn follow<'a>(
+    r: &'a Repo,
+    head: &Commit,
+    path: &str,
+    working: Option<&str>,
+    range: Range<usize>,
+    kept: Vec<&'a str>,
+    limit: usize,
+) -> Follower<'a> {
+    let mut follower = Follower {
+        repo: &r.repo,
+        kept,
+        fetches: Vec::new(),
+        limit,
+        seen: Vec::new(),
+    };
+    let working = working.map(str::as_bytes);
+    assert!(line_history(&r.repo, head, path, working, range, &mut follower).unwrap());
+    follower
+}
+
+fn commits(follower: &Follower) -> Vec<Option<Hash>> {
+    follower
+        .seen
+        .iter()
+        .map(|s| s.commit.as_ref().map(|c| c.hash.clone()))
+        .collect()
+}
+
+fn hashes(commits: &[&Commit]) -> Vec<Option<Hash>> {
+    commits.iter().map(|c| Some(c.hash.clone())).collect()
+}
+
+#[test]
+fn a_line_is_followed_through_every_change_to_it() {
+    let mut r = Repo::new();
+    let a = r.linear(None, "fn main() {\n    let ttl = 60;\n}\n");
+    let b = r.linear(Some(&a), "use x;\nfn main() {\n    let ttl = 60;\n}\n");
+    let c = r.linear(Some(&b), "use x;\nfn main() {\n    let ttl = 30;\n}\n");
+    // Wrapped in a block, with new lines around it.
+    let d_text =
+        "use x;\nfn main() {\n    if short {\n        let ttl = 30;\n        go();\n    }\n}\n";
+    let d = r.linear(Some(&c), d_text);
+    let found = follow(&r, &d, "d/f", None, 3..4, vec![], 10);
+    assert_eq!(commits(&found), hashes(&[&d, &c, &a]));
+    assert_eq!(found.seen[1].lines, [(2, "    let ttl = 30;".to_string())]);
+    assert_eq!(found.seen[2].lines, [(1, "    let ttl = 60;".to_string())]);
+    // A line that replaced nothing starts where it was added.
+    let found = follow(&r, &d, "d/f", None, 4..5, vec![], 10);
+    assert_eq!(commits(&found), hashes(&[&d]));
+    // The walk ends when told to.
+    let found = follow(&r, &d, "d/f", None, 3..4, vec![], 2);
+    assert_eq!(commits(&found), hashes(&[&d, &c]));
+    // An edit that isn't committed comes first.
+    let working = d_text.replace("30", "15");
+    let found = follow(&r, &d, "d/f", Some(&working), 3..4, vec![], 10);
+    let mut expected = hashes(&[&d, &c, &a]);
+    expected.insert(0, None);
+    assert_eq!(commits(&found), expected);
+}
+
+#[test]
+fn a_moved_line_is_followed() {
+    let mut r = Repo::new();
+    let filler = "one\ntwo\nthree\nfour\n";
+    let line = "the_line_to_follow();\n";
+    let a = r.linear(None, &format!("{line}{filler}"));
+    let b = r.linear(Some(&a), &format!("{filler}{line}"));
+    let found = follow(&r, &b, "d/f", None, 4..5, vec![], 10);
+    assert_eq!(commits(&found), hashes(&[&b, &a]));
+}
+
+#[test]
+fn unrelated_replacements_end_the_trail() {
+    let mut r = Repo::new();
+    let a = r.linear(None, "a\nprintln!(\"hello there\");\nz\n");
+    let b = r.linear(Some(&a), "a\nlet config = load(path)?;\nz\n");
+    let found = follow(&r, &b, "d/f", None, 1..2, vec![], 10);
+    assert_eq!(commits(&found), hashes(&[&b]));
+}
+
+/// After `oak pull`, the commits in between are stored with their recorded
+/// changes, without trees or content.
+#[test]
+fn versions_that_are_not_stored_are_fetched() {
+    let mut r = Repo::new();
+    let texts: Vec<String> = (0..12).map(|n| format!("top\nlet ttl = {n};\n")).collect();
+    let mut chain: Vec<Commit> = Vec::new();
+    for (n, text) in texts.iter().enumerate() {
+        let path = if n < 3 { "old" } else { "new" };
+        let mut index = change(path, ChangeType::Modified, (n == 3).then_some("old"));
+        match n {
+            0 => index.change_type = ChangeType::Added,
+            _ => index.old_blob_hash = Some(crate::Blob::new(texts[n - 1].clone().into()).hash),
+        }
+        if n == 3 {
+            index.change_type = ChangeType::Renamed;
+        }
+        let parent = chain.last().cloned();
+        let main = Some("task");
+        chain.push(r.commit(
+            "main",
+            [parent.as_ref(), None],
+            main,
+            &[(path, text)],
+            vec![index],
+        ));
+        // A commit that leaves the file alone.
+        let parent = chain.last().cloned();
+        let other = vec![change("other", ChangeType::Modified, None)];
+        chain.push(r.commit(
+            "main",
+            [parent.as_ref(), None],
+            main,
+            &[(path, text)],
+            other,
+        ));
+    }
+    let head = chain.last().unwrap().clone();
+    let gone: Vec<Hash> = texts[..11]
+        .iter()
+        .map(|text| Blob::new(text.clone().into()).hash)
+        .collect();
+    r.repo.delete_blob_rows(&gone).unwrap();
+    let trees: Vec<Hash> = chain[..chain.len() - 2]
+        .iter()
+        .map(|commit| commit.manifest_hash.clone())
+        .collect();
+    r.repo.delete_tree_rows(&trees).unwrap();
+
+    // Nothing to be had: the last change is all there is, and unproven.
+    let found = follow(&r, &head, "new", None, 1..2, vec![], 100);
+    assert_eq!(found.seen.len(), 1);
+    assert!(found.seen[0].boundary);
+    let kept = texts.iter().map(String::as_str).collect();
+    let found = follow(&r, &head, "new", None, 1..2, kept, 100);
+    let expected: Vec<&Commit> = chain.iter().step_by(2).rev().collect();
+    assert_eq!(commits(&found), hashes(&expected));
+    assert!(found.seen.iter().all(|s| !s.boundary));
+    assert_eq!(found.seen.last().unwrap().path, "old");
+    // Several versions at a time.
+    assert_eq!(found.fetches, [8, 3]);
+}
+
+#[test]
+fn lines_moved_from_another_file_are_followed() {
+    let mut r = Repo::new();
+    let body =
+        "fn helper(input: &str) {\n    let ttl = lookup(input);\n    store(ttl, input);\n}\n";
+    let rest = "fn main() {\n    helper(\"x\");\n}\n";
+    let both = format!("{rest}{body}");
+    let a = r.commit(
+        "w",
+        [None, None],
+        None,
+        &[("a.rs", &both), ("n.md", &both)],
+        vec![],
+    );
+    let moved = [("a.rs", rest), ("b.rs", body), ("n.md", "")];
+    let b = r.commit("w", [Some(&a), None], None, &moved, vec![]);
+    let found = follow(&r, &b, "b.rs", None, 1..2, vec![], 10);
+    assert_eq!(commits(&found), hashes(&[&b, &a]));
+    assert_eq!(found.seen[1].path, "a.rs");
+    assert_eq!(found.seen[1].lines[0].0, 4);
+    // The first line has changed, but those around it have not.
+    let public = format!("pub {body}");
+    let moved = [("a.rs", rest), ("b.rs", public.as_str())];
+    let c = r.commit("w", [Some(&a), None], None, &moved, vec![]);
+    let found = follow(&r, &c, "b.rs", None, 0..1, vec![], 10);
+    assert_eq!(commits(&found), hashes(&[&c, &a]));
+    // Copied code starts at the copy, and so does code in a file of another
+    // type.
+    let copied = [("a.rs", both.as_str()), ("b.rs", body), ("n.md", "")];
+    let d = r.commit("w", [Some(&a), None], None, &copied, vec![]);
+    let found = follow(&r, &d, "b.rs", None, 1..2, vec![], 10);
+    assert_eq!(commits(&found), hashes(&[&d]));
+}

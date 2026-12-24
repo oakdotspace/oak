@@ -376,6 +376,14 @@ oak blame FILE [--rev HASH] [-L START,END] [--json]
 
 Show the commit, author and date each line of a file comes from. Without `--rev` (a commit hash, unique prefix or branch) the lines are the working tree's, and ones you haven't committed say so. `-L` (`--lines`) limits it to some lines: `10,20`, `10,+5`, `10` (to the end) or `,20`. Renames are followed. Reads local history only; see [history](history.md#who-wrote-a-line).
 
+### oak why
+
+```text
+oak why FILE:LINE [-n N] [--json]
+```
+
+Show the tasks that shaped a line, newest first, each with its description and the line as it left it. `FILE:START-END` asks about several lines, at most 100. `-n` (`--limit`) shows more than 10 tasks. Older versions of the file that aren't stored locally are downloaded; see [history](history.md#why-a-line-is-the-way-it-is).
+
 ### oak hash
 
 ```text

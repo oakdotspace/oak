@@ -13,20 +13,26 @@
 //! Nothing here reaches the network. Where a parent's commit, tree or content
 //! is not stored, the remaining lines stay on the child and are marked as
 //! [`boundary`](BlameHunk::boundary).
+//!
+//! [`line_history`] is the same walk, but it doesn't stop at the commit that
+//! wrote a line: it finds the line that one replaced and goes on from there.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::hash::Hasher;
 use std::io::BufRead;
 use std::ops::Range;
+use std::path::Path;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use similar::{capture_diff_slices, Algorithm, DiffOp};
 
+mod earlier;
+
 use crate::{
-    ChangeType, Commit, FileMode, Hash, OakError, RenameConfig, Repository, Result, Tree,
-    TreeEntryKind, DEFAULT_BRANCH,
+    ChangeType, Commit, FileChange, FileMode, Hash, OakError, RenameConfig, Repository, Result,
+    Tree, TreeEntryKind, DEFAULT_BRANCH,
 };
 
 /// What a commit's recorded file changes say about one path.
@@ -38,21 +44,23 @@ pub enum PathRecord {
     TooMany,
     /// The commit lists changes, and this path is not among them.
     NotListed,
-    /// The path's recorded change, with the old path of a rename.
+    /// The path's recorded change, with the old path of a rename and the
+    /// file's content before it.
     Listed {
         change_type: ChangeType,
         old_path: Option<String>,
+        old_blob: Option<Hash>,
     },
 }
 
 impl PathRecord {
     pub(crate) fn find(
-        files: impl Iterator<Item = (String, ChangeType, Option<String>)>,
+        files: impl Iterator<Item = (String, ChangeType, Option<String>, Option<Hash>)>,
         path: &str,
         limit: usize,
     ) -> Self {
         let mut read = 0;
-        for (listed, change_type, old_path) in files {
+        for (listed, change_type, old_path, old_blob) in files {
             if read == limit {
                 return PathRecord::TooMany;
             }
@@ -61,6 +69,7 @@ impl PathRecord {
                 return PathRecord::Listed {
                     change_type,
                     old_path,
+                    old_blob,
                 };
             }
         }
@@ -406,6 +415,30 @@ fn content(repo: &dyn Repository, blob: &Hash) -> Result<Option<Arc<Vec<u8>>>> {
     Ok(repo.readable_content(blob)?.map(Arc::new))
 }
 
+/// A commit that wrote or changed some of the lines [`line_history`] follows.
+#[derive(Debug, Clone)]
+pub struct LineChange {
+    /// `None` for changes that are not committed.
+    pub commit: Option<Commit>,
+    /// The file's path in that commit.
+    pub path: String,
+    /// The lines as that commit left them: 0-based number and text.
+    pub lines: Vec<(usize, String)>,
+    /// What came before is not stored, so the commit may only have passed the
+    /// lines on.
+    pub boundary: bool,
+}
+
+/// What [`line_history`] calls back.
+pub trait LineVisitor {
+    /// Try to store the content of these blobs, the first being needed now
+    /// and the rest probably soon. Whatever isn't stored afterwards ends the
+    /// history there.
+    fn fetch(&mut self, blobs: &[Hash]);
+    /// A change, newer ones first. Returns whether to go on.
+    fn visit(&mut self, change: LineChange) -> bool;
+}
+
 /// Lines waiting at one path of one commit.
 struct Pending {
     commit: Commit,
@@ -432,9 +465,49 @@ struct Walk<'a> {
     queued: u64,
     pending: HashMap<(String, String), Pending>,
     blame: Blame,
+    /// Go on past the commit that wrote a line.
+    follow: Option<&'a mut dyn LineVisitor>,
+    stopped: bool,
+    /// How many versions to ask [`LineVisitor::fetch`] for next.
+    ahead: usize,
 }
 
-impl Walk<'_> {
+/// Versions of a file fetched at once: the first time, and at most.
+const FETCH_FIRST: usize = 8;
+const FETCH_MOST: usize = 64;
+/// Commits looked through for them.
+const FETCH_SCAN: usize = 5000;
+/// Files looked in for lines a commit moved; one that changed more is not
+/// searched.
+const MOVED_FROM: usize = 200;
+
+impl<'a> Walk<'a> {
+    fn new(repo: &'a dyn Repository) -> Self {
+        Walk {
+            repo,
+            trust_records: true,
+            queue: BinaryHeap::new(),
+            queued: 0,
+            pending: HashMap::new(),
+            blame: Blame::default(),
+            follow: None,
+            stopped: false,
+            ahead: FETCH_FIRST,
+        }
+    }
+
+    fn run(&mut self) -> Result<()> {
+        while !self.stopped {
+            let Some((_, _, hash, path)) = self.queue.pop() else {
+                break;
+            };
+            if let Some(item) = self.pending.remove(&(hash, path)) {
+                self.step(item)?;
+            }
+        }
+        Ok(())
+    }
+
     fn enqueue(&mut self, item: Pending) {
         if item.segments.is_empty() {
             return;
@@ -457,7 +530,19 @@ impl Walk<'_> {
         self.pending.insert(key, item);
     }
 
-    fn settle(&mut self, item: &Pending, segments: &[Segment], boundary: bool) {
+    fn settle(&mut self, item: &Pending, segments: &[Segment], boundary: bool) -> Result<()> {
+        if self.follow.is_some() {
+            if !segments.is_empty() {
+                let text = self.content(item, &item.located.blob)?;
+                self.visit(LineChange {
+                    commit: Some(item.commit.clone()),
+                    path: item.path.clone(),
+                    lines: earlier::texts(text.as_deref().map_or(&[], Vec::as_slice), segments),
+                    boundary,
+                });
+            }
+            return Ok(());
+        }
         for segment in segments {
             self.blame.hunks.push(BlameHunk {
                 start: segment.start,
@@ -474,6 +559,99 @@ impl Walk<'_> {
                 .entry(item.commit.hash.clone())
                 .or_insert_with(|| item.commit.clone());
         }
+        Ok(())
+    }
+
+    fn visit(&mut self, change: LineChange) {
+        if let Some(visitor) = &mut self.follow {
+            self.stopped |= !visitor.visit(change);
+        }
+    }
+
+    /// A version's content. When following lines, one that is not stored is
+    /// fetched, along with the file's versions before `item`.
+    fn content(&mut self, item: &Pending, blob: &Hash) -> Result<Option<Arc<Vec<u8>>>> {
+        if *blob == item.located.blob {
+            if let Some(content) = &item.content {
+                return Ok(Some(content.clone()));
+            }
+        }
+        let stored = content(self.repo, blob)?;
+        if stored.is_some() || self.follow.is_none() {
+            return Ok(stored);
+        }
+        let mut wanted = vec![blob.clone()];
+        for earlier in self.earlier_blobs(item, self.ahead)? {
+            if !wanted.contains(&earlier) && !self.repo.has_blob(&earlier)? {
+                wanted.push(earlier);
+            }
+        }
+        self.ahead = (self.ahead * 2).min(FETCH_MOST);
+        if let Some(visitor) = &mut self.follow {
+            visitor.fetch(&wanted);
+        }
+        content(self.repo, blob)
+    }
+
+    /// The file's contents before `item`, newest first, as far as the recorded
+    /// changes tell.
+    fn earlier_blobs(&self, item: &Pending, most: usize) -> Result<Vec<Hash>> {
+        let mut found = Vec::new();
+        let (mut commit, mut path) = (item.commit.clone(), item.path.clone());
+        for _ in 0..FETCH_SCAN {
+            match self.repo.get_path_record(&commit.hash, &path, usize::MAX)? {
+                PathRecord::Listed {
+                    old_path, old_blob, ..
+                } => {
+                    let Some(blob) = old_blob else { break };
+                    found.push(blob);
+                    path = old_path.unwrap_or(path);
+                }
+                PathRecord::NotListed => {}
+                PathRecord::NoIndex | PathRecord::TooMany => break,
+            }
+            if found.len() >= most {
+                break;
+            }
+            let Some(parent) = &commit.parent_hash else {
+                break;
+            };
+            match self.repo.get_commit_header(parent)? {
+                Some(parent) => commit = parent,
+                None => break,
+            }
+        }
+        Ok(found)
+    }
+
+    /// Where `item`'s file was in its commit's first parent, by the commit's
+    /// recorded changes: what there is to go by when `oak pull` stored the
+    /// parent without its trees.
+    fn recorded_parent(&self, item: &Pending) -> Result<Option<(String, Lookup)>> {
+        let same = |blob: Hash| {
+            Lookup::Found(Located {
+                trees: Vec::new(),
+                blob,
+                mode: item.located.mode,
+            })
+        };
+        let record = self
+            .repo
+            .get_path_record(&item.commit.hash, &item.path, usize::MAX)?;
+        Ok(match record {
+            PathRecord::NoIndex | PathRecord::TooMany => None,
+            PathRecord::NotListed => Some((item.path.clone(), same(item.located.blob.clone()))),
+            PathRecord::Listed {
+                old_path,
+                old_blob: Some(blob),
+                ..
+            } => Some((old_path.unwrap_or_else(|| item.path.clone()), same(blob))),
+            PathRecord::Listed {
+                change_type: ChangeType::Added,
+                ..
+            } => Some((item.path.clone(), Lookup::Absent)),
+            PathRecord::Listed { .. } => None,
+        })
     }
 
     /// Pass over a run of commits whose recorded changes leave the file out,
@@ -516,6 +694,7 @@ impl Walk<'_> {
                 item.commit = end;
                 item.located = located;
             }
+            Lookup::Missing if self.follow.is_some() => item.commit = end,
             _ => self.trust_records = false,
         }
         Ok(())
@@ -556,6 +735,7 @@ impl Walk<'_> {
             if let PathRecord::Listed {
                 change_type,
                 old_path,
+                ..
             } = self
                 .repo
                 .get_path_record(&item.commit.hash, &item.path, usize::MAX)?
@@ -634,6 +814,14 @@ impl Walk<'_> {
                     None => found = Lookup::Missing,
                 }
             }
+            if self.follow.is_some()
+                && matches!(found, Lookup::Missing)
+                && item.commit.parent_hash.as_ref() == Some(&parent.hash)
+            {
+                if let Some((old, recorded)) = self.recorded_parent(&item)? {
+                    (path, found) = (old, recorded);
+                }
+            }
             match found {
                 Lookup::Found(located) => origins.push((parent, path, located)),
                 Lookup::Absent => {}
@@ -658,6 +846,7 @@ impl Walk<'_> {
         }
 
         let mut remaining = std::mem::take(&mut item.segments);
+        let mut compared = Vec::new();
         for (commit, path, located) in origins {
             if remaining.is_empty() {
                 break;
@@ -665,23 +854,27 @@ impl Walk<'_> {
             if located.mode == FileMode::Symlink {
                 continue;
             }
-            let Some(old) = content(self.repo, &located.blob)? else {
+            let Some(old) = self.content(&item, &located.blob)? else {
                 boundary = true;
                 continue;
             };
-            let new = match &item.content {
-                Some(new) => new.clone(),
-                None => match content(self.repo, &item.located.blob)? {
-                    Some(new) => new,
-                    None => {
-                        boundary = true;
-                        continue;
-                    }
-                },
+            let Some(new) = self.content(&item, &item.located.blob)? else {
+                boundary = true;
+                continue;
             };
             item.content = Some(new.clone());
-            let (passed, kept) = split(&remaining, &matches(&old, &new));
+            let matches = matches(&old, &new);
+            let (passed, kept) = split(&remaining, &matches);
             remaining = kept;
+            if self.follow.is_some() {
+                compared.push((
+                    commit.clone(),
+                    path.clone(),
+                    located.clone(),
+                    old.clone(),
+                    matches,
+                ));
+            }
             self.enqueue(Pending {
                 commit,
                 path,
@@ -690,7 +883,127 @@ impl Walk<'_> {
                 segments: passed,
             });
         }
-        self.settle(&item, &remaining, boundary);
+        self.settle(&item, &remaining, boundary)?;
+        let Some(new) = item.content.clone() else {
+            return Ok(());
+        };
+        for (commit, path, located, old, matches) in compared {
+            let (segments, rest) = earlier::lines(&remaining, &matches, &old, &new);
+            remaining = rest;
+            self.enqueue(Pending {
+                commit,
+                path,
+                located,
+                content: Some(old),
+                segments,
+            });
+        }
+        if boundary {
+            return Ok(());
+        }
+        self.follow_to_other_files(&item, &remaining, &new)
+    }
+
+    /// Follow lines that `item`'s commit took out of another file of the same
+    /// type: a file split up, or code moved to where it belongs.
+    fn follow_to_other_files(
+        &mut self,
+        item: &Pending,
+        segments: &[Segment],
+        new: &[u8],
+    ) -> Result<()> {
+        let Some(parent) = &item.commit.parent_hash else {
+            return Ok(());
+        };
+        if self.follow.is_none() || !earlier::can_be_found_elsewhere(segments, new) {
+            return Ok(());
+        }
+        let Some(parent) = self.repo.get_commit_header(parent)? else {
+            return Ok(());
+        };
+        let extension = |path: &str| Path::new(path).extension().map(ToOwned::to_owned);
+        let mut changes = self.changes(&item.commit, &parent)?;
+        changes.retain(|change| {
+            let old_path = change.old_path.as_ref().unwrap_or(&change.path);
+            change.path != item.path
+                && change.old_blob_hash.is_some()
+                && change.old_blob_hash != change.new_blob_hash
+                && extension(old_path) == extension(&item.path)
+        });
+        if changes.is_empty() || changes.len() > MOVED_FROM {
+            return Ok(());
+        }
+        self.fetch(changes.iter().filter_map(|c| c.old_blob_hash.clone()))?;
+        let mut sources = Vec::new();
+        for change in changes {
+            let Some(blob) = change.old_blob_hash.clone() else {
+                continue;
+            };
+            if let Some(content) = content(self.repo, &blob)? {
+                sources.push((change, blob, content));
+            }
+        }
+        let texts: Vec<&[u8]> = sources.iter().map(|(.., text)| text.as_slice()).collect();
+        for (source, segments) in earlier::elsewhere(segments, new, &texts) {
+            let (change, blob, old) = &sources[source];
+            // Still there: a copy, which is where these lines start.
+            let left = match &change.new_blob_hash {
+                Some(blob) => {
+                    self.fetch(std::iter::once(blob.clone()))?;
+                    content(self.repo, blob)?
+                }
+                None => None,
+            };
+            let segments = earlier::taken_out(segments, old, left.as_deref().map(Vec::as_slice));
+            self.enqueue(Pending {
+                commit: parent.clone(),
+                path: change.old_path.as_ref().unwrap_or(&change.path).clone(),
+                located: Located {
+                    trees: Vec::new(),
+                    blob: blob.clone(),
+                    mode: change.old_mode.unwrap_or(FileMode::Regular),
+                },
+                content: Some(old.clone()),
+                segments,
+            });
+        }
+        Ok(())
+    }
+
+    /// What `commit` changed. Empty when that can't be told from what is
+    /// stored.
+    fn changes(&self, commit: &Commit, parent: &Commit) -> Result<Vec<FileChange>> {
+        let recorded = self.repo.get_commit(&commit.hash)?.map(|c| c.files);
+        if let Some(files) = recorded.filter(|files| !files.is_empty()) {
+            return Ok(files);
+        }
+        let mut fetch = |hash: &Hash| {
+            self.repo
+                .get_tree(hash)?
+                .ok_or_else(|| OakError::ManifestNotFound(hash.to_string()))
+        };
+        match crate::diff_trees(
+            Some(&parent.manifest_hash),
+            Some(&commit.manifest_hash),
+            &mut fetch,
+            &RenameConfig::default(),
+        ) {
+            Err(OakError::ManifestNotFound(_)) => Ok(Vec::new()),
+            changes => changes,
+        }
+    }
+
+    /// Ask for the ones of `blobs` that are not stored.
+    fn fetch(&mut self, blobs: impl Iterator<Item = Hash>) -> Result<()> {
+        let mut wanted = Vec::new();
+        for blob in blobs {
+            if !crate::Blob::is_empty_hash(&blob) && !self.repo.has_blob(&blob)? {
+                wanted.push(blob);
+            }
+        }
+        if let (Some(visitor), false) = (&mut self.follow, wanted.is_empty()) {
+            visitor.fetch(&wanted);
+        }
         Ok(())
     }
 }
@@ -714,14 +1027,7 @@ pub fn blame_file(
         Lookup::Absent => return Ok(None),
         Lookup::Missing => return Err(OakError::ManifestNotFound(head.manifest_hash.to_string())),
     };
-    let mut walk = Walk {
-        repo,
-        trust_records: true,
-        queue: BinaryHeap::new(),
-        queued: 0,
-        pending: HashMap::new(),
-        blame: Blame::default(),
-    };
+    let mut walk = Walk::new(repo);
     let all = vec![Segment {
         start: range.start,
         at: range.start,
@@ -766,11 +1072,7 @@ pub fn blame_file(
             boundary: false,
         });
     }
-    while let Some((_, _, hash, path)) = walk.queue.pop() {
-        if let Some(item) = walk.pending.remove(&(hash, path)) {
-            walk.step(item)?;
-        }
-    }
+    walk.run()?;
 
     let mut blame = walk.blame;
     blame.hunks.sort_unstable_by_key(|hunk| hunk.start);
@@ -791,6 +1093,76 @@ pub fn blame_file(
     }
     blame.hunks = hunks;
     Ok(Some(blame))
+}
+
+/// Follow lines `range` (0-based) of the file at `path` back through every
+/// commit that changed them, newest first.
+///
+/// Like [`blame_file`], but where a commit wrote a line, the walk goes on from
+/// the line it replaced, as far as one can be told: the most alike of those
+/// the commit took out in the same place, or one just like it that the commit
+/// moved, within the file or from another of its type. With `working`, the lines are those of `working`. Returns false when
+/// neither `head` nor `working` has the file.
+pub fn line_history(
+    repo: &dyn Repository,
+    head: &Commit,
+    path: &str,
+    working: Option<&[u8]>,
+    range: Range<usize>,
+    visitor: &mut dyn LineVisitor,
+) -> Result<bool> {
+    let located = match locate(repo, &head.manifest_hash, path, None)? {
+        Lookup::Found(located) => Some(located),
+        Lookup::Absent if working.is_some() => None,
+        Lookup::Absent => return Ok(false),
+        Lookup::Missing => return Err(OakError::ManifestNotFound(head.manifest_hash.to_string())),
+    };
+    let mut segments = vec![Segment {
+        start: range.start,
+        at: range.start,
+        len: range.len(),
+    }];
+    let mut walk = Walk::new(repo);
+    walk.follow = Some(visitor);
+    let committed = match &located {
+        Some(located) => {
+            Some(
+                content(repo, &located.blob)?.ok_or_else(|| OakError::IncompleteBlobData {
+                    context: format!("the history of '{path}'"),
+                    missing: located.blob.to_string(),
+                })?,
+            )
+        }
+        None => None,
+    };
+    if let Some(working) = working {
+        let old = committed.as_deref().map_or(&[][..], Vec::as_slice);
+        let matches = matches(old, working);
+        let (mut passed, kept) = split(&segments, &matches);
+        if !kept.is_empty() {
+            walk.visit(LineChange {
+                commit: None,
+                path: path.to_string(),
+                lines: earlier::texts(working, &kept),
+                boundary: false,
+            });
+        }
+        passed.extend(earlier::lines(&kept, &matches, old, working).0);
+        segments = passed;
+    }
+    if let Some(located) = located {
+        let mut commit = head.clone();
+        commit.files = Vec::new();
+        walk.enqueue(Pending {
+            commit,
+            path: path.to_string(),
+            located,
+            content: committed,
+            segments,
+        });
+    }
+    walk.run()?;
+    Ok(true)
 }
 
 #[cfg(test)]

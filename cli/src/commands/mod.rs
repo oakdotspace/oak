@@ -488,4 +488,5 @@ pub mod version_check;
 pub mod view;
 pub mod webhook;
 pub mod whoami;
+pub mod why;
 pub mod worktree;

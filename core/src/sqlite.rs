@@ -3710,7 +3710,7 @@ impl Repository for SqliteRepository {
         let mut failed = None;
         let mut stmt = conn
             .prepare_cached(
-                "SELECT path, change_type, old_path FROM commit_files WHERE commit_hash = ?1",
+                "SELECT path, change_type, old_path, old_blob_hash FROM commit_files WHERE commit_hash = ?1",
             )
             .map_err(|e| OakError::Database(e.to_string()))?;
         let rows = stmt
@@ -3721,7 +3721,8 @@ impl Repository for SqliteRepository {
                     "renamed" => ChangeType::Renamed,
                     _ => ChangeType::Modified,
                 };
-                Ok((row.get(0)?, change_type, row.get(2)?))
+                let old_blob: Option<String> = row.get(3)?;
+                Ok((row.get(0)?, change_type, row.get(2)?, old_blob.map(Hash)))
             })
             .map_err(|e| OakError::Database(e.to_string()))?
             .map_while(|row| row.map_err(|e| failed = Some(e)).ok());
