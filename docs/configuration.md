@@ -81,7 +81,7 @@ If `XDG_CONFIG_HOME` is set to an absolute path, Oak uses `$XDG_CONFIG_HOME/oak`
 |---|---|
 | `OAK_DIFF_TOOL` | External program to use instead of `oak diff`'s viewer. |
 | `PAGER` | Pager for long output. |
-| `VISUAL`, `EDITOR` | Editor for `oak feedback` (falls back to `vi`). |
+| `VISUAL`, `EDITOR` | Editor for `oak feedback` (falls back to `vi`, or Notepad on Windows). |
 
 ### Set by Oak
 

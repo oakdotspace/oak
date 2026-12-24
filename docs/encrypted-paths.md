@@ -117,7 +117,7 @@ oak crypt add secrets --owner platform --recovery FINGERPRINT
 oak crypt grant secrets --recovery                   # for a path that has none yet
 ```
 
-The server can't add it to a path; a key holder does, after checking its fingerprint. If every device is lost, an owner or admin of the organization runs Oak with `OAK_DEVICE_KEY_FILE=vault.key`, and can read the path and grant a new device.
+Setting or clearing it takes an owner or admin with a signed-in session (`oak login`), not an API key. The server can't add it to a path; a key holder does, after checking its fingerprint. If every device is lost, an owner or admin of the organization runs Oak with `OAK_DEVICE_KEY_FILE=vault.key`, and can read the path and grant a new device.
 
 ## API
 
@@ -129,4 +129,4 @@ The server can't add it to a path; a key holder does, after checking its fingerp
 | `GET /api/device-keys` | Your devices |
 | `POST /api/device-keys` | Register one: `{"name", "ed25519", "x25519", "pq", "pq_signature"}`, public keys as hex; `pq` is the device's post-quantum age recipient, signed by its Ed25519 key. Registering a device again adds a `pq` it lacked |
 | `DELETE /api/device-keys/{id}` | Remove one |
-| `GET`, `PUT`, `DELETE /api/orgs/{org}/recovery-key` | The organization's recovery key: `{"name", "ed25519", "x25519", "pq", "pq_signature"}`. Changing it takes an owner or admin |
+| `GET`, `PUT`, `DELETE /api/orgs/{org}/recovery-key` | The organization's recovery key: `{"name", "ed25519", "x25519", "pq", "pq_signature"}`. Changing it takes an owner or admin in a signed-in session, not an API key |

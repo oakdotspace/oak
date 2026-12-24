@@ -237,7 +237,7 @@ pub(crate) const REGISTRY: &[EnvVar] = &[
         name: "EDITOR",
         category: "tooling",
         policy: ValuePolicy::Shown,
-        description: "Editor fallback after VISUAL (then vi).",
+        description: "Editor fallback after VISUAL (then vi, or Notepad on Windows).",
     },
     EnvVar {
         read_by: "oak",
