@@ -64,8 +64,10 @@ pub fn migrate_sqlite_repo_to_v2(repo: &SqliteRepository) -> Result<HashMigratio
     }
 
     let outcome = (|| -> Result<HashMigrationReport> {
+        // Immediate: it reads everything before it rewrites it, and nothing
+        // may be written in between.
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| OakError::Database(e.to_string()))?;
 
         // 1. Chunks: re-hash raw chunk content under v2 ("oak-chunk\0" ++ content).

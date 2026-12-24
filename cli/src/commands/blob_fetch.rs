@@ -900,9 +900,9 @@ async fn ensure_blobs_local_with_legacy_branch(
         })
         .collect::<Result<_>>()?;
 
-    // All descriptor validation precedes the transaction. Every subsequent
-    // cache deletion, chunk write, blob write, and mapping replacement rolls
-    // back together if download or reassembly fails.
+    // All descriptor validation precedes the transaction. Blob writes and
+    // mapping replacements roll back together if reassembly fails. Chunks are
+    // committed as they arrive, checked, so a retry has them.
     let bulk = super::BulkTxn::begin(repo)?;
 
     // Step 2: collect chunk hashes across all chunked blobs we still need.
@@ -919,6 +919,9 @@ async fn ensure_blobs_local_with_legacy_branch(
 
     // Step 3: fetch any missing chunks concurrently.
     if !needed_chunk_hashes.is_empty() {
+        // Other commands may write to this checkout's database while this one
+        // waits for the server.
+        bulk.pause()?;
         let dl_url = format!("{remote_url}/api/{owner}/{repo_name}/chunks/download");
         let mut dl = ChunkDownloadResponse {
             chunks: Vec::new(),
@@ -1076,6 +1079,7 @@ async fn ensure_blobs_local_with_legacy_branch(
             });
         }
 
+        // Each stored on its own from here: the batch is still paused.
         while let Some(result) = tasks.join_next().await {
             let (chunk_hash, data) =
                 result.map_err(|e| OakError::Http(format!("chunk task panicked: {e}")))??;
@@ -1086,12 +1090,15 @@ async fn ensure_blobs_local_with_legacy_branch(
         while let Some(result) = range_tasks.join_next().await {
             let files =
                 result.map_err(|e| OakError::Http(format!("range task panicked: {e}")))??;
+            bulk.resume()?;
             for (chunk_hash, data) in files {
                 let chunk_hash = Hash(chunk_hash);
                 let data = oak_core::chunk_decode(data, &chunk_hash);
                 repo.store_chunk(&chunk_hash, &data)?;
             }
+            bulk.pause()?;
         }
+        bulk.resume()?;
     }
 
     // Step 4: reassemble each blob from its chunks. The server always ships
@@ -1432,6 +1439,94 @@ mod tests {
         );
         assert_eq!(bodies[0]["sizes"], serde_json::json!([42, null]));
         assert!(bodies[1].get("sizes").is_none(), "{bodies:?}");
+    }
+
+    /// Another `oak` command may write to the database while a download waits
+    /// for the server: neither gets "database is locked". The server here does
+    /// the writing, at the moment it answers.
+    #[tokio::test(flavor = "current_thread")]
+    async fn downloads_leave_the_database_to_other_commands_while_they_wait() {
+        let content = b"downloaded\n".to_vec();
+        let hash = oak_core::hash_bytes(&content);
+        let chunks = serde_json::json!([
+            {"hash": hash.as_str(), "offset": 0, "size": content.len()}
+        ]);
+        let info = serde_json::json!({
+            "hash": hash.as_str(), "content": [], "size": content.len(), "chunks": chunks,
+        });
+
+        for pull in [true, false] {
+            let temp = TempDir::new().unwrap();
+            let db = temp.path().join("oak.db");
+            let repo = SqliteRepository::open(&db).unwrap();
+            let server = MockServer::start().await;
+            let other_command = move |body: ResponseTemplate, who: &'static str| {
+                let db = db.clone();
+                move |_: &wiremock::Request| {
+                    let other = SqliteRepository::open(&db).unwrap();
+                    other
+                        .set_metadata(oak_core::MetadataKey::RepoOwner, who)
+                        .unwrap();
+                    body.clone()
+                }
+            };
+            Mock::given(method("POST"))
+                .and(urlpath("/api/oak/oak/blobs/info"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({"blobs": [info]})),
+                )
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(urlpath("/api/oak/oak/chunks/download"))
+                .respond_with(other_command(
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({"chunks": [{
+                        "hash": hash.as_str(),
+                        "download_url": format!("{}/chunk", server.uri()),
+                    }]})),
+                    "during the listing",
+                ))
+                .mount(&server)
+                .await;
+            Mock::given(urlpath("/chunk"))
+                .respond_with(other_command(
+                    ResponseTemplate::new(200).set_body_bytes(content.clone()),
+                    "during the download",
+                ))
+                .mount(&server)
+                .await;
+
+            if pull {
+                let client = crate::http::api_client();
+                super::super::pull::fetch_and_store_blobs(
+                    &repo,
+                    &[serde_json::from_value(info.clone()).unwrap()],
+                    &client,
+                    &server.uri(),
+                    "oak",
+                    "oak",
+                    None,
+                )
+                .await
+                .unwrap();
+            } else {
+                let hashes = std::slice::from_ref(&hash);
+                ensure_blobs_local(&repo, &server.uri(), "oak", "oak", None, hashes)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(
+                repo.get_blob(&hash).unwrap().unwrap().content,
+                content,
+                "pull: {pull}"
+            );
+            assert_eq!(
+                repo.get_metadata(oak_core::MetadataKey::RepoOwner)
+                    .unwrap()
+                    .as_deref(),
+                Some("during the download")
+            );
+        }
     }
 
     /// The tolerant variant stores every permitted blob and returns (and

@@ -624,7 +624,9 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
 
     // Open the rollback guard only after every descriptor has passed. From
     // this point, corrupt-cache removal, empty-blob synthesis, downloaded
-    // chunks, blobs, and replacement mappings are one ingest transaction.
+    // chunks, blobs, and replacement mappings are batched. The batch is
+    // committed and paused while waiting for downloads, so what a failed run
+    // did store stays: checked bytes under their own hash, there for a retry.
     let bulk = super::BulkTxn::begin(repo)?;
 
     // First, collect all missing chunk hashes across all blobs.
@@ -671,12 +673,13 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
     // transaction. Without it each store_chunk / store_blob /
     // store_blob_chunks is its own fsync'd commit (synchronous=FULL in WAL),
     // which is the dominant cost when cloning a repo with many files. The
-    // guard rolls the batch back if any step below errors out. For the R2
-    // path the transaction is open (but idle) across the network downloads —
-    // safe here because clone/pull is the sole writer on this connection.
+    // guard rolls the open batch back if any step below errors out.
     let mut bytes_since_flush: u64 = 0;
 
     if !all_missing_hashes.is_empty() {
+        // Other commands may write to this checkout's database while this one
+        // waits for the server.
+        bulk.pause()?;
         let mut dl_result = ChunkDownloadResponse {
             chunks: Vec::new(),
             batch_url: None,
@@ -838,6 +841,7 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
             });
         }
 
+        bulk.resume()?;
         for chunk_info in dl_result.chunks {
             let chunk_size = *all_missing_sizes.get(&chunk_info.hash).unwrap_or(&0) as u64;
 
@@ -919,6 +923,8 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
                 )));
             }
         }
+
+        bulk.pause()?;
 
         // Spawn the small-chunk batch requests now, BEFORE draining the
         // per-chunk GETs: the two pipelines are independent (disjoint chunk
@@ -1066,25 +1072,21 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
         }
 
         // Drain both pipelines concurrently, storing each chunk as it
-        // lands. Stores stay on this task (SQLite is single-writer here),
-        // so the shared flush counter only needs a `Cell`, not a lock.
+        // lands, in a batch of its own. Stores stay on this task (SQLite is
+        // single-writer here).
         // `tokio::join!` waits for BOTH drains even when one errors — the
         // errors are checked afterwards so no spawned task is left running
         // against a rolled-back transaction.
-        let bytes_cell = std::cell::Cell::new(bytes_since_flush);
-        let store_flushing = |arrived: Vec<Arrived>| -> Result<()> {
-            bytes_cell.set(bytes_cell.get() + store_arrived(repo, arrived)?);
-            if bytes_cell.get() >= BULK_FLUSH_BYTES {
-                bulk.flush()?;
-                bytes_cell.set(0);
-            }
-            Ok(())
+        let store_batch = |arrived: Vec<Arrived>| -> Result<()> {
+            bulk.resume()?;
+            store_arrived(repo, arrived)?;
+            bulk.pause()
         };
         let drain_large = async {
             while let Some(result) = join_set.join_next().await {
                 let (arrived, _permit) = result
                     .map_err(|e| OakError::Http(format!("Download task panicked: {e}")))??;
-                store_flushing(arrived)?;
+                store_batch(arrived)?;
             }
             Ok::<(), OakError>(())
         };
@@ -1092,7 +1094,7 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
             while let Some(res) = batch_set.join_next().await {
                 let (arrived, _permit) =
                     res.map_err(|e| OakError::Http(format!("Batch task panicked: {e}")))??;
-                store_flushing(arrived)?;
+                store_batch(arrived)?;
             }
             Ok::<(), OakError>(())
         };
@@ -1101,7 +1103,7 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
                 let (arrived, bytes, _permit) =
                     res.map_err(|e| OakError::Http(format!("Range task panicked: {e}")))??;
                 pb.inc(bytes);
-                store_flushing(arrived)?;
+                store_batch(arrived)?;
             }
             Ok::<(), OakError>(())
         };
@@ -1110,7 +1112,8 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
         large_res?;
         batch_res?;
         range_res?;
-        bytes_since_flush = bytes_cell.get();
+        bulk.resume()?;
+        bytes_since_flush = 0;
 
         // Integrity gate: every chunk we set out to download must now be in
         // local storage before we reassemble blobs from it. The batch endpoint

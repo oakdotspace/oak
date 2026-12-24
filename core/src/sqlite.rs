@@ -805,15 +805,61 @@ fn flatten_stored_tree(conn: &Connection, root: &Hash) -> Result<(Vec<ManifestEn
     Ok((entries, reads))
 }
 
+/// A group of writes that lands as one, opened by [`begin_write`]. Dropped
+/// without [`WriteTxn::commit`], it rolls back.
+enum WriteTxn<'c> {
+    /// Its own transaction.
+    Own(rusqlite::Transaction<'c>),
+    /// Part of a transaction already open on this connection, such as a
+    /// pull's bulk ingest, where SQLite refuses another `BEGIN`.
+    Nested(rusqlite::Savepoint<'c>),
+}
+
+impl std::ops::Deref for WriteTxn<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        match self {
+            WriteTxn::Own(tx) => tx,
+            WriteTxn::Nested(savepoint) => savepoint,
+        }
+    }
+}
+
+impl WriteTxn<'_> {
+    fn commit(self) -> Result<()> {
+        match self {
+            WriteTxn::Own(tx) => tx.commit(),
+            WriteTxn::Nested(savepoint) => savepoint.commit(),
+        }
+        .map_err(|e| OakError::Database(e.to_string()))
+    }
+}
+
+/// Start a group of writes, waiting for another process's write to finish.
+///
+/// The write lock is taken here, not at the first write. A transaction that
+/// reads first holds a snapshot, and once another process has written, SQLite
+/// can't turn that snapshot into a write: it fails at once with "database is
+/// locked", without waiting out the busy timeout. So hash and read files
+/// before calling this, not after.
+fn begin_write(conn: &mut Connection) -> Result<WriteTxn<'_>> {
+    if conn.is_autocommit() {
+        conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map(WriteTxn::Own)
+    } else {
+        conn.savepoint().map(WriteTxn::Nested)
+    }
+    .map_err(|e| OakError::Database(e.to_string()))
+}
+
 /// Apply a batch of stat-cache changes in one transaction.
 fn write_stat_cache(
     conn: &mut Connection,
     upserts: &[(String, StatCacheEntry)],
     removed: &[String],
 ) -> Result<()> {
-    let tx = conn
-        .transaction()
-        .map_err(|e| OakError::Database(e.to_string()))?;
+    let tx = begin_write(conn)?;
     {
         let mut upsert = tx
             .prepare(
@@ -845,7 +891,7 @@ fn write_stat_cache(
                 .map_err(|e| OakError::Database(e.to_string()))?;
         }
     }
-    tx.commit().map_err(|e| OakError::Database(e.to_string()))?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -1250,9 +1296,7 @@ impl SqliteRepository {
     /// working repository, where trees still name these blobs.
     pub fn delete_blob_rows(&self, hashes: &[Hash]) -> Result<usize> {
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn
-            .transaction()
-            .map_err(|e| OakError::Database(e.to_string()))?;
+        let tx = begin_write(&mut conn)?;
         let mut deleted = 0usize;
         {
             let mut stmt = tx
@@ -1264,7 +1308,7 @@ impl SqliteRepository {
                     .map_err(|e| OakError::Database(e.to_string()))?;
             }
         }
-        tx.commit().map_err(|e| OakError::Database(e.to_string()))?;
+        tx.commit()?;
         Ok(deleted)
     }
 
@@ -1273,9 +1317,7 @@ impl SqliteRepository {
     /// never for a working repository, where commits still name these trees.
     pub fn delete_tree_rows(&self, hashes: &[Hash]) -> Result<usize> {
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn
-            .transaction()
-            .map_err(|e| OakError::Database(e.to_string()))?;
+        let tx = begin_write(&mut conn)?;
         let mut deleted = 0usize;
         {
             let mut stmt = tx
@@ -1287,7 +1329,7 @@ impl SqliteRepository {
                     .map_err(|e| OakError::Database(e.to_string()))?;
             }
         }
-        tx.commit().map_err(|e| OakError::Database(e.to_string()))?;
+        tx.commit()?;
         Ok(deleted)
     }
 
@@ -1555,9 +1597,7 @@ impl SqliteRepository {
         observed_generation: i64,
     ) -> Result<bool> {
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn
-            .savepoint()
-            .map_err(|error| OakError::Database(error.to_string()))?;
+        let tx = begin_write(&mut conn)?;
         let generation = advance_description_generation(&tx)?;
         let fresh = tx
             .query_row(
@@ -1592,8 +1632,7 @@ impl SqliteRepository {
             ],
         )
         .map_err(|e| OakError::Database(e.to_string()))?;
-        tx.commit()
-            .map_err(|error| OakError::Database(error.to_string()))?;
+        tx.commit()?;
         Ok(fresh)
     }
 
@@ -1627,12 +1666,17 @@ impl SqliteRepository {
     /// [`Self::bulk_rollback`]. Single-writer only: the caller must not issue
     /// writes through another handle to the same database while the batch is
     /// open, or that write will silently join — and ride the fate of — this
-    /// transaction.
+    /// transaction. Other processes can't write while it is open either, so
+    /// [`Self::bulk_pause`] it before waiting on the network.
     pub fn bulk_begin(&self) -> Result<()> {
         let conn = self.conn.lock().unwrap();
-        conn.execute_batch("PRAGMA synchronous=NORMAL; BEGIN;")
-            .map_err(|e| OakError::Database(e.to_string()))?;
-        Ok(())
+        // Immediate for the reason given at `begin_write`: an ingest looks up
+        // what it already has before it stores anything.
+        conn.execute_batch("PRAGMA synchronous=NORMAL; BEGIN IMMEDIATE;")
+            .map_err(|e| {
+                let _ = conn.execute_batch("PRAGMA synchronous=FULL;");
+                OakError::Database(e.to_string())
+            })
     }
 
     /// Commit the current bulk batch and immediately open the next, so a long
@@ -1641,9 +1685,24 @@ impl SqliteRepository {
     /// next checkpoint.
     pub fn bulk_flush(&self) -> Result<()> {
         let conn = self.conn.lock().unwrap();
-        conn.execute_batch("COMMIT; BEGIN;")
+        conn.execute_batch("COMMIT; BEGIN IMMEDIATE;")
             .map_err(|e| OakError::Database(e.to_string()))?;
         Ok(())
+    }
+
+    /// Commit the current bulk batch and let other processes write until
+    /// [`Self::bulk_resume`], keeping the relaxed durability.
+    pub fn bulk_pause(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch("COMMIT;")
+            .map_err(|e| OakError::Database(e.to_string()))
+    }
+
+    /// Open the next bulk batch after [`Self::bulk_pause`].
+    pub fn bulk_resume(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE;")
+            .map_err(|e| OakError::Database(e.to_string()))
     }
 
     /// Commit the bulk transaction and restore full durability.
@@ -1659,7 +1718,10 @@ impl SqliteRepository {
     /// dangling transaction or a half-applied batch behind.
     pub fn bulk_rollback(&self) {
         if let Ok(conn) = self.conn.lock() {
-            let _ = conn.execute_batch("ROLLBACK; PRAGMA synchronous=FULL;");
+            // Fails harmlessly when no batch is open (paused, or a `BEGIN`
+            // that timed out).
+            let _ = conn.execute_batch("ROLLBACK;");
+            let _ = conn.execute_batch("PRAGMA synchronous=FULL;");
         }
     }
 
@@ -1787,9 +1849,7 @@ impl SqliteRepository {
         let mut trees_backfilled = 0u64;
         if !legacy_trees.is_empty() {
             let format = read_hash_format(&conn)?;
-            let tx = conn
-                .transaction()
-                .map_err(|e| OakError::Database(e.to_string()))?;
+            let tx = begin_write(&mut conn)?;
             for h in &legacy_trees {
                 let hash = Hash(h.clone());
                 let tree = read_tree_entries(&tx, &hash)?;
@@ -1807,7 +1867,7 @@ impl SqliteRepository {
                 .map_err(|e| OakError::Database(e.to_string()))?;
                 trees_backfilled += 1;
             }
-            tx.commit().map_err(|e| OakError::Database(e.to_string()))?;
+            tx.commit()?;
         }
 
         // 2. Drop tree_entries once every tree has content.
@@ -1842,9 +1902,7 @@ impl SqliteRepository {
 
         let mut blobs_recompressed = 0u64;
         if !raw_blobs.is_empty() {
-            let tx = conn
-                .transaction()
-                .map_err(|e| OakError::Database(e.to_string()))?;
+            let tx = begin_write(&mut conn)?;
             for h in &raw_blobs {
                 let content: Vec<u8> = tx
                     .query_row(
@@ -1863,7 +1921,7 @@ impl SqliteRepository {
                     blobs_recompressed += 1;
                 }
             }
-            tx.commit().map_err(|e| OakError::Database(e.to_string()))?;
+            tx.commit()?;
         }
 
         // 4. VACUUM (must run outside any transaction) to reclaim freed pages.
@@ -1883,11 +1941,7 @@ impl SqliteRepository {
     /// from a skewed server and the client re-chunks the repaired plaintext.
     pub fn replace_blob_chunks(&self, blob_hash: &Hash, chunks: &[ChunkInfo]) -> Result<()> {
         let mut conn = self.conn.lock().unwrap();
-        // Savepoint, not `transaction()`: pull ingest calls this inside an
-        // already-open `BulkTxn` (same rationale as `store_tree`).
-        let tx = conn
-            .savepoint()
-            .map_err(|e| OakError::Database(e.to_string()))?;
+        let tx = begin_write(&mut conn)?;
         tx.execute(
             "DELETE FROM blob_chunks WHERE blob_hash = ?1",
             params![blob_hash.as_str()],
@@ -1906,7 +1960,7 @@ impl SqliteRepository {
             )
             .map_err(|e| OakError::Database(e.to_string()))?;
         }
-        tx.commit().map_err(|e| OakError::Database(e.to_string()))?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1923,15 +1977,32 @@ impl SqliteRepository {
         Ok(())
     }
 
+    /// Insert encoded blobs in one transaction; nothing to do for none.
+    fn insert_blob_rows(&self, rows: &[EncodedRow]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = begin_write(&mut conn)?;
+        {
+            let mut stmt = tx
+                .prepare(BLOB_INSERT_SQL)
+                .map_err(|e| OakError::Database(e.to_string()))?;
+            for row in rows {
+                stmt.execute(params![row.hash.as_str(), row.stored, row.size, row.codec])
+                    .map_err(|e| OakError::Database(e.to_string()))?;
+            }
+        }
+        tx.commit()
+    }
+
     /// Store `trees` (skipping ones already present), insert `commit` with
     /// its file rows, and point the commit's branch and the legacy head at
     /// it — all in one transaction. With `require_root`, refuses a commit
     /// whose root tree is neither in `trees` nor already stored.
     fn publish_commit(&self, commit: &Commit, trees: &[Tree], require_root: bool) -> Result<()> {
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn
-            .transaction()
-            .map_err(|e| OakError::Database(e.to_string()))?;
+        let tx = begin_write(&mut conn)?;
 
         for tree in trees {
             let already_present: bool = tx
@@ -2014,7 +2085,7 @@ impl SqliteRepository {
         )
         .map_err(|e| OakError::Database(e.to_string()))?;
 
-        tx.commit().map_err(|e| OakError::Database(e.to_string()))?;
+        tx.commit()?;
         Ok(())
     }
 }
@@ -2318,7 +2389,13 @@ impl Drop for BulkImporter {
 
 /// How much blob content a [`Repository::put_blob_sources`] pipeline may hold
 /// in memory at once (in-flight reads plus rows queued for insert).
-const BLOB_BATCH_BUDGET_BYTES: i64 = 64 * 1024 * 1024;
+const BLOB_BATCH_BUDGET_BYTES: i64 = 48 * 1024 * 1024;
+
+/// How much encoded content the pipeline gathers before inserting it, in one
+/// transaction. The rows are gathered first so the write lock is held only
+/// for the inserts, never while the next files are read and hashed: other
+/// `oak` processes get a turn between batches.
+const BLOB_INSERT_BATCH_BYTES: usize = 16 * 1024 * 1024;
 
 /// Below this much total hinted content, `put_blob_sources` skips the
 /// streaming pipeline and stores the batch as one fused parallel pass plus a
@@ -2341,6 +2418,32 @@ pub struct EncodedBlob {
 
 const BLOB_INSERT_SQL: &str =
     "INSERT OR IGNORE INTO blobs (hash, content, size, codec) VALUES (?1, ?2, ?3, ?4)";
+
+/// A file read, hashed and encoded, ready to insert into `blobs`.
+struct EncodedRow {
+    hash: Hash,
+    stored: Vec<u8>,
+    size: i64,
+    codec: i64,
+}
+
+impl EncodedRow {
+    fn read(source: BlobSource) -> Result<Self> {
+        let blob = Blob::new((source.read)()?);
+        let size = blob.size as i64;
+        let (encoded, codec) = encode_blob(&blob.content)?;
+        let stored = match encoded {
+            std::borrow::Cow::Owned(stored) => stored,
+            std::borrow::Cow::Borrowed(_) => blob.content,
+        };
+        Ok(EncodedRow {
+            hash: blob.hash,
+            stored,
+            size,
+            codec,
+        })
+    }
+}
 
 /// What a source counts against the byte budget: its hinted size clamped to
 /// the whole budget (so an oversized file is admitted alone rather than
@@ -2433,53 +2536,30 @@ impl Repository for SqliteRepository {
             .map(source_charge)
             .fold(0i64, |acc, charge| acc.saturating_add(charge));
         if total_hinted <= BLOB_STREAMING_THRESHOLD_BYTES {
-            let rows: Vec<(Hash, Vec<u8>, i64, i64)> = sources
+            let rows = sources
                 .into_par_iter()
-                .map(|source| -> Result<(Hash, Vec<u8>, i64, i64)> {
-                    let blob = Blob::new((source.read)()?);
-                    let size = blob.size as i64;
-                    let (encoded, codec) = encode_blob(&blob.content)?;
-                    let stored = match encoded {
-                        std::borrow::Cow::Owned(v) => v,
-                        std::borrow::Cow::Borrowed(_) => blob.content,
-                    };
-                    Ok((blob.hash, stored, size, codec))
-                })
+                .map(EncodedRow::read)
                 .collect::<Result<Vec<_>>>()?;
-
-            let mut conn = self.conn.lock().unwrap();
-            let tx = conn
-                .transaction()
-                .map_err(|e| OakError::Database(e.to_string()))?;
-            {
-                let mut stmt = tx
-                    .prepare(BLOB_INSERT_SQL)
-                    .map_err(|e| OakError::Database(e.to_string()))?;
-                for (hash, stored, size, codec) in &rows {
-                    stmt.execute(params![hash.as_str(), stored, size, codec])
-                        .map_err(|e| OakError::Database(e.to_string()))?;
-                }
-            }
-            tx.commit().map_err(|e| OakError::Database(e.to_string()))?;
-            return Ok(rows.into_iter().map(|(hash, _, _, _)| hash).collect());
+            self.insert_blob_rows(&rows)?;
+            return Ok(rows.into_iter().map(|row| row.hash).collect());
         }
 
         // Big batch: pipeline, not phases. Rayon workers read + hash + encode
         // each source fused per blob (so one file's read overlaps another's
         // BLAKE3/zstd) and stream finished rows over a channel to this
-        // thread, which inserts them all inside ONE transaction. There is no
-        // all-read or all-hash barrier anywhere: with a few large files the
-        // insert of the first overlaps the hash of the last, and with
-        // thousands of files the inserts run continuously behind the hashing
-        // instead of after it.
+        // thread, which inserts them a batch at a time. There is no all-read
+        // or all-hash barrier anywhere: with a few large files the insert of
+        // the first overlaps the hash of the last, and with thousands of files
+        // the inserts run behind the hashing instead of after it. A failure
+        // can leave earlier batches stored; they are named by their content,
+        // so a retry reuses them.
         //
-        // Memory is bounded by `BLOB_BATCH_BUDGET_BYTES`: a worker admits a
-        // source's charge (see `source_charge`) before reading it, and the
-        // charge is released only after the row has been inserted and dropped.
+        // Memory is bounded by `BLOB_BATCH_BUDGET_BYTES` plus one batch: a
+        // worker admits a source's charge (see `source_charge`) before reading
+        // it, and this thread releases it as below.
         let n = sources.len();
         let budget = ByteBudget::new(BLOB_BATCH_BUDGET_BYTES);
-        type Row = (usize, Hash, Vec<u8>, i64, i64, i64);
-        let (sender, receiver) = std::sync::mpsc::channel::<Row>();
+        let (sender, receiver) = std::sync::mpsc::channel::<(usize, EncodedRow, i64)>();
 
         let mut hashes: Vec<Option<Hash>> = Vec::with_capacity(n);
         hashes.resize_with(n, || None);
@@ -2493,41 +2573,39 @@ impl Repository for SqliteRepository {
                     .try_for_each(|(idx, source)| -> Result<()> {
                         let charge = source_charge(&source);
                         budget_ref.acquire(charge);
-                        let blob = Blob::new((source.read)()?);
-                        let size = blob.size as i64;
-                        let (encoded, codec) = encode_blob(&blob.content)?;
-                        let stored = match encoded {
-                            std::borrow::Cow::Owned(v) => v,
-                            std::borrow::Cow::Borrowed(_) => blob.content,
-                        };
-                        sender
-                            .send((idx, blob.hash, stored, size, codec, charge))
-                            .map_err(|_| {
-                                OakError::Database("blob batch insert aborted".to_string())
-                            })
+                        let row = EncodedRow::read(source)?;
+                        sender.send((idx, row, charge)).map_err(|_| {
+                            OakError::Database("blob batch insert aborted".to_string())
+                        })
                     })
             });
 
             let consumer_result = (|| -> Result<()> {
-                let mut conn = self.conn.lock().unwrap();
-                let tx = conn
-                    .transaction()
-                    .map_err(|e| OakError::Database(e.to_string()))?;
-                {
-                    let mut stmt = tx
-                        .prepare(BLOB_INSERT_SQL)
-                        .map_err(|e| OakError::Database(e.to_string()))?;
-                    for (idx, hash, stored, size, codec, charge) in &receiver {
-                        let inserted = stmt
-                            .execute(params![hash.as_str(), stored, size, codec])
-                            .map_err(|e| OakError::Database(e.to_string()));
-                        drop(stored);
+                let mut batch: Vec<EncodedRow> = Vec::new();
+                let mut batch_bytes = 0;
+                for (idx, row, charge) in &receiver {
+                    // A gathered row must give its budget back before the
+                    // insert: a large file waits for the whole budget, and no
+                    // later row may be coming to fill the batch. One that
+                    // fills the batch alone is inserted right here, so it
+                    // keeps its charge until it is dropped.
+                    let alone = row.stored.len() >= BLOB_INSERT_BATCH_BYTES;
+                    if !alone {
                         budget_ref.release(charge);
-                        inserted?;
-                        hashes[idx] = Some(hash);
+                    }
+                    hashes[idx] = Some(row.hash.clone());
+                    batch_bytes += row.stored.len();
+                    batch.push(row);
+                    if batch_bytes >= BLOB_INSERT_BATCH_BYTES {
+                        self.insert_blob_rows(&batch)?;
+                        batch.clear();
+                        batch_bytes = 0;
+                    }
+                    if alone {
+                        budget_ref.release(charge);
                     }
                 }
-                tx.commit().map_err(|e| OakError::Database(e.to_string()))
+                self.insert_blob_rows(&batch)
             })();
 
             // Teardown for the error path: this thread is the only budget
@@ -2636,19 +2714,11 @@ impl Repository for SqliteRepository {
 
     fn store_tree(&self, tree: &Tree) -> Result<()> {
         let mut conn = self.conn.lock().unwrap();
-        // Use a savepoint, not `transaction()`: clone/pull ingest calls this
-        // inside an already-open bulk transaction (`BulkTxn`), and SQLite
-        // rejects a nested `BEGIN` ("cannot start a transaction within a
-        // transaction"). A savepoint nests cleanly inside the bulk txn and, when
-        // there's no outer transaction (a standalone call), still commits on its
-        // own — so these writes stay atomic in both cases.
-        let tx = conn
-            .savepoint()
-            .map_err(|e| OakError::Database(e.to_string()))?;
+        let tx = begin_write(&mut conn)?;
 
         insert_tree_row(&tx, tree)?;
 
-        tx.commit().map_err(|e| OakError::Database(e.to_string()))?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -2766,12 +2836,7 @@ impl Repository for SqliteRepository {
     fn put_tree(&self, entries: Vec<ManifestEntry>) -> Result<Hash> {
         let built = crate::build_tree(&self.encode_entries(entries)?)?;
         let mut conn = self.conn.lock().unwrap();
-        // Savepoint, not `transaction()`: clone/pull ingest can call this
-        // while a bulk transaction is already open, and standalone tree writes
-        // still need this block to be all-or-nothing.
-        let tx = conn
-            .savepoint()
-            .map_err(|e| OakError::Database(e.to_string()))?;
+        let tx = begin_write(&mut conn)?;
 
         for tree in &built.trees {
             let already_present: bool = tx
@@ -2788,7 +2853,7 @@ impl Repository for SqliteRepository {
             insert_tree_row(&tx, tree)?;
         }
 
-        tx.commit().map_err(|e| OakError::Database(e.to_string()))?;
+        tx.commit()?;
         Ok(built.root_hash)
     }
 
@@ -2824,9 +2889,7 @@ impl Repository for SqliteRepository {
 
     fn store_branch(&self, branch: &Branch) -> Result<()> {
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn
-            .savepoint()
-            .map_err(|error| OakError::Database(error.to_string()))?;
+        let tx = begin_write(&mut conn)?;
         let generation = advance_description_generation(&tx)?;
         tx.execute(
             "INSERT OR IGNORE INTO branches (name, description, parent_branch, status, close_reason, created_at, description_generation) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -2842,7 +2905,6 @@ impl Repository for SqliteRepository {
         )
         .map_err(|e| OakError::Database(e.to_string()))?;
         tx.commit()
-            .map_err(|error| OakError::Database(error.to_string()))
     }
 
     fn get_branch(&self, name: &str) -> Result<Option<Branch>> {
@@ -2955,9 +3017,7 @@ impl Repository for SqliteRepository {
 
     fn update_branch_description(&self, name: &str, description: &str) -> Result<()> {
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn
-            .savepoint()
-            .map_err(|error| OakError::Database(error.to_string()))?;
+        let tx = begin_write(&mut conn)?;
         let generation = advance_description_generation(&tx)?;
         tx.execute(
             "UPDATE branches SET description = ?1, description_generation = ?3 WHERE name = ?2",
@@ -2965,14 +3025,11 @@ impl Repository for SqliteRepository {
         )
         .map_err(|e| OakError::Database(e.to_string()))?;
         tx.commit()
-            .map_err(|error| OakError::Database(error.to_string()))
     }
 
     fn edit_branch_description(&self, name: &str, description: &str) -> Result<()> {
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn
-            .savepoint()
-            .map_err(|error| OakError::Database(error.to_string()))?;
+        let tx = begin_write(&mut conn)?;
         let generation = advance_description_generation(&tx)?;
         tx.execute(
             "UPDATE branches SET description = ?1, description_pending = 1, description_generation = ?3 WHERE name = ?2",
@@ -2980,7 +3037,6 @@ impl Repository for SqliteRepository {
         )
         .map_err(|error| OakError::Database(error.to_string()))?;
         tx.commit()
-            .map_err(|error| OakError::Database(error.to_string()))
     }
 
     fn description_publication_generation(&self) -> Result<Option<i64>> {
@@ -2994,9 +3050,7 @@ impl Repository for SqliteRepository {
         generation: Option<i64>,
     ) -> Result<()> {
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn
-            .savepoint()
-            .map_err(|error| OakError::Database(error.to_string()))?;
+        let tx = begin_write(&mut conn)?;
         // Publication changes which remote responses are safe to reconcile,
         // even when the text itself did not change. Fence fetches that began
         // before this acknowledgment, including while the POST was in flight.
@@ -3007,7 +3061,6 @@ impl Repository for SqliteRepository {
         )
         .map_err(|error| OakError::Database(error.to_string()))?;
         tx.commit()
-            .map_err(|error| OakError::Database(error.to_string()))
     }
 
     fn rename_branch(&self, old_name: &str, new_name: &str) -> Result<()> {
@@ -3025,12 +3078,7 @@ impl Repository for SqliteRepository {
         }
 
         let mut conn = self.conn.lock().unwrap();
-        // Savepoint, not `transaction()`: pull publishes branch renames inside
-        // an already-open write transaction, while standalone branch rename
-        // still needs this block to be all-or-nothing.
-        let tx = conn
-            .savepoint()
-            .map_err(|e| OakError::Database(e.to_string()))?;
+        let tx = begin_write(&mut conn)?;
 
         let exists: bool = tx
             .query_row(
@@ -3093,15 +3141,13 @@ impl Repository for SqliteRepository {
         tx.execute("DELETE FROM branches WHERE name = ?1", params![old_name])
             .map_err(|e| OakError::Database(e.to_string()))?;
 
-        tx.commit().map_err(|e| OakError::Database(e.to_string()))?;
+        tx.commit()?;
         Ok(())
     }
 
     fn delete_branch(&self, name: &str) -> Result<()> {
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn
-            .transaction()
-            .map_err(|e| OakError::Database(e.to_string()))?;
+        let tx = begin_write(&mut conn)?;
         tx.execute(
             "DELETE FROM branch_heads WHERE branch_name = ?1",
             params![name],
@@ -3109,7 +3155,7 @@ impl Repository for SqliteRepository {
         .map_err(|e| OakError::Database(e.to_string()))?;
         tx.execute("DELETE FROM branches WHERE name = ?1", params![name])
             .map_err(|e| OakError::Database(e.to_string()))?;
-        tx.commit().map_err(|e| OakError::Database(e.to_string()))?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -3169,9 +3215,7 @@ impl Repository for SqliteRepository {
         seed_head: &Hash,
     ) -> Result<()> {
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn
-            .transaction()
-            .map_err(|e| OakError::Database(e.to_string()))?;
+        let tx = begin_write(&mut conn)?;
         let generation = advance_description_generation(&tx)?;
 
         tx.execute(
@@ -3208,7 +3252,7 @@ impl Repository for SqliteRepository {
         )
         .map_err(|e| OakError::Database(e.to_string()))?;
 
-        tx.commit().map_err(|e| OakError::Database(e.to_string()))?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -3216,13 +3260,7 @@ impl Repository for SqliteRepository {
 
     fn store_commit(&self, commit: &Commit) -> Result<()> {
         let mut conn = self.conn.lock().unwrap();
-        // Savepoint rather than `transaction()` for the same reason as
-        // `store_tree`: clone/pull's `store_pull_response` calls this inside an
-        // open `BulkTxn`, where a nested `BEGIN` would error. A savepoint nests
-        // there and still commits standalone.
-        let tx = conn
-            .savepoint()
-            .map_err(|e| OakError::Database(e.to_string()))?;
+        let tx = begin_write(&mut conn)?;
 
         let inserted = tx
             .execute(
@@ -3264,7 +3302,7 @@ impl Repository for SqliteRepository {
             }
         }
 
-        tx.commit().map_err(|e| OakError::Database(e.to_string()))?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -6369,6 +6407,178 @@ mod tests {
         writer.join().unwrap();
         importer.finish().unwrap();
         assert!(repo.get_manifest(&tree).unwrap().is_some());
+    }
+
+    thread_local! {
+        /// The other process of [`while_another_process_writes`], and how
+        /// often its lock was waited for.
+        static WRITER: std::cell::RefCell<(Option<Connection>, u32)> =
+            const { std::cell::RefCell::new((None, 0)) };
+    }
+
+    /// Run `write` while another connection holds the write lock, which it
+    /// gives up only once `write` waits for it. SQLite asks the busy handler
+    /// exactly when a connection may wait, so there is no timing here: a
+    /// write that can't wait fails.
+    fn while_another_process_writes<T>(
+        repo: &SqliteRepository,
+        write: impl FnOnce() -> Result<T>,
+    ) -> T {
+        let other = Connection::open(repo.database_path().unwrap()).unwrap();
+        other
+            .execute_batch(
+                "BEGIN IMMEDIATE;
+                 INSERT OR REPLACE INTO metadata (key, value) VALUES ('other', 'x');",
+            )
+            .unwrap();
+        WRITER.with(|writer| *writer.borrow_mut() = (Some(other), 0));
+        repo.conn
+            .lock()
+            .unwrap()
+            .busy_handler(Some(|_| {
+                WRITER.with(|writer| {
+                    let mut writer = writer.borrow_mut();
+                    writer.1 += 1;
+                    if let Some(other) = writer.0.take() {
+                        other.execute_batch("COMMIT;").unwrap();
+                    }
+                });
+                true
+            }))
+            .unwrap();
+        let value = write().expect("waits for the other process");
+        let (_, waits) = WRITER.with(|writer| writer.take());
+        assert_eq!(waits, 1, "the other process really was in the way");
+        value
+    }
+
+    /// Writes that look something up first wait for another process's write
+    /// like any other, instead of failing at once with "database is locked"
+    /// (as `oak commit` did beside `oak desc`).
+    #[test]
+    fn writes_that_read_first_wait_for_another_process() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        let entry = |content: &str| ManifestEntry {
+            path: "a.txt".to_string(),
+            blob_hash: crate::hash_string(content),
+            mode: FileMode::Regular,
+        };
+
+        while_another_process_writes(&repo, || repo.put_tree(vec![entry("0")]));
+        let commit = while_another_process_writes(&repo, || {
+            repo.put_commit_and_advance_refs(
+                "work".to_string(),
+                None,
+                None,
+                vec![entry("a")],
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                Vec::new(),
+            )
+        });
+        assert_eq!(repo.get_branch_head("work").unwrap(), Some(commit));
+
+        let edited = crate::build_tree(&[entry("b")]).unwrap();
+        let commit = while_another_process_writes(&repo, || {
+            repo.put_tree_commit_and_advance_refs(
+                "work".to_string(),
+                None,
+                None,
+                edited.root_hash.clone(),
+                &edited.trees,
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                Vec::new(),
+            )
+        });
+        assert_eq!(repo.get_head().unwrap(), Some(commit.clone()));
+
+        repo.store_branch(&Branch::new("work".to_string(), None, None))
+            .unwrap();
+        while_another_process_writes(&repo, || repo.rename_branch("work", "renamed"));
+        assert_eq!(repo.get_branch_head("renamed").unwrap(), Some(commit));
+
+        // An ingest looks up what it has before it stores the rest.
+        let chunk = hash_bytes(b"chunk");
+        while_another_process_writes(&repo, || {
+            repo.bulk_begin()?;
+            assert!(!repo.has_chunk(&chunk)?);
+            repo.store_chunk(&chunk, b"chunk")?;
+            repo.bulk_commit()
+        });
+        assert!(repo.has_chunk(&chunk).unwrap());
+    }
+
+    #[test]
+    fn a_paused_bulk_batch_lets_others_write_and_ends_durable() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("oak.db");
+        let repo = SqliteRepository::open(&path).unwrap();
+        let other = SqliteRepository::open(&path).unwrap();
+        let (first, second) = (hash_bytes(b"first"), hash_bytes(b"second"));
+        let synchronous = || -> i64 {
+            let conn = repo.conn.lock().unwrap();
+            conn.query_row("PRAGMA synchronous", [], |row| row.get(0))
+                .unwrap()
+        };
+
+        repo.bulk_begin().unwrap();
+        repo.store_chunk(&first, b"first").unwrap();
+        repo.bulk_pause().unwrap();
+        other.set_metadata(MetadataKey::RepoOwner, "acme").unwrap();
+        repo.bulk_resume().unwrap();
+        assert!(!repo.has_chunk(&second).unwrap());
+        repo.store_chunk(&second, b"second").unwrap();
+        repo.bulk_commit().unwrap();
+        assert!(other.has_chunk(&first).unwrap() && other.has_chunk(&second).unwrap());
+
+        // Given up while paused: nothing to roll back, but the relaxed
+        // durability must not outlive the ingest.
+        repo.bulk_begin().unwrap();
+        repo.bulk_pause().unwrap();
+        repo.bulk_rollback();
+        assert_eq!(synchronous(), 2);
+    }
+
+    /// The write lock isn't held while the rest of a large batch is read: the
+    /// second file's read finds the first already committed, and can write.
+    #[test]
+    fn a_large_blob_batch_lets_others_write_between_inserts() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("oak.db");
+        let repo = SqliteRepository::open(&path).unwrap();
+        let other = SqliteRepository::open(&path).unwrap();
+        // Incompressible, so it is an insert batch of its own.
+        let mut large = Vec::with_capacity(BLOB_INSERT_BATCH_BYTES + 32);
+        let mut block = *blake3::hash(b"seed").as_bytes();
+        while large.len() < BLOB_INSERT_BATCH_BYTES {
+            large.extend_from_slice(&block);
+            block = *blake3::hash(&block).as_bytes();
+        }
+        let large_hash = hash_bytes(&large);
+        let expected = large_hash.clone();
+        let hashes = repo
+            .put_blob_sources(vec![
+                BlobSource::new(Some(large.len() as u64), move || Ok(large)),
+                BlobSource::new(Some(1), move || {
+                    // Not a race: this only ever gives up when the first file
+                    // can't be committed before this one is read.
+                    let give_up = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                    while !other.has_blob(&large_hash)? {
+                        if std::time::Instant::now() > give_up {
+                            return Err(OakError::Database("held for the whole batch".into()));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    other.set_metadata(MetadataKey::RepoOwner, "acme")?;
+                    Ok(b"x".to_vec())
+                }),
+            ])
+            .unwrap();
+        assert_eq!(hashes, [expected, hash_bytes(b"x")]);
     }
 
     #[test]

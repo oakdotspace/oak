@@ -593,7 +593,7 @@ async fn test_blob_mapping_rejects_wrong_initial_offset_before_download_or_write
 }
 
 #[tokio::test]
-async fn test_blob_mapping_size_failure_rolls_back_prior_blob_and_chunks() {
+async fn test_blob_mapping_size_failure_rolls_back_prior_blob() {
     let temp = TempDir::new().unwrap();
     init_repo(temp.path());
     let repo = open_repo(temp.path());
@@ -654,7 +654,8 @@ async fn test_blob_mapping_size_failure_rolls_back_prior_blob_and_chunks() {
             "no blob may survive rollback"
         );
         assert!(repo.get_blob_chunks(hash).unwrap().is_none());
-        assert!(repo.get_chunk(hash).unwrap().is_none());
+        // A downloaded chunk may stay, for a retry: its bytes match its hash,
+        // and nothing refers to it.
     }
 }
 

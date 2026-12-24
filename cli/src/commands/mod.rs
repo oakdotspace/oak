@@ -44,6 +44,18 @@ impl<'a> BulkTxn<'a> {
         self.repo.bulk_flush()
     }
 
+    /// Commit the current batch and let other `oak` processes write until
+    /// [`BulkTxn::resume`]. For the time spent waiting on the network, which
+    /// must not hold up a commit in the same checkout.
+    pub fn pause(&self) -> Result<()> {
+        self.repo.bulk_pause()
+    }
+
+    /// Open the next batch after [`BulkTxn::pause`].
+    pub fn resume(&self) -> Result<()> {
+        self.repo.bulk_resume()
+    }
+
     /// Commit the transaction and restore full durability. Consumes the guard
     /// so a clean path doesn't roll back on drop.
     pub fn commit(mut self) -> Result<()> {
