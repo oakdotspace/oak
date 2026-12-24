@@ -15,11 +15,6 @@
 -- PRAGMA gating and "new_X / drop X / rename new_X -> X" pattern as
 -- 0002_relax_commits_parent_hash_fk.
 
-PRAGMA foreign_keys = OFF;
-PRAGMA legacy_alter_table = ON;
-
-BEGIN;
-
 CREATE TABLE new_blob_chunks (
     blob_hash TEXT NOT NULL,
     chunk_hash TEXT NOT NULL,
@@ -32,8 +27,3 @@ INSERT INTO new_blob_chunks (blob_hash, chunk_hash, chunk_index, offset, size)
     SELECT blob_hash, chunk_hash, chunk_index, offset, size FROM blob_chunks;
 DROP TABLE blob_chunks;
 ALTER TABLE new_blob_chunks RENAME TO blob_chunks;
-
-COMMIT;
-
-PRAGMA legacy_alter_table = OFF;
-PRAGMA foreign_keys = ON;

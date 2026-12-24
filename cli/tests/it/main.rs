@@ -44,6 +44,7 @@ mod materialize;
 mod merge_json_framing;
 mod metadata_sync_outcomes;
 mod name_completion;
+mod older_stores;
 mod pages_site;
 mod paused_pull;
 mod pinned_detached_clone;

@@ -336,6 +336,55 @@ fn legacy_home_files_move_to_the_config_dir() {
     assert!(!legacy.exists(), "empty ~/.oak should be removed");
 }
 
+// The login an older version saved still signs the user in, however many
+// commands look for it first, and stays readable by them alone.
+#[cfg(unix)]
+#[test]
+fn a_login_in_the_legacy_home_moves_once_and_still_works() {
+    use std::os::unix::fs::PermissionsExt;
+    for _ in 0..5 {
+        let home = tempfile::TempDir::new().unwrap();
+        let legacy = home.path().join(".oak");
+        std::fs::create_dir_all(&legacy).unwrap();
+        let login = r#"[{"server":"http://127.0.0.1:9","token":"t","username":"someone"}]"#;
+        std::fs::write(legacy.join("credentials"), login).unwrap();
+        std::fs::set_permissions(
+            legacy.join("credentials"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+
+        let commands: Vec<_> = (0..4)
+            .map(|_| {
+                Command::new(env!("CARGO_BIN_EXE_oak"))
+                    .current_dir(home.path())
+                    .env("HOME", home.path())
+                    .env_remove("XDG_CONFIG_HOME")
+                    .env_remove("OAK_API_KEY")
+                    .env("OAK_REMOTE", "http://127.0.0.1:9")
+                    .env("OAK_NO_UPDATE_CHECK", "1")
+                    .args(["auth", "status", "--json"])
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        for command in commands {
+            let status = json(&command.wait_with_output().unwrap());
+            assert_eq!(
+                status["credential"]["stored_username"], "someone",
+                "{status}"
+            );
+        }
+        let moved = home.path().join(".config/oak/credentials");
+        assert_eq!(std::fs::read_to_string(&moved).unwrap(), login);
+        let mode = std::fs::metadata(&moved).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert!(!legacy.exists());
+    }
+}
+
 // Anything else in ~/.oak stays where it is, and a file already in the new
 // place wins over a stale copy in the old one.
 #[cfg(unix)]

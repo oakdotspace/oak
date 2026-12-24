@@ -7,11 +7,6 @@
 -- a metadata cache of the server's snapshot, and `LocalRelease::commit_hash` is
 -- documented as possibly absent locally; readers that need the commit look it
 -- up and skip the tag when it is missing (`export_tags`).
---
--- Unlike 0002 and 0009 this does not touch `PRAGMA foreign_keys`. No table
--- references `tags`, so the rebuild can't trip enforcement, and leaving the
--- pragma alone keeps a relaxed connection (`open_relaxed`) relaxed.
-BEGIN;
 
 CREATE TABLE new_tags (
     name TEXT PRIMARY KEY,
@@ -32,5 +27,3 @@ INSERT INTO new_tags (name, commit_hash, created_at, title, notes, is_prerelease
            finalized, published_at, created_by, revision, synced FROM tags;
 DROP TABLE tags;
 ALTER TABLE new_tags RENAME TO tags;
-
-COMMIT;

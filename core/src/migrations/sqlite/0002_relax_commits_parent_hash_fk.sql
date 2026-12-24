@@ -18,11 +18,6 @@
 -- Same PRAGMA gating and "new_X / drop X / rename new_X -> X" pattern as
 -- 0001_relax_branch_fks_and_message.
 
-PRAGMA foreign_keys = OFF;
-PRAGMA legacy_alter_table = ON;
-
-BEGIN;
-
 CREATE TABLE new_commits (
     hash TEXT PRIMARY KEY,
     branch_name TEXT NOT NULL,
@@ -40,8 +35,3 @@ ALTER TABLE new_commits RENAME TO commits;
 CREATE INDEX idx_commits_branch ON commits(branch_name);
 CREATE INDEX idx_commits_parent ON commits(parent_hash);
 CREATE INDEX idx_commits_timestamp ON commits(timestamp);
-
-COMMIT;
-
-PRAGMA legacy_alter_table = OFF;
-PRAGMA foreign_keys = ON;

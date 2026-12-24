@@ -12,7 +12,9 @@
 -- baseline still have the strict constraints and need this fix-up.
 --
 -- SQLite can't ALTER a column to drop a NOT NULL or FK constraint, so we
--- rebuild each affected table. Two PRAGMAs gate the rebuild:
+-- rebuild each affected table. The runner sets two PRAGMAs around the
+-- transaction every migration runs in, because SQLite ignores the first inside
+-- one:
 --
 --   foreign_keys=OFF: stops DROP from firing ON-DELETE actions for the
 --     (about-to-be-dangling) child FKs.
@@ -26,11 +28,6 @@
 -- https://sqlite.org/lang_altertable.html#otheralter, which avoids
 -- renaming the original tables at all and so doesn't depend on the
 -- legacy_alter_table semantics. The PRAGMA is set defensively anyway.
-
-PRAGMA foreign_keys = OFF;
-PRAGMA legacy_alter_table = ON;
-
-BEGIN;
 
 -- commits: drop FK on branch_name -> branches(name); keep parent_hash FK;
 -- make message nullable.
@@ -76,8 +73,3 @@ INSERT INTO new_branches (name, description, parent_branch, status, created_at)
     SELECT name, description, parent_branch, status, created_at FROM branches;
 DROP TABLE branches;
 ALTER TABLE new_branches RENAME TO branches;
-
-COMMIT;
-
-PRAGMA legacy_alter_table = OFF;
-PRAGMA foreign_keys = ON;

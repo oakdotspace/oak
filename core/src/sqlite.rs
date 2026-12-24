@@ -1,5 +1,7 @@
 use rusqlite::{params, Connection, OptionalExtension};
 pub mod file_inspect;
+#[cfg(test)]
+mod upgrade_tests;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -163,13 +165,12 @@ impl ReaderPool {
     }
 }
 
-/// One row per migration. Mirrors the structure on the postgres side. New
-/// migrations append to `MIGRATIONS` below; existing entries are immutable
-/// once shipped.
+/// One row per migration. New migrations append to `MIGRATIONS` below; what an
+/// existing entry does is immutable once shipped. The SQL never opens a
+/// transaction or sets a pragma: [`apply_migrations`] does both.
 struct Migration {
     version: &'static str,
     sql: &'static str,
-    required: bool,
 }
 
 /// Canonical ordering of migrations. Migrations 001..011 were squashed into
@@ -180,104 +181,89 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: "0000_baseline",
         sql: MIGRATION_BASELINE,
-        required: true,
     },
     Migration {
         version: "0001_relax_branch_fks_and_message",
         sql: MIGRATION_0001_RELAX_BRANCH_FKS_AND_MESSAGE,
-        required: true,
     },
     Migration {
         version: "0002_relax_commits_parent_hash_fk",
         sql: MIGRATION_0002_RELAX_COMMITS_PARENT_HASH_FK,
-        required: true,
     },
     Migration {
         version: "0003_stat_cache",
         sql: MIGRATION_0003_STAT_CACHE,
-        required: true,
     },
     Migration {
         version: "0004_stat_cache_ctime",
         sql: MIGRATION_0004_STAT_CACHE_CTIME,
-        required: true,
     },
     Migration {
         version: "0005_merge_parent_index",
         sql: MIGRATION_0005_MERGE_PARENT_INDEX,
-        required: true,
     },
     Migration {
         version: "0006_drop_redundant_tree_entries_index",
         sql: MIGRATION_0006_DROP_REDUNDANT_TREE_ENTRIES_INDEX,
-        required: true,
     },
     Migration {
         version: "0007_blobs_codec",
         sql: MIGRATION_0007_BLOBS_CODEC,
-        required: true,
     },
     Migration {
         version: "0008_trees_content",
         sql: MIGRATION_0008_TREES_CONTENT,
-        required: true,
     },
     Migration {
         version: "0009_relax_blob_chunks_fk",
         sql: MIGRATION_0009_RELAX_BLOB_CHUNKS_FK,
-        required: true,
     },
     Migration {
         version: "0010_branch_close_reason",
         sql: MIGRATION_0010_BRANCH_CLOSE_REASON,
-        required: true,
     },
     Migration {
         version: "0011_serve_mapping_proofs",
         sql: MIGRATION_0011_SERVE_MAPPING_PROOFS,
-        required: true,
     },
     Migration {
         version: "0012_pending_branch_description",
         sql: include_str!("migrations/sqlite/0012_pending_branch_description.sql"),
-        required: true,
     },
     Migration {
         version: "0013_branch_description_generation",
         sql: include_str!("migrations/sqlite/0013_branch_description_generation.sql"),
-        required: true,
     },
     Migration {
         version: "0014_change_captures",
         sql: include_str!("migrations/sqlite/0014_change_captures.sql"),
-        required: true,
     },
     Migration {
         version: "0015_serve_published_objects",
         sql: include_str!("migrations/sqlite/0015_serve_published_objects.sql"),
-        required: true,
     },
     Migration {
         version: "0016_serve_stage_objects",
         sql: include_str!("migrations/sqlite/0016_serve_stage_objects.sql"),
-        required: true,
     },
     Migration {
         version: "0017_tag_releases",
         sql: include_str!("migrations/sqlite/0017_tag_releases.sql"),
-        required: true,
     },
     Migration {
         version: "0018_drop_tags_commit_fk",
         sql: include_str!("migrations/sqlite/0018_drop_tags_commit_fk.sql"),
-        required: true,
     },
     Migration {
         version: "0019_drop_change_captures",
         sql: include_str!("migrations/sqlite/0019_drop_change_captures.sql"),
-        required: true,
     },
 ];
+
+/// The last migration that added something reads use. A read-only connection
+/// can't migrate, so it refuses a repository without these; later ones only
+/// concern tags and tables nothing reads.
+const LAST_MIGRATION_READS_NEED: &str = "0013_branch_description_generation";
 
 /// zstd level for at-rest compression. 3 is the default — fast, and tree
 /// content / source blobs are highly compressible, so a higher level buys
@@ -1040,12 +1026,126 @@ fn migration_already_applied(version: &str, conn: &Connection) -> Result<bool> {
         "0007_blobs_codec" => column_exists(conn, "blobs", "codec"),
         "0008_trees_content" => column_exists(conn, "trees", "content"),
         "0010_branch_close_reason" => column_exists(conn, "branches", "close_reason"),
-        "0012_pending_branch_description" => column_exists(conn, "branches", "description_pending"),
         _ => Ok(false),
     }
 }
 
+/// Take out what part of a migration left behind. Versions before 0.140 ran
+/// each statement of a migration on its own, so one that was killed midway
+/// left some of its changes and no record, and running it again failed with
+/// "already exists" on every open. Nothing can have used the partial schema:
+/// no open got past it.
+///
+/// 0012 is the exception. Its column alone let later opens record it, without
+/// the UPDATE that marks existing descriptions as unpublished. Running it
+/// again at worst keeps a local description until it is seen on the server.
+fn undo_partial_migration(version: &str, conn: &Connection) -> Result<()> {
+    let columns: &[(&str, &str)] = match version {
+        "0012_pending_branch_description" => &[("branches", "description_pending")],
+        "0013_branch_description_generation" => &[("branches", "description_generation")],
+        "0017_tag_releases" => &[
+            ("tags", "title"),
+            ("tags", "notes"),
+            ("tags", "is_prerelease"),
+            ("tags", "finalized"),
+            ("tags", "published_at"),
+            ("tags", "created_by"),
+            ("tags", "revision"),
+            ("tags", "synced"),
+        ],
+        _ => return Ok(()),
+    };
+    for (table, column) in columns {
+        if column_exists(conn, table, column)? {
+            conn.execute_batch(&format!("ALTER TABLE {table} DROP COLUMN {column}"))
+                .map_err(|e| OakError::Database(e.to_string()))?;
+        }
+    }
+    if version == "0013_branch_description_generation" {
+        conn.execute_batch("DROP TABLE IF EXISTS branch_description_clock")
+            .map_err(|e| OakError::Database(e.to_string()))?;
+    }
+    Ok(())
+}
+
+/// The migrations `conn` records as applied. Reads only.
+fn recorded_migrations(conn: &Connection) -> Result<HashSet<String>> {
+    let db = |e: rusqlite::Error| OakError::Database(e.to_string());
+    if !table_exists(conn, "schema_migrations").map_err(db)? {
+        return Ok(HashSet::new());
+    }
+    let mut stmt = conn
+        .prepare("SELECT version FROM schema_migrations WHERE succeeded = 1")
+        .map_err(db)?;
+    let rows = stmt.query_map([], |row| row.get(0)).map_err(db)?;
+    rows.collect::<rusqlite::Result<_>>().map_err(db)
+}
+
+/// Refuse a repository with a migration numbered after the last one here: a
+/// newer Oak changed its schema, and writing to it by the old rules could
+/// lose work. Names this version doesn't know but numbers it does are from
+/// before the baseline was squashed.
+fn refuse_newer_schema<'a>(recorded: impl IntoIterator<Item = &'a String>) -> Result<()> {
+    let number =
+        |version: &str| -> Option<u32> { version.split('_').next().and_then(|n| n.parse().ok()) };
+    let known = MIGRATIONS.last().and_then(|m| number(m.version));
+    match recorded
+        .into_iter()
+        .filter(|version| number(version) > known)
+        .max()
+    {
+        Some(version) => Err(OakError::Database(format!(
+            "this repository was upgraded by a newer version of Oak ({version}), and this one \
+             can't use it safely. Nothing was changed. Run `oak upgrade`, then try again"
+        ))),
+        None => Ok(()),
+    }
+}
+
 fn run_migrations(conn: &Connection) -> Result<()> {
+    apply_migrations(conn, MIGRATIONS)
+}
+
+/// Bring `conn` up to `migrations`, all of them or none. One transaction
+/// holds the write lock throughout, so a process killed midway leaves the
+/// repository as it was, and another opening it at the same time waits and
+/// then finds the work done.
+fn apply_migrations(conn: &Connection, migrations: &[Migration]) -> Result<()> {
+    let db = |e: rusqlite::Error| OakError::Database(e.to_string());
+
+    // Every open comes through here and nearly always finds nothing to do, so
+    // ask once for all migrations, without the write lock.
+    let applied = recorded_migrations(conn)?;
+    if migrations.iter().all(|m| applied.contains(m.version)) {
+        return Ok(());
+    }
+
+    // For the table rebuilds; see 0001. Neither can change in a transaction.
+    let enforced: bool = conn
+        .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+        .map_err(db)?;
+    conn.execute_batch("PRAGMA foreign_keys = OFF; PRAGMA legacy_alter_table = ON;")
+        .map_err(db)?;
+    let result = (|| {
+        conn.execute_batch("BEGIN IMMEDIATE").map_err(db)?;
+        apply_missing_migrations(conn, migrations)?;
+        conn.execute_batch("COMMIT").map_err(db)
+    })();
+    if !conn.is_autocommit() {
+        let _ = conn.execute_batch("ROLLBACK");
+    }
+    let restored = conn
+        .execute_batch(if enforced {
+            "PRAGMA legacy_alter_table = OFF; PRAGMA foreign_keys = ON;"
+        } else {
+            "PRAGMA legacy_alter_table = OFF;"
+        })
+        .map_err(db);
+    result.and(restored)
+}
+
+fn apply_missing_migrations(conn: &Connection, migrations: &[Migration]) -> Result<()> {
+    let db = |e: rusqlite::Error| OakError::Database(e.to_string());
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations (
             version TEXT PRIMARY KEY,
@@ -1053,79 +1153,30 @@ fn run_migrations(conn: &Connection) -> Result<()> {
             succeeded INTEGER NOT NULL DEFAULT 1
         )",
     )
-    .map_err(|e| OakError::Database(e.to_string()))?;
-
-    // Every open comes through here and nearly always finds nothing to do, so
-    // ask once for all migrations instead of once per migration.
-    let applied: HashSet<String> = {
-        let mut stmt = conn
-            .prepare("SELECT version FROM schema_migrations WHERE succeeded = 1")
-            .map_err(|e| OakError::Database(e.to_string()))?;
-        let rows = stmt
-            .query_map([], |row| row.get(0))
-            .map_err(|e| OakError::Database(e.to_string()))?;
-        rows.collect::<rusqlite::Result<_>>()
-            .map_err(|e| OakError::Database(e.to_string()))?
-    };
-
-    for m in MIGRATIONS {
+    .map_err(db)?;
+    // Another process may have got here first; read again under the lock.
+    let applied = recorded_migrations(conn)?;
+    refuse_newer_schema(&applied)?;
+    for m in migrations {
         if applied.contains(m.version) {
             continue;
         }
-        // Not applied when the list was read; another process may have run it
-        // since, so look again before running it.
-        let already: Option<i64> = conn
-            .query_row(
-                "SELECT succeeded FROM schema_migrations WHERE version = ?1",
-                params![m.version],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| OakError::Database(e.to_string()))?;
-        if already == Some(1) {
-            continue;
-        }
-
         // Tracker doesn't know about this migration. If the schema already
         // reflects it (squashed baseline running against a database that
         // was migrated under the old per-step chain), mark applied without
         // re-running the DDL.
-        if migration_already_applied(m.version, conn)? {
-            conn.execute(
-                "INSERT INTO schema_migrations (version, succeeded) VALUES (?1, 1)
-                 ON CONFLICT(version) DO UPDATE SET succeeded = 1",
-                params![m.version],
-            )
-            .map_err(|e| OakError::Database(e.to_string()))?;
-            continue;
+        if !migration_already_applied(m.version, conn)? {
+            undo_partial_migration(m.version, conn)?;
+            conn.execute_batch(m.sql).map_err(|e| {
+                OakError::Database(format!("migration {} failed: {}", m.version, e))
+            })?;
         }
-
-        match conn.execute_batch(m.sql) {
-            Ok(_) => {
-                conn.execute(
-                    "INSERT INTO schema_migrations (version, succeeded) VALUES (?1, 1)
-                     ON CONFLICT(version) DO UPDATE SET succeeded = 1",
-                    params![m.version],
-                )
-                .map_err(|e| OakError::Database(e.to_string()))?;
-            }
-            Err(e) if m.required => {
-                return Err(OakError::Database(format!(
-                    "migration {} failed: {}",
-                    m.version, e
-                )));
-            }
-            Err(_) => {
-                // Best-effort migration — record as attempted so we don't
-                // retry every connect, but don't fail.
-                conn.execute(
-                    "INSERT INTO schema_migrations (version, succeeded) VALUES (?1, 0)
-                     ON CONFLICT(version) DO NOTHING",
-                    params![m.version],
-                )
-                .map_err(|e| OakError::Database(e.to_string()))?;
-            }
-        }
+        conn.execute(
+            "INSERT INTO schema_migrations (version, succeeded) VALUES (?1, 1)
+             ON CONFLICT(version) DO UPDATE SET succeeded = 1",
+            params![m.version],
+        )
+        .map_err(db)?;
     }
     Ok(())
 }
@@ -1520,15 +1571,18 @@ impl SqliteRepository {
             let versions = rows
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(|e| OakError::Database(e.to_string()))?;
-            if !versions
-                .iter()
-                .any(|(version, ok)| *ok && version == "0000_baseline")
-                || versions
+            refuse_newer_schema(versions.iter().map(|(version, _)| version))?;
+            let recorded = |wanted: &str| versions.iter().any(|(v, ok)| *ok && v == wanted);
+            if versions.iter().any(|(_, ok)| !ok)
+                || !MIGRATIONS
                     .iter()
-                    .any(|(version, ok)| !ok || !MIGRATIONS.iter().any(|m| m.version == version))
+                    .take_while(|m| m.version <= LAST_MIGRATION_READS_NEED)
+                    .all(|m| recorded(m.version))
             {
                 return Err(OakError::Database(
-                    "unsupported schema for read-only inspection".into(),
+                    "this repository was last used by an older version of Oak. \
+                     Run `oak status` to upgrade it, then try again"
+                        .into(),
                 ));
             }
         }
@@ -1549,6 +1603,8 @@ impl SqliteRepository {
             let conn = Connection::open(db_path).map_err(|e| sqlite_open_error(db_path, e))?;
             conn.busy_timeout(std::time::Duration::from_secs(5))
                 .map_err(|e| sqlite_open_error(db_path, e))?;
+            // Before anything below writes.
+            refuse_newer_schema(&recorded_migrations(&conn)?)?;
             harden_db_file_permissions(db_path);
 
             // Enable WAL mode for concurrent multi-process access, and tune
