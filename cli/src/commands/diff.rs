@@ -1162,6 +1162,10 @@ impl DiffWorkspace {
     pub(crate) fn open(&self) -> Result<Box<dyn Repository>> {
         self.ctx.open()
     }
+
+    pub(crate) fn open_history(&self) -> Result<Box<dyn Repository>> {
+        self.ctx.open_history()
+    }
 }
 
 /// Translate user-supplied CLI paths (absolute or cwd-relative) into

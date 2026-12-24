@@ -16,7 +16,8 @@
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
-use std::hash::{BuildHasherDefault, Hasher};
+use std::hash::Hasher;
+use std::io::BufRead;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -146,10 +147,43 @@ fn common_suffix(a: &[u8], b: &[u8]) -> usize {
     at
 }
 
-/// Hashes lines eight bytes at a time. Interning every line is most of a
-/// diff's cost, and the standard hasher most of interning.
+/// Hashes lines eight bytes at a time: the standard hasher would cost more
+/// than the diff.
 #[derive(Default)]
 struct LineHasher(u64);
+
+/// A line that is quick to tell from another: only lines with the same hash
+/// are compared byte by byte.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Line<'a> {
+    hash: u64,
+    bytes: &'a [u8],
+}
+
+impl std::hash::Hash for Line<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash);
+    }
+}
+
+fn split_lines(bytes: &[u8]) -> Vec<Line<'_>> {
+    let mut lines = Vec::with_capacity(bytes.len() / 32 + 1);
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let mut after = rest;
+        // Quicker than looking at each byte here; a slice can't fail to read.
+        let len = after.skip_until(b'\n').expect("reading a slice");
+        let (line, _) = rest.split_at(len);
+        let mut hasher = LineHasher::default();
+        hasher.write(line);
+        lines.push(Line {
+            hash: hasher.finish(),
+            bytes: line,
+        });
+        rest = after;
+    }
+    lines
+}
 
 impl Hasher for LineHasher {
     fn write(&mut self, bytes: &[u8]) {
@@ -168,10 +202,6 @@ impl Hasher for LineHasher {
     fn write_u64(&mut self, value: u64) {
         let mixed = u128::from(self.0.rotate_left(5) ^ value) * 0x9e37_79b9_7f4a_7c15;
         self.0 = mixed as u64 ^ (mixed >> 64) as u64;
-    }
-
-    fn write_usize(&mut self, value: usize) {
-        self.write_u64(value as u64);
     }
 
     fn finish(&self) -> u64 {
@@ -223,22 +253,9 @@ fn matches(old: &[u8], new: &[u8]) -> Vec<Match> {
         old_lines = line_count(old_mid);
         new_lines = line_count(new_mid);
     } else {
-        // Compare small integers instead of line bytes while diffing.
-        let mut ids: HashMap<&[u8], u32, BuildHasherDefault<LineHasher>> = HashMap::default();
-        let mut intern = |line| {
-            let next = ids.len() as u32;
-            *ids.entry(line).or_insert(next)
-        };
-        let old_ids: Vec<u32> = old_mid
-            .split_inclusive(|b| *b == b'\n')
-            .map(&mut intern)
-            .collect();
-        let new_ids: Vec<u32> = new_mid
-            .split_inclusive(|b| *b == b'\n')
-            .map(&mut intern)
-            .collect();
-        (old_lines, new_lines) = (old_ids.len(), new_ids.len());
-        for op in capture_diff_slices(Algorithm::Myers, &old_ids, &new_ids) {
+        let (old_split, new_split) = (split_lines(old_mid), split_lines(new_mid));
+        (old_lines, new_lines) = (old_split.len(), new_split.len());
+        for op in capture_diff_slices(Algorithm::Myers, &old_split, &new_split) {
             if let DiffOp::Equal {
                 old_index,
                 new_index,

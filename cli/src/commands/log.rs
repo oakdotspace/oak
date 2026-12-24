@@ -30,7 +30,7 @@ pub fn run(
 ) -> Result<()> {
     let work_path = path.to_path_buf();
     let ctx = super::diff::DiffWorkspace::resolve(path)?;
-    let repo = ctx.open()?;
+    let repo = ctx.open_history()?;
 
     // Compile the -G pattern once for the whole walk (and fail fast on a bad
     // pattern, before any history is loaded).
@@ -213,6 +213,9 @@ pub fn run(
         commits
     };
 
+    // Browsing can take a while: don't keep the walk's snapshot open.
+    drop(repo);
+
     // Launch TUI
     let action = run_tui(commits, branch_name, ctx.checkout_context().clone())?;
 
@@ -245,7 +248,7 @@ pub fn run_json(
     search_regex: Option<&str>,
 ) -> Result<()> {
     let ctx = super::diff::DiffWorkspace::resolve(path)?;
-    let repo = ctx.open()?;
+    let repo = ctx.open_history()?;
     let branch_name = repo.get_current_branch_name().ok().flatten();
 
     // Compile the -G pattern once for the whole walk (and fail fast on a bad
@@ -352,6 +355,9 @@ fn derive_display_files(
     if !commit.files.is_empty() {
         return Ok(());
     }
+    if filters.read_ahead(repo, commit)? {
+        return Ok(());
+    }
     let parent_root = match &commit.parent_hash {
         Some(hash) => match repo.get_commit_links(hash)? {
             Some(parent) => Some(parent.manifest_hash),
@@ -398,7 +404,23 @@ struct FilterEntries<'a> {
     /// The trees last looked up. A walk asks about each parent again as the
     /// next commit.
     seen: Vec<(Hash, Vec<FilterEntry>)>,
+    /// One for each filter. Most commits leave most of these trees alone.
+    trails: Vec<Trail>,
+    /// The commit that comes next if the walk goes on from parent to parent.
+    next: Option<Hash>,
+    /// How many commits in a row came that way before the first read-ahead.
+    walked: usize,
+    /// How many commits the next read-ahead covers.
+    window: usize,
+    /// How many of the commits that come next were read ahead.
+    covered: usize,
+    /// Those of them that changed nothing at the filters.
+    unchanged: HashSet<Hash>,
 }
+
+/// The trees last read on the way to one filter, by depth, and what each held
+/// under the next name.
+type Trail = Vec<(Hash, Option<oak_core::TreeEntry>)>;
 
 type FilterEntry = Option<(oak_core::TreeEntryKind, oak_core::FileMode, Hash)>;
 
@@ -411,6 +433,102 @@ impl<'a> FilterEntries<'a> {
                 &[]
             },
             seen: Vec::new(),
+            trails: vec![Vec::new(); filters.len()],
+            next: None,
+            walked: 0,
+            window: Self::FIRST_WINDOW,
+            covered: 0,
+            unchanged: HashSet::new(),
+        })
+    }
+
+    /// Commits a walk passes one by one before it reads ahead: a short log
+    /// shouldn't pay for history it never shows.
+    const WALK_FIRST: usize = 64;
+    const FIRST_WINDOW: usize = 256;
+    const MAX_WINDOW: usize = 4096;
+    const THREADS: usize = 8;
+
+    /// Whether `commit` is known to have changed nothing at the filters.
+    ///
+    /// Once a walk has gone on for a while, the commits it comes to next are
+    /// compared on several threads: unpacking their trees is most of its
+    /// time. Where that can't tell, the answer is no, and the walk looks for
+    /// itself.
+    fn read_ahead(&mut self, repo: &dyn Repository, commit: &Commit) -> Result<bool> {
+        if self.filters.is_empty() {
+            return Ok(false);
+        }
+        let expected = std::mem::replace(&mut self.next, commit.parent_hash.clone());
+        if expected.as_ref() != Some(&commit.hash) {
+            self.walked = 0;
+            self.window = Self::FIRST_WINDOW;
+            self.covered = 0;
+        }
+        if self.covered == 0 {
+            if self.walked < Self::WALK_FIRST {
+                self.walked += 1;
+                return Ok(false);
+            }
+            self.compare_ahead(repo, commit)?;
+        }
+        self.covered = self.covered.saturating_sub(1);
+        Ok(self.unchanged.contains(&commit.hash))
+    }
+
+    /// Compare `commit` and the commits before it, each with its parent.
+    fn compare_ahead(&mut self, repo: &dyn Repository, commit: &Commit) -> Result<()> {
+        self.unchanged.clear();
+        // Only a history snapshot can be read by more threads.
+        let Some(sqlite) = repo.as_sqlite() else {
+            return Ok(());
+        };
+        let filters = self.filters;
+        let compare = |commits: Vec<(Hash, Hash)>| {
+            let mut unchanged = Vec::new();
+            let Some(repo) = sqlite.another_history() else {
+                return unchanged;
+            };
+            let mut trails = vec![Trail::new(); filters.len()];
+            let mut newer = None;
+            for (hash, root) in commits {
+                let entries = entries_at(&repo, &root, filters, &mut trails);
+                if let Some((child, there)) = newer {
+                    if entries.is_some() && entries == there {
+                        unchanged.push(child);
+                    }
+                }
+                newer = Some((hash, entries));
+            }
+            unchanged
+        };
+        let mut last = (commit.hash.clone(), commit.manifest_hash.clone());
+        let mut parent = commit.parent_hash.clone();
+        let window = self.window;
+        self.window = (window * 4).min(Self::MAX_WINDOW);
+        let share = window / Self::THREADS;
+        std::thread::scope(|scope| {
+            // Each thread starts while the commits for the one after it are
+            // still being read.
+            let mut threads = Vec::new();
+            while self.covered < window && parent.is_some() {
+                let mut commits = vec![last.clone()];
+                while commits.len() <= share {
+                    let Some(hash) = parent.take() else { break };
+                    let Some(links) = repo.get_commit_links(&hash)? else {
+                        break;
+                    };
+                    last = (hash, links.manifest_hash);
+                    parent = links.parent_hash;
+                    commits.push(last.clone());
+                }
+                self.covered += commits.len() - 1;
+                threads.push(scope.spawn(move || compare(commits)));
+            }
+            for thread in threads {
+                self.unchanged.extend(thread.join().unwrap_or_default());
+            }
+            Ok(())
         })
     }
 
@@ -433,33 +551,56 @@ impl<'a> FilterEntries<'a> {
         if let Some((_, entries)) = self.seen.iter().find(|(seen, _)| seen == root) {
             return Some(entries.clone());
         }
-        let entries = self
-            .filters
-            .iter()
-            .map(|path| entry_at(repo, root, path))
-            .collect::<Option<Vec<_>>>()?;
+        let entries = entries_at(repo, root, self.filters, &mut self.trails)?;
         self.seen.truncate(1);
         self.seen.insert(0, (root.clone(), entries.clone()));
         Some(entries)
     }
 }
 
+/// [`entry_at`] for each of `paths`, each with its own trail.
+fn entries_at(
+    repo: &dyn Repository,
+    root: &Hash,
+    paths: &[String],
+    trails: &mut [Trail],
+) -> Option<Vec<FilterEntry>> {
+    paths
+        .iter()
+        .zip(trails)
+        .map(|(path, trail)| entry_at(repo, root, path, trail))
+        .collect()
+}
+
 /// What the tree `root` holds at `path`, or `None` when a tree on the way
-/// isn't stored locally.
-fn entry_at(repo: &dyn Repository, root: &Hash, path: &str) -> Option<FilterEntry> {
+/// isn't stored locally. `trail` is where the last lookup of `path` went.
+fn entry_at(
+    repo: &dyn Repository,
+    root: &Hash,
+    path: &str,
+    trail: &mut Trail,
+) -> Option<FilterEntry> {
     let mut tree = root.clone();
-    let mut names = path.split('/').peekable();
-    while let Some(name) = names.next() {
-        let Some(entry) = repo.get_tree_entry(&tree, name).ok()?? else {
+    let mut names = path.split('/').enumerate().peekable();
+    while let Some((depth, name)) = names.next() {
+        if trail.get(depth).is_none_or(|(known, _)| *known != tree) {
+            let entry = repo.get_tree_entry(&tree, name).ok()??;
+            // What's deeper stays: it holds for whichever tree it names.
+            match trail.get_mut(depth) {
+                Some(step) => *step = (tree, entry),
+                None => trail.push((tree, entry)),
+            }
+        }
+        let Some(entry) = &trail[depth].1 else {
             return Some(None);
         };
         if names.peek().is_none() {
-            return Some(Some((entry.kind, entry.mode, entry.hash)));
+            return Some(Some((entry.kind, entry.mode, entry.hash.clone())));
         }
         if entry.kind != oak_core::TreeEntryKind::Tree {
             return Some(None);
         }
-        tree = entry.hash;
+        tree = entry.hash.clone();
     }
     Some(None)
 }
@@ -1896,6 +2037,194 @@ mod pickaxe_tests {
         assert_eq!(walk.commits.len(), 2);
         assert_eq!(evaluated, 4, "walk stops at the second match, not before");
         assert_eq!(walk.stop, HistoryWalkStop::CapReached);
+    }
+}
+
+/// `oak log PATH` over commits that carry no file lists, where the walk
+/// compares trees and reads ahead.
+#[cfg(test)]
+mod path_filter_tests {
+    use super::*;
+    use oak_core::{Blob, FileMode, ManifestEntry, SqliteRepository};
+    use std::collections::BTreeMap;
+    use tempfile::TempDir;
+
+    /// More commits than the first two read-aheads cover.
+    const COMMITS: usize = 1500;
+
+    struct History {
+        temp: TempDir,
+        commits: Vec<Commit>,
+        /// Paths each commit changed.
+        changed: Vec<Vec<&'static str>>,
+    }
+
+    fn history() -> History {
+        let temp = TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        repo.write_txn_begin().unwrap();
+        let mut files: BTreeMap<&'static str, String> = BTreeMap::new();
+        let (mut commits, mut changed) = (Vec::<Commit>::new(), Vec::new());
+        for i in 0..COMMITS {
+            let mut paths = vec!["busy.txt"];
+            files.insert("busy.txt", format!("{i}"));
+            if i % 7 == 0 {
+                files.insert("a/b/deep.txt", format!("deep {i}"));
+                paths.push("a/b/deep.txt");
+            }
+            // Comes, goes, and comes back with the same content.
+            if i % 100 == 50 {
+                files.insert("a/there.txt", "same".to_string());
+                paths.push("a/there.txt");
+            } else if i % 100 == 90 {
+                files.remove("a/there.txt");
+                paths.push("a/there.txt");
+            }
+            // Moves between two names.
+            if i % 200 == 20 {
+                if files.remove("new-name.txt").is_some() {
+                    paths.push("new-name.txt");
+                }
+                files.insert("old-name.txt", "moved".to_string());
+                paths.push("old-name.txt");
+            } else if i % 200 == 120 {
+                files.remove("old-name.txt");
+                files.insert("new-name.txt", "moved".to_string());
+                paths.extend(["old-name.txt", "new-name.txt"]);
+            }
+            let entries = files
+                .iter()
+                .map(|(path, text)| {
+                    let blob = Blob::new(text.clone().into_bytes());
+                    repo.store_blob(&blob).unwrap();
+                    ManifestEntry {
+                        path: path.to_string(),
+                        blob_hash: blob.hash,
+                        mode: FileMode::Regular,
+                    }
+                })
+                .collect();
+            let commit = Commit::with_timestamp(
+                "main".to_string(),
+                commits.last().map(|parent| parent.hash.clone()),
+                None,
+                repo.put_manifest(entries).unwrap(),
+                "tester".to_string(),
+                None,
+                Vec::new(),
+                chrono::DateTime::from_timestamp(1_700_000_000 + i as i64, 0).unwrap(),
+            )
+            .unwrap();
+            repo.store_commit(&commit).unwrap();
+            commits.push(commit);
+            changed.push(paths);
+        }
+        repo.write_txn_commit().unwrap();
+        History {
+            temp,
+            commits,
+            changed,
+        }
+    }
+
+    impl History {
+        fn open(&self) -> SqliteRepository {
+            SqliteRepository::open_history(&self.temp.path().join("oak.db")).unwrap()
+        }
+
+        /// The commits a log of `filters` lists, by position, newest first.
+        fn log(&self, repo: &dyn Repository, filters: &[&str], cap: Option<usize>) -> Vec<usize> {
+            let filters: Vec<String> = filters.iter().map(|path| path.to_string()).collect();
+            let mut entries = FilterEntries::new(repo, &filters).unwrap();
+            let head = self.commits.last().map(|commit| commit.hash.clone());
+            let walk = walk_ancestry_filtered(repo, head, cap, false, |commit| {
+                derive_display_files(repo, commit, &mut entries)?;
+                Ok(commit
+                    .files
+                    .iter()
+                    .any(|change| change_matches_paths(change, &filters)))
+            })
+            .unwrap();
+            walk.commits
+                .iter()
+                .map(|commit| {
+                    self.commits
+                        .iter()
+                        .position(|known| known.hash == commit.hash)
+                        .unwrap()
+                })
+                .collect()
+        }
+
+        fn expected(&self, touches: impl Fn(&str) -> bool) -> Vec<usize> {
+            (0..COMMITS)
+                .rev()
+                .filter(|i| self.changed[*i].iter().any(|path| touches(path)))
+                .collect()
+        }
+    }
+
+    #[test]
+    fn a_long_walk_lists_exactly_the_commits_that_changed_the_path() {
+        let history = history();
+        let repo = history.open();
+        for path in [
+            "busy.txt",
+            "a/b/deep.txt",
+            "a/there.txt",
+            "old-name.txt",
+            "new-name.txt",
+        ] {
+            assert_eq!(
+                history.log(&repo, &[path], None),
+                history.expected(|changed| changed == path),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            history.log(&repo, &["a"], None),
+            history.expected(|changed| changed.starts_with("a/"))
+        );
+        assert_eq!(
+            history.log(&repo, &["a/b", "old-name.txt"], None),
+            history.expected(|changed| changed.starts_with("a/b/") || changed == "old-name.txt")
+        );
+        assert_eq!(
+            history.log(&repo, &["nothing/here"], None),
+            Vec::<usize>::new()
+        );
+        // A file is not a folder.
+        assert_eq!(
+            history.log(&repo, &["busy.txt/x"], None),
+            Vec::<usize>::new()
+        );
+    }
+
+    /// A commit whose trees aren't stored can't be judged, nor can its child.
+    /// The rest of the history still can.
+    #[test]
+    fn trees_that_are_not_stored_leave_out_only_their_own_commits() {
+        let history = history();
+        let gone = [0, 3, 700, 701, 1200];
+        SqliteRepository::open(&history.temp.path().join("oak.db"))
+            .unwrap()
+            .delete_tree_rows(&gone.map(|i| history.commits[i].manifest_hash.clone()))
+            .unwrap();
+        let repo = history.open();
+        let mut expected = history.expected(|changed| changed == "a/b/deep.txt");
+        expected.retain(|i| !gone.iter().any(|gone| *i == *gone || *i == gone + 1));
+        assert_eq!(history.log(&repo, &["a/b/deep.txt"], None), expected);
+    }
+
+    #[test]
+    fn a_short_walk_reads_no_further_than_it_goes() {
+        let history = history();
+        let repo = history.open();
+        assert_eq!(
+            history.log(&repo, &["busy.txt"], Some(3)),
+            [COMMITS - 1, COMMITS - 2, COMMITS - 3]
+        );
+        assert!(repo.tree_read_count() < 30, "{}", repo.tree_read_count());
     }
 }
 

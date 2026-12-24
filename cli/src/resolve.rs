@@ -27,6 +27,17 @@ impl RepoContext {
         self.open_for_switch()
     }
 
+    /// Open for a command that only reads history: one read transaction for
+    /// the whole walk, which spares every small lookup a lock of its own. A
+    /// database that can't be read that way (one an older version wrote, say)
+    /// is opened normally.
+    pub(crate) fn open_history(&self) -> Result<Box<dyn Repository>> {
+        match SqliteRepository::open_history(&self.db_path()?) {
+            Ok(repo) => Ok(Box::new(repo)),
+            Err(_) => self.open(),
+        }
+    }
+
     pub(crate) fn open_for_switch(&self) -> Result<Box<dyn Repository>> {
         Ok(Box::new(SqliteRepository::open(
             &self.oak_dir.join("oak.db"),

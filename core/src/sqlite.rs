@@ -99,6 +99,8 @@ pub struct SqliteRepository {
     /// ([`Repository::get_tree`]) — what any flatten, however it is spelled,
     /// is made of.
     tree_reads: AtomicU64,
+    /// Where an [`SqliteRepository::open_history`] repository was opened.
+    history: Option<PathBuf>,
     /// The codec for the stored [`MetadataKey::EncryptedPaths`], built on
     /// first use and dropped when that key changes. Outer `None`: not built.
     codec: Mutex<Option<StoredCodec>>,
@@ -282,6 +284,11 @@ const MIGRATIONS: &[Migration] = &[
 /// little for the per-write cost during bulk import.
 const ZSTD_LEVEL: i32 = 3;
 
+/// A commit that lists at least this many changed files has them read in
+/// parts.
+const LONG_FILE_LIST: i64 = 20_000;
+const LONG_FILE_LIST_PARTS: i64 = 8;
+
 /// `blobs.codec` markers.
 const CODEC_RAW: i64 = 0;
 const CODEC_ZSTD: i64 = 1;
@@ -295,12 +302,6 @@ fn zstd_decompress(data: &[u8]) -> Result<Vec<u8>> {
     zstd::decode_all(data).map_err(|e| OakError::Database(format!("zstd decompress: {e}")))
 }
 
-/// Decompress a stored tree row. A manifest walk reads one row per directory,
-/// and [`zstd_decompress`] builds a fresh decompression context per call,
-/// which costs several times the decode itself on rows this small. Reuse one
-/// context and output buffer per thread. Tree frames don't record their
-/// decoded size, so the buffer grows on demand; rows past `MAX_REUSED` (or
-/// corrupt ones) go through the streaming decoder, which reports the error.
 /// The line for `name` in a tree's canonical listing, whose lines are
 /// `kind\tname\thash\tmode`. They are sorted by name, so bisect; a listing in
 /// another order is read through.
@@ -331,7 +332,18 @@ fn find_tree_line<'a>(listing: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
         .find(|line| name_of(line) == name)
 }
 
+/// Decompress a stored tree row. A manifest walk reads one row per directory,
+/// and [`zstd_decompress`] builds a fresh decompression context per call,
+/// which costs several times the decode itself on rows this small. Reuse one
+/// context and output buffer per thread. Tree frames don't record their
+/// decoded size, so the buffer grows on demand; rows past `MAX_REUSED` (or
+/// corrupt ones) go through the streaming decoder, which reports the error.
 fn zstd_decompress_tree(data: &[u8]) -> Result<Vec<u8>> {
+    with_tree_bytes(data, |raw| Ok(raw.to_vec()))
+}
+
+/// [`zstd_decompress_tree`] for a reader that needs the bytes only once.
+fn with_tree_bytes<T>(data: &[u8], read: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {
     use std::cell::RefCell;
     const INITIAL: usize = 64 * 1024;
     const KEEP: usize = 1024 * 1024;
@@ -343,7 +355,7 @@ fn zstd_decompress_tree(data: &[u8]) -> Result<Vec<u8>> {
     // An empty row is an incomplete frame to the streaming decoder but
     // decodes to nothing in bulk; keep the streaming decoder's error.
     if data.is_empty() {
-        return zstd_decompress(data);
+        return read(&zstd_decompress(data)?);
     }
     TREE_DECODER.with(|cell| {
         let mut slot = cell.borrow_mut();
@@ -357,14 +369,14 @@ fn zstd_decompress_tree(data: &[u8]) -> Result<Vec<u8>> {
             buf.clear();
             match decoder.decompress_to_buffer(data, buf) {
                 Ok(_) => {
-                    let raw = buf.as_slice().to_vec();
+                    let result = read(buf);
                     if buf.capacity() > KEEP {
                         *buf = Vec::with_capacity(INITIAL);
                     }
-                    return Ok(raw);
+                    return result;
                 }
                 Err(_) if buf.capacity() < MAX_REUSED => buf.reserve(buf.capacity() * 4),
-                Err(_) => return zstd_decompress(data),
+                Err(_) => return read(&zstd_decompress(data)?),
             }
         }
     })
@@ -384,6 +396,30 @@ fn encode_blob(content: &[u8]) -> Result<(std::borrow::Cow<'_, [u8]>, i64)> {
 
 pub(crate) fn encode_blob_bytes(content: &[u8]) -> Result<(std::borrow::Cow<'_, [u8]>, i64)> {
     encode_blob(content)
+}
+
+/// [`decode_blob`] for a stored row, whose size is known: one decompression
+/// context serves every blob a thread reads. A row that doesn't decode to its
+/// size that way, or is large, goes through [`decode_blob`].
+fn decode_stored_blob(content: Vec<u8>, size: u64, codec: i64) -> Result<Vec<u8>> {
+    use std::cell::RefCell;
+    const MAX_REUSED: u64 = 16 * 1024 * 1024;
+    thread_local! {
+        static DECODER: RefCell<Option<zstd::bulk::Decompressor<'static>>> =
+            const { RefCell::new(None) };
+    }
+    if codec == CODEC_ZSTD && !content.is_empty() && size <= MAX_REUSED {
+        let decoded = DECODER.with_borrow_mut(|slot| {
+            if slot.is_none() {
+                *slot = zstd::bulk::Decompressor::new().ok();
+            }
+            slot.as_mut()?.decompress(&content, size as usize).ok()
+        });
+        if let Some(decoded) = decoded.filter(|decoded| decoded.len() as u64 == size) {
+            return Ok(decoded);
+        }
+    }
+    decode_blob(content, codec)
 }
 
 /// Decode stored blob content given its codec marker.
@@ -1287,6 +1323,51 @@ impl SqliteRepository {
         read(&self.conn.lock().unwrap())
     }
 
+    /// Read a commit's list of changed files in parts, by row id, and return
+    /// what `read` makes of each. The commit that added every file of a large
+    /// repository lists a million; a history snapshot reads the parts on
+    /// several threads.
+    fn read_long_file_list<T: Send>(
+        &self,
+        commit: &Hash,
+        read: impl Fn(&Connection, i64, i64) -> Result<T> + Sync,
+    ) -> Result<Vec<T>> {
+        let (first, last): (i64, i64) = self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT (SELECT MIN(id) FROM commit_files WHERE commit_hash = ?1),
+                        (SELECT MAX(id) FROM commit_files WHERE commit_hash = ?1)",
+                params![commit.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|e| OakError::Database(e.to_string()))?;
+        if self.history.is_none() {
+            return Ok(vec![read(&self.conn.lock().unwrap(), first, last)?]);
+        }
+        let step = (last - first) / LONG_FILE_LIST_PARTS + 1;
+        std::thread::scope(|scope| {
+            let read = &read;
+            let parts: Vec<_> = (first..=last)
+                .step_by(step as usize)
+                .map(|from| {
+                    let to = last.min(from + step - 1);
+                    scope.spawn(move || {
+                        let own = self.another_history();
+                        let repo = own.as_ref().unwrap_or(self);
+                        let conn = repo.conn.lock().unwrap();
+                        read(&conn, from, to)
+                    })
+                })
+                .collect();
+            parts
+                .into_iter()
+                .map(|part| part.join().expect("reading a file list doesn't panic"))
+                .collect()
+        })
+    }
+
     /// `(size, chunk reference count)` of each stored blob, in order, without
     /// reading blob bytes; `None` for a blob not stored locally. One read
     /// transaction and two cached statements for the whole batch.
@@ -1403,10 +1484,19 @@ impl SqliteRepository {
     /// thousands of small lookups, for which the file is mapped and more of
     /// it kept in memory.
     pub fn open_history(db_path: &Path) -> Result<Self> {
-        Self::open_read_only_with(
+        let mut repo = Self::open_read_only_with(
             db_path,
             "PRAGMA mmap_size = 1073741824; PRAGMA cache_size = -32768;",
-        )
+        )?;
+        repo.history = Some(db_path.to_path_buf());
+        Ok(repo)
+    }
+
+    /// Another connection to the database [`SqliteRepository::open_history`]
+    /// opened, for one more thread to read with. It may see objects stored
+    /// since, but none that are different. `None` for other repositories.
+    pub fn another_history(&self) -> Option<Self> {
+        Self::open_history(self.history.as_ref()?).ok()
     }
 
     fn open_read_only_with(db_path: &Path, pragmas: &str) -> Result<Self> {
@@ -1448,6 +1538,7 @@ impl SqliteRepository {
             readers: ReaderPool::none(),
             tree_flattens: AtomicU64::new(0),
             tree_reads: AtomicU64::new(0),
+            history: None,
             codec: Mutex::new(None),
         })
     }
@@ -1478,6 +1569,7 @@ impl SqliteRepository {
                 readers: ReaderPool::of(db_path),
                 tree_flattens: AtomicU64::new(0),
                 tree_reads: AtomicU64::new(0),
+                history: None,
                 codec: Mutex::new(None),
             })
         })()
@@ -1762,6 +1854,7 @@ impl SqliteRepository {
             readers: ReaderPool::none(),
             tree_flattens: AtomicU64::new(0),
             tree_reads: AtomicU64::new(0),
+            history: None,
             codec: Mutex::new(None),
         })
     }
@@ -2648,7 +2741,7 @@ impl Repository for SqliteRepository {
             None => Ok(None),
             Some((content, size, codec)) => Ok(Some(Blob {
                 hash: hash.clone(),
-                content: decode_blob(content, codec)?,
+                content: decode_stored_blob(content, size as u64, codec)?,
                 size: size as u64,
             })),
         }
@@ -2781,10 +2874,6 @@ impl Repository for SqliteRepository {
     /// Reads one line of the stored listing instead of building the tree. The
     /// listing is not hashed again: a history walk makes thousands of these.
     fn get_tree_entry(&self, tree: &Hash, name: &str) -> Result<Option<Option<TreeEntry>>> {
-        let format = self.hash_format()?;
-        if tree == &Tree::empty_hash_for(format) {
-            return Ok(Some(None));
-        }
         let content: Option<Option<Vec<u8>>> = {
             let conn = self.conn.lock().unwrap();
             let mut stmt = conn
@@ -2795,7 +2884,8 @@ impl Repository for SqliteRepository {
                 .map_err(|e| OakError::Database(e.to_string()))?
         };
         let content = match content {
-            None => return Ok(None),
+            // The empty tree needs no row.
+            None => return Ok((tree == &Tree::empty_hash_for(self.hash_format()?)).then_some(None)),
             // Legacy row storage.
             Some(None) => {
                 return Ok(self
@@ -2805,13 +2895,13 @@ impl Repository for SqliteRepository {
             Some(Some(content)) => content,
         };
         self.tree_reads.fetch_add(1, Ordering::Relaxed);
-        let raw = zstd_decompress_tree(&content)?;
-        let line = find_tree_line(&raw, name.as_bytes());
-        let Some(line) = line else {
-            return Ok(Some(None));
-        };
-        let found = Tree::from_canonical_bytes(tree.clone(), line)?;
-        Ok(Some(found.entries.into_iter().next()))
+        with_tree_bytes(&content, |raw| {
+            let Some(line) = find_tree_line(raw, name.as_bytes()) else {
+                return Ok(Some(None));
+            };
+            let found = Tree::from_canonical_bytes(tree.clone(), line)?;
+            Ok(Some(found.entries.into_iter().next()))
+        })
     }
 
     fn has_tree(&self, hash: &Hash) -> Result<bool> {
@@ -3348,29 +3438,74 @@ impl Repository for SqliteRepository {
     }
 
     fn count_commit_files(&self, hash: &Hash) -> Result<usize> {
-        let conn = self.conn.lock().unwrap();
-        conn.prepare_cached("SELECT COUNT(*) FROM commit_files WHERE commit_hash = ?1")
-            .and_then(|mut stmt| stmt.query_row(params![hash.as_str()], |row| row.get::<_, i64>(0)))
-            .map(|count| count as usize)
-            .map_err(|e| OakError::Database(e.to_string()))
+        let count = |conn: &Connection, sql: &str, args: &[&dyn rusqlite::ToSql]| {
+            conn.prepare_cached(sql)
+                .and_then(|mut stmt| stmt.query_row(args, |row| row.get::<_, i64>(0)))
+                .map_err(|e| OakError::Database(e.to_string()))
+        };
+        let counted = count(
+            &self.conn.lock().unwrap(),
+            // A bound LIMIT would have the statement prepared again each time.
+            &format!(
+                "SELECT COUNT(*) FROM (
+                     SELECT 1 FROM commit_files WHERE commit_hash = ?1 LIMIT {LONG_FILE_LIST})"
+            ),
+            &[&hash.as_str()],
+        )?;
+        if counted < LONG_FILE_LIST {
+            return Ok(counted as usize);
+        }
+        let counts = self.read_long_file_list(hash, |conn, first, last| {
+            count(
+                conn,
+                "SELECT COUNT(*) FROM commit_files
+                 WHERE commit_hash = ?1 AND id BETWEEN ?2 AND ?3",
+                &[&hash.as_str(), &first, &last],
+            )
+        })?;
+        Ok(counts.into_iter().sum::<i64>() as usize)
     }
 
     fn commit_lists_path(&self, hash: &Hash, paths: &[String]) -> Result<bool> {
-        let conn = self.conn.lock().unwrap();
         // Everything under `a/b` sorts between `a/b/` and `a/b0`, the next
         // string that doesn't start with it.
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM commit_files WHERE commit_hash = ?1 AND (
-                     path = ?2 OR (path >= ?2 || '/' AND path < ?2 || '0') OR
-                     old_path = ?2 OR (old_path >= ?2 || '/' AND old_path < ?2 || '0')))",
-            )
-            .map_err(|e| OakError::Database(e.to_string()))?;
+        const AT_PATH: &str = "(path = ?2 OR (path >= ?2 || '/' AND path < ?2 || '0') OR
+             old_path = ?2 OR (old_path >= ?2 || '/' AND old_path < ?2 || '0'))";
         for path in paths {
-            if stmt
-                .query_row(params![hash.as_str(), path], |row| row.get(0))
-                .map_err(|e| OakError::Database(e.to_string()))?
-            {
+            let (read, found) = self
+                .conn
+                .lock()
+                .unwrap()
+                .prepare_cached(&format!(
+                    "SELECT COUNT(*), COALESCE(MAX({AT_PATH}), 0) FROM (
+                         SELECT path, old_path FROM commit_files WHERE commit_hash = ?1
+                         LIMIT {LONG_FILE_LIST})"
+                ))
+                .and_then(|mut stmt| {
+                    stmt.query_row(params![hash.as_str(), path], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?))
+                    })
+                })
+                .map_err(|e| OakError::Database(e.to_string()))?;
+            if found {
+                return Ok(true);
+            }
+            if read < LONG_FILE_LIST {
+                continue;
+            }
+            let found = self.read_long_file_list(hash, |conn, first, last| {
+                conn.prepare_cached(&format!(
+                    "SELECT EXISTS(SELECT 1 FROM commit_files
+                     WHERE commit_hash = ?1 AND id BETWEEN ?3 AND ?4 AND {AT_PATH})"
+                ))
+                .and_then(|mut stmt| {
+                    stmt.query_row(params![hash.as_str(), path, first, last], |row| {
+                        row.get::<_, bool>(0)
+                    })
+                })
+                .map_err(|e| OakError::Database(e.to_string()))
+            })?;
+            if found.contains(&true) {
                 return Ok(true);
             }
         }
@@ -4494,6 +4629,132 @@ mod tests {
         let got = repo.get_tree(&tree.hash).unwrap().unwrap();
         assert_eq!(got.hash, tree.hash);
         assert_eq!(got.canonical_bytes(), tree.canonical_bytes());
+        for entry in &tree.entries {
+            let found = repo.get_tree_entry(&tree.hash, &entry.name).unwrap();
+            assert_eq!(found.unwrap().unwrap().hash, entry.hash);
+        }
+        assert!(repo
+            .get_tree_entry(&tree.hash, "c")
+            .unwrap()
+            .unwrap()
+            .is_none());
+    }
+
+    /// Rows are decoded with the size they record; one that is wrong about it
+    /// still reads as what it holds, and a damaged one is an error.
+    #[test]
+    fn a_blob_row_with_a_wrong_size_or_bad_content() {
+        let repo = SqliteRepository::in_memory().unwrap();
+        let text = b"the same line\n".repeat(400);
+        let blob = Blob::new(text.clone());
+        repo.store_blob(&blob).unwrap();
+        for size in [0, 10, 100_000, i64::MAX, -1] {
+            repo.conn
+                .lock()
+                .unwrap()
+                .execute("UPDATE blobs SET size = ?1", params![size])
+                .unwrap();
+            let got = repo.get_blob(&blob.hash).unwrap().unwrap();
+            assert_eq!(got.content, text, "size {size}");
+        }
+        repo.conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE blobs SET content = substr(content, 1, 20)", [])
+            .unwrap();
+        assert!(repo.get_blob(&blob.hash).is_err());
+        // Good rows still decode afterwards.
+        let other = Blob::new(b"another line\n".repeat(50));
+        repo.store_blob(&other).unwrap();
+        assert_eq!(
+            repo.get_blob(&other.hash).unwrap().unwrap().content,
+            other.content
+        );
+    }
+
+    /// The commit that adds a large repository is read in parts; every file
+    /// is in exactly one of them.
+    #[test]
+    fn long_file_lists_are_read_in_full() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("oak.db");
+        let repo = SqliteRepository::open(&path).unwrap();
+        let long = LONG_FILE_LIST as usize;
+        let mut commits = Vec::new();
+        repo.write_txn_begin().unwrap();
+        for (name, files) in [("before", 3), ("exact", long), ("long", long * 2 + 7)] {
+            let changes = (0..files)
+                .map(|i| FileChange {
+                    path: format!("{name}/{i}"),
+                    change_type: ChangeType::Added,
+                    old_blob_hash: None,
+                    new_blob_hash: None,
+                    old_path: None,
+                    old_mode: None,
+                    new_mode: None,
+                })
+                .collect();
+            let commit = Commit::new(
+                "main".to_string(),
+                None,
+                None,
+                hash_bytes(name.as_bytes()),
+                "author".to_string(),
+                None,
+                changes,
+            )
+            .unwrap();
+            repo.store_commit(&commit).unwrap();
+            commits.push((name, files, commit.hash));
+        }
+        repo.write_txn_commit().unwrap();
+        // Holes in the row ids are no files.
+        repo.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM commit_files WHERE path = 'long/30000'", [])
+            .unwrap();
+        commits[2].1 -= 1;
+
+        let history = SqliteRepository::open_history(&path).unwrap();
+        for repo in [&repo, &history] {
+            for (name, files, hash) in &commits {
+                assert_eq!(repo.count_commit_files(hash).unwrap(), *files, "{name}");
+                let lists = |path: String| repo.commit_lists_path(hash, &[path]).unwrap();
+                assert!(lists(name.to_string()));
+                assert!(lists(format!("{name}/0")));
+                assert!(lists(format!("{name}/{}", files - 1)));
+                assert!(!lists(format!("{name}/x")));
+                assert!(!lists("none".to_string()));
+            }
+        }
+    }
+
+    /// Threads that read history each open their own connection, and see what
+    /// the first one does.
+    #[test]
+    fn another_history_reads_the_same_trees() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("oak.db");
+        let repo = SqliteRepository::open(&path).unwrap();
+        assert!(repo.another_history().is_none());
+        let blob = Blob::new(b"a".to_vec());
+        repo.store_blob(&blob).unwrap();
+        let root = repo
+            .put_tree(vec![ManifestEntry {
+                path: "a.txt".to_string(),
+                blob_hash: blob.hash.clone(),
+                mode: FileMode::Regular,
+            }])
+            .unwrap();
+        let history = SqliteRepository::open_history(&path).unwrap();
+        let another = history.another_history().unwrap();
+        for repo in [&history, &another, &another.another_history().unwrap()] {
+            let entry = repo.get_tree_entry(&root, "a.txt").unwrap();
+            assert_eq!(entry.unwrap().unwrap().hash, blob.hash);
+            let none = repo.get_tree_entry(&crate::hash_string("none"), "a.txt");
+            assert!(none.unwrap().is_none());
+        }
     }
 
     #[test]

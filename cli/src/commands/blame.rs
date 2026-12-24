@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::path::Path;
 
 use oak_core::blame::{blame_file, file_at, line_count, Blame};
-use oak_core::{Commit, FileMode, Hash, OakError, Repository, Result, SqliteRepository};
+use oak_core::{Commit, FileMode, Hash, OakError, Repository, Result};
 use serde::Serialize;
 
 use crate::output::{self, shell_quote};
@@ -91,7 +91,7 @@ pub struct Request<'a> {
 
 pub fn run(cwd: &Path, request: &Request) -> Result<()> {
     let ctx = crate::resolve::resolve(cwd)?;
-    let repo = open(&ctx)?;
+    let repo = ctx.open_history()?;
     let repo = repo.as_ref();
     let path = crate::pathutil::repo_relative_str(cwd, &ctx.work_tree, request.path)?;
     if path.is_empty() {
@@ -199,16 +199,6 @@ pub fn run(cwd: &Path, request: &Request) -> Result<()> {
         );
     }
     Ok(())
-}
-
-/// One read transaction for the whole walk, which spares every small lookup a
-/// lock of its own. A database that can't be read that way (one an older
-/// version wrote, say) is opened normally.
-fn open(ctx: &crate::resolve::RepoContext) -> Result<Box<dyn Repository>> {
-    match SqliteRepository::open_history(&ctx.db_path()?) {
-        Ok(repo) => Ok(Box::new(repo)),
-        Err(_) => ctx.open(),
-    }
 }
 
 fn not_a_file(path: &str) -> OakError {
