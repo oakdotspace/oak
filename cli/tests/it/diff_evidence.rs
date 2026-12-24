@@ -232,14 +232,6 @@ fn check_covers_revision_endpoints() {
 /// base and working tree (git's default whitespace rules; LF content).
 #[test]
 fn check_matches_git_diff_check() {
-    let git_ok = Command::new("git")
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success());
-    if !git_ok {
-        eprintln!("skipping: git is not available as the parity oracle");
-        return;
-    }
     let repo = init_with(CHECK_BASE);
     dirty_check_fixture(repo.path());
     let oak_lines: Vec<String> = stdout(&oak(repo.path(), &["diff", "--check"]))

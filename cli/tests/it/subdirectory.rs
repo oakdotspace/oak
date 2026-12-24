@@ -185,10 +185,29 @@ fn status_log_diff_from_subdirectory() {
 
     let nested = make_nested(temp.path(), &["deep", "dir"]);
 
-    // None of these should fail (or panic) when invoked from a subdirectory.
-    oak_cli::commands::status::run(&nested, false).unwrap();
-    oak_cli::commands::log::run(&nested, None, false, false, &[], None, None).unwrap();
-    oak_cli::commands::diff::run(&nested, &[], false, false, false).unwrap();
+    write_file(temp.path(), "a.txt", "changed at the root");
+
+    // From a subdirectory, each still answers for the whole checkout.
+    let output = |command: &dyn Fn()| {
+        oak_cli::output::begin_capture();
+        command();
+        oak_cli::output::end_capture()
+    };
+    let status = output(&|| oak_cli::commands::status::run(&nested, false).unwrap());
+    assert!(status.contains("a.txt"), "{status}");
+    let log = output(&|| {
+        oak_cli::commands::log::run(&nested, None, false, false, &[], None, None).unwrap()
+    });
+    let repo = open_repo(temp.path());
+    let head = repo
+        .get_branch_head(&current_branch(temp.path()))
+        .unwrap()
+        .unwrap();
+    assert!(log.contains(&head.as_str()[..8]), "no {head} in {log}");
+    let diff = output(&|| {
+        oak_cli::commands::diff::run(&nested, &[], false, false, false).unwrap();
+    });
+    assert!(diff.contains("+changed at the root"), "{diff}");
 }
 
 #[test]

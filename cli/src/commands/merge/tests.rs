@@ -948,6 +948,11 @@ fn find_conflict_markers_does_not_follow_symlinked_dirs() {
     .unwrap();
     symlink(outside.path(), temp.path().join("linked-outside")).unwrap();
 
+    // Scanned directly, the file does count as conflicted.
+    let ignore = oak_core::IgnorePatterns::new(outside.path()).unwrap();
+    let found = find_conflict_markers(outside.path(), outside.path(), &ignore).unwrap();
+    assert_eq!(found.len(), 1, "{found:?}");
+
     let ignore = oak_core::IgnorePatterns::new(temp.path()).unwrap();
     let conflicted = find_conflict_markers(temp.path(), temp.path(), &ignore).unwrap();
     assert!(

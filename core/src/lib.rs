@@ -2609,6 +2609,24 @@ mod tests {
         assert!(validate_manifest_transition(&parent, &current, &[]).is_err());
     }
 
+    /// With a path listed twice, a check by path would see only one of them.
+    #[test]
+    fn semantic_manifest_transition_rejects_a_path_listed_twice() {
+        let file = |content: &[u8]| ManifestEntry {
+            path: "file".to_string(),
+            blob_hash: hash_bytes(content),
+            mode: FileMode::Regular,
+        };
+        let one = Manifest::new(vec![file(b"seen")]);
+        let two = Manifest::new(vec![file(b"unseen"), file(b"seen")]);
+        assert_eq!(two.entries.len(), 2);
+        assert!(validate_manifest_transition(&one, &one, &[]).is_ok());
+        for (parent, current) in [(&one, &two), (&two, &one)] {
+            let err = validate_manifest_transition(parent, current, &[]).unwrap_err();
+            assert!(err.contains("duplicate paths"), "{err}");
+        }
+    }
+
     #[test]
     fn semantic_manifest_transition_is_independent_of_overwrite_record_order() {
         let a_hash = hash_bytes(b"a\n");

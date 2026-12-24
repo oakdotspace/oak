@@ -106,9 +106,9 @@ const NON_COMMAND_LITERALS: &[(&str, &str)] = &[];
 
 /// A source-level sweep: every string literal that is, in full, an `oak ...`
 /// command line with no format placeholders (the shape of an entry in a
-/// `recommended_next_commands` / `next_commands` list) must parse. Literals built with `format!` are not
-/// covered here; they are converted to [`NextCommand`] constructors over
-/// time (the count is reported by `dynamic_command_literal_inventory`).
+/// `recommended_next_commands` / `next_commands` list) must parse. Literals built with
+/// `format!` are not covered here: they are checked when a document that
+/// recommends one is emitted.
 #[test]
 fn every_static_command_literal_in_the_cli_source_parses() {
     let mut checked = 0;
@@ -286,33 +286,6 @@ fn reads_as_prose(literal: &str) -> bool {
         .split_whitespace()
         .skip(1)
         .any(|word| PROSE_WORDS.contains(&word) || word.ends_with(':') || word.ends_with(')'))
-}
-
-/// Not an assertion: an inventory of command lines still assembled with
-/// `format!` (which the static sweep above cannot see), printed so the
-/// remaining conversion work to `NextCommand` stays visible.
-#[test]
-fn dynamic_command_literal_inventory() {
-    let mut dynamic = 0;
-    for path in cli_source_files() {
-        let source = std::fs::read_to_string(&path).unwrap();
-        for (_, line) in production_lines(&source) {
-            let mut rest = line;
-            while let Some(start) = rest.find("\"oak ") {
-                let after = &rest[start + 1..];
-                let Some(end) = after.find('"') else { break };
-                if after[..end].contains('{') {
-                    dynamic += 1;
-                }
-                rest = &after[end + 1..];
-            }
-        }
-    }
-    // Informational only. These strings are checked where it counts — at
-    // run time, when a document that recommends one is emitted (see
-    // `emitted_documents_are_swept_for_unrunnable_commands`) — so a fixed
-    // ceiling here would only make unrelated work on other branches fail.
-    eprintln!("format!-built `\"oak ...{{}}\"` literals in cli/src: {dynamic}");
 }
 
 /// Every invocation leaves through `main`'s epilogue. The only code allowed

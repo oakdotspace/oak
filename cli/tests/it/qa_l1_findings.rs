@@ -72,5 +72,8 @@ async fn qa_repo_list_never_echoes_server_error_bodies() {
                 "HTTP {status} body echoed: {all}"
             );
         }
+        // Both runs failed on the server's answer, not before asking.
+        let asked = server.received_requests().await.unwrap().len();
+        assert!(asked >= 2, "HTTP {status}: {asked} requests");
     }
 }

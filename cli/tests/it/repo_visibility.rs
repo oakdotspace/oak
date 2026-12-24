@@ -206,5 +206,8 @@ async fn never_echoes_server_error_bodies() {
                 "HTTP {status} body echoed: {all}"
             );
         }
+        // Both commands failed on the server's answer, not before asking.
+        let asked = server.received_requests().await.unwrap().len();
+        assert!(asked >= 2, "HTTP {status}: {asked} requests");
     }
 }

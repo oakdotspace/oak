@@ -173,6 +173,7 @@ fn fb334_structured_hunks_cite_post_image_lines() {
             ..line_numbers()
         },
     );
+    assert!(budget["changed_files"][0].is_object(), "{budget}");
     for row in budget["changed_files"].as_array().unwrap() {
         assert_eq!(row["patch_omitted"], true, "{row}");
         assert!(row.get("hunks").is_none(), "{row}");
@@ -675,7 +676,7 @@ async fn fb432_remote_log_walks_verified_first_parents_with_merge_source_and_hon
     assert_eq!(rest["returned_count"], 1);
     assert_eq!(rest["complete"], true);
     assert_eq!(rest["truncated"], false);
-    assert!(rest.get("next_command").is_none());
+    assert_eq!(rest["recommended_next_commands"], serde_json::json!([]));
 
     // Read-only: nothing fetched was persisted, refs untouched.
     for commit in main.iter().chain([&feature]) {
@@ -769,12 +770,17 @@ async fn fb432_unavailable_parent_truncates_without_a_retry_command() {
     assert_eq!(page["truncation_reason"], "commit_unavailable");
     assert_eq!(page["complete"], false);
     assert_eq!(page["commits"][0]["merge_source_branch"], "feature-x");
-    assert!(page.get("next_command").is_none(), "{page}");
+    assert_eq!(
+        page["recommended_next_commands"],
+        serde_json::json!([]),
+        "{page}"
+    );
 }
 
 #[tokio::test]
 async fn fb432_next_command_never_repeats_the_invocation() {
     let (fx, main, _) = remote_log_fixture().await;
+    let mut offered = 0;
     for from in [
         None,
         Some(main[0].hash.to_string()),
@@ -784,12 +790,14 @@ async fn fb432_next_command_never_repeats_the_invocation() {
             let page = remote_log_result(&fx, from.as_deref(), limit)
                 .await
                 .unwrap();
-            if let Some(next) = page.get("next_command").and_then(|n| n.as_str()) {
+            if let Some(next) = page["recommended_next_commands"][0].as_str() {
                 assert_ne!(next, invoking_command(from.as_deref(), limit));
                 assert!(!next.contains(page["head"].as_str().unwrap()), "{next}");
+                offered += 1;
             }
         }
     }
+    assert!(offered > 0, "no page offered a next command");
 }
 
 #[tokio::test]
@@ -832,13 +840,18 @@ async fn fb334_budget_followups_keep_line_numbers() {
             ..line_numbers()
         },
     );
-    assert!(json["recommended_next_commands"]
+    let followups: Vec<&str> = json["recommended_next_commands"]
         .as_array()
         .unwrap()
         .iter()
         .filter_map(|c| c.as_str())
         .filter(|c| c.contains(" -- "))
-        .all(|c| c.contains("--line-numbers")));
+        .collect();
+    assert!(!followups.is_empty(), "{json}");
+    assert!(
+        followups.iter().all(|c| c.contains("--line-numbers")),
+        "{followups:?}"
+    );
 }
 
 #[test]

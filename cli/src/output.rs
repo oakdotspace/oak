@@ -1542,11 +1542,14 @@ fn should_color(no_color: Option<&OsStr>, force: Option<&OsStr>, is_tty: bool) -
 pub fn stdout_colors_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        should_color(
-            std::env::var_os("NO_COLOR").as_deref(),
-            std::env::var_os("CLICOLOR_FORCE").as_deref(),
-            std::io::stdout().is_terminal(),
-        ) && terminal_takes_escapes()
+        // Unit tests compare plain text, also when run in a terminal.
+        !cfg!(test)
+            && should_color(
+                std::env::var_os("NO_COLOR").as_deref(),
+                std::env::var_os("CLICOLOR_FORCE").as_deref(),
+                std::io::stdout().is_terminal(),
+            )
+            && terminal_takes_escapes()
     })
 }
 
@@ -2171,14 +2174,10 @@ mod tests {
         ));
     }
 
-    /// Under the test harness stdout is captured (not a TTY), so the
-    /// process-wide decision is "no color" and every `Color` must render as
-    /// nothing. Skipped if the environment forces color on.
+    /// Unit tests always run with colors off, so every `Color` must render as
+    /// nothing.
     #[test]
     fn disabled_colors_contribute_zero_bytes_to_formatted_output() {
-        if stdout_colors_enabled() {
-            return; // CLICOLOR_FORCE set in the environment; nothing to assert
-        }
         assert_eq!(format_change_type(ChangeType::Added, "a.txt"), "A a.txt");
         assert_eq!(format_rename("old.rs", "new.rs"), "R old.rs -> new.rs");
         assert_eq!(format_diff_line("+added line"), "+added line");
@@ -2190,9 +2189,6 @@ mod tests {
     /// stripping approach corrupted it.
     #[test]
     fn user_content_with_literal_escape_bytes_round_trips_exactly() {
-        if stdout_colors_enabled() {
-            return;
-        }
         let user_line = "+\x1b[31mred\x1b[0m";
         // With colors disabled the wrapper adds nothing — and, crucially,
         // removes nothing.
@@ -2262,9 +2258,6 @@ mod tests {
 
     #[test]
     fn compact_verbose_block_lists_bounded_file_rows() {
-        if stdout_colors_enabled() {
-            return;
-        }
         // Messageless: the file rows carry the change info, so no
         // file-count fallback subject on the head row.
         let c = test_commit(None, 2);
@@ -2412,9 +2405,6 @@ mod tests {
 
     #[test]
     fn captured_output_is_plain_when_colors_are_off() {
-        if stdout_colors_enabled() {
-            return;
-        }
         begin_capture();
         success("done");
         header("Section");

@@ -1890,34 +1890,40 @@ mod pickaxe_tests {
                 Vec::new(),
             )
             .unwrap();
-        // NUL bytes make the blob binary for `oak_core::is_binary`.
-        let new_hash = repo
-            .put_blob(b"needle\x00\x01\x02binary payload\n".to_vec())
-            .unwrap();
-        let child_manifest = repo
-            .put_manifest(vec![entry("asset.bin", new_hash)])
-            .unwrap();
-        let child_hash = repo
-            .put_commit(
-                "main".to_string(),
-                Some(parent_hash),
-                None,
-                child_manifest,
-                "tester".to_string(),
-                None,
-                chrono::Utc::now(),
-                vec![modified("asset.bin")],
-            )
-            .unwrap();
-        let commit = repo.get_commit(&child_hash).unwrap().unwrap();
-
+        let adding = |content: &[u8]| {
+            let new_hash = repo.put_blob(content.to_vec()).unwrap();
+            let child_manifest = repo
+                .put_manifest(vec![entry("asset.bin", new_hash)])
+                .unwrap();
+            let child_hash = repo
+                .put_commit(
+                    "main".to_string(),
+                    Some(parent_hash.clone()),
+                    None,
+                    child_manifest,
+                    "tester".to_string(),
+                    None,
+                    chrono::Utc::now(),
+                    vec![modified("asset.bin")],
+                )
+                .unwrap();
+            repo.get_commit(&child_hash).unwrap().unwrap()
+        };
         let regex = Regex::new("needle").unwrap();
+
+        // The same file as text matches both, so only the bytes decide.
+        let text = adding(b"needle and text payload\n");
+        assert!(regex_matches(&repo, &text, &regex));
+        assert!(term_matches(&repo, &text, "needle"));
+
+        // NUL bytes make the blob binary for `oak_core::is_binary`.
+        let binary = adding(b"needle\x00\x01\x02binary payload\n");
         assert!(
-            !regex_matches(&repo, &commit, &regex),
+            !regex_matches(&repo, &binary, &regex),
             "-G must not match inside binary blobs"
         );
         assert!(
-            !term_matches(&repo, &commit, "needle"),
+            !term_matches(&repo, &binary, "needle"),
             "-S must apply the same binary gate as -G"
         );
     }

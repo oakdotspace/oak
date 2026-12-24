@@ -1874,13 +1874,25 @@ mod tests {
         assert_eq!(Tree::empty().encode_entry_sizes(), None);
 
         let mut tree = Tree::new(vec![blob_named("a"), blob_named("b")]).unwrap();
-        // One value for two files, a truncated value, a non-minimal value.
-        for bad in [&[5_u8][..], &[5, 0x80][..], &[5, 0x80, 0x00][..]] {
+        // The largest size, and one bit more.
+        let most = [&[0xff_u8; 9][..], &[0x01][..]].concat();
+        let too_large = [&[5_u8][..], &[0xff; 9][..], &[0x02][..]].concat();
+        // One value for two files, three for two, a truncated value, a
+        // non-minimal value, a value that doesn't fit.
+        for bad in [
+            &[5_u8][..],
+            &[5, 6, 7][..],
+            &[5, 0x80][..],
+            &[5, 0x80, 0x00][..],
+            &too_large,
+        ] {
             assert!(tree.apply_entry_sizes(bad).is_err(), "{bad:?}");
             assert!(tree.entries.iter().all(|entry| entry.size.is_none()));
         }
         tree.apply_entry_sizes(&[5, 0x80, 0x01]).unwrap();
         assert_eq!(tree.entries[1].size, Some(128));
+        tree.apply_entry_sizes(&[&[5][..], &most].concat()).unwrap();
+        assert_eq!(tree.entries[1].size, Some(u64::MAX));
     }
 
     #[test]

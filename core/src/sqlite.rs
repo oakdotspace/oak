@@ -6223,10 +6223,17 @@ mod tests {
     #[test]
     fn test_store_manifest_idempotent() {
         let repo = SqliteRepository::in_memory().unwrap();
-        let manifest = Manifest::empty();
+        let entry = |path: &str| ManifestEntry {
+            path: path.to_string(),
+            blob_hash: hash_bytes(path.as_bytes()),
+            mode: FileMode::Regular,
+        };
+        let manifest = Manifest::new(vec![entry("a.txt"), entry("dir/b.txt")]);
 
         repo.store_manifest(&manifest).unwrap();
-        repo.store_manifest(&manifest).unwrap(); // Should not error
+        repo.store_manifest(&manifest).unwrap();
+        let stored = repo.get_manifest(&manifest.hash).unwrap().unwrap();
+        assert_eq!(Manifest::new(stored.entries).hash, manifest.hash);
     }
 
     // ============================================================

@@ -47,22 +47,6 @@ fn git(dir: &Path) -> Command {
     cmd
 }
 
-/// `git apply` is the independent applicator for this suite. CI has git;
-/// on a developer machine without it, skip loudly rather than fail on a
-/// missing tool that is not what these tests are about.
-fn git_available() -> bool {
-    let dir = tempfile::TempDir::new().unwrap();
-    match git(dir.path()).arg("--version").output() {
-        Ok(out) if out.status.success() => true,
-        _ => {
-            eprintln!(
-                "skipping: `git` is not available to act as the independent patch applicator"
-            );
-            false
-        }
-    }
-}
-
 fn ok(output: &Output, what: &str) -> String {
     assert!(
         output.status.success(),
@@ -339,9 +323,6 @@ fn check_cases(check: impl Fn(&Case) -> Vec<String> + Sync) {
 
 #[test]
 fn printed_patches_apply_with_git_and_reproduce_exact_bytes() {
-    if !git_available() {
-        return;
-    }
     check_cases(|case| {
         let repo = stage(case);
         let patch = ok(&oak(repo.path(), &["diff", "--print"]), "oak diff --print");
@@ -357,9 +338,6 @@ fn printed_patches_apply_with_git_and_reproduce_exact_bytes() {
 
 #[test]
 fn json_hunk_patches_apply_with_git_and_reproduce_exact_bytes() {
-    if !git_available() {
-        return;
-    }
     check_cases(|case| {
         let repo = stage(case);
         let stdout = ok(
@@ -378,9 +356,6 @@ fn json_hunk_patches_apply_with_git_and_reproduce_exact_bytes() {
 /// and the printed branch diff.
 #[test]
 fn store_backed_branch_patches_apply_with_git_and_reproduce_exact_bytes() {
-    if !git_available() {
-        return;
-    }
     check_cases(|case| {
         let mut failures = Vec::new();
         // Commit `old` (and an anchor file so the base is never empty),
@@ -452,9 +427,6 @@ fn store_backed_branch_patches_apply_with_git_and_reproduce_exact_bytes() {
 /// narrower one leaves out; both renderings must apply.
 #[test]
 fn context_width_does_not_break_applicability() {
-    if !git_available() {
-        return;
-    }
     let case = &CASES[3];
     assert_eq!(case.name, "edit_far_from_unterminated_final_line");
     let repo = stage(case);
@@ -588,9 +560,6 @@ fn added_and_deleted_files_use_dev_null_and_lifecycle_headers() {
 /// it restores the base exactly.
 #[test]
 fn mixed_patch_round_trips_through_git_apply_in_a_git_fixture() {
-    if !git_available() {
-        return;
-    }
     type Tree = &'static [(&'static str, &'static [u8])];
     const BASE: Tree = &[
         ("keep.txt", b"a\nb\nc\n"),

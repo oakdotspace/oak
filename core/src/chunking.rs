@@ -531,6 +531,7 @@ mod tests {
         let content: Vec<u8> = (0..1024 * 1024).map(|i| ((i * 17) % 256) as u8).collect();
         let chunks = chunk_content(&content);
 
+        assert!(!chunks.is_empty());
         for (info, data) in &chunks {
             let expected_hash = hash_bytes(data);
             assert_eq!(info.hash, expected_hash);

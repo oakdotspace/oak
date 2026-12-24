@@ -349,27 +349,36 @@ async fn every_clone_admission_path_still_requires_its_evidence() {
 #[tokio::test]
 async fn blob_success_cannot_contradict_explicit_negative_target_evidence() {
     let hash = "aa".repeat(32);
+    // The same evidence with nothing denied is a success, so each refusal
+    // below is about the one field it changes.
     for negative in [
-        "metadata_present",
-        "mapping_present",
-        "object_present",
-        "hash_verified",
+        None,
+        Some("metadata_present"),
+        Some("mapping_present"),
+        Some("object_present"),
+        Some("hash_verified"),
     ] {
         let mut evidence = json!({
             "hash": hash, "metadata_present": true, "mapping_present": true,
             "chunks": [{"hash": "bb".repeat(32), "offset": 0, "size": 1,
                 "metadata_present": true, "object_present": true, "hash_verified": true}]
         });
-        if matches!(negative, "object_present" | "hash_verified") {
-            evidence["chunks"][0][negative] = json!(false);
-        } else {
-            evidence[negative] = json!(false);
+        match negative {
+            None => {}
+            Some(field @ ("object_present" | "hash_verified")) => {
+                evidence["chunks"][0][field] = json!(false);
+            }
+            Some(field) => evidence[field] = json!(false),
         }
         let mut report = healthy_report();
         report["verification"] = json!("bytes");
         report["blob_evidence"] = json!([evidence]);
         let output = diagnostic(report, &["doctor", "blob", &hash]).await;
-        assert!(!output.status.success(), "{negative}: {:?}", output);
+        assert_eq!(
+            output.status.success(),
+            negative.is_none(),
+            "{negative:?}: {output:?}"
+        );
     }
 }
 

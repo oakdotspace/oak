@@ -1052,6 +1052,30 @@ mod tests {
         assert!(files_added_from_trees("root", &trees).is_none());
     }
 
+    /// A list that differs anywhere from the one the trees give has to be
+    /// sent in full: left out, it would be rebuilt as something else.
+    #[test]
+    fn a_file_list_the_trees_do_not_give_is_never_left_out() {
+        let rebuilt = files_added_from_trees("root", &compact_trees()).unwrap();
+        assert!(files_are_added_tree(&rebuilt, &rebuilt));
+        assert!(!files_are_added_tree(&rebuilt[1..], &rebuilt));
+        type Edit = fn(&mut FileChangeData);
+        let changes: [(&str, Edit); 7] = [
+            ("path", |f| f.path = "other".into()),
+            ("change type", |f| f.change_type = "modified".into()),
+            ("old content", |f| f.old_blob_hash = Some("b0".into())),
+            ("new content", |f| f.new_blob_hash = Some("b0".into())),
+            ("old path", |f| f.old_path = Some("before".into())),
+            ("old mode", |f| f.old_mode = Some("regular".into())),
+            ("new mode", |f| f.new_mode = Some("executable".into())),
+        ];
+        for (what, change) in changes {
+            let mut files = rebuilt.clone();
+            change(&mut files[1]);
+            assert!(!files_are_added_tree(&files, &rebuilt), "{what}");
+        }
+    }
+
     fn compact_response() -> PullResponse {
         PullResponse {
             head: None,
@@ -1379,6 +1403,24 @@ mod tests {
         assert_eq!(back.entries[0].name, "a.txt");
     }
 
+    /// A folder's size isn't covered by the tree's hash, so one a peer sends
+    /// must not be believed.
+    #[test]
+    fn tree_data_to_core_takes_sizes_for_files_only() {
+        let mut tree = sample_tree();
+        tree.entries[1].kind = TreeEntryKind::Tree;
+        let mut wire = tree_to_wire(&Tree::new(tree.entries).unwrap());
+        for entry in &mut wire.entries {
+            entry.size = Some(7);
+        }
+        let tree = tree_data_to_core(&wire).unwrap();
+        let sizes: Vec<_> = tree.entries.iter().map(|e| (e.kind, e.size)).collect();
+        assert_eq!(
+            sizes,
+            [(TreeEntryKind::Blob, Some(7)), (TreeEntryKind::Tree, None)]
+        );
+    }
+
     #[test]
     fn tree_data_to_core_rejects_invalid_mode() {
         let tree = sample_tree();
@@ -1548,6 +1590,25 @@ mod tests {
             err.contains("invalid file change #0 type"),
             "unexpected error: {err}"
         );
+    }
+
+    /// Both paths of a change end up joined to a folder on disk.
+    #[test]
+    fn commit_data_to_core_rejects_paths_outside_the_tree() {
+        for bad in ["../outside", "a/../../b", "a/./b", ""] {
+            let mut wire = sample_commit();
+            wire.files[0].path = bad.to_string();
+            let err = commit_data_to_core(&wire).expect_err(bad);
+            assert!(err.contains("invalid file change #0 path"), "{bad}: {err}");
+
+            let mut wire = sample_commit();
+            wire.files[0].old_path = Some(bad.to_string());
+            let err = commit_data_to_core(&wire).expect_err(bad);
+            assert!(
+                err.contains("invalid file change #0 old_path"),
+                "{bad}: {err}"
+            );
+        }
     }
 
     #[test]

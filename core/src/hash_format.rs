@@ -488,6 +488,48 @@ mod tests {
         assert_eq!(v1_without, v1_with);
     }
 
+    /// Whatever a commit says about a file is under its hash.
+    #[test]
+    fn v2_commit_hash_covers_every_field_of_a_file_change() {
+        let manifest = hash_string("manifest");
+        let ts = fixed_timestamp();
+        let hash = |files: &[FileChange]| {
+            hash_commit(
+                HashFormat::V2,
+                &CommitFields {
+                    branch_name: "main",
+                    parent_hash: None,
+                    merge_parent_hash: None,
+                    manifest_hash: &manifest,
+                    author: "tester",
+                    message: None,
+                    timestamp: &ts,
+                    files,
+                },
+            )
+        };
+        type Edit = fn(&mut FileChange);
+        let changes: [(&str, Edit); 9] = [
+            ("nothing", |_| {}),
+            ("path", |f| f.path = "src/main.rs".to_string()),
+            ("change type", |f| f.change_type = ChangeType::Added),
+            ("old content", |f| f.old_blob_hash = None),
+            ("new content", |f| f.new_blob_hash = None),
+            ("old path", |f| f.old_path = Some("src/lib.rs".to_string())),
+            ("old mode", |f| f.old_mode = None),
+            ("new mode", |f| f.new_mode = None),
+            ("executable", |f| f.new_mode = Some(FileMode::Executable)),
+        ];
+        let mut seen = std::collections::HashMap::new();
+        for (what, change) in changes {
+            let mut files = sample_files();
+            change(&mut files[0]);
+            if let Some(same) = seen.insert(hash(&files), what) {
+                panic!("{what} hashes like {same}");
+            }
+        }
+    }
+
     #[test]
     fn v2_none_and_empty_message_differ() {
         let manifest = hash_string("manifest");

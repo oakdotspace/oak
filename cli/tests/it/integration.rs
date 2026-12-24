@@ -305,8 +305,13 @@ fn test_diff_shows_changes() {
 
     write_file(temp.path(), "file.txt", "line one\nline modified\n");
 
-    // Diff should succeed (it prints to stdout)
+    oak_cli::output::begin_capture();
     oak_cli::commands::diff::run(temp.path(), &[], false, false, false).unwrap();
+    let out = oak_cli::output::end_capture();
+    let lines: Vec<&str> = out.lines().collect();
+    for expected in [" line one", "-line two", "+line modified"] {
+        assert!(lines.contains(&expected), "no {expected:?} in:\n{out}");
+    }
 }
 
 /// Rename-with-edit parity: a file that was renamed *and* edited (similar
@@ -1255,9 +1260,25 @@ fn test_log_output() {
     write_file(temp.path(), "file.txt", "v2");
     oak_cli::commands::commit::run(temp.path()).unwrap();
 
-    // Log should succeed
-    oak_cli::commands::log::run(temp.path(), Some(1), false, false, &[], None, None).unwrap();
-    oak_cli::commands::log::run(temp.path(), None, true, false, &[], None, None).unwrap();
+    let repo = open_repo(temp.path());
+    let newest = repo.get_head().unwrap().unwrap();
+    let oldest = repo
+        .get_commit(&newest)
+        .unwrap()
+        .unwrap()
+        .parent_hash
+        .unwrap();
+    let log = |limit, oneline| {
+        oak_cli::output::begin_capture();
+        oak_cli::commands::log::run(temp.path(), limit, oneline, false, &[], None, None).unwrap();
+        oak_cli::output::end_capture()
+    };
+    let (newest, oldest) = (&newest.as_str()[..8], &oldest.as_str()[..8]);
+    let one = log(Some(1), false);
+    assert!(one.contains(newest) && !one.contains(oldest), "{one}");
+    let all = log(None, true);
+    let at = |hash| all.find(hash).unwrap_or_else(|| panic!("no {hash}: {all}"));
+    assert!(at(newest) < at(oldest), "newest first: {all}");
 }
 
 #[test]
@@ -3661,8 +3682,12 @@ fn test_reset_no_commits_is_noop() {
 
     write_file(temp.path(), "file.txt", "content");
 
-    // Reset with no commits should not error
     oak_cli::commands::reset::run(temp.path(), None, true).unwrap();
+    assert_eq!(
+        fs::read_to_string(temp.path().join("file.txt")).unwrap(),
+        "content",
+        "with no commit to go back to, the only copy of a file must stay"
+    );
 }
 
 #[test]

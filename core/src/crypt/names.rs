@@ -200,9 +200,8 @@ mod tests {
         }
         // A name that would decrypt to an invalid entry is refused.
         for bad in ["..", ".", "a/b", "a\0b"] {
-            if let Ok(enc) = key.encrypt("", bad) {
-                assert_eq!(key.decrypt("", &enc), None, "{bad:?}");
-            }
+            let enc = key.encrypt("", bad).unwrap();
+            assert_eq!(key.decrypt("", &enc), None, "{bad:?}");
         }
     }
 }

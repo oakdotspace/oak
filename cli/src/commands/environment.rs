@@ -687,6 +687,7 @@ mod tests {
             .chain(TEST_ONLY.iter().copied())
             .map(str::to_string)
             .collect();
+        assert!(found.contains("OAK_API_KEY"), "the scan found {found:?}");
         let missing: Vec<_> = found.difference(&known).collect();
         assert!(missing.is_empty(), "undocumented env vars: {missing:?}");
     }

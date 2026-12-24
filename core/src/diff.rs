@@ -974,12 +974,10 @@ mod tests {
         let new = "prefix wörld suffix";
         let (old_ranges, new_ranges) = inline_diff_ranges(old, new).expect("similar enough");
         // Ranges must be valid char boundaries — slicing panics otherwise.
-        for r in &old_ranges {
-            let _ = &old[r.clone()];
-        }
-        for r in &new_ranges {
-            let _ = &new[r.clone()];
-        }
+        let old_words: Vec<&str> = old_ranges.iter().map(|r| &old[r.clone()]).collect();
+        let new_words: Vec<&str> = new_ranges.iter().map(|r| &new[r.clone()]).collect();
+        assert_eq!(old_words, vec!["héllo"]);
+        assert_eq!(new_words, vec!["wörld"]);
     }
 
     #[test]

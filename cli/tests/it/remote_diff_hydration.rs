@@ -317,6 +317,9 @@ async fn local_review_and_diff_without_a_remote_never_name_remote_commands() {
     let captured = oak_cli::output::end_capture();
     review.unwrap();
     diff.unwrap();
+    // One document each for the review and the diff, only one with a preview.
+    assert_eq!(captured.lines().count(), 2, "{captured}");
+    assert!(captured.contains("\"merge_preview\""), "{captured}");
     for line in captured.lines() {
         let json: serde_json::Value = serde_json::from_str(line).unwrap();
         for command in json["recommended_next_commands"].as_array().unwrap() {
