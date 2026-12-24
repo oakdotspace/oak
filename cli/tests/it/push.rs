@@ -3453,3 +3453,46 @@ async fn push_self_heals_when_seed_is_already_ingested_but_not_ancestor() {
     );
     assert_eq!(commit.merge_parent_hash, Some(old_tip));
 }
+
+/// A server that can't answer for the repo is not a server without it: the
+/// push stops and says so, and never tries to create the repo.
+#[tokio::test]
+async fn a_failing_server_is_not_a_missing_repo() {
+    let temp = TempDir::new().unwrap();
+    oak_cli::commands::init::run(temp.path(), false).unwrap();
+    std::fs::write(temp.path().join("hello.txt"), "work\n").unwrap();
+    oak_cli::commands::commit::run(temp.path()).unwrap();
+    let repo = SqliteRepository::open(&temp.path().join(".oak/oak.db")).unwrap();
+    let server = MockServer::start().await;
+    repo.set_metadata(MetadataKey::RemoteUrl, &server.uri())
+        .unwrap();
+    repo.set_metadata(MetadataKey::RepoOwner, "agents").unwrap();
+    repo.set_metadata(MetadataKey::RepoName, "widget").unwrap();
+    Mock::given(wiremock::matchers::any())
+        .respond_with(
+            ResponseTemplate::new(500).set_body_json(serde_json::json!({ "error": "database" })),
+        )
+        .mount(&server)
+        .await;
+
+    let root = temp.path().to_path_buf();
+    let output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_oak"))
+            .args(["push", "--json"])
+            .current_dir(root)
+            .env("OAK_NO_UPDATE_CHECK", "1")
+            .env("OAK_API_KEY", "test-key")
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(output.status.code(), Some(6), "{output:?}");
+    let requests = server.received_requests().await.unwrap();
+    assert!(!requests.is_empty());
+    assert!(
+        requests.iter().all(|request| request.method == "GET"),
+        "a push that can't read the repo writes nothing: {requests:?}"
+    );
+}
