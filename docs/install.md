@@ -41,7 +41,7 @@ oak login
 oak whoami        # prints the username you're signed in as
 ```
 
-`oak login` opens oak.space in your browser, where you sign in with a password or GitHub and confirm, and the page hands a token back to the CLI. It waits five minutes for you. On a machine with no browser, such as an SSH session, it prints a URL instead: open it on another device, sign in, and paste the one-time code it shows into the terminal.
+`oak login` opens oak.space in your browser, where you sign in with a password or GitHub, or create an account, and confirm, and the page hands a token back to the CLI. It waits five minutes for you. On a machine with no browser, such as an SSH session, it prints a URL instead: open it on another device, sign in, and paste the one-time code it shows into the terminal.
 
 The token is saved in `~/.config/oak/credentials` and lasts 90 days. Run `oak login` again to refresh it, or `oak logout` to remove it.
 
