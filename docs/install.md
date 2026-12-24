@@ -1,6 +1,6 @@
 # Install and sign in
 
-Install the CLI on macOS or Linux, sign in, and keep it up to date.
+Install the CLI on macOS, Linux or Windows, sign in, and keep it up to date.
 
 ## Install the CLI
 
@@ -10,14 +10,22 @@ On **macOS** (Apple Silicon or Intel) and **Linux** (x86_64 or ARM64):
 curl -fsSL https://oak.space/install | sh
 ```
 
-The installer uses OpenSSH (`ssh-keygen -Y verify`) to verify the signed release manifest, then checks the native binary with `sha256sum` or `shasum` before installing it at `~/.local/bin/oak`. If that directory isn't on your `PATH`, the installer prints the line to add.
+On **Windows** (x86_64, or Windows 11 on Arm), in PowerShell:
+
+```powershell
+irm https://oak.space/install.ps1 | iex
+```
+
+The installer uses OpenSSH (`ssh-keygen -Y verify`) to verify the signed release manifest, then checks the binary against it before installing it at `~/.local/bin/oak` (`%USERPROFILE%\.local\bin\oak.exe` on Windows). If that directory isn't on your `PATH`, the installer prints the line to add; on Windows it adds it.
 
 | Installer variable | Effect |
 |---|---|
 | `INSTALL_DIR` | Install somewhere else, such as `/usr/local/bin`. |
 | `OAK_NO_LOGIN=1` | Skip the "Log in now?" prompt at the end. It's skipped anyway when there's no terminal. |
 
-There is no Windows build at the moment. Older Windows binaries aren't updated.
+The Windows binary isn't code-signed yet, so Windows shows an "unknown publisher" warning if you download it in a browser instead of using the installer. Windows versions 0.123.0 and earlier can't upgrade themselves; run the installer again.
+
+A few things differ on Windows: see [scripts and symlinks](making-changes.md#scripts-and-symlinks-on-windows).
 
 ## Sign in
 
@@ -85,6 +93,6 @@ More in [agents](agents.md).
 
 ## Uninstall
 
-Delete the binary (`~/.local/bin/oak`) and, to drop your login and other local state, `~/.config/oak/`. Each checkout keeps its Oak data in its own `.oak/` folder.
+Delete the binary (`~/.local/bin/oak`, or `%USERPROFILE%\.local\bin\oak.exe`) and, to drop your login and other local state, `~/.config/oak/`. Each checkout keeps its Oak data in its own `.oak/` folder.
 
 Next: [quickstart](quickstart.md).

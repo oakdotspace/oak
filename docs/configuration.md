@@ -17,7 +17,7 @@ The files Oak reads in a repository and in your home directory, and every enviro
 
 | Path | Purpose |
 |---|---|
-| `~/.local/bin/oak` | The CLI, where the installer puts it. |
+| `~/.local/bin/oak` | The CLI, where the installer puts it. On Windows, `~` is `%USERPROFILE%` and the file is `oak.exe`. |
 | `~/.config/oak/credentials` | Saved logins, one per server (from `oak login`). |
 | `~/.config/oak/version_check` | When the CLI last checked for an update. |
 | `~/.config/oak/feedback.json` | The contact email `oak feedback` remembers. |

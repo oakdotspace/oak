@@ -15,7 +15,13 @@ Version control with large files, path-based permissions, and agentic workflows.
 curl -fsSL https://oak.space/install | sh
 ```
 
-macOS (Apple Silicon / Intel) and Linux (x86_64 / ARM64). No Windows build yet. Run `oak upgrade` to update.
+macOS (Apple Silicon / Intel) and Linux (x86_64 / ARM64). On Windows, in PowerShell:
+
+```powershell
+irm https://oak.space/install.ps1 | iex
+```
+
+Run `oak upgrade` to update.
 
 ## Quick start
 

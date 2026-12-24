@@ -28,7 +28,8 @@ curl -fsSL https://oak.space/install | sh
 ```
 
 The installer supports **macOS (Apple Silicon and Intel)** and **Linux
-(x86_64 and ARM64)**. There is no Windows build at the moment. After install, run
+(x86_64 and ARM64)**. On **Windows (x86_64)**, run
+`irm https://oak.space/install.ps1 | iex` in PowerShell. After install, run
 `oak upgrade` to update in place.
 
 ### From source

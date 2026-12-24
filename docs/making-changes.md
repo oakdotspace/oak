@@ -91,6 +91,8 @@ Windows has no executable bit, and Oak checks a symlink out there as a file hold
 
 A tree with a name Windows can't hold, such as `aux.c` or `what?.txt`, isn't checked out there.
 
+Oak finds changed files by their size and modified time. On Windows it misses an edit that keeps both, such as one made by a tool that puts the old time back.
+
 ## Hooks
 
 Executable files at `.oak/hooks/<event>` run at fixed points, like Git hooks:
