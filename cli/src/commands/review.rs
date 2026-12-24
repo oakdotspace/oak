@@ -4167,15 +4167,12 @@ fn predict_conflicts_with(
                 let branch_bytes = load(&be.blob_hash)?.unwrap_or_default();
                 let parent_bytes = load(&pe.blob_hash)?.unwrap_or_default();
                 let base_entry = base_manifest.get(&path);
-                let base_text = base_entry
+                let base_bytes = base_entry
                     .and_then(|entry| load(&entry.blob_hash).ok().flatten())
-                    .and_then(|bytes| String::from_utf8(bytes).ok())
                     .unwrap_or_default();
-                match (
-                    String::from_utf8(branch_bytes),
-                    String::from_utf8(parent_bytes),
-                ) {
-                    (Ok(branch_text), Ok(parent_text)) => {
+                let text = oak_core::diff::mergeable_text;
+                match (text(base_bytes), text(branch_bytes), text(parent_bytes)) {
+                    (Some(base_text), Some(branch_text), Some(parent_text)) => {
                         let merged = crate::commands::merge::create_conflict_content(
                             &base_text,
                             &branch_text,

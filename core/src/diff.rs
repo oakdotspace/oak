@@ -15,6 +15,17 @@ pub fn is_binary(bytes: &[u8]) -> bool {
     bytes.contains(&0)
 }
 
+/// A file's content for a line merge, or `None` if it must not be merged by
+/// line: binary, or not UTF-8. The merge prediction and the server decide with
+/// this for the base and for both sides, as `oak pull` does, so they agree on
+/// which files merge.
+pub fn mergeable_text(bytes: Vec<u8>) -> Option<String> {
+    if is_binary(&bytes) {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
 /// Returns a stand-in notice when two blobs should not be rendered as a text
 /// diff — either side is binary, or either exceeds [`MAX_TEXT_DIFF_BYTES`].
 /// `None` means it's safe (and worthwhile) to run [`FileDiff::new`].
