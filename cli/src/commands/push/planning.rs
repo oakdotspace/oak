@@ -595,6 +595,7 @@ pub(super) fn collect_planned_objects_with_known(
     known: Option<&ServerKnownObjects>,
 ) -> Result<PlannedObjects> {
     let mut known_pending: Vec<Hash> = Vec::new();
+    let mut new_pending: Vec<Hash> = Vec::new();
     let mut tree_state: std::collections::HashMap<Hash, u8> = std::collections::HashMap::new();
     let mut seen_blobs = std::collections::HashSet::new();
     let mut missing_blobs = std::collections::HashSet::new();
@@ -626,28 +627,17 @@ pub(super) fn collect_planned_objects_with_known(
             ))
         })?;
     }
-    let mut stack: Vec<(Hash, bool)> = commits
+    // A tree waits under its subtrees, already read.
+    let mut stack: Vec<(Hash, Option<oak_core::Tree>)> = commits
         .iter()
-        .map(|commit| (commit.manifest_hash.clone(), false))
+        .map(|commit| (commit.manifest_hash.clone(), None))
         .collect();
     while let Some((hash, expanded)) = stack.pop() {
         if hash == oak_core::Tree::empty_hash() {
             continue;
         }
-        if expanded {
+        if let Some(tree) = expanded {
             tree_state.insert(hash.clone(), 2);
-            let tree = repo
-                .get_tree(&hash)
-                .map_err(|error| {
-                    OakError::InvalidArgument(format!(
-                        "push admission phase rejected local tree {hash}: {error}; no remote state was mutated"
-                    ))
-                })?
-                .ok_or_else(|| {
-                OakError::InvalidArgument(format!(
-                    "push admission phase lost local tree {hash} during admission; no remote state was mutated"
-                ))
-            })?;
             for entry in &tree.entries {
                 if entry.kind != oak_core::TreeEntryKind::Blob
                     || !seen_blobs.insert(entry.hash.clone())
@@ -656,16 +646,11 @@ pub(super) fn collect_planned_objects_with_known(
                 }
                 let server_has = entry.hash != Blob::empty_hash()
                     && known.is_some_and(|known| known.has_blob(&entry.hash));
+                // Sized in one batch after the walk.
                 if server_has {
-                    // Sized in one batch after the walk.
                     known_pending.push(entry.hash.clone());
                 } else {
-                    match admit_local_blob_descriptor(repo, &entry.hash)? {
-                        Some(blob) => blobs.push(blob),
-                        None => {
-                            missing_blobs.insert(entry.hash.clone());
-                        }
-                    }
+                    new_pending.push(entry.hash.clone());
                 }
             }
             tree_hashes.push(hash);
@@ -709,10 +694,32 @@ pub(super) fn collect_planned_objects_with_known(
         tree_metadata_bytes = tree_metadata_bytes
             .saturating_add(oak_core::protocol::staged_tree_metadata_bytes(&wire));
         tree_state.insert(hash.clone(), 1);
-        stack.push((hash, true));
-        for entry in tree.entries.into_iter().rev() {
-            if entry.kind == oak_core::TreeEntryKind::Tree {
-                stack.push((entry.hash, false));
+        let subtrees: Vec<Hash> = tree
+            .entries
+            .iter()
+            .rev()
+            .filter(|entry| entry.kind == oak_core::TreeEntryKind::Tree)
+            .map(|entry| entry.hash.clone())
+            .collect();
+        stack.push((hash, Some(tree)));
+        stack.extend(subtrees.into_iter().map(|subtree| (subtree, None)));
+    }
+    let new_refs: Vec<&Hash> = new_pending.iter().collect();
+    for (hash, descriptor) in new_pending.iter().zip(repo.blob_descriptors(&new_refs)?) {
+        // A small file kept whole is read and hashed when it is loaded to be
+        // sent. Any other (in chunks, large, or not there) is checked now.
+        let planned = match descriptor {
+            Some((size, 0)) if !crate::transfer::is_content_defined(size) => Some(PlannedBlob {
+                hash: hash.clone(),
+                size,
+                chunk_refs: 0,
+            }),
+            _ => admit_local_blob_descriptor(repo, hash)?,
+        };
+        match planned {
+            Some(blob) => blobs.push(blob),
+            None => {
+                missing_blobs.insert(hash.clone());
             }
         }
     }

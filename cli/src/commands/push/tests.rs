@@ -978,6 +978,51 @@ fn planned(hash: &Hash, size: usize) -> PlannedBlob {
     }
 }
 
+/// A plan sizes its files together, and still says which are missing and
+/// brings back an empty file the store has lost.
+#[test]
+fn a_plan_checks_small_empty_and_missing_files() {
+    let (_dir, repo) = temp_repo();
+    repo.store_branch(&Branch::new("main".to_string(), None, None))
+        .unwrap();
+    let small = repo.put_blob(b"small\n".to_vec()).unwrap();
+    let missing = oak_core::hash_bytes(b"never stored");
+    let entry = |path: &str, blob_hash: &Hash| ManifestEntry {
+        path: path.to_string(),
+        blob_hash: blob_hash.clone(),
+        mode: FileMode::Regular,
+    };
+    let root = repo
+        .put_manifest(vec![
+            entry("a/small.txt", &small),
+            entry("b/again.txt", &small),
+            entry("b/empty.txt", &Blob::empty_hash()),
+            entry("b/missing.txt", &missing),
+        ])
+        .unwrap();
+    let commit = Commit::with_timestamp(
+        "main".to_string(),
+        None,
+        None,
+        root,
+        "importer".to_string(),
+        None,
+        Vec::new(),
+        chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+    )
+    .unwrap();
+    let planned = collect_planned_objects(&repo, &[&commit]).unwrap();
+    let mut files: Vec<_> = planned
+        .blobs
+        .iter()
+        .map(|blob| (blob.hash.clone(), blob.size, blob.chunk_refs))
+        .collect();
+    files.sort_by_key(|file| file.1);
+    assert_eq!(files, vec![(Blob::empty_hash(), 0, 0), (small, 6, 0)]);
+    assert_eq!(planned.missing_blobs, [missing].into_iter().collect());
+    assert_eq!(planned.tree_hashes.len(), 3);
+}
+
 /// The mapping a prepared batch will put on the wire for `hash`: the
 /// batch must carry the blob as exactly one deferred source with no
 /// inline bytes, and that source is cut by `local_blob_mapping` — the
