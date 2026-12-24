@@ -116,6 +116,17 @@ oak commit
 oak push
 ```
 
+### If a push names a file with a backslash
+
+Oak 0.139 and earlier imported Git files with a backslash in their name, and a push of that history is refused, even if a later commit removed the file. Export the branch, which keeps what you did since, and import the result. That leaves the file out, and the whole branch becomes `main` there:
+
+```bash
+oak export ../web-git
+cd ../web-git
+oak init --import-git
+oak push --repo acme/web
+```
+
 ## Import a large repository
 
 ```bash
@@ -144,7 +155,7 @@ When it's done, get a checkout with `oak clone acme/linux --shallow`. The same t
 **Left out, and listed when it happens:**
 
 - **Submodules.** Oak has no submodule concept. In a checkout you convert in place, the files of a submodule you have checked out show up as new files; the `.git` file in it is never committed.
-- **Paths Oak can't track**: names that aren't valid UTF-8 or that hold control characters, any `.git` or `.oakroot` path component, and anything under `.oak/`. They're dropped from every commit.
+- **Paths Oak can't track**: names that aren't valid UTF-8 or that hold control characters or a backslash, any `.git` or `.oakroot` path component, and anything under `.oak/`. They're dropped from every commit. A file with such a name stays on disk in a checkout you convert in place; rename it, or ignore it in `.oakignore`, before you commit.
 - **Octopus merges** (three or more parents) keep their first two parents.
 - **History before a shallow clone's cut-off.** A shallow Git clone imports from its oldest fetched commits.
 

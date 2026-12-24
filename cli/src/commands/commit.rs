@@ -977,7 +977,7 @@ fn scan_relative_path(path: &Path, strict: bool) -> Result<String> {
     #[cfg(unix)]
     if path.as_os_str().as_encoded_bytes().contains(&b'\\') {
         return Err(OakError::InvalidPath(format!(
-            "Oak cannot represent the literal backslash in path {path:?}; rename the path before committing it"
+            "Oak cannot represent the literal backslash in path {path:?}; rename it, or ignore it in .oakignore"
         )));
     }
     Ok(path.to_string_lossy().replace('\\', "/"))

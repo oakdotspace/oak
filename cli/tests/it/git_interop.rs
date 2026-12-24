@@ -782,6 +782,54 @@ fn untrackable_paths_are_left_out_and_reported() {
     );
 }
 
+/// A backslash is a separator to Oak. Files and folders with one in their name
+/// are left out of an import at any depth, also when only history has them, and
+/// the rest is as usable as any other import.
+#[cfg(unix)]
+#[test]
+fn names_with_a_backslash_are_left_out_and_listed() {
+    let sb = Sandbox::new();
+    let dir = sb.path("repo");
+    fs::create_dir_all(&dir).unwrap();
+    sb.git(&dir, &["init", "-q"]);
+    write(&dir, "ok.txt", "one\n");
+    write(&dir, "deep/er/back\\slash", "x\n");
+    write(&dir, "fold\\er/inside", "x\n");
+    sb.git(&dir, &["add", "-A"]);
+    sb.git(&dir, &["commit", "-q", "-m", "odd names"]);
+    sb.git(&dir, &["rm", "-q", "-r", "deep", "fold\\er"]);
+    write(&dir, "at\\tip", "x\n");
+    sb.git(&dir, &["add", "-A"]);
+    sb.git(&dir, &["commit", "-q", "-m", "only one left"]);
+
+    let receipt = sb.oak_json(&dir, &["init", "--import-git", "--json"]);
+    let skipped: Vec<&str> = receipt["git_import"]["skipped_paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(skipped, ["at\\tip", "deep/er/back\\slash", "fold\\er"]);
+
+    // What is still on disk is named, with what to do about it.
+    let out = sb.oak(&dir, &["status"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("at\\\\tip") && stderr.contains(".oakignore"),
+        "{stderr}"
+    );
+    fs::rename(dir.join("at\\tip"), dir.join("renamed")).unwrap();
+    assert_eq!(sb.oak_ok(&dir, &["status"]), "A renamed\n");
+
+    let out = sb.path("out");
+    sb.oak_ok(&dir, &["export", out.to_str().unwrap()]);
+    for commit in ["HEAD", "HEAD~1"] {
+        let files = sb.git(&out, &["ls-tree", "-r", "--name-only", commit]);
+        assert_eq!(files, "ok.txt", "{commit}");
+    }
+}
+
 /// `oak clone <git-url>` refuses a repository whose checkout would plant a
 /// hook Oak runs, and leaves nothing behind.
 #[test]

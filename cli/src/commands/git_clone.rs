@@ -1266,7 +1266,8 @@ fn topological_walk(
 
 /// Why Oak can't track the git entry `name` at `path` (its full path in the
 /// repository), or `None` when it can. Git allows names Oak refuses: names
-/// that aren't UTF-8, that hold control characters, a `.git` or `.oakroot`
+/// that aren't UTF-8, that hold control characters or a backslash (which path
+/// lookups read as `/`, so servers refuse it), a `.git` or `.oakroot`
 /// component (git refuses `.git` too, but crafted histories carry it), or
 /// anything under `.oak/` except the files Oak tracks there. The rule is
 /// [`oak_core::worktree_path_problem`]'s, minus its Windows-only checks, and
@@ -1277,6 +1278,9 @@ fn untrackable_reason(path: &str) -> Option<&'static str> {
     for (index, component) in components.iter().enumerate() {
         if oak_core::validate_entry_name(component).is_err() {
             return Some("not a valid Oak file name");
+        }
+        if component.contains('\\') {
+            return Some("a file name can't hold a backslash");
         }
         if oak_core::is_metadata_dir_component(component, ".git") {
             return Some("'.git' is reserved");

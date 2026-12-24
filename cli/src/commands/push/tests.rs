@@ -1434,3 +1434,55 @@ fn a_commit_that_adds_a_git_file_is_named_before_anything_is_sent() {
     assert_eq!(removes.files.len(), 1);
     collect_planned_objects(&repo, &[&removes]).unwrap();
 }
+
+/// Oak once imported file names with a backslash from git, and servers refuse
+/// them. The file and its commit are named here, also when a later commit
+/// removed it.
+#[test]
+fn a_name_with_a_backslash_is_named_before_anything_is_sent() {
+    let (_dir, repo) = temp_repo();
+    let blob = repo.put_blob(b"x\n".to_vec()).unwrap();
+    // Trees built by hand: a manifest takes a backslash for a slash.
+    let tree = |entries: &[(&str, TreeEntryKind, &Hash)]| {
+        let entries = entries.iter().map(|(name, kind, hash)| TreeEntry {
+            name: name.to_string(),
+            kind: *kind,
+            hash: (*hash).clone(),
+            mode: FileMode::Regular,
+            size: None,
+        });
+        let tree = Tree::new(entries.collect()).unwrap();
+        repo.store_tree(&tree).unwrap();
+        tree.hash
+    };
+    let commit = |files: &[&str], parent: Option<&Commit>| {
+        let files: Vec<_> = files
+            .iter()
+            .map(|name| (*name, TreeEntryKind::Blob, &blob))
+            .collect();
+        let folder = tree(&files);
+        Commit::with_timestamp(
+            "main".to_string(),
+            parent.map(|parent| parent.hash.clone()),
+            None,
+            tree(&[("dir", TreeEntryKind::Tree, &folder)]),
+            "ada".to_string(),
+            None,
+            Vec::new(),
+            chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+        )
+        .unwrap()
+    };
+    let plain = commit(&["ok"], None);
+    let adds = commit(&["ok", "back\\slash"], Some(&plain));
+    let removes = commit(&["ok"], Some(&adds));
+    let error = collect_planned_objects(&repo, &[&plain, &adds, &removes])
+        .err()
+        .unwrap();
+    let said = error.to_string();
+    assert!(
+        said.contains(adds.hash.short()) && said.contains("'dir/back\\slash'"),
+        "{said}"
+    );
+    collect_planned_objects(&repo, &[&plain]).unwrap();
+}

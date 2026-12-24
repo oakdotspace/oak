@@ -579,6 +579,43 @@ pub(super) fn server_known_objects<'a>(
     Ok(known)
 }
 
+/// The refusal of a push whose tree `holder` has an entry `name` with a
+/// backslash, naming the file's whole path and the first of `commits` with it.
+fn backslash_name_error(
+    repo: &SqliteRepository,
+    commits: &[&oak_core::Commit],
+    holder: &Hash,
+    name: &str,
+) -> OakError {
+    let mut seen = std::collections::HashSet::new();
+    let mut found = None;
+    'commits: for commit in commits {
+        let mut stack = vec![(commit.manifest_hash.clone(), String::new())];
+        while let Some((hash, dir)) = stack.pop() {
+            if hash == *holder {
+                found = Some((commit.hash.short(), dir));
+                break 'commits;
+            }
+            if !seen.insert(hash.clone()) {
+                continue;
+            }
+            let Ok(Some(tree)) = repo.get_tree(&hash) else {
+                continue;
+            };
+            stack.extend(
+                tree.entries
+                    .into_iter()
+                    .filter(|entry| entry.kind == oak_core::TreeEntryKind::Tree)
+                    .map(|entry| (entry.hash, format!("{dir}{}/", entry.name))),
+            );
+        }
+    }
+    let (commit, dir) = found.unwrap_or_default();
+    OakError::InvalidPath(format!(
+        "commit {commit} holds '{dir}{name}', and Oak doesn't take names with a backslash. Nothing was sent. `oak docs git` says how to leave that file out."
+    ))
+}
+
 pub(super) fn collect_planned_objects(
     repo: &SqliteRepository,
     commits: &[&oak_core::Commit],
@@ -683,6 +720,11 @@ pub(super) fn collect_planned_objects_with_known(
                     "push admission phase rejected local tree {hash}: object is missing; no remote state was mutated"
                 ))
             })?;
+        // Oak before 0.140 imported these names from git. No server takes one,
+        // and its refusal doesn't say where the file is.
+        if let Some(entry) = tree.entries.iter().find(|e| e.name.contains('\\')) {
+            return Err(backslash_name_error(repo, commits, &hash, &entry.name));
+        }
         let wire = oak_core::protocol::tree_to_wire(&tree);
         oak_core::protocol::tree_data_to_core(&wire).map_err(|error| {
             OakError::InvalidArgument(format!(
