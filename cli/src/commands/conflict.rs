@@ -22,6 +22,13 @@ pub enum TakeSide {
 }
 
 impl TakeSide {
+    fn opposite(self) -> Self {
+        match self {
+            TakeSide::Ours => TakeSide::Theirs,
+            TakeSide::Theirs => TakeSide::Ours,
+        }
+    }
+
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             TakeSide::Ours => "ours",
@@ -67,7 +74,8 @@ struct ConflictPathJson {
     resolution_state: String,
     can_take: bool,
     /// `content`, or why the conflict has no markers: `binary`, `symlink`,
-    /// `deleted_by_ours`, `deleted_by_theirs`, `mode`, `other`.
+    /// `deleted_by_ours`, `deleted_by_theirs`, `mode`, `file_or_folder`,
+    /// `other`.
     conflict_kind: String,
     /// `oak pull --continue` refuses until a side is taken, or the file is
     /// declared resolved.
@@ -249,10 +257,12 @@ fn take_checkout_inner(cwd: &Path, input_path: &Path, side: TakeSide) -> Result<
     }
     if why.is_some() {
         crate::paused_pull::ensure_can_continue(&ctx.oak_dir, root, &repo)?;
-        let entry = crate::unmarked_conflicts::side_entry(root, &repo, side, &rel)?;
+        let entries = crate::unmarked_conflicts::side_entries(root, &repo, side, &rel)?;
         if !marked {
-            crate::unmarked_conflicts::write_side(&lock, root, &repo, &rel, entry)?;
-        } else if let Some(entry) = entry {
+            let other =
+                crate::unmarked_conflicts::side_entries(root, &repo, side.opposite(), &rel)?;
+            crate::unmarked_conflicts::write_side(&lock, root, &repo, &rel, entries, &other)?;
+        } else if let Some(entry) = entries.first() {
             set_executable(&root.join(&rel), entry.mode == FileMode::Executable)?;
         }
         crate::unmarked_conflicts::decide(root, std::slice::from_ref(&rel))?;

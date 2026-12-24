@@ -33,6 +33,9 @@ pub(crate) enum Unmarked {
     DeletedByTheirs,
     /// Both sides changed the file's mode, differently.
     Mode,
+    /// A file on one side, a folder on the other. The conflict is everything
+    /// at and under the path.
+    FileOrFolder,
     /// Recorded by a version that did not say why, or a merge without one
     /// clear starting point.
     #[serde(other)]
@@ -52,6 +55,7 @@ impl Unmarked {
             Unmarked::DeletedByOurs => "deleted_by_ours",
             Unmarked::DeletedByTheirs => "deleted_by_theirs",
             Unmarked::Mode => "mode",
+            Unmarked::FileOrFolder => "file_or_folder",
             Unmarked::Other => "other",
         }
     }
@@ -70,6 +74,9 @@ impl Unmarked {
                 format!("changed on '{branch}', deleted on '{parent}'; changed file on disk")
             }
             Unmarked::Mode => format!("file mode changed on both; '{branch}' mode on disk"),
+            Unmarked::FileOrFolder => {
+                format!("a file on one side, a folder on the other; '{branch}' version on disk")
+            }
             Unmarked::Other => "both sides changed it; one version on disk".to_string(),
         }
     }
@@ -201,14 +208,14 @@ pub(crate) fn refuse_undecided(
     })
 }
 
-/// `path` as it is on one side of the paused pull; `None` when that side
-/// deleted it.
-pub(crate) fn side_entry(
+/// What one side of the paused pull has at `path`: the file, the files of a
+/// folder, or nothing when that side deleted it.
+pub(crate) fn side_entries(
     root: &Path,
     repo: &dyn Repository,
     side: TakeSide,
     path: &str,
-) -> Result<Option<ManifestEntry>> {
+) -> Result<Vec<ManifestEntry>> {
     let raw = fs::read_to_string(root.join(".oak/SYNC_HEAD"))?;
     let line = |n: usize| raw.lines().nth(n).map(str::trim).filter(|l| !l.is_empty());
     let head = match side {
@@ -229,61 +236,131 @@ pub(crate) fn side_entry(
     let commit = repo
         .get_commit_links(&head)?
         .ok_or_else(|| OakError::CommitNotFound(head.to_string()))?;
-    let encoded = repo.encode_path(path)?;
+    let mut entries = entries_at(repo, &commit.manifest_hash, &repo.encode_path(path)?)?;
+    for entry in &mut entries {
+        entry.path = repo.decode_path(&entry.path)?;
+    }
+    Ok(entries)
+}
+
+/// The file at `path` in a tree, or every file of the folder there. Paths are
+/// the repository's.
+pub(crate) fn entries_at(
+    repo: &dyn Repository,
+    tree: &Hash,
+    path: &str,
+) -> Result<Vec<ManifestEntry>> {
     let mut fetch = |hash: &Hash| {
         repo.get_tree(hash)?
             .ok_or_else(|| OakError::ManifestNotFound(hash.to_string()))
     };
-    let entry = oak_core::resolve_path(&commit.manifest_hash, &encoded, &mut fetch)?;
-    Ok(entry
-        .filter(|entry| entry.kind == TreeEntryKind::Blob)
-        .map(|entry| ManifestEntry {
+    let Some(entry) = oak_core::resolve_path(tree, path, &mut fetch)? else {
+        return Ok(Vec::new());
+    };
+    if entry.kind == TreeEntryKind::Blob {
+        return Ok(vec![ManifestEntry {
             path: path.to_string(),
             blob_hash: entry.hash,
             mode: entry.mode,
-        }))
+        }]);
+    }
+    let mut entries = oak_core::flatten_tree(&entry.hash, &mut fetch)?;
+    for entry in &mut entries {
+        entry.path = format!("{path}/{}", entry.path);
+    }
+    Ok(entries)
 }
 
-/// Make `path` on disk what `entry` says, or remove it.
+/// Whether `path` is `at`, or inside the folder `at`.
+pub(crate) fn at_or_under(path: &str, at: &str) -> bool {
+    path.strip_prefix(at)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Make what is at `path` on disk `side`, one side of the conflict there.
+/// `other` is what else the pull may have put there.
 pub(crate) fn write_side(
     lock: &WorkdirLock,
     root: &Path,
     repo: &SqliteRepository,
     path: &str,
-    entry: Option<ManifestEntry>,
+    side: Vec<ManifestEntry>,
+    other: &[ManifestEntry],
 ) -> Result<()> {
-    let on_disk = root.join(path);
-    match entry {
-        Some(entry) => {
-            let only = |candidate: &str| candidate == path;
-            apply_manifest(
-                lock,
-                root,
-                repo,
-                &Manifest::new(vec![entry]),
-                ApplyOpts {
-                    delete: DeleteScope::Nothing,
-                    filter: Some(&only),
-                    clean_empty_dirs: false,
-                    ..ApplyOpts::default()
-                },
-            )?;
+    let wanted = |file: &str| side.iter().any(|entry| entry.path == file);
+    let removed: Vec<String> = other
+        .iter()
+        .map(|entry| entry.path.clone())
+        // What else stands there now, when `other` is a folder.
+        .chain((!other.iter().any(|entry| entry.path == path)).then(|| path.to_string()))
+        .filter(|file| !wanted(file))
+        .filter(|file| {
+            // Not through a symlink that replaced a folder: that is not ours
+            // to follow.
+            let parents_are_folders = Path::new(file)
+                .ancestors()
+                .skip(1)
+                .filter(|folder| at_or_under(&folder.to_string_lossy(), path))
+                .all(|folder| {
+                    root.join(folder)
+                        .symlink_metadata()
+                        .is_ok_and(|m| m.is_dir())
+                });
+            parents_are_folders && fs::symlink_metadata(root.join(file)).is_ok_and(|m| !m.is_dir())
+        })
+        .collect();
+    if side.iter().any(|entry| entry.path == path) {
+        refuse_other_files(root, path, &removed)?;
+    }
+    for file in &removed {
+        fs::remove_file(root.join(file))
+            .map_err(|e| std::io::Error::new(e.kind(), format!("cannot delete '{file}': {e}")))?;
+    }
+    if !removed.is_empty() {
+        repo.update_stat_cache(&[], &removed)?;
+        let ignore = oak_core::IgnorePatterns::new(root)?;
+        crate::materialize::prune_emptied_dirs(root, &ignore, &removed)?;
+    }
+    if side.is_empty() {
+        return Ok(());
+    }
+    let in_conflict = |candidate: &str| at_or_under(candidate, path);
+    apply_manifest(
+        lock,
+        root,
+        repo,
+        &Manifest::new(side),
+        ApplyOpts {
+            delete: DeleteScope::Nothing,
+            filter: Some(&in_conflict),
+            clean_empty_dirs: false,
+            ..ApplyOpts::default()
+        },
+    )?;
+    Ok(())
+}
+
+/// A file can only replace the folder at `path` if nothing else is in there:
+/// refuse before anything changes when there are files the pull knows nothing
+/// about.
+fn refuse_other_files(root: &Path, path: &str, known: &[String]) -> Result<()> {
+    let mut folders = vec![path.to_string()];
+    while let Some(folder) = folders.pop() {
+        let on_disk = root.join(&folder);
+        if !on_disk.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            continue;
         }
-        None => {
-            match fs::remove_file(&on_disk) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    return Err(std::io::Error::new(
-                        e.kind(),
-                        format!("cannot delete '{path}': {e}"),
-                    )
-                    .into())
-                }
-                _ => {}
+        for entry in fs::read_dir(&on_disk)? {
+            let entry = entry?;
+            let file = format!("{folder}/{}", entry.file_name().to_string_lossy());
+            if entry.file_type()?.is_dir() {
+                folders.push(file);
+            } else if !known.contains(&file) {
+                return Err(OakError::MergeFailed(format!(
+                    "the folder '{path}' would be replaced by a file, but it has '{file}', which \
+                     is not part of the conflict. Move it, then try again"
+                )));
             }
-            let removed = [path.to_string()];
-            repo.update_stat_cache(&[], &removed)?;
-            let ignore = oak_core::IgnorePatterns::new(root)?;
-            crate::materialize::prune_emptied_dirs(root, &ignore, &removed)?;
         }
     }
     Ok(())

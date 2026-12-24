@@ -51,8 +51,17 @@ pub(crate) fn resolve_conflicts_with_markers(
         path,
         branch_entry,
         parent_entry,
+        file_or_folder,
     } in conflicts
     {
+        if file_or_folder {
+            // The branch's side stays: its file here, its folder added by
+            // the caller, who has the branch's tree.
+            entries.extend(branch_entry);
+            unmarked.insert(path.clone(), Unmarked::FileOrFolder);
+            conflict_paths.push(path);
+            continue;
+        }
         match (branch_entry, parent_entry) {
             (Some(be), Some(pe)) => {
                 // A symlink's bytes name one target. Never feed them into a

@@ -2297,7 +2297,15 @@ fn merge_preview_from_evidence(
     // transfer its authority.
     let authority =
         merge_safety::resolve_target_authority(repo, target_origin, parent_name, parent_head_hash)?;
-    let conflict_path_set: HashSet<String> = conflict_paths.iter().cloned().collect();
+    // A conflict between a file and a folder covers the folder's files too.
+    let conflicted: HashSet<&str> = conflict_paths.iter().map(String::as_str).collect();
+    let conflict_path_set: HashSet<String> = [&parent_manifest, &branch_manifest]
+        .into_iter()
+        .flat_map(|manifest| manifest.entries.iter().map(|entry| &entry.path))
+        .filter(|path| in_predicted_conflict(path, &conflicted))
+        .chain(&conflict_paths)
+        .cloned()
+        .collect();
     let assessment = merge_safety::assess(merge_safety::MergeSafetyInput {
         fork_base: fork_base_manifest.as_ref(),
         branch: &branch_manifest,
@@ -3084,8 +3092,17 @@ pub(crate) fn drop_predicted_conflicts(
         return changes;
     }
     let conflicted: HashSet<&str> = conflict_paths.iter().map(String::as_str).collect();
-    changes.retain(|change| !conflicted.contains(change.path.as_str()));
+    changes.retain(|change| !in_predicted_conflict(&change.path, &conflicted));
     changes
+}
+
+/// Whether a predicted conflict is about `path`: at it, or, for a file
+/// against a folder, at a folder it is in.
+fn in_predicted_conflict(path: &str, conflicts: &HashSet<&str>) -> bool {
+    conflicts.contains(path)
+        || path
+            .match_indices('/')
+            .any(|(at, _)| conflicts.contains(&path[..at]))
 }
 
 /// Resolve the (base, target) manifests for diffing `branch` against
@@ -4167,8 +4184,16 @@ fn predict_conflicts_with(
         path,
         branch_entry,
         parent_entry,
+        file_or_folder,
     } in conflicts
     {
+        if file_or_folder {
+            predicted.push(ConflictFileJson {
+                path,
+                conflict_type: "file_or_folder",
+            });
+            continue;
+        }
         match (branch_entry, parent_entry) {
             (Some(be), Some(pe)) => {
                 let branch_bytes = load(&be.blob_hash)?.unwrap_or_default();
@@ -4269,6 +4294,9 @@ fn conflict_reverts_target(
     base_manifest: &Manifest,
     conflict: &MergeConflict,
 ) -> Result<Option<bool>> {
+    if conflict.file_or_folder {
+        return Ok(Some(false));
+    }
     let base_entry = base_manifest.get(&conflict.path);
     let parent_changed = entry_changed(base_entry, conflict.parent_entry.as_ref());
     if !parent_changed {

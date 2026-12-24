@@ -287,3 +287,63 @@ async fn a_pull_paused_by_an_older_version_needs_the_same_decisions() {
         .unwrap()
         .contains("img.bin"));
 }
+
+/// `a` is a file on one side and a folder on the other. The whole of it is
+/// one conflict, and either side, or what is on disk, can be the result.
+#[tokio::test(flavor = "current_thread")]
+async fn a_file_against_a_folder_is_a_conflict_to_decide() {
+    let file: Files = vec![("a", FILE, b"file\n"), ("k", FILE, b"k\n")];
+    let folder: Files = vec![
+        ("a/deep/y", FILE, b"y\n"),
+        ("a/x", FILE, b"x edited\n"),
+        ("k", FILE, b"k\n"),
+    ];
+    let bases: [Files; 3] = [
+        vec![("k", FILE, b"k\n")],
+        vec![("a", FILE, b"base\n"), ("k", FILE, b"k\n")],
+        vec![("a/x", FILE, b"x\n"), ("k", FILE, b"k\n")],
+    ];
+    for base in bases {
+        for (ours, theirs) in [(&file, &folder), (&folder, &file)] {
+            let temp = paused(base.clone(), ours.clone(), theirs.clone()).await;
+            let dir = temp.path();
+            let shown = json(dir, 0, &["conflict", "show", "--json"]);
+            assert_eq!(shown["conflict_paths"], serde_json::json!(["a"]));
+            assert_eq!(shown["conflicts"][0]["conflict_kind"], "file_or_folder");
+            json(dir, 5, &["pull", "--continue", "--json"]);
+
+            // Back and forth, then back out: nothing of theirs stays.
+            for side in ["--theirs", "--ours", "--theirs"] {
+                json(dir, 0, &["conflict", "take", "a", side, "--json"]);
+            }
+            json(dir, 0, &["pull", "--abort", "--json"]);
+            let status = json(dir, 0, &["status", "--json"]);
+            assert_eq!(status["working_changes"]["changes"], serde_json::json!([]));
+
+            for (side, files) in [("--ours", ours), ("--theirs", theirs)] {
+                let temp = paused(base.clone(), ours.clone(), theirs.clone()).await;
+                let dir = temp.path();
+                json(dir, 0, &["conflict", "take", "a", side, "--json"]);
+                json(dir, 0, &["pull", "--continue", "--json"]);
+                assert_eq!(committed(dir), expected(files.clone()), "{side}");
+                let status = json(dir, 0, &["status", "--json"]);
+                assert_eq!(status["working_changes"]["changes"], serde_json::json!([]));
+            }
+        }
+    }
+
+    // By hand, keeping both: the folder, with the file inside it.
+    let temp = paused(vec![("k", FILE, b"k\n")], file, folder.clone()).await;
+    let dir = temp.path();
+    json(dir, 0, &["conflict", "take", "a", "--theirs", "--json"]);
+    fs::write(dir.join("a/mod"), "file\n").unwrap();
+    // Taking the file again would lose the file only the user knows about.
+    let refused = json(dir, 1, &["conflict", "take", "a", "--ours", "--json"]);
+    let message = refused["error"]["message"].as_str().unwrap();
+    assert!(message.contains("a/mod"), "{message}");
+    json(dir, 0, &["conflict", "resolved", "a", "--json"]);
+    json(dir, 0, &["pull", "--continue", "--json"]);
+    let mut both = folder;
+    both.push(("a/mod", FILE, b"file\n"));
+    assert_eq!(committed(dir), expected(both));
+}

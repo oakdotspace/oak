@@ -36,6 +36,10 @@ pub struct MergeConflict {
     pub path: String,
     pub branch_entry: Option<ManifestEntry>,
     pub parent_entry: Option<ManifestEntry>,
+    /// `path` is a file on one side, whose entry is set, and a folder with
+    /// files in it on the other, whose entry is `None`. The conflict stands
+    /// for everything at and under `path`.
+    pub file_or_folder: bool,
 }
 
 /// Three-way merge `branch` and `parent` against their common ancestor `base`.
@@ -46,6 +50,8 @@ pub struct MergeConflict {
 /// - If both sides changed it identically, keep that value.
 /// - If both sides changed it differently, emit a `MergeConflict` and let the
 ///   caller decide what (if anything) ends up in the final manifest.
+/// - If one side has a file where the other has a folder and the two can't
+///   both be had, emit one `MergeConflict` for the whole of that path.
 ///
 /// This function does no I/O and never reads blob contents — text vs. binary
 /// classification, conflict-marker generation, and "merge-fail vs. continue"
@@ -127,16 +133,70 @@ pub fn three_way_merge_manifests(
                         path: path.to_string(),
                         branch_entry: branch_entry.cloned(),
                         parent_entry: parent_entry.cloned(),
+                        file_or_folder: false,
                     });
                 }
             }
         }
     }
 
-    MergeOutcome {
+    let mut outcome = MergeOutcome {
         clean_entries,
         conflicts,
+    };
+    let folders = |files: &HashMap<&str, &ManifestEntry>| -> HashSet<String> {
+        let mut folders = HashSet::new();
+        for path in files.keys() {
+            for (at, _) in path.match_indices('/') {
+                folders.insert(path[..at].to_string());
+            }
+        }
+        folders
+    };
+    let (branch_folders, parent_folders) = (folders(&branch_map), folders(&parent_map));
+    for (files, others) in [
+        (&branch_map, &parent_folders),
+        (&parent_map, &branch_folders),
+    ] {
+        for path in files.keys().filter(|path| others.contains(**path)) {
+            let entry = |map: &HashMap<&str, &ManifestEntry>| map.get(path).map(|e| (*e).clone());
+            collapse_file_or_folder(&mut outcome, path, entry(&branch_map), entry(&parent_map));
+        }
     }
+    outcome
+}
+
+/// `path` is a file on one side and a folder on the other. If the per-path
+/// rules would keep both, or found a conflict there, make all of it one
+/// conflict: a tree can't hold a file and a folder under one name, and
+/// settling the files one at a time could ask for that.
+fn collapse_file_or_folder(
+    outcome: &mut MergeOutcome,
+    path: &str,
+    branch_entry: Option<ManifestEntry>,
+    parent_entry: Option<ManifestEntry>,
+) {
+    let under = |other: &str| {
+        other
+            .strip_prefix(path)
+            .is_some_and(|rest| rest.starts_with('/'))
+    };
+    let clean = &outcome.clean_entries;
+    let clash = clean.iter().any(|e| e.path == path) && clean.iter().any(|e| under(&e.path));
+    let conflicted = |c: &MergeConflict| c.path == path || under(&c.path);
+    if !clash && !outcome.conflicts.iter().any(conflicted) {
+        return;
+    }
+    outcome
+        .clean_entries
+        .retain(|e| e.path != path && !under(&e.path));
+    outcome.conflicts.retain(|c| !conflicted(c));
+    outcome.conflicts.push(MergeConflict {
+        path: path.to_string(),
+        branch_entry,
+        parent_entry,
+        file_or_folder: true,
+    });
 }
 
 /// Result of [`three_way_merge_trees`].
@@ -165,9 +225,6 @@ pub struct TreeMergeOutcome {
 /// three sides disagree on whether a name is a file or a directory, that
 /// entry falls back to the flat merge over just the paths beneath it.
 ///
-/// Clean results that would put a file and a directory at the same path —
-/// which [`crate::build_tree`] rejects for the flat merge's output too — are
-/// an [`OakError::InvalidPath`] error.
 pub fn three_way_merge_trees<F>(
     base: &Hash,
     branch: &Hash,
@@ -822,6 +879,41 @@ mod tests {
         assert_eq!(out.conflicts.len(), 1);
     }
 
+    /// A file on one side and a folder on the other is one conflict at that
+    /// path, whichever side has which and whatever else is in the folder.
+    #[test]
+    fn a_file_against_a_folder_is_one_conflict() {
+        let file = |content| manifest(vec![entry("k", "k"), entry("a", content)]);
+        let folder = |x, y| manifest(vec![entry("a/x", x), entry("a/y/z", y), entry("k", "k")]);
+        let cases = [
+            ("both added it", manifest(vec![entry("k", "k")]), "new"),
+            ("was a file", file("base"), "edited"),
+            ("was a folder", folder("base", "same"), "new"),
+        ];
+        for (name, base, content) in &cases {
+            let (with_file, with_folder) = (file(content), folder("edited", "same"));
+            for (branch, parent) in [(&with_file, &with_folder), (&with_folder, &with_file)] {
+                let out = three_way_merge_manifests(base, branch, parent);
+                assert_eq!(out.conflicts.len(), 1, "{name}: {:?}", out.conflicts);
+                let conflict = &out.conflicts[0];
+                assert_eq!(conflict.path, "a", "{name}");
+                assert!(conflict.file_or_folder, "{name}");
+                for (entry, side) in [
+                    (&conflict.branch_entry, branch),
+                    (&conflict.parent_entry, parent),
+                ] {
+                    let hash = |e: &ManifestEntry| e.blob_hash.clone();
+                    assert_eq!(entry.as_ref().map(hash), side.get("a").map(hash), "{name}");
+                }
+                assert_eq!(out.clean_entries.len(), 1, "{name}: only k is clean");
+            }
+        }
+        // One side left its version alone: the other's stands, as for any path.
+        let out = three_way_merge_manifests(&file("v"), &file("v"), &folder("x", "y"));
+        assert!(out.conflicts.is_empty());
+        assert_eq!(out.clean_entries.len(), 3);
+    }
+
     // --- tree-level merge ---
 
     fn conflict_keys(conflicts: &[MergeConflict]) -> Vec<String> {
@@ -833,8 +925,9 @@ mod tests {
             .iter()
             .map(|c| {
                 format!(
-                    "{} {:?} {:?}",
+                    "{} {} {:?} {:?}",
                     c.path,
+                    c.file_or_folder,
                     side(&c.branch_entry),
                     side(&c.parent_entry)
                 )
@@ -847,7 +940,7 @@ mod tests {
     #[test]
     fn tree_merge_matches_flat_merge_on_random_trees() {
         use crate::tree::test_support::{mutate, random_entries, Rng, Store};
-        let (mut clean, mut conflicted, mut rejected) = (0, 0, 0);
+        let (mut clean, mut conflicted, mut file_or_folder) = (0, 0, 0);
         for seed in 0..3000u64 {
             let mut rng = Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) ^ 0x5eed);
             let files = 1 + rng.below(14);
@@ -885,13 +978,13 @@ mod tests {
                     let mut fetch = |h: &Hash| store.fetch(h);
                     let merged = crate::flatten_tree(&out.root, &mut fetch).unwrap();
                     assert_eq!(merged.len(), flat.clean_entries.len(), "seed {seed}");
+                    file_or_folder += usize::from(out.conflicts.iter().any(|c| c.file_or_folder));
                     if out.conflicts.is_empty() {
                         clean += 1;
                     } else {
                         conflicted += 1;
                     }
                 }
-                (Err(_), Err(OakError::InvalidPath(_))) => rejected += 1,
                 (flat, walked) => panic!(
                     "seed {seed}: flat build {:?} vs tree merge {:?}",
                     flat.map(|b| b.root_hash),
@@ -901,10 +994,9 @@ mod tests {
         }
         // The generator must exercise every outcome.
         assert!(
-            clean > 100 && conflicted > 100,
-            "{clean} clean, {conflicted} conflicted"
+            clean > 100 && conflicted > 100 && file_or_folder > 10,
+            "{clean} clean, {conflicted} conflicted, {file_or_folder} file or folder"
         );
-        assert!(rejected > 0, "no file/directory clash cases generated");
     }
 
     #[test]

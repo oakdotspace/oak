@@ -160,8 +160,23 @@ pub(crate) fn merge_roots(
     outcome
         .conflicts
         .retain(|c| !ambiguous.iter().any(|a| a.path == c.path));
+    // The branch's folder stays, whole, until the user picks a side.
+    let mut folders = Vec::new();
+    for conflict in &outcome.conflicts {
+        if conflict.file_or_folder {
+            ambiguous.retain(|a| !crate::unmarked_conflicts::at_or_under(&a.path, &conflict.path));
+            if conflict.branch_entry.is_none() {
+                folders.extend(crate::unmarked_conflicts::entries_at(
+                    repo,
+                    branch_root,
+                    &conflict.path,
+                )?);
+            }
+        }
+    }
     let mut resolution =
         resolve_tree_conflicts(repo, base_root, outcome.conflicts, branch_name, parent_name)?;
+    resolution.entries.append(&mut folders);
     for conflict in ambiguous {
         resolution
             .unmarked

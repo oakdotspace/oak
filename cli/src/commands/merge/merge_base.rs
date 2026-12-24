@@ -802,6 +802,7 @@ pub(crate) fn ambiguous_merge_base_conflicts(
         .map(|path| MergeConflict {
             branch_entry: ours.get(&path).cloned(),
             parent_entry: theirs.get(&path).cloned(),
+            file_or_folder: false,
             path,
         })
         .collect())

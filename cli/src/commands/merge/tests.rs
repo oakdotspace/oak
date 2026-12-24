@@ -1716,6 +1716,7 @@ fn resolver_flags_single_long_line_conflict_without_trailing_newline() {
         path: "assets/tailwind.css".to_string(),
         branch_entry: Some(entry(css("o"))),
         parent_entry: Some(entry(css("t"))),
+        file_or_folder: false,
     }];
 
     let resolution = resolve_conflicts_with_markers(

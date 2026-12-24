@@ -311,7 +311,7 @@ pub fn sync_continue_with(path: &Path, allow_markers: bool) -> Result<SyncContin
                 &ignore,
                 &merged,
                 &scanned,
-                &state.conflict_paths,
+                &ConflictScope::new(root, &repo, &state.conflict_paths)?,
                 &branch_name,
                 &parent_name,
                 branch_head.as_ref(),
@@ -375,6 +375,37 @@ fn load_sync_state(path: &Path) -> Result<Option<SyncState>> {
     Ok(Some(state))
 }
 
+/// The paths a paused sync's conflicts cover.
+struct ConflictScope<'a> {
+    paths: std::collections::HashSet<&'a str>,
+    /// Conflicts between a file and a folder: everything at and under these.
+    folders: Vec<String>,
+}
+
+impl<'a> ConflictScope<'a> {
+    fn new(root: &Path, repo: &dyn Repository, paths: &'a [String]) -> Result<Self> {
+        let unmarked = crate::unmarked_conflicts::all(root, repo)?;
+        Ok(ConflictScope {
+            paths: paths.iter().map(String::as_str).collect(),
+            folders: unmarked
+                .into_iter()
+                .filter(|(_, why)| *why == Unmarked::FileOrFolder)
+                .map(|(path, _)| path)
+                .collect(),
+        })
+    }
+
+    fn in_folder(&self, path: &str) -> bool {
+        self.folders
+            .iter()
+            .any(|at| crate::unmarked_conflicts::at_or_under(path, at))
+    }
+
+    fn contains(&self, path: &str) -> bool {
+        self.paths.contains(path) || self.in_folder(path)
+    }
+}
+
 /// Build the manifest a conflicted sync should actually commit: the recorded
 /// 3-way merge result with each conflicted path replaced by the user's
 /// on-disk resolution (a conflict path missing from disk was resolved by
@@ -400,14 +431,13 @@ fn scope_sync_commit_to_merge(
     ignore: &IgnorePatterns,
     merged: &Manifest,
     scanned: &Manifest,
-    conflict_paths: &[String],
+    conflicts: &ConflictScope<'_>,
     branch_name: &str,
     parent_name: &str,
     branch_head: Option<&Hash>,
 ) -> Result<Manifest> {
     use std::collections::{HashMap, HashSet};
 
-    let conflicts: HashSet<&str> = conflict_paths.iter().map(|s| s.as_str()).collect();
     let mut disk: HashMap<&str, &ManifestEntry> = scanned
         .entries
         .iter()
@@ -421,7 +451,9 @@ fn scope_sync_commit_to_merge(
 
     let mut entries: Vec<ManifestEntry> = Vec::with_capacity(merged.entries.len());
     for entry in &merged.entries {
-        if conflicts.contains(entry.path.as_str()) {
+        if conflicts.in_folder(&entry.path) {
+            // Added from disk below.
+        } else if conflicts.contains(&entry.path) {
             if let Some(resolved) = disk.get(entry.path.as_str()) {
                 entries.push((*resolved).clone());
             }
@@ -430,6 +462,14 @@ fn scope_sync_commit_to_merge(
             entries.push(entry.clone());
         }
     }
+    // All of a file-or-folder conflict is as it is on disk, new files too.
+    entries.extend(
+        scanned
+            .entries
+            .iter()
+            .filter(|entry| conflicts.in_folder(&entry.path))
+            .cloned(),
+    );
     let final_manifest = repo.manifest_of(entries)?;
     let final_paths: HashSet<&str> = final_manifest
         .entries
@@ -513,7 +553,7 @@ fn scope_sync_commit_to_merge(
         }
     }
     for entry in &merged.entries {
-        if !conflicts.contains(entry.path.as_str()) && !disk.contains_key(entry.path.as_str()) {
+        if !conflicts.contains(&entry.path) && !disk.contains_key(entry.path.as_str()) {
             dirty.push(format!("{} (locally deleted)", entry.path));
         }
     }
@@ -564,12 +604,13 @@ pub fn sync_abort(path: &Path) -> Result<()> {
     // The restore below undoes what the pull wrote. A side the user has taken
     // since is a change of its own where the pull had left the branch's file.
     let unmarked = crate::unmarked_conflicts::all(root, &repo).unwrap_or_default();
+    let side = |side, path: &str| crate::unmarked_conflicts::side_entries(root, &repo, side, path);
     let taken: Vec<_> = unmarked
         .into_keys()
         .filter_map(|path| {
-            let entry =
-                crate::unmarked_conflicts::side_entry(root, &repo, TakeSide::Ours, &path).ok()?;
-            Some((path, entry))
+            let ours = side(TakeSide::Ours, &path).ok()?;
+            let theirs = side(TakeSide::Theirs, &path).unwrap_or_default();
+            Some((path, ours, theirs))
         })
         .collect();
 
@@ -578,15 +619,14 @@ pub fn sync_abort(path: &Path) -> Result<()> {
         merge::abort_recorded_merge_state(&lock, root, &repo, &sync_head_path, &sync_state_path)?;
 
     if restore_status != merge::AbortRestoreStatus::LeftUnchanged {
-        for (path, entry) in taken {
-            crate::unmarked_conflicts::write_side(&lock, root, &repo, &path, entry).map_err(
-                |err| {
+        for (path, ours, theirs) in taken {
+            crate::unmarked_conflicts::write_side(&lock, root, &repo, &path, ours, &theirs)
+                .map_err(|err| {
                     crate::paused_pull::abort_again(format!(
                         "`oak pull --abort` could not put back '{path}': {err}. The pull is still \
                          paused. Fix that, then run `oak pull --abort` again"
                     ))
-                },
-            )?;
+                })?;
         }
     }
 
