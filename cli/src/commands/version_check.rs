@@ -12,6 +12,7 @@
 //! Set `OAK_NO_UPDATE_CHECK` to disable it. `oak environment --json` reports
 //! the effective state.
 
+use std::cell::LazyCell;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -99,8 +100,9 @@ fn notify(headline: &str, current: &str, latest: &str) {
 }
 
 /// Check for a newer version at most once per day and, if one exists, prompt
-/// the user to run `oak upgrade`. Best-effort: silent on any failure.
-pub fn maybe_notify(rt: &Runtime) {
+/// the user to run `oak upgrade`. Best-effort: silent on any failure. `rt` is
+/// started only when there is a request to make: that is a thread per core.
+pub fn maybe_notify(rt: &LazyCell<Runtime>) {
     if std::env::var_os("OAK_NO_UPDATE_CHECK").is_some() {
         return;
     }
@@ -133,5 +135,17 @@ pub fn maybe_notify(rt: &Runtime) {
 
     if let Some(latest) = latest.filter(|latest| is_newer_version(&current, latest)) {
         notify("A new version of oak is available", &current, &latest);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_runtime_is_started_when_there_is_nothing_to_ask() {
+        std::env::set_var("OAK_NO_UPDATE_CHECK", "1");
+        let rt: LazyCell<Runtime> = LazyCell::new(|| panic!("started a runtime"));
+        maybe_notify(&rt);
     }
 }
