@@ -118,10 +118,12 @@ oak auth status       # confirms which credential is in use and who it resolves 
 The CLI picks its credential in this order:
 
 1. `OAK_API_KEY`, if set.
-2. A key stored in the checkout itself (`oak clone` saves one, bound to the server it came from).
+2. An API key stored in the checkout itself: `oak clone` keeps the `OAK_API_KEY` it ran with, for the server it came from only.
 3. Your `oak login` session for that server, from `~/.config/oak/credentials`.
 
-If a push or pull says a repository you know exists isn't found, a stale key from step 2 is the usual cause; `oak auth status` shows which source is in use.
+A login is never stored in the checkout. Clones made by Oak 0.139 and earlier may hold a copy of one; your saved login goes before it.
+
+If a push or pull says a repository you know exists isn't found, a stale key from step 2 is the usual cause; `oak auth status` shows which source is in use. `oak logout`, run in the checkout, removes that key.
 
 ## Using a key with the API
 

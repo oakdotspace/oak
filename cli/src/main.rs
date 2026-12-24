@@ -441,7 +441,7 @@ fn branch_remote_retry_command(command: &Commands) -> Option<oak_cli::contract::
 /// stored remote URL (read-only probe).
 fn checkout_has_configured_remote(cwd: &std::path::Path) -> bool {
     use oak_core::Repository;
-    if commands::push::env_remote_override().is_some() {
+    if matches!(commands::push::env_remote_override(), Ok(Some(_))) {
         return true;
     }
     open_repo_read_only(cwd)
@@ -668,7 +668,7 @@ fn main() {
         Commands::Import(args) => run::setup::import(&cwd, &rt, args),
         Commands::Upgrade(args) => run::setup::upgrade(&rt, args),
         Commands::Login(args) => run::account::login(args),
-        Commands::Logout(args) => run::account::logout(args),
+        Commands::Logout(args) => run::account::logout(&cwd, &rt, args),
         Commands::Whoami(args) => run::account::whoami(&rt, args),
         Commands::Repo(args) => run::hosting::repo(&cwd, &rt, args),
         Commands::Auth(args) => run::account::auth(&cwd, &rt, args),
@@ -760,13 +760,10 @@ fn exit_without_a_folder(error: &std::io::Error, json_mode: bool) -> ! {
 }
 
 fn remote_arg_or_env(remote: Option<&str>) -> oak_core::Result<Option<String>> {
-    let explicit = match remote {
-        Some(remote) => Some(commands::push::normalize_remote_url(remote).ok_or_else(|| {
-            oak_core::OakError::InvalidArgument("remote URL cannot be empty".to_string())
-        })?),
-        None => None,
-    };
-    Ok(explicit.or_else(commands::push::env_remote_override))
+    match remote {
+        Some(remote) => commands::push::parse_remote_url("--server", remote).map(Some),
+        None => commands::push::env_remote_override(),
+    }
 }
 
 fn remote_arg_or_env_or_default(remote: Option<&str>) -> oak_core::Result<String> {

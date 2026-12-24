@@ -21,7 +21,7 @@
 //! supports). The CLI just trades a one-time loopback callback (or a
 //! manual paste) for an API token.
 
-use std::io::BufRead;
+use std::io::{BufRead, IsTerminal};
 use std::time::Duration;
 
 use oak_core::{OakError, Result};
@@ -97,19 +97,29 @@ async fn run_browser_login(remote: &str) -> Result<(String, String)> {
         return run_manual_login(remote);
     }
     output::info("Waiting for browser authorization (Ctrl-C to cancel)…");
+    if !std::io::stdin().is_terminal() {
+        output::info(&needs_a_person(remote));
+    }
 
     let accept = listener.accept();
     let (stream, _addr) = tokio::time::timeout(CALLBACK_TIMEOUT, accept)
         .await
         .map_err(|_| {
-            OakError::Server(
-                "Timed out waiting for browser authorization. Re-run `oak login` to try again."
-                    .to_string(),
-            )
+            OakError::Server(format!(
+                "Timed out waiting for browser authorization. Re-run `oak login` to try again. {}",
+                needs_a_person(remote)
+            ))
         })?
         .map_err(|e| OakError::Io(std::io::Error::other(format!("accept: {e}"))))?;
 
     handle_callback(stream, &csrf, remote).await
+}
+
+/// Who has to act, and what to do when nobody can.
+fn needs_a_person(remote: &str) -> String {
+    format!(
+        "A person has to approve this in the browser. Without one, set OAK_API_KEY to an API key, made at {remote}/settings#api-keys or with `oak auth key create NAME` on a machine that is logged in."
+    )
 }
 
 /// Open `url` with `$OAK_BROWSER` when set, else the system default browser.
@@ -150,9 +160,10 @@ fn run_manual_login(remote: &str) -> Result<(String, String)> {
         .map_err(|e| OakError::Io(std::io::Error::other(format!("read code: {e}"))))?;
     let raw = line.trim();
     if raw.is_empty() {
-        return Err(OakError::Server(
-            "No code was pasted. Re-run `oak login` to try again.".to_string(),
-        ));
+        return Err(OakError::Server(format!(
+            "No code was pasted. Re-run `oak login` to try again. {}",
+            needs_a_person(remote)
+        )));
     }
 
     let (username, token) = raw.split_once(':').ok_or_else(|| {
@@ -226,6 +237,16 @@ async fn handle_callback(
         }
     }
 
+    if error.as_deref() == Some("cancelled") {
+        let _ = respond(
+            &mut stream,
+            &page("Login cancelled", "You can close this tab."),
+        )
+        .await;
+        return Err(OakError::LoginCancelled {
+            remote: remote.to_string(),
+        });
+    }
     if let Some(err) = error.as_deref() {
         let _ = respond(&mut stream, &fail_page()).await;
         return Err(OakError::Server(format!(
@@ -331,6 +352,26 @@ mod page_tests {
         let html = ok_page("<b>zach</b>");
         assert!(html.contains("as &lt;b&gt;zach&lt;/b&gt;"));
         assert!(!html.contains("{{"));
+    }
+
+    #[tokio::test]
+    async fn cancelling_in_the_browser_is_said_plainly() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut browser = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        browser
+            .write_all(b"GET /?error=cancelled&state=s HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let error = handle_callback(stream, "s", "http://127.0.0.1:1")
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Login cancelled in the browser");
+        let mut answer = String::new();
+        browser.read_to_string(&mut answer).await.unwrap();
+        assert!(answer.contains("Login cancelled"), "{answer}");
     }
 
     #[test]

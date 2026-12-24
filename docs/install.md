@@ -41,9 +41,11 @@ oak login
 oak whoami        # prints the username you're signed in as
 ```
 
-`oak login` opens oak.space in your browser, where you sign in with a password or GitHub, or create an account, and confirm, and the page hands a token back to the CLI. It waits five minutes for you. On a machine with no browser, such as an SSH session, it prints a URL instead: open it on another device, sign in, and paste the one-time code it shows into the terminal.
+`oak login` opens oak.space in your browser, where you sign in with a password or GitHub, or create an account, and confirm, and the page hands a token back to the CLI. It waits five minutes for you. On a machine with no browser, such as an SSH session, it prints a URL instead: open it on another device, sign in, and paste the one-time code it shows into the terminal. When nobody can approve it, use an [API key](#non-interactive-machines-and-ci) instead.
 
-The token is saved in `~/.config/oak/credentials` and lasts 90 days. Run `oak login` again to refresh it, or `oak logout` to remove it.
+The token is saved in `~/.config/oak/credentials` and lasts 90 days. Run `oak login` again to refresh it.
+
+`oak logout` removes it and ends the login on the server, so no other copy of it works either. Run in a checkout, it also removes the API key that checkout stored for the server. It doesn't revoke API keys: do that under **Settings → API keys**, or with `oak auth key rm`.
 
 To see which credential the CLI is using, for example when a push answers 404 on a repo you know exists:
 
@@ -65,7 +67,7 @@ export OAK_API_KEY=oak_...
 
 ### Other servers
 
-Every command that talks to a server takes `--server <URL>` (default `https://oak.space`). You can also set `OAK_REMOTE` for a whole shell. Once a checkout is linked to a server, it remembers which one.
+Every command that talks to a server takes `--server <URL>` (default `https://oak.space`). You can also set `OAK_REMOTE` for a whole shell. Both need the `http://` or `https://`. Once a checkout is linked to a server, it remembers which one.
 
 ## Keep it up to date
 

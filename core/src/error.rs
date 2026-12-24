@@ -128,7 +128,7 @@ pub enum OakError {
     )]
     RemoteMoved { origin: String },
 
-    #[error("Repository '{0}' not found on server")]
+    #[error("Repository '{0}' wasn't found, or this credential can't see it. `oak auth status` shows which credential is in use.")]
     RemoteRepoNotFound(String),
 
     #[error("Repository '{0}' already exists on server")]
@@ -290,6 +290,10 @@ pub enum OakError {
 
     #[error("Server error: {0}")]
     Server(String),
+
+    /// Someone chose Cancel on the page `oak login` opened.
+    #[error("Login cancelled in the browser")]
+    LoginCancelled { remote: String },
 
     /// A request that can't be done as asked, said in a full sentence: the
     /// server's own refusal of a mistyped name, say. The same class as
@@ -539,6 +543,7 @@ closed_vocabulary! {
         RemoteRepoNotFound => "remote_repo_not_found",
         RemoteRepoAlreadyExists => "remote_repo_already_exists",
         AuthRequired => "auth_required",
+        LoginCancelled => "login_cancelled",
         AuthDenied => "auth_denied",
         PublicationUnconfirmed => "publication_unconfirmed",
         PushCapabilityUnavailable => "push_capability_unavailable",
@@ -767,6 +772,7 @@ closed_vocabulary! {
         NoSyncInProgress => "NoSyncInProgress",
         TrunkIsServerOnly => "TrunkIsServerOnly",
         NotLoggedIn => "NotLoggedIn",
+        LoginCancelled => "LoginCancelled",
         RepoNotLinked => "RepoNotLinked",
         FeedbackFailed => "FeedbackFailed",
         RestrictedContent => "RestrictedContent",
@@ -862,6 +868,7 @@ impl OakError {
             OakError::NoSyncInProgress => OakErrorKind::NoSyncInProgress,
             OakError::TrunkIsServerOnly(_) => OakErrorKind::TrunkIsServerOnly,
             OakError::NotLoggedIn { .. } => OakErrorKind::NotLoggedIn,
+            OakError::LoginCancelled { .. } => OakErrorKind::LoginCancelled,
             OakError::RepoNotLinked(_) => OakErrorKind::RepoNotLinked,
             OakError::FeedbackFailed { .. } => OakErrorKind::FeedbackFailed,
             OakError::RestrictedContent(_) => OakErrorKind::RestrictedContent,

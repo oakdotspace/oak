@@ -154,6 +154,7 @@ pub(super) fn collect_unproven_external_edges(
 }
 
 pub(super) async fn prove_external_edges(
+    repo: &SqliteRepository,
     client: &reqwest::Client,
     remote: &str,
     endpoint_path: &str,
@@ -188,6 +189,20 @@ pub(super) async fn prove_external_edges(
     )
     .await?;
     if !response.status().is_success() {
+        // A repository that isn't there yet, and a branch started from
+        // another one whose commits nobody has pushed.
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            for hash in hashes {
+                if let Some(commit) = repo.get_commit(hash)? {
+                    if commit.branch_name != oak_core::DEFAULT_BRANCH {
+                        return Err(OakError::InvalidArgument(format!(
+                            "this branch starts from '{base}', and {endpoint_path} doesn't have '{base}' yet. Push '{base}' first, from the checkout it is in, then push this branch",
+                            base = commit.branch_name
+                        )));
+                    }
+                }
+            }
+        }
         if matches!(response.status().as_u16(), 404 | 405) {
             return Err(OakError::InvalidArgument(format!(
                 "push admission phase requires /commits/info to prove remote commit edges, but this server returned HTTP {}; upgrade the server and retry; no remote state was mutated",
@@ -457,7 +472,7 @@ pub(super) async fn plan_target_with_remote_proofs(
 ) -> Result<Vec<oak_core::Commit>> {
     let external =
         collect_unproven_external_edges(repo, branch_name, tip, boundary, &allowed_external)?;
-    prove_external_edges(client, remote, endpoint_path, api_key, &external).await?;
+    prove_external_edges(repo, client, remote, endpoint_path, api_key, &external).await?;
     allowed_external.extend(external.into_iter().map(|hash| hash.to_string()));
     plan_outgoing_commits(repo, branch_name, tip, boundary, &allowed_external)
 }
@@ -893,6 +908,9 @@ pub(crate) async fn plan_json_for_repo(
 
     let observed =
         fetch_push_boundaries(&client, remote_url, &endpoint_path, Some(&branch), api_key).await?;
+    if observed.repo_needs_creation {
+        super::publication::refuse_missing_linked_repo(repo, remote_url, &endpoint_path, api_key)?;
+    }
     let boundaries = observed.boundaries.clone();
 
     let mut plan = PushPlanJson {

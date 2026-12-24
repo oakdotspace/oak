@@ -133,14 +133,9 @@ pub async fn run(work_path: &Path, opts: FeedbackOptions) -> Result<()> {
 /// cwd repo's stored remote (non-fatal if not inside a repo) → oak.space.
 fn resolve_remote(work_path: &Path, override_remote: Option<&str>) -> Result<String> {
     if let Some(remote) = override_remote {
-        let Some(remote) = super::push::normalize_remote_url(remote) else {
-            return Err(OakError::InvalidArgument(
-                "remote URL cannot be empty".to_string(),
-            ));
-        };
-        return Ok(remote);
+        return super::push::parse_remote_url("--server", remote);
     }
-    if let Some(remote) = super::push::env_remote_override() {
+    if let Some(remote) = super::push::env_remote_override()? {
         return Ok(remote);
     }
     if let Ok(ctx) = crate::resolve::resolve(work_path) {

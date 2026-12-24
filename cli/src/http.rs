@@ -791,7 +791,27 @@ pub async fn server_error(resp: reqwest::Response) -> OakError {
             return OakError::RemoteMoved { origin };
         }
     }
-    OakError::Server(error_text(resp).await)
+    if let Some(error) = credential_refusal(&resp) {
+        return error;
+    }
+    let text = error_text(resp).await;
+    // What every `/api/:owner/:name/...` route answers for a repository that
+    // is gone, or that this credential isn't shown.
+    let missing = text
+        .strip_prefix("HTTP 404 Not Found: Repository '")
+        .and_then(|rest| rest.strip_suffix("' not found"));
+    match missing {
+        Some(repo) => OakError::RemoteRepoNotFound(repo.to_string()),
+        None => OakError::Server(text),
+    }
+}
+
+/// The error for a 401: no credential was sent, or it has ended.
+pub(crate) fn credential_refusal(resp: &reqwest::Response) -> Option<OakError> {
+    (resp.status() == reqwest::StatusCode::UNAUTHORIZED).then(|| OakError::AuthRequired {
+        remote: resp.url().origin().ascii_serialization(),
+        status: 401,
+    })
 }
 
 /// The most of a JSON API response the CLI reads.

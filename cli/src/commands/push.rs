@@ -40,8 +40,8 @@ pub(crate) use preload::{
     publish_import_window, upload_import_blobs, ImportWindow, ImportWindowSent,
 };
 pub(crate) use publication::{
-    create_remote_repo, fetch_remote_branch_head, preflight_remote_repo,
-    publication_branch_reconciliation_command, RemoteRepoPreflight,
+    create_remote_repo, fetch_remote_branch_head, hidden_repo_error, preflight_remote_repo,
+    publication_branch_reconciliation_command, refuse_missing_linked_repo, RemoteRepoPreflight,
 };
 use publication::{
     offer_land_on_main_after_first_push, parse_remote_identity, push_success,
@@ -97,10 +97,30 @@ pub fn normalize_remote_url(remote: &str) -> Option<String> {
     Some(url.as_str().trim_end_matches('/').to_string())
 }
 
-pub fn env_remote_override() -> Option<String> {
-    std::env::var("OAK_REMOTE")
-        .ok()
-        .and_then(|remote| normalize_remote_url(&remote))
+/// [`normalize_remote_url`] for a server URL somebody typed: `source` names
+/// where (`--server`, `OAK_REMOTE`) in the usage error.
+pub fn parse_remote_url(source: &str, remote: &str) -> Result<String> {
+    normalize_remote_url(remote).ok_or_else(|| {
+        let remote = remote.trim();
+        OakError::InvalidArgument(if remote.is_empty() {
+            format!("{source} needs a server URL, such as {DEFAULT_REMOTE}")
+        } else if remote.contains("://") || remote.contains('@') {
+            format!("{source} is not a server URL; use one such as {DEFAULT_REMOTE}")
+        } else {
+            format!("{source} is '{remote}'; it needs http:// or https:// in front")
+        })
+    })
+}
+
+/// The server `OAK_REMOTE` names, if it's set. A value that isn't a URL is a
+/// usage error, never a quiet fall back to another server.
+pub fn env_remote_override() -> Result<Option<String>> {
+    match std::env::var("OAK_REMOTE") {
+        Ok(remote) if !remote.trim().is_empty() => {
+            parse_remote_url("OAK_REMOTE", &remote).map(Some)
+        }
+        _ => Ok(None),
+    }
 }
 
 /// Push commits to remote server. When the remote answers with a redirect
@@ -231,10 +251,14 @@ fn print_push_receipt(
         .filter(|check| check.has_conflicts())
         .map(|check| check.recommended_next_commands.clone())
         .unwrap_or_default();
-    recommended_next_commands.push(format!(
-        "oak branch review {} --merge-preview --json",
-        output::shell_quote(&outcome.branch)
-    ));
+    recommended_next_commands.push(if outcome.current_branch_pushed_head.is_some() {
+        format!(
+            "oak branch review {} --merge-preview --json",
+            output::shell_quote(&outcome.branch)
+        )
+    } else {
+        "oak commit --push --json".to_string()
+    });
 
     output::print_json(&PushJson {
         schema_version: crate::work_state::SCHEMA_VERSION,
@@ -331,13 +355,8 @@ pub(crate) fn resolve_push_remote(
     explicit_remote: Option<&str>,
 ) -> Result<ResolvedPushRemote> {
     if let Some(remote) = explicit_remote {
-        let Some(remote) = normalize_remote_url(remote) else {
-            return Err(OakError::InvalidArgument(
-                "remote URL cannot be empty".to_string(),
-            ));
-        };
         return Ok(ResolvedPushRemote {
-            url: remote,
+            url: parse_remote_url("--server", remote)?,
             persist: true,
             source: PushRemoteSource::Explicit,
         });
@@ -349,7 +368,7 @@ pub(crate) fn resolve_push_remote(
         .get_metadata(MetadataKey::RemoteUrl)?
         .and_then(|remote| normalize_remote_url(&remote));
 
-    if let Some(remote) = env_remote_override() {
+    if let Some(remote) = env_remote_override()? {
         return Ok(ResolvedPushRemote {
             url: remote,
             persist: stored_remote.is_none(),

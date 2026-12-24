@@ -395,7 +395,6 @@ fn fetch_remote_branch(
         super::pull::PullWorktreeMode::DeferToSwitch,
     )) {
         Ok(_) => {}
-        Err(OakError::RemoteRepoNotFound(_)) => return Ok(false),
         Err(e) => {
             output::warning(&format!("Could not check the remote for '{name}': {e}"));
             return Ok(false);

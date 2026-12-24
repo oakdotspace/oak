@@ -34,10 +34,37 @@ pub fn effective_token_with(
     repository: Option<&RepositoryCredential>,
 ) -> Option<String> {
     resolve_token(
-        std::env::var("OAK_API_KEY").ok(),
+        environment_key(),
         repository.and_then(|credential| credential.token_for(remote)),
         get_token_for_server(remote),
     )
+}
+
+/// The key in `OAK_API_KEY`, if it isn't blank.
+pub fn environment_key() -> Option<String> {
+    std::env::var("OAK_API_KEY")
+        .ok()
+        .map(|key| key.trim().to_string())
+        .filter(|key| !key.is_empty())
+}
+
+/// Whether `token` has the shape of an `oak login` token, which is 64 letters
+/// and digits; every API key starts `oak_`. Clones made by Oak 0.139 and
+/// earlier hold a copy of the login they were made with. The saved login goes
+/// before such a copy, while an API key kept by a clone still goes before the
+/// login: it may be a narrower credential chosen for that checkout.
+pub fn is_login_token(token: &str) -> bool {
+    token.len() == 64 && token.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// Remove this checkout's stored key if `remote` issued it, and return it.
+pub fn forget_repository_key(repo: &dyn Repository, remote: &str) -> Result<Option<String>> {
+    let Some(token) = repository_credential(repo).and_then(|key| key.token_for(remote)) else {
+        return Ok(None);
+    };
+    // A blank key counts as none.
+    repo.set_metadata(MetadataKey::ApiKey, "")?;
+    Ok(Some(token))
 }
 
 /// Resolve a repository-aware credential when a command starts from a working
@@ -199,7 +226,11 @@ fn resolve_token(
     repository: Option<String>,
     stored: Option<String>,
 ) -> Option<String> {
-    [environment, repository, stored]
+    let (first, second) = match &repository {
+        Some(token) if is_login_token(token.trim()) => (stored, repository),
+        _ => (repository, stored),
+    };
+    [environment, first, second]
         .into_iter()
         .flatten()
         .map(|token| token.trim().to_string())
@@ -268,6 +299,15 @@ fn save_credential_to_path(path: &Path, cred: Credential) -> Result<()> {
     atomic_file::write_atomic_private(path, json)?;
 
     Ok(())
+}
+
+/// The token [`remove_credential`] would remove for `server`.
+pub fn stored_login(server: &str) -> Result<Option<String>> {
+    let normalized = server.trim_end_matches('/');
+    Ok(load_credentials()?
+        .into_iter()
+        .find(|c| c.server.trim_end_matches('/') == normalized)
+        .map(|c| c.token))
 }
 
 /// Remove the stored credential for a given server URL, rewriting the

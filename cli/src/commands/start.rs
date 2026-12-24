@@ -300,6 +300,9 @@ pub async fn run(
         ),
     };
     let base_description = main_observation.describe();
+    // `main` had no commits, so the branch starts at another branch's head
+    // and has nothing to publish until its first commit.
+    let main_empty = matches!(&created.base, BranchBase::CurrentBranch { .. });
     let build_caches = if options.build_cache {
         super::worktree::seed_build_caches(&source_root, &worktree_root)
     } else {
@@ -375,6 +378,9 @@ pub async fn run(
                         Ok(Some(head)) if intended_head.as_ref() == Some(&head) => {
                             receipt.pushed = true;
                             receipt.pushed_head = Some(head);
+                        }
+                        Ok(None) if main_empty => {
+                            receipt.push_skipped_reason = Some("main_empty".to_string());
                         }
                         Ok(None) if intended_head.is_none() => {
                             receipt.push_skipped_reason = Some("no_local_head".to_string());
@@ -498,6 +504,8 @@ pub async fn run(
         ));
     } else if let Some(error) = &receipt.push_error {
         output::warning(&format!("push not confirmed: {error}"));
+    } else if receipt.push_skipped_reason.as_deref() == Some("main_empty") {
+        output::item("Not pushed yet: main is empty, so the branch goes up with its first commit");
     } else if let Some(reason) = &receipt.push_skipped_reason {
         output::item(&match reason.as_str() {
             "not_linked" => {

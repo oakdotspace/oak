@@ -449,6 +449,41 @@ fn commands_that_gained_json_print_one_truthful_receipt() {
 }
 
 #[test]
+fn init_without_a_terminal_says_how_to_get_agents_md() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("app");
+    std::fs::create_dir(&dir).unwrap();
+    let run = |args: &[&str]| {
+        let out = oak(&dir, args);
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let receipt: serde_json::Value = serde_json::from_str(&run(&["init", "--json"])).unwrap();
+    assert_eq!(receipt["agents_md_written"], false);
+    assert!(!dir.join("AGENTS.md").exists());
+    let next = receipt["recommended_next_commands"].as_array().unwrap();
+    assert!(
+        next.contains(&"oak init --agents-md --json".into()),
+        "{receipt}"
+    );
+
+    // The command it names adds the file to the repository that is there.
+    let receipt: serde_json::Value =
+        serde_json::from_str(&run(&["init", "--agents-md", "--json"])).unwrap();
+    assert_eq!(receipt["agents_md_written"], true);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("CLAUDE.md")).unwrap(),
+        "@AGENTS.md\n"
+    );
+
+    let fresh = home.path().join("fresh");
+    std::fs::create_dir(&fresh).unwrap();
+    let out = oak(&fresh, &["init", "--agents-md"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(fresh.join("AGENTS.md").exists());
+}
+
+#[test]
 fn init_prints_one_receipt_of_what_it_wrote() {
     let dir = tempfile::tempdir().unwrap();
     let output = oak(dir.path(), &["init", "--json"]);

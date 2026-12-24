@@ -564,3 +564,218 @@ async fn auth_status_never_sends_an_unbound_legacy_key() {
         assert_eq!(authorizations(&origin_a).await.0, 0);
     }
 }
+
+// ---------------------------------------------------------------------------
+// a login copied into the checkout, logging out, and a credential the server
+// won't take
+
+/// 64 letters and digits: the shape of an `oak login` token.
+fn login_token(fill: char) -> String {
+    fill.to_string().repeat(64)
+}
+
+fn error_document(output: &Output) -> serde_json::Value {
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|error| panic!("{error}: {output:?}"))
+}
+
+#[tokio::test]
+#[cfg_attr(windows, ignore = "HOME doesn't move the home folder on Windows")]
+async fn saved_login_goes_before_an_older_login_kept_in_the_checkout() {
+    let server = server_answering(404).await;
+    let fx = fixture(&server.uri(), KeyBinding::Bound).await;
+    let copied = login_token('a');
+    oak_cli::commands::credentials::store_repository_key(&fx.db(), &server.uri(), &copied).unwrap();
+    let newer = login_token('b');
+    write_credentials(fx.home.path(), &[(&server.uri(), &newer)]);
+    let output = run(oak_command(fx.home.path(), &fx.checkout).args(["push", "--json"])).await;
+    assert_authenticated_with(&server, &newer, "push", &output).await;
+    let status =
+        run(oak_command(fx.home.path(), &fx.checkout).args(["auth", "status", "--json"])).await;
+    assert_eq!(auth_source(&status), "credentials_file");
+
+    // With no login saved for the server, the copy still works.
+    std::fs::remove_file(fx.home.path().join(".config/oak/credentials")).ok();
+    std::fs::remove_file(fx.home.path().join(".oak/credentials")).ok();
+    let status =
+        run(oak_command(fx.home.path(), &fx.checkout).args(["auth", "status", "--json"])).await;
+    assert_eq!(auth_source(&status), "repository");
+}
+
+#[tokio::test]
+#[cfg_attr(windows, ignore = "HOME doesn't move the home folder on Windows")]
+async fn logout_ends_logins_on_the_server_but_never_an_api_key() {
+    // The checkout's key is an API key: forgotten here, never sent anywhere.
+    let server = server_answering(303).await;
+    let fx = fixture(&server.uri(), KeyBinding::Bound).await;
+    let login = login_token('c');
+    write_credentials(fx.home.path(), &[(&server.uri(), &login)]);
+    let output =
+        run(oak_command(fx.home.path(), &fx.checkout).args(["logout", "--server", &server.uri()]))
+            .await;
+    assert!(output.status.success(), "{output:?}");
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert_eq!(requests[0].method.as_str(), "POST");
+    assert_eq!(requests[0].url.path(), "/logout");
+    assert_eq!(
+        requests[0].headers["cookie"].to_str().unwrap(),
+        format!("oak_token={login}")
+    );
+    let status =
+        run(oak_command(fx.home.path(), &fx.checkout).args(["auth", "status", "--json"])).await;
+    assert_eq!(auth_source(&status), "none");
+
+    // A key bound to another server is not this logout's business.
+    let other = server_answering(303).await;
+    let fx = fixture(&server.uri(), KeyBinding::Bound).await;
+    let output =
+        run(oak_command(fx.home.path(), &fx.checkout).args(["logout", "--server", &other.uri()]))
+            .await;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(authorizations(&other).await.0, 0);
+    assert_eq!(
+        fx.db()
+            .get_metadata(MetadataKey::ApiKey)
+            .unwrap()
+            .as_deref(),
+        Some(REPO_TOKEN)
+    );
+}
+
+#[tokio::test]
+#[cfg_attr(windows, ignore = "HOME doesn't move the home folder on Windows")]
+async fn logout_works_here_and_says_so_when_the_server_cannot_be_reached() {
+    let unreachable = "http://127.0.0.1:1";
+    let fx = fixture(unreachable, KeyBinding::Bound).await;
+    write_credentials(fx.home.path(), &[(unreachable, &login_token('d'))]);
+    let output =
+        run(oak_command(fx.home.path(), &fx.checkout).args(["logout", "--server", unreachable]))
+            .await;
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("couldn't end it"), "{stderr}");
+    let again =
+        run(oak_command(fx.home.path(), &fx.checkout).args(["logout", "--server", unreachable]))
+            .await;
+    assert!(
+        String::from_utf8_lossy(&again.stdout).contains("Not logged in"),
+        "{again:?}"
+    );
+}
+
+#[tokio::test]
+#[cfg_attr(windows, ignore = "HOME doesn't move the home folder on Windows")]
+async fn a_linked_repository_the_server_hides_is_a_credential_question() {
+    let server = server_answering(404).await;
+    let fx = fixture(&server.uri(), KeyBinding::Bound).await;
+    for args in [&["push", "--json"][..], &["pull", "--json"]] {
+        let output = run(oak_command(fx.home.path(), &fx.checkout).args(args)).await;
+        assert_eq!(output.status.code(), Some(6), "{args:?}: {output:?}");
+        let error = &error_document(&output)["error"];
+        assert_eq!(error["code"], "remote_repo_not_found", "{args:?}: {error}");
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains("'oak/repo'"), "{args:?}: {message}");
+        assert_eq!(
+            error["recommended_next_commands"][0], "oak auth status --json",
+            "{args:?}"
+        );
+    }
+    let commit = {
+        std::fs::write(fx.checkout.join("file.txt"), "changed\n").unwrap();
+        run(oak_command(fx.home.path(), &fx.checkout).args(["commit", "--push", "--json"])).await
+    };
+    assert_eq!(commit.status.code(), Some(6), "{commit:?}");
+    assert_eq!(
+        error_document(&commit)["error"]["recommended_next_commands"][0],
+        "oak auth status --json"
+    );
+    let finish =
+        run(oak_command(fx.home.path(), &fx.checkout).args(["finish", "--desc", "done", "--json"]))
+            .await;
+    assert_eq!(finish.status.code(), Some(6), "{finish:?}");
+    let error = &error_document(&finish)["error"];
+    assert!(
+        error["message"].as_str().unwrap().contains("credential"),
+        "{error}"
+    );
+    assert_eq!(
+        error["recommended_next_commands"][0],
+        "oak auth status --json"
+    );
+
+    // With no credential at all, the answer is to log in.
+    std::fs::remove_file(fx.home.path().join(".config/oak/credentials")).unwrap();
+    fx.db().set_metadata(MetadataKey::ApiKey, "").unwrap();
+    for args in [&["push", "--json"][..], &["pull", "--json"]] {
+        let output = run(oak_command(fx.home.path(), &fx.checkout).args(args)).await;
+        assert_eq!(output.status.code(), Some(6), "{args:?}: {output:?}");
+        assert_eq!(
+            error_document(&output)["error"]["code"],
+            "auth_required",
+            "{args:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_server_without_a_scheme_is_a_usage_error_not_oak_space() {
+    let fx = fixture("http://127.0.0.1:1", KeyBinding::Bound).await;
+    let commands: &[&[&str]] = &[
+        &["push"],
+        &["pull"],
+        &["fetch"],
+        &["login"],
+        &["logout"],
+        &["whoami"],
+        &["repo", "list"],
+        &["auth", "status"],
+        &["clone", "oak/repo"],
+        &["access", "list", "--repo", "oak/repo"],
+    ];
+    for args in commands {
+        let output = run(oak_command(fx.home.path(), &fx.checkout)
+            .env("OAK_REMOTE", "localhost:1")
+            .env("OAK_BROWSER", "false")
+            .args(*args))
+        .await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        assert!(
+            stderr.contains("OAK_REMOTE is 'localhost:1'; it needs http:// or https://"),
+            "{args:?}: {stderr}"
+        );
+    }
+    // Outside a checkout, where the device's server is the default one.
+    let output = run(oak_command(fx.home.path(), fx.home.path())
+        .env("OAK_REMOTE", "localhost:1")
+        .args(["device", "list"]))
+    .await;
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let output =
+        run(oak_command(fx.home.path(), fx.home.path()).args(["login", "--server", "localhost:1"]))
+            .await;
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("--server is 'localhost:1'"),
+        "{output:?}"
+    );
+}
+
+#[tokio::test]
+async fn login_without_a_terminal_says_who_has_to_act() {
+    let home = tempfile::tempdir().unwrap();
+    // No browser and nobody to paste a code.
+    let output = run(oak_command(home.path(), home.path())
+        .env("OAK_BROWSER", "oak-test-no-such-browser")
+        .stdin(std::process::Stdio::null())
+        .args(["login", "--server", "http://127.0.0.1:1"]))
+    .await;
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("A person has to approve this"), "{stderr}");
+    assert!(stderr.contains("OAK_API_KEY"), "{stderr}");
+    assert!(
+        stderr.contains("http://127.0.0.1:1/settings#api-keys"),
+        "{stderr}"
+    );
+}

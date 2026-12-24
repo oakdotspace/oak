@@ -15,7 +15,7 @@ use crate::output;
 /// so it may be completed in place. A database or an interrupted clone means
 /// there is already something to keep, and a `.oak` that isn't a directory
 /// can't hold one.
-pub(crate) fn oak_dir_holds_repository(oak_dir: &Path) -> bool {
+pub fn oak_dir_holds_repository(oak_dir: &Path) -> bool {
     oak_dir.join("oak.db").exists()
         || oak_dir.join("CLONE_IN_PROGRESS").exists()
         || (oak_dir.exists() && !oak_dir.is_dir())
@@ -37,6 +37,8 @@ pub struct InitOutcome {
     pub imported_commits: usize,
     /// What the git import brought across and left out, when one ran.
     pub import: Option<crate::commands::git_clone::ImportReport>,
+    /// Whether `AGENTS.md` was written.
+    pub agents_md_written: bool,
 }
 
 /// Undo a repository `oak init` just created: its database files, and the
@@ -78,11 +80,17 @@ pub enum GitHistory {
 }
 
 pub fn run(path: &Path, interactive: bool) -> Result<()> {
-    run_reporting(path, interactive, GitHistory::Ask).map(|_| ())
+    run_reporting(path, interactive, GitHistory::Ask, false).map(|_| ())
 }
 
 /// [`run`], returning what was created (for the `--json` receipt).
-pub fn run_reporting(path: &Path, interactive: bool, git: GitHistory) -> Result<InitOutcome> {
+/// `agents_md` writes `AGENTS.md` without asking (`--agents-md`).
+pub fn run_reporting(
+    path: &Path,
+    interactive: bool,
+    git: GitHistory,
+    agents_md: bool,
+) -> Result<InitOutcome> {
     let oak_dir = path.join(".oak");
 
     // `<home>/.oak` is Oak's global state directory (credentials),
@@ -315,25 +323,23 @@ pub fn run_reporting(path: &Path, interactive: bool, git: GitHistory) -> Result<
     // one-line CLAUDE.md `@AGENTS.md` import makes Claude Code — which loads
     // CLAUDE.md, not AGENTS.md — pick up the same instructions without
     // duplicating them.
-    let agents_md_path = path.join("AGENTS.md");
-    if !agents_md_path.exists() && interactive {
-        let write = Confirm::new()
-            .with_prompt("Write AGENTS.md so AI coding agents know this is an Oak repository?")
-            .default(true)
-            .interact()
-            .map_err(|e| OakError::Io(std::io::Error::other(e)))?;
-
+    let mut agents_md_written = false;
+    if !path.join("AGENTS.md").exists() {
+        let write = agents_md
+            || (interactive
+                && Confirm::new()
+                    .with_prompt(
+                        "Write AGENTS.md so AI coding agents know this is an Oak repository?",
+                    )
+                    .default(true)
+                    .interact()
+                    .map_err(|e| OakError::Io(std::io::Error::other(e)))?);
         if write {
-            fs::write(&agents_md_path, oak_agents_md_contents(&branch_name))?;
-            let claude_md_path = path.join("CLAUDE.md");
-            if !claude_md_path.exists() {
-                fs::write(&claude_md_path, "@AGENTS.md\n")?;
-            }
-            if !quiet_stdout {
-                output::success(
-                    "Created AGENTS.md (+ CLAUDE.md import) with Oak context for AI coding agents",
-                );
-            }
+            agents_md_written = write_agents_md(path)?;
+        } else if !interactive {
+            output::info(
+                "AGENTS.md, which tells coding agents to use Oak here, wasn't written. `oak init --agents-md` adds it.",
+            );
         }
     }
 
@@ -341,12 +347,32 @@ pub fn run_reporting(path: &Path, interactive: bool, git: GitHistory) -> Result<
         branch: branch_name,
         imported_commits: imported,
         import: report,
+        agents_md_written,
     })
 }
 
-fn oak_agents_md_contents(branch_name: &str) -> String {
-    format!(
-        r#"# Oak repository
+/// Write `AGENTS.md`, and a `CLAUDE.md` that imports it, where they are
+/// missing. Returns whether `AGENTS.md` was written.
+pub fn write_agents_md(path: &Path) -> Result<bool> {
+    let agents_md_path = path.join("AGENTS.md");
+    if agents_md_path.exists() {
+        output::info("AGENTS.md is already there; left as it is");
+        return Ok(false);
+    }
+    fs::write(&agents_md_path, OAK_AGENTS_MD)?;
+    let claude_md_path = path.join("CLAUDE.md");
+    if !claude_md_path.exists() {
+        fs::write(&claude_md_path, "@AGENTS.md\n")?;
+    }
+    if std::io::stdout().is_terminal() {
+        output::success(
+            "Created AGENTS.md (+ CLAUDE.md import) with Oak context for AI coding agents",
+        );
+    }
+    Ok(true)
+}
+
+const OAK_AGENTS_MD: &str = r#"# Oak repository
 
 This project uses [Oak](https://oak.space), not Git. Do not run `git` commands here; use `oak`.
 Full guide: `oak skill install` or `oak skill show`.
@@ -370,7 +396,7 @@ oak diff --branch --print                   # review the full change before test
 - **Local until published:** use `oak push`, `oak commit --push`, or `oak finish`.
 - **No stash:** `oak switch -c NAME` carries dirty files; `oak switch -c --clean` discards them from fresh `main`.
 - **Prefer `--json`:** responses include `recommended_next_commands`.
-- **Non-interactive forms:** use `oak diff --print`/`--stat`/`--json` (bare `oak diff` opens a browser UI) and always pass a name to `oak switch`.
+- **Non-interactive forms:** use `oak diff --print`/`--stat`/`--json` (bare `oak diff` opens a full-screen viewer in a terminal) and always pass a name to `oak switch`.
 
 ## Common commands
 
@@ -389,11 +415,8 @@ oak merge --json            # push and squash into main, then verify the result
 ```
 For review, use `oak finish --desc-file <file> --json` instead. It publishes and removes the worktree.
 
-Current branch: **{branch_name}** (parent: `main`). Run `oak --help` for all commands.
-"#,
-        branch_name = branch_name,
-    )
-}
+Run `oak --help` for all commands.
+"#;
 
 /// Pick a default name for the user's local branch on this clone.
 ///
@@ -445,14 +468,16 @@ pub fn random_branch_suffix() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::oak_agents_md_contents;
+    use super::OAK_AGENTS_MD;
 
     #[test]
     fn agents_md_uses_surfaced_clean_flag_not_hidden_discard_alias() {
-        let contents = oak_agents_md_contents("agent-branch");
+        let contents = OAK_AGENTS_MD;
 
         assert!(contents.contains("oak switch -c --clean"));
         assert!(!contents.contains("oak switch -c --discard"));
         assert_eq!(contents.matches("\noak merge ").count(), 1);
+        // The file is tracked, so it can't name one checkout's branch.
+        assert!(!contents.contains("Current branch"));
     }
 }

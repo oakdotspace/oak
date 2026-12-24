@@ -33,7 +33,7 @@ If `XDG_CONFIG_HOME` is set to an absolute path, Oak uses `$XDG_CONFIG_HOME/oak`
 
 | Variable | Effect |
 |---|---|
-| `OAK_REMOTE` | Server URL for this invocation, overriding the checkout's linked server. |
+| `OAK_REMOTE` | Server URL for this invocation, overriding the checkout's linked server. It needs the `http://` or `https://`. |
 | `OAK_API_KEY` | Token to authenticate with. Wins over every stored credential. See [api-keys](api-keys.md). |
 | `OAK_REPO` | `org/repo` to link on a first push, the same as `oak push --repo`. |
 | `OAK_BROWSER` | Command `oak login` runs to open its URL instead of the system browser. A command that fails (such as `false`) switches to pasting a code. |

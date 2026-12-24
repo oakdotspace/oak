@@ -633,7 +633,7 @@ pub(crate) fn crypt(cwd: &Path, rt: &Runtime, args: CryptArgs) -> oak_core::Resu
     let CryptArgs { action, json } = args;
     match action {
         CryptCommands::Init => rt.block_on(commands::device::init(
-            &device_remote(cwd, None),
+            &device_remote(cwd, None)?,
             None,
             json,
         )),
@@ -678,7 +678,7 @@ pub(crate) fn crypt(cwd: &Path, rt: &Runtime, args: CryptArgs) -> oak_core::Resu
             rt.block_on(commands::crypt::rotate(cwd, &path, rewrite, json))
         }
         CryptCommands::Recovery { action } => {
-            let remote = device_remote(cwd, None);
+            let remote = device_remote(cwd, None)?;
             match action {
                 RecoveryCommands::Show { org } => {
                     rt.block_on(commands::crypt::recovery_show(&remote, &org, json))
@@ -702,7 +702,7 @@ pub(crate) fn device(cwd: &Path, rt: &Runtime, args: DeviceArgs) -> oak_core::Re
         json,
     } = args;
 
-    let remote = device_remote(cwd, remote.as_deref());
+    let remote = device_remote(cwd, remote.as_deref())?;
     match action {
         DeviceCommands::Init { name } => {
             rt.block_on(commands::device::init(&remote, name.as_deref(), json))
@@ -719,18 +719,20 @@ pub(crate) fn device(cwd: &Path, rt: &Runtime, args: DeviceArgs) -> oak_core::Re
 
 /// The server a device is registered with: `--server`, else the checkout's,
 /// else the default.
-pub(crate) fn device_remote(cwd: &std::path::Path, remote: Option<&str>) -> String {
+pub(crate) fn device_remote(
+    cwd: &std::path::Path,
+    remote: Option<&str>,
+) -> oak_core::Result<String> {
     if remote.is_none() {
         if let Some(target) = oak_cli::resolve::resolve(cwd)
             .and_then(|ctx| ctx.open())
             .ok()
             .and_then(|repo| commands::access::RepoTarget::of_checkout(repo.as_ref()))
         {
-            return target.remote;
+            return Ok(target.remote);
         }
     }
     remote_arg_or_env_or_default(remote)
-        .unwrap_or_else(|_| commands::push::DEFAULT_REMOTE.to_string())
 }
 
 /// The org a command names with --org, or this checkout's, and the server.

@@ -152,10 +152,8 @@ impl RepoTarget {
                     OakError::InvalidArgument(format!("--repo must be OWNER/NAME, got {slug:?}"))
                 })?;
             let remote = match remote {
-                Some(r) => super::push::normalize_remote_url(r).ok_or_else(|| {
-                    OakError::InvalidArgument("--remote cannot be empty".to_string())
-                })?,
-                None => super::push::env_remote_override()
+                Some(r) => super::push::parse_remote_url("--server", r)?,
+                None => super::push::env_remote_override()?
                     .unwrap_or_else(|| super::push::DEFAULT_REMOTE.to_string()),
             };
             let remote = remote.trim_end_matches('/').to_string();

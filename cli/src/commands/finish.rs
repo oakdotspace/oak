@@ -596,10 +596,10 @@ fn finish_missing_remote_repo_error(remote: &str, endpoint: &str) -> OakError {
     finish_preflight_error(
         oak_core::FinishBlocker::RemoteRepoMissing,
         format!(
-            "oak finish reached {endpoint} at {remote}, but the remote repo does not exist and this finish has no push phase to create it."
+            "Repository '{endpoint}' wasn't found on {remote}, or this credential can't see it. Nothing was changed."
         ),
-        Some("oak push".to_string()),
-        &["oak status --json"],
+        None,
+        &["oak auth status --json", "oak status --json"],
     )
 }
 
@@ -625,7 +625,14 @@ async fn preflight_finish_remote_status(
     {
         Ok(crate::commands::push::RemoteRepoPreflight::Exists) => Ok(()),
         Ok(crate::commands::push::RemoteRepoPreflight::MissingWillCreate)
-            if push_phase_will_create_missing_repo =>
+            if push_phase_will_create_missing_repo
+                && crate::commands::push::refuse_missing_linked_repo(
+                    repo,
+                    &remote_preflight.remote,
+                    &endpoint,
+                    token.as_deref(),
+                )
+                .is_ok() =>
         {
             Ok(())
         }
@@ -701,7 +708,11 @@ fn finish_remote_preflight_error(remote: &str, endpoint: &str, error: OakError) 
 }
 
 fn is_remote_auth_error(error: &OakError) -> bool {
-    matches!(error, OakError::Server(message) if message.contains("HTTP 401") || message.contains("HTTP 403"))
+    match error {
+        OakError::AuthRequired { .. } => true,
+        OakError::Server(message) => message.contains("HTTP 403"),
+        _ => false,
+    }
 }
 
 async fn sync_description_to_server(

@@ -1786,7 +1786,7 @@ async fn explicit_blank_remote_is_rejected_before_defaulting_or_env_fallback() {
             stderr(&out)
         );
         assert!(
-            stderr(&out).contains("remote URL cannot be empty"),
+            stderr(&out).contains("needs a server URL"),
             "args {args:?}\nstderr:\n{}",
             stderr(&out)
         );
@@ -1955,7 +1955,10 @@ async fn finish_json_allows_missing_repo_preflight_when_push_will_create() {
         .unwrap()
         .to_string();
     let server = MockServer::start().await;
-    link_remote(dir, &server);
+    // Linked to one server and finishing on another, where the repository
+    // isn't yet. One missing from the server it is linked to is refused.
+    let linked = MockServer::start().await;
+    link_remote(dir, &linked);
     Mock::given(method("GET"))
         .and(path("/api/oak/oak"))
         .respond_with(ResponseTemplate::new(404))
@@ -1992,13 +1995,17 @@ async fn finish_json_allows_missing_repo_preflight_when_push_will_create() {
     let desc_file = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(desc_file.path(), "finish with first publish").unwrap();
 
-    let out = oak(
+    let out = oak_with_env(
         dir,
         &[
             "finish",
             "--desc-file",
             desc_file.path().to_str().unwrap(),
             "--json",
+        ],
+        &[
+            ("OAK_REMOTE", server.uri().as_str()),
+            ("OAK_API_KEY", "test-token"),
         ],
     );
 

@@ -3002,7 +3002,10 @@ pub(crate) async fn pull_async_with_stats(
         .map_err(|e| OakError::Http(e.to_string()))?;
 
     if resp.status().as_u16() == 404 {
-        return Err(OakError::RemoteRepoNotFound(endpoint_pull_path.to_string()));
+        let repo_path = endpoint_pull_path
+            .strip_suffix("/pull")
+            .unwrap_or(endpoint_pull_path);
+        return Err(super::push::hidden_repo_error(remote, repo_path, api_key));
     }
 
     if resp.status().as_u16() == 409 {

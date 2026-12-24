@@ -280,26 +280,34 @@ pub(super) struct PackedPushRequest<'a> {
 
 pub(super) const JSON_CONTENT_TYPE: &str = "application/json";
 
-/// What to say about a refused publication: the status, and the reason if it
-/// is one Oak knows ([`oak_core::push_refusal`]), said in our own words. The
-/// body itself isn't printed.
-pub(super) async fn refusal_text<'a>(
+/// The error for a refused publication to `endpoint_path`: the credential when
+/// that is what the server wouldn't take, else the status, and the reason if
+/// it is one Oak knows ([`oak_core::push_refusal`]), said in our own words.
+/// The body itself isn't printed.
+pub(super) async fn refusal<'a>(
     response: reqwest::Response,
+    endpoint_path: &str,
     sent_paths: impl Iterator<Item = &'a str>,
     what: &str,
-) -> String {
+) -> OakError {
     let status = response.status();
+    if let Some(error) = crate::http::credential_refusal(&response) {
+        return error;
+    }
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return OakError::RemoteRepoNotFound(endpoint_path.to_string());
+    }
     let body = crate::http::bounded_publication_body(response)
         .await
         .unwrap_or_default();
-    known_refusal(&body, sent_paths).map_or_else(
+    OakError::Server(known_refusal(&body, sent_paths).map_or_else(
         || {
             format!(
                 "{what} was rejected with HTTP {status}; the response body was omitted because remote diagnostics may contain secrets"
             )
         },
         |reason| format!("{what} was rejected with HTTP {status}: {reason}"),
-    )
+    ))
 }
 
 /// `path`, if it or something under it is among `sent`.

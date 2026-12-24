@@ -38,10 +38,21 @@ pub(crate) async fn create_remote_repo(
     .send()
     .await
     .map_err(|error| OakError::Http(error.to_string()))?;
+    if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(match api_key {
+            Some(_) => OakError::AuthRequired {
+                remote: remote.to_string(),
+                status: 401,
+            },
+            None => OakError::NotLoggedIn {
+                remote: remote.to_string(),
+            },
+        });
+    }
     if response.status() == reqwest::StatusCode::CONFLICT {
         // Every caller has just been told the repository isn't there, so one
         // that exists is one this account can't see.
-        return Err(OakError::Server(format!(
+        return Err(OakError::Refused(format!(
             "{owner}/{repo_name} already exists, and you don't have access to it. Ask an owner \
              of {owner} for access, or pick another name"
         )));
@@ -53,6 +64,39 @@ pub(crate) async fn create_remote_repo(
         crate::http::note_push_body(remote, endpoint_path, created.push_body.as_deref());
     }
     Ok(true)
+}
+
+/// The server says the repository isn't there. For the one this checkout is
+/// already linked to, that means the credential can't see it (or the
+/// repository was deleted): creating it would be wrong, so stop here.
+pub(crate) fn refuse_missing_linked_repo(
+    repo: &dyn Repository,
+    remote: &str,
+    endpoint_path: &str,
+    api_key: Option<&str>,
+) -> Result<()> {
+    let linked_remote = repo
+        .get_metadata(MetadataKey::RemoteUrl)?
+        .and_then(|value| normalize_remote_url(&value));
+    let linked = linked_remote.is_some()
+        && linked_remote == normalize_remote_url(remote)
+        && crate::commands::read_repo_identity(repo)
+            .is_ok_and(|(owner, name)| format!("{owner}/{name}") == endpoint_path);
+    if linked {
+        return Err(hidden_repo_error(remote, endpoint_path, api_key));
+    }
+    Ok(())
+}
+
+/// The error for a repository the server answers 404 about: with no
+/// credential to send, signing in is the first thing to try.
+pub(crate) fn hidden_repo_error(remote: &str, repo: &str, api_key: Option<&str>) -> OakError {
+    match api_key {
+        Some(_) => OakError::RemoteRepoNotFound(repo.to_string()),
+        None => OakError::NotLoggedIn {
+            remote: remote.to_string(),
+        },
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

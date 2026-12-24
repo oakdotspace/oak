@@ -68,6 +68,8 @@ pub enum NextCommand {
     Login { remote: String },
     /// `oak whoami --server=REMOTE`
     Whoami { remote: String },
+    /// `oak auth status --json`
+    AuthStatusJson,
     /// `oak repo list --json`
     RepoListJson,
     /// `oak branch list --json`
@@ -111,6 +113,7 @@ oak_core::closed_vocabulary! {
         PushToRemote => "push_to_remote",
         Login => "login",
         Whoami => "whoami",
+        AuthStatusJson => "auth_status_json",
         RepoListJson => "repo_list_json",
         BranchListJson => "branch_list_json",
         BranchShowRemote => "branch_show_remote",
@@ -140,6 +143,7 @@ impl NextCommand {
             NextCommand::PushToRemote { .. } => NextCommandKind::PushToRemote,
             NextCommand::Login { .. } => NextCommandKind::Login,
             NextCommand::Whoami { .. } => NextCommandKind::Whoami,
+            NextCommand::AuthStatusJson => NextCommandKind::AuthStatusJson,
             NextCommand::RepoListJson => NextCommandKind::RepoListJson,
             NextCommand::BranchListJson => NextCommandKind::BranchListJson,
             NextCommand::BranchShowRemote { .. } => NextCommandKind::BranchShowRemote,
@@ -172,6 +176,7 @@ impl NextCommand {
             NextCommand::PushToRemote { remote: awkward() },
             NextCommand::Login { remote: awkward() },
             NextCommand::Whoami { remote: awkward() },
+            NextCommand::AuthStatusJson,
             NextCommand::RepoListJson,
             NextCommand::BranchListJson,
             NextCommand::BranchShowRemote {
@@ -209,6 +214,7 @@ impl NextCommand {
             NextCommand::Whoami { remote } => {
                 format!("oak whoami --server={}", shell_quote(remote))
             }
+            NextCommand::AuthStatusJson => "oak auth status --json".to_string(),
             NextCommand::RepoListJson => "oak repo list --json".to_string(),
             NextCommand::BranchListJson => "oak branch list --json".to_string(),
             NextCommand::BranchShowRemote { name } => {
@@ -585,9 +591,8 @@ pub fn classify_in(err: &OakError, context: &AdviceContext) -> ErrorContract {
         OakError::Http(_) | OakError::Server(_) | OakError::Refused(_) | OakError::R2(_) => {
             contract(Code::RemoteError, Exit::Remote).next(in_checkout(vec![Next::StatusJson]))
         }
-        OakError::RemoteRepoNotFound(_) => {
-            contract(Code::RemoteRepoNotFound, Exit::Remote).next([Next::RepoListJson])
-        }
+        OakError::RemoteRepoNotFound(_) => contract(Code::RemoteRepoNotFound, Exit::Remote)
+            .next([Next::AuthStatusJson, Next::RepoListJson]),
         OakError::RemoteRepoAlreadyExists(_) => {
             contract(Code::RemoteRepoAlreadyExists, Exit::Remote).next([Next::RepoListJson])
         }
@@ -615,6 +620,11 @@ pub fn classify_in(err: &OakError, context: &AdviceContext) -> ErrorContract {
         // No credential is stored; nothing was sent. Same class as a 401.
         OakError::NotLoggedIn { remote } => {
             contract(Code::AuthRequired, Exit::Remote).next([Next::Login {
+                remote: remote.clone(),
+            }])
+        }
+        OakError::LoginCancelled { remote } => {
+            contract(Code::LoginCancelled, Exit::Remote).next([Next::Login {
                 remote: remote.clone(),
             }])
         }
@@ -855,6 +865,9 @@ pub fn sample_errors() -> Vec<OakError> {
         OakError::Serialization(serde_json::from_str::<serde_json::Value>("{").unwrap_err()),
         OakError::Http(s("connection refused")),
         OakError::Server(s("HTTP 500")),
+        OakError::LoginCancelled {
+            remote: s("https://oak.example"),
+        },
         OakError::Refused(s("no repository 'acme/app' that you can see")),
         OakError::PublicationUnconfirmed {
             operation: s("push"),

@@ -9,11 +9,11 @@ pub(crate) fn login(args: LoginArgs) -> oak_core::Result<()> {
     commands::login::run(&remote)
 }
 
-pub(crate) fn logout(args: LogoutArgs) -> oak_core::Result<()> {
+pub(crate) fn logout(cwd: &Path, rt: &Runtime, args: LogoutArgs) -> oak_core::Result<()> {
     let LogoutArgs { remote } = args;
 
     let remote = remote_arg_or_env_or_default(remote.as_deref())?;
-    commands::logout::run(&remote)
+    rt.block_on(commands::logout::run(cwd, &remote))
 }
 
 pub(crate) fn whoami(rt: &Runtime, args: WhoamiArgs) -> oak_core::Result<()> {
@@ -62,12 +62,10 @@ pub(crate) fn auth(cwd: &Path, rt: &Runtime, args: AuthArgs) -> oak_core::Result
 
     let explicit = match remote.as_deref() {
         Some(remote) => Some((
-            commands::push::normalize_remote_url(remote).ok_or_else(|| {
-                oak_core::OakError::InvalidArgument("remote URL cannot be empty".to_string())
-            })?,
+            commands::push::parse_remote_url("--server", remote)?,
             "argument",
         )),
-        None => commands::push::env_remote_override().map(|remote| (remote, "env")),
+        None => commands::push::env_remote_override()?.map(|remote| (remote, "env")),
     };
     let (remote, source) = commands::auth_status::resolve_remote(explicit, cwd);
     let status = rt.block_on(commands::auth_status::status(&remote, &source, cwd))?;

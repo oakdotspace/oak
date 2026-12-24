@@ -8,8 +8,10 @@ pub(crate) fn init(cwd: &Path, args: InitArgs) -> oak_core::Result<()> {
         json,
         import_git,
         no_import_git,
+        agents_md,
     } = args;
 
+    let named_path = path.clone();
     let target = path
         .map(|p| if p.is_absolute() { p } else { cwd.join(p) })
         .unwrap_or_else(|| cwd.to_path_buf());
@@ -21,17 +23,48 @@ pub(crate) fn init(cwd: &Path, args: InitArgs) -> oak_core::Result<()> {
         commands::init::GitHistory::Ask
     };
     if json {
+        output::route_narration_to_stderr();
+    }
+    if agents_md
+        && !import_git
+        && !no_import_git
+        && commands::init::oak_dir_holds_repository(&target.join(".oak"))
+    {
+        let written = commands::init::write_agents_md(&target)?;
+        if json {
+            return print_receipt(
+                "init",
+                serde_json::json!({
+                    "path": commands::absolute_path_string(&target),
+                    "agents_md_written": written,
+                    "recommended_next_commands": [
+                        oak_cli::contract::NextCommand::StatusJsonCompact.render()
+                    ],
+                }),
+            );
+        }
+        return Ok(());
+    }
+    if json {
         // Never interactive under --json: no prompts, narration on
         // stderr, one receipt of what was created.
-        output::route_narration_to_stderr();
-        commands::init::run_reporting(&target, false, git).and_then(|outcome| {
+        commands::init::run_reporting(&target, false, git, agents_md).and_then(|outcome| {
+            let mut next = vec![oak_cli::contract::NextCommand::StatusJsonCompact.render()];
+            if !target.join("AGENTS.md").exists() {
+                next.push(match &named_path {
+                    Some(path) => format!(
+                        "oak init --agents-md --json -- {}",
+                        output::shell_quote(&path.display().to_string())
+                    ),
+                    None => "oak init --agents-md --json".to_string(),
+                });
+            }
             let mut receipt = serde_json::json!({
                 "path": commands::absolute_path_string(&target),
                 "branch": outcome.branch,
                 "imported_commit_count": outcome.imported_commits,
-                "recommended_next_commands": [
-                    oak_cli::contract::NextCommand::StatusJsonCompact.render()
-                ],
+                "agents_md_written": outcome.agents_md_written,
+                "recommended_next_commands": next,
             });
             if let Some(import) = &outcome.import {
                 receipt["git_import"] = import.to_json();
@@ -43,6 +76,7 @@ pub(crate) fn init(cwd: &Path, args: InitArgs) -> oak_core::Result<()> {
             &target,
             std::io::IsTerminal::is_terminal(&std::io::stdin()),
             git,
+            agents_md,
         )
         .map(|_| ())
     }

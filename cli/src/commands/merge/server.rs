@@ -333,6 +333,12 @@ pub(crate) async fn merge_to_main_with_reply(
         }
         return Err(server_merge_conflict_error(branch_name, &body));
     }
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(OakError::AuthRequired {
+            remote: remote.to_string(),
+            status: 401,
+        });
+    }
     if !status.is_success() {
         let body = reply.body.unwrap_or_default();
         let body = String::from_utf8_lossy(&body);

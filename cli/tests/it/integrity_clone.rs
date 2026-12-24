@@ -982,10 +982,8 @@ async fn blank_api_key_environment_falls_back_to_the_stored_remote_credential() 
         String::from_utf8_lossy(&output.stderr)
     );
     let cloned = SqliteRepository::open(&destination.join(".oak/oak.db")).unwrap();
-    assert_eq!(
-        cloned.get_metadata(MetadataKey::ApiKey).unwrap().as_deref(),
-        Some("stored-api-key")
-    );
+    // A login stays in the credentials file; only `OAK_API_KEY` is kept.
+    assert_eq!(cloned.get_metadata(MetadataKey::ApiKey).unwrap(), None);
     // Capabilities, preflight and pull, plus the boundaries probe that tells
     // clone whether to ask for a view (a 404 here: none).
     assert_eq!(server.received_requests().await.unwrap().len(), 4);

@@ -35,10 +35,10 @@ Most commands take `--json` for machine-readable output. Environment variables a
 ### oak init
 
 ```text
-oak init [PATH] [--json] [--import-git | --no-import-git]
+oak init [PATH] [--json] [--import-git | --no-import-git] [--agents-md]
 ```
 
-Create a repository in `PATH` (default: the current directory) and put you on a personal branch parented onto `main`. `--json` prints one receipt and never prompts. On a terminal it offers to import an existing `.git` history and to write an `AGENTS.md` for coding agents. Without a terminal, a directory with a `.git`, or inside a Git repository, needs `--import-git` (bring the history over, see [Git import](git.md)) or `--no-import-git` (start empty beside it). What Git has checked out becomes `main`; if that isn't its default branch, Oak asks first, or refuses without a terminal. Refuses to run in your home directory.
+Create a repository in `PATH` (default: the current directory) and put you on a personal branch parented onto `main`. `--json` prints one receipt and never prompts. On a terminal it offers to import an existing `.git` history and to write an `AGENTS.md` for coding agents. Without a terminal, a directory with a `.git`, or inside a Git repository, needs `--import-git` (bring the history over, see [Git import](git.md)) or `--no-import-git` (start empty beside it). What Git has checked out becomes `main`; if that isn't its default branch, Oak asks first, or refuses without a terminal. `--agents-md` writes the `AGENTS.md` without asking; in a directory that is already a repository it does only that. Refuses to run in your home directory.
 
 ### oak clone
 
@@ -69,7 +69,7 @@ oak logout [-r URL]
 oak whoami [-r URL] [--json]
 ```
 
-`oak login` signs in through your browser, with a password or GitHub (or prints a URL and asks for a one-time code when there's no browser) and saves a token in `~/.config/oak/credentials`. `whoami` prints the signed-in username, and this machine's device fingerprint when it has one; with `OAK_API_KEY` set it asks the server whose key it is. See [Install and sign in](install.md).
+`oak login` signs in through your browser, with a password or GitHub (or prints a URL and asks for a one-time code when there's no browser) and saves a token in `~/.config/oak/credentials`. `whoami` prints the signed-in username, and this machine's device fingerprint when it has one; with `OAK_API_KEY` set it asks the server whose key it is. `logout` removes the saved token and ends it on the server, and removes the key the current checkout stored for that server; it never revokes an API key. See [Install and sign in](install.md).
 
 ### oak auth status / oak auth key
 

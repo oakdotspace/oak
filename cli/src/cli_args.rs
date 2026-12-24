@@ -475,6 +475,11 @@ pub(super) struct InitArgs {
     /// Start an empty repository beside an existing `.git` without asking.
     #[arg(long)]
     pub(super) no_import_git: bool,
+
+    /// Write AGENTS.md, which tells coding agents to use Oak here, without
+    /// asking. In a directory that is already a repository, only that.
+    #[arg(long)]
+    pub(super) agents_md: bool,
 }
 
 #[derive(Args)]

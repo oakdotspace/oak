@@ -31,10 +31,11 @@ pub fn resolve_target(path: &Path) -> Result<OpenTargetJson> {
             let repo = SqliteRepository::open(&ctx.db_path()?)?;
             let (owner, name) = crate::commands::read_repo_identity(&repo)?;
 
-            let remote_url = repo
-                .get_metadata(MetadataKey::RemoteUrl)?
-                .or_else(|| std::env::var("OAK_REMOTE").ok())
-                .unwrap_or_else(|| "https://oak.space".to_string());
+            let remote_url = match repo.get_metadata(MetadataKey::RemoteUrl)? {
+                Some(remote) => remote,
+                None => crate::commands::push::env_remote_override()?
+                    .unwrap_or_else(|| "https://oak.space".to_string()),
+            };
             let remote_url = crate::http::redact_url_userinfo(&remote_url);
 
             let repo_path = format!("{owner}/{name}");

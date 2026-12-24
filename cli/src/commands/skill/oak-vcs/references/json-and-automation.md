@@ -67,7 +67,7 @@ Branch, bounded changes, progress state, and `recommended_next_commands` (first 
 
 | interactive command | non-interactive form |
 |---|---|
-| `oak diff` (browser UI) | `oak diff --print` / `--stat` / `--name-only` / `--json` |
+| `oak diff` (full-screen viewer) | `oak diff --print` / `--stat` / `--name-only` / `--json` |
 | `oak switch` (picker) | `oak switch NAME` / `oak switch -c [NAME]` |
 | `oak clone` (picker) | `oak clone ORG/REPO` |
 | `oak reset` / `oak restore` (confirm) | add `-f` |

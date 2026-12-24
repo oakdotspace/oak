@@ -23,8 +23,8 @@ use super::preload::{
 use super::publication::{
     annotate_publication_error, create_remote_repo, fetch_remote_branch_head, publication_reason,
     publication_reconciliation_context, push_info, push_success, quiet_stdout,
-    record_publication_receipt, self_heal_diverged_push, validate_successful_publication_ack,
-    EndpointPushOutcome, PushMergeIntent, RelayedMerge,
+    record_publication_receipt, refuse_missing_linked_repo, self_heal_diverged_push,
+    validate_successful_publication_ack, EndpointPushOutcome, PushMergeIntent, RelayedMerge,
 };
 use super::transport::{
     outgoing_boundary_parents, outgoing_operation_is_self_contained, publication_max_blobs,
@@ -35,7 +35,7 @@ use super::transport::{
 };
 use super::wire::{
     admit_commit_file_changes, admit_outgoing_wire_objects, branch_to_push_data, commit_to_wire,
-    push_wire_body, refusal_text, with_auth, WireBody, JSON_CONTENT_TYPE,
+    push_wire_body, refusal, with_auth, WireBody, JSON_CONTENT_TYPE,
 };
 use crate::output;
 use crate::transfer::{self, ChunkBusyRetryState, ChunkUploader, TransferSession};
@@ -138,9 +138,13 @@ pub async fn push_branch_metadata(
                 reconciliation_commands,
             ));
         }
-        return Err(OakError::Server(
-            refusal_text(resp, std::iter::empty(), "Branch metadata publication").await,
-        ));
+        return Err(refusal(
+            resp,
+            &format!("{owner}/{repo_name}"),
+            std::iter::empty(),
+            "Branch metadata publication",
+        )
+        .await);
     }
     // The push endpoint signals rejection as HTTP 200 + `success: false`
     // (e.g. the conflict check), so an OK status alone doesn't mean the
@@ -456,6 +460,9 @@ pub(super) async fn push_async_with_endpoint_outcome(
         },
         encrypted_paths,
     } = fetch_push_boundaries(&client, remote, endpoint_path, branch_name, api_key).await?;
+    if repo_needs_creation {
+        refuse_missing_linked_repo(repo, remote, endpoint_path, api_key)?;
+    }
     if let Some(target) =
         crate::commands::access::RepoTarget::for_endpoint(remote, endpoint_path, api_key)
     {
@@ -966,10 +973,22 @@ pub(super) async fn push_async_with_endpoint_outcome(
         if let Some(name) = branch_name {
             if let Some(target) = repo.get_branch_head(name)? {
                 if remote_head.as_ref() != Some(&target) {
-                    if remote_head.is_some() || !repo.get_commits_for_branch(name)?.is_empty() {
+                    if remote_head.is_some() {
                         return Err(OakError::InvalidArgument(
                             "the branch has a different published head; inspect and pull before publishing".to_string(),
                         ));
+                    }
+                    // Started from another branch rather than from `main`
+                    // (`main` was empty), with no commit of its own: the
+                    // server takes a first head only from the parent, so the
+                    // branch goes up with its first commit.
+                    if !repo.get_commits_for_branch(name)?.is_empty() {
+                        if emit_result {
+                            output::info(&format!(
+                                "Nothing to push yet: '{name}' has no commits of its own"
+                            ));
+                        }
+                        return Ok(finish(false, None));
                     }
                     publish_inherited_branch_head(
                         repo,
@@ -1536,14 +1555,13 @@ pub(super) async fn push_async_with_endpoint_outcome(
                     ));
                 }
                 let sent = ordinary_request.commits.iter().flat_map(|c| &c.files);
-                return Err(OakError::Server(
-                    refusal_text(
-                        response,
-                        sent.map(|file| file.path.as_str()),
-                        "Push publication",
-                    )
-                    .await,
-                ));
+                return Err(refusal(
+                    response,
+                    endpoint_path,
+                    sent.map(|file| file.path.as_str()),
+                    "Push publication",
+                )
+                .await);
             }
             let receipt = crate::http::bounded_publication_body(response)
                 .await

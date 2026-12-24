@@ -19,7 +19,7 @@ oak skill show [FILE]        # print SKILL.md (or e.g. commands.md) to stdout
 
 The `oak-vcs` skill (Agent Skills format) is bundled in the CLI, so it matches the installed version. It teaches agents to recognize `.oak/` repos, use `oak` instead of `git`, and pass non-interactive flags. After `oak upgrade`, check `oak skill status`.
 
-For agents that read `AGENTS.md` instead of skills, `oak init` offers to write `AGENTS.md` plus a one-line `CLAUDE.md` (`@AGENTS.md`). Any agent can run `oak skill show` and `oak docs PAGE`.
+For agents that read `AGENTS.md` instead of skills, `oak init` offers to write (and `oak init --agents-md` writes without asking) `AGENTS.md` plus a one-line `CLAUDE.md` (`@AGENTS.md`). Any agent can run `oak skill show` and `oak docs PAGE`.
 
 ## Rules to give an agent
 

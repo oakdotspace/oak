@@ -143,6 +143,8 @@ fn starts_with_ignore_case(text: &str, prefix: &str) -> bool {
 /// fails and never prints.
 pub fn visible_repos(cwd: &Path) -> Vec<RepoName> {
     let remote = super::push::env_remote_override()
+        .ok()
+        .flatten()
         .unwrap_or_else(|| super::repo_visibility::resolve_remote(cwd, None));
     let token = super::credentials::effective_token_for_worktree(&remote, cwd);
     let account = token.as_deref().map(account_key).unwrap_or_default();

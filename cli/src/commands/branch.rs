@@ -1767,14 +1767,18 @@ pub(crate) fn metadata_sync_failure(
 }
 
 /// Whether `push_branch_metadata` failed because the server refused the
-/// credential. That function reports a conclusive HTTP rejection as
+/// credential. That function reports any other conclusive HTTP rejection as
 /// "... rejected with HTTP <status> ..." (body omitted).
 fn metadata_rejection_is_auth(error: &OakError) -> bool {
-    matches!(error, OakError::Server(message)
-        if message.contains("rejected with HTTP 401")
-            // A 403 that says why isn't about the credential.
-            || (message.contains("rejected with HTTP 403")
-                && !message.contains("rejected with HTTP 403 Forbidden: ")))
+    match error {
+        OakError::AuthRequired { .. } => true,
+        // A 403 that says why isn't about the credential.
+        OakError::Server(message) => {
+            message.contains("rejected with HTTP 403")
+                && !message.contains("rejected with HTTP 403 Forbidden: ")
+        }
+        _ => false,
+    }
 }
 
 #[derive(Deserialize)]

@@ -79,13 +79,15 @@ fn credential_source(
     if let Some(token) = non_blank(std::env::var("OAK_API_KEY").ok()) {
         return ("env", Some(token));
     }
-    if let Some(token) = non_blank(repository_token) {
-        return ("repository", Some(token));
+    let login = non_blank(super::credentials::get_token_for_server(remote));
+    match (non_blank(repository_token), login) {
+        (Some(key), Some(login)) if super::credentials::is_login_token(&key) => {
+            ("credentials_file", Some(login))
+        }
+        (Some(key), _) => ("repository", Some(key)),
+        (None, Some(login)) => ("credentials_file", Some(login)),
+        (None, None) => ("none", None),
     }
-    if let Some(token) = non_blank(super::credentials::get_token_for_server(remote)) {
-        return ("credentials_file", Some(token));
-    }
-    ("none", None)
 }
 
 async fn probe(url: String, token: Option<&str>) -> std::result::Result<(u16, Vec<u8>), String> {

@@ -1669,6 +1669,18 @@ fn finalize_commit_outcome(
                             None,
                             commands,
                         )
+                    } else if matches!(
+                        err,
+                        OakError::RemoteRepoNotFound(_)
+                            | OakError::NotLoggedIn { .. }
+                            | OakError::AuthRequired { .. }
+                    ) {
+                        // The same push fails until the credential changes.
+                        (
+                            format!("commit saved locally, but push failed: {err}"),
+                            Some("oak push".to_string()),
+                            vec!["oak auth status --json".to_string(), "oak push".to_string()],
+                        )
                     } else {
                         (
                             format!(
@@ -1707,9 +1719,7 @@ fn finalize_commit_outcome(
         && outcome.unpushed_commit_count > 0
         && std::io::stdout().is_terminal()
     {
-        output::info(
-            "Committed locally. Run `oak push` or `oak finish --desc-file <file> --json` to publish.",
-        );
+        output::info("Committed locally. Run `oak push` to publish.");
     }
 
     Ok(())

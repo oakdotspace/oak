@@ -432,7 +432,11 @@ pub async fn close_many_remote_json(
         .await
         {
             Ok(()) => row.outcome = CloseOutcome::Closed,
-            Err(error @ (OakError::Server(_) | OakError::AuthRequired { .. })) => {
+            Err(
+                error @ (OakError::Server(_)
+                | OakError::AuthRequired { .. }
+                | OakError::RemoteRepoNotFound(_)),
+            ) => {
                 row.outcome = CloseOutcome::Rejected;
                 row.detail = Some(error.to_string());
             }

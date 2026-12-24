@@ -1345,8 +1345,11 @@ async fn get_single_repo(
     }
 
     if preflight.credential_accepted {
-        if let Some(ref token) = auth_token {
-            super::credentials::store_repository_key(&repo, remote, token)?;
+        // Only a key somebody passed is the checkout's own. A login stays in
+        // the credentials file, so logging out, or in as someone else,
+        // reaches every checkout.
+        if let Some(token) = super::credentials::environment_key() {
+            super::credentials::store_repository_key(&repo, remote, &token)?;
         }
     } else if auth_token.is_some() {
         output::warning(
