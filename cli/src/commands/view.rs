@@ -11,7 +11,7 @@
 //! files to the new view's.
 //!
 //! That is only safe with nothing local to lose, so a change refuses while the
-//! working tree has uncommitted or untracked files, or the branch has commits
+//! working tree has uncommitted or untracked files, or any branch has commits
 //! the server doesn't (push them first). The repo's hooks are carried over;
 //! everything else local in `.oak` (push receipts, merge state) speaks the
 //! old view's hashes and is left behind with it.
@@ -434,6 +434,19 @@ fn change(
     if unpushed {
         return Err(OakError::InvalidArgument(format!(
             "branch {branch} has commits the server doesn't; run `oak push` before changing the view"
+        )));
+    }
+    // The other branches' commits go with the old store too.
+    let mut others = super::unpushed::local_work(&repo)?;
+    others.retain(|work| work.branch.as_ref() != Some(&branch));
+    let others =
+        super::unpushed::not_held_in(others, &super::worktree::other_checkouts(&repo, work_tree));
+    let lost = rt.block_on(super::unpushed::not_on_server(&repo, &others))?;
+    if let Some(first) = lost.iter().find_map(|work| work.branch.as_ref()) {
+        return Err(OakError::InvalidArgument(format!(
+            "this checkout has commits the server doesn't: {}; push each branch before changing the view (`oak switch {} && oak push`)",
+            super::unpushed::describe(&lost),
+            output::shell_quote(first)
         )));
     }
     let remote = workspace.remote.remote_url.clone();

@@ -85,4 +85,4 @@ That's also how a follow-up prompt keeps working on a branch an agent already pu
 
 ## 6. Clean up
 
-`oak worktree list` shows every checkout. `oak worktree remove DIR` deletes one, and refuses while it has uncommitted changes or commits the server doesn't have.
+`oak worktree list` shows every checkout. `oak worktree remove DIR` deletes one, and refuses while it has uncommitted changes or, on any branch, commits the server doesn't have.

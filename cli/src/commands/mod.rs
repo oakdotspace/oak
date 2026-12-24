@@ -482,6 +482,7 @@ pub mod sync;
 pub mod triage;
 // Terminal guard and help overlay shared by the full-screen views.
 pub mod tui;
+pub(crate) mod unpushed;
 pub mod upgrade;
 pub mod version_check;
 pub mod view;

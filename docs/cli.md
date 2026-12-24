@@ -217,7 +217,7 @@ oak worktree prune [--json]
 
 A worktree is a second checkout of the repository, on its own branch, made from the one you're in. Use one per parallel task. `add` copies this checkout's local store (copy-on-write on APFS, btrfs and XFS) and creates a branch named after `DIR`'s folder from the latest `main`; `--branch` names the branch instead, and checks it out if it exists. Build caches (`target/`, `node_modules/`) are copied in as reflinks unless you pass `--no-build-cache`. After that the worktree is an ordinary checkout: commit, push and `oak finish` there as anywhere.
 
-A branch can be checked out in only one worktree: `add --branch` and `oak switch` refuse one another worktree has, and say where. `list` shows this repository's checkouts and their branches. `remove` deletes a worktree folder, refusing while it has uncommitted changes or commits the server doesn't have unless you pass `--force`. `prune` forgets worktrees whose folder you deleted yourself. Worktrees are recorded in `~/.config/oak/worktrees.json`.
+A branch can be checked out in only one worktree: `add --branch` and `oak switch` refuse one another worktree has, and say where. `list` shows this repository's checkouts and their branches. `remove` deletes a worktree folder. Unless you pass `--force`, it refuses while the worktree has uncommitted changes, or commits on any of its branches that neither the server nor another checkout has, and when it can't ask the server. Merged branches don't hold it up. `prune` forgets worktrees whose folder you deleted yourself. Worktrees are recorded in `~/.config/oak/worktrees.json`.
 
 ### oak switch
 
@@ -285,7 +285,7 @@ Mark a branch (default: the current one) ready to merge, at the head this checko
 oak finish [--desc TEXT | --desc-file FILE] [--keep-worktree] [--json]
 ```
 
-Check that the branch can publish, then set the description, checkpoint, push, and mark the branch ready (see `oak ready`). Without `--desc` or `--desc-file` the branch keeps its description, and finish refuses if it has none. If the check (the preflight) refuses, finish changes nothing. In a worktree made by `oak start`, finish then removes the worktree and says where to `cd` back to; it keeps it when the branch conflicts with `main`, or with `--keep-worktree`. The branch still has to be merged, and finish prints the command. With no description given, a branch with no commits isn't published; finish only removes the worktree.
+Check that the branch can publish, then set the description, checkpoint, push, and mark the branch ready (see `oak ready`). Without `--desc` or `--desc-file` the branch keeps its description, and finish refuses if it has none. If the check (the preflight) refuses, finish changes nothing. In a worktree made by `oak start`, finish then removes the worktree and says where to `cd` back to; it keeps it when the branch conflicts with `main`, when another branch there has unpushed commits or files changed meanwhile, or with `--keep-worktree`. The branch still has to be merged, and finish prints the command. With no description given, a branch with no commits isn't published; finish only removes the worktree.
 
 The JSON names the phase that completed. A step that was clearly rejected may name a next command. A publication whose outcome is unconfirmed (the request may have landed but the reply was lost) names no retry command: it points at read-only checks instead. Run those, don't push again until you know. See [Working with agents](agents.md) and [Unconfirmed publications](agents.md).
 

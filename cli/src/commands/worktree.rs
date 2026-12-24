@@ -21,11 +21,11 @@
 //! checkout of the same repository has checked out, and what `list`,
 //! `remove` and `prune` read.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use oak_core::{MetadataKey, OakError, Repository, Result, StatCacheEntry};
+use oak_core::{Hash, MetadataKey, OakError, Repository, Result, StatCacheEntry};
 use serde::{Deserialize, Serialize};
 
 use crate::output;
@@ -34,6 +34,7 @@ use crate::resolve::RepoContext;
 use crate::workdir_lock::WorkdirLock;
 
 use super::switch::{BranchBase, WorktreePolicy};
+use super::unpushed;
 
 pub const SCHEMA_VERSION: u32 = 1;
 const REGISTRY_FILE: &str = "worktrees.json";
@@ -1082,25 +1083,38 @@ pub async fn remove(cwd: &Path, dir: &Path, force: bool, json: bool) -> Result<(
 /// Delete the registered worktree at `target` (canonical) and forget it. The
 /// folder is gone when this returns; its contents are deleted in the
 /// background.
-/// Without `force`, refuses when work would be lost.
+/// Without `force`, refuses when work would be lost: the server is asked
+/// first, then everything local is checked again under the locks that stop
+/// another command from committing here or deleting another checkout.
 async fn delete_worktree(target: &Path, force: bool) -> Result<()> {
-    if target.join(".oak").is_dir() {
-        if !force {
-            check_nothing_to_lose(target).await?;
-        }
-        let oak_dir = target.join(".oak");
+    let oak_dir = target.join(".oak");
+    if oak_dir.is_dir() {
+        let pushed = if force {
+            None
+        } else {
+            Some(check_nothing_to_lose(target).await?)
+        };
         let lock = if force {
             WorkdirLock::acquire_during_paused_pull(&oak_dir)?
         } else {
             WorkdirLock::acquire(&oak_dir)?
         };
+        if pushed.is_some() {
+            check_clean(target)?;
+        }
         let registry = lock_registry()?;
+        if let Some(pushed) = &pushed {
+            check_no_new_work(target, pushed)?;
+        }
         if crate::removed_worktrees::set_aside(target).is_some() {
             forget(&registry, target)?;
             drop((lock, registry));
             crate::removed_worktrees::sweep_or_spawn();
             return Ok(());
         }
+        // Its store goes under the registry lock, so another removal can't
+        // count on commits that are about to be deleted here.
+        fs::remove_dir_all(&oak_dir)?;
         drop(registry);
         fs::remove_dir_all(target)?;
     }
@@ -1168,61 +1182,105 @@ pub(crate) async fn finish_cleanup(
     })
 }
 
-/// Refuse when the worktree holds uncommitted changes, or its branch has
-/// commits the server can't be shown to have.
-async fn check_nothing_to_lose(root: &Path) -> Result<()> {
-    let ctx = crate::resolve::resolve(root)?;
-    let repo = ctx.open()?;
-    let force = format!(
+fn force_command(root: &Path) -> String {
+    format!(
         "oak worktree remove --force {}",
         output::shell_quote(&root.display().to_string())
+    )
+}
+
+/// Refuse when the worktree holds uncommitted changes, or commits on any
+/// branch that neither the server nor another checkout is known to have.
+/// Returns the branch heads the server has.
+async fn check_nothing_to_lose(root: &Path) -> Result<HashSet<Hash>> {
+    check_clean(root)?;
+    let repo = crate::resolve::resolve(root)?.open()?;
+    let work = unpushed::not_held_in(
+        unpushed::local_work(repo.as_ref())?,
+        &other_checkouts(repo.as_ref(), root),
     );
-    if !super::commit::worktree_is_clean_without_storing_blobs(repo.as_ref(), &ctx.work_tree)? {
-        return Err(OakError::DirtyWorkingTree(format!(
-            "{} has uncommitted changes. Commit and push them there, or discard them with `{force}`",
-            root.display()
-        )));
+    let force = force_command(root);
+    let mut lost = unpushed::not_on_server(repo.as_ref(), &work)
+        .await
+        .map_err(|error| {
+            let names: Vec<String> = work
+                .iter()
+                .map(|work| match &work.branch {
+                    Some(branch) => format!("'{branch}'"),
+                    None => work.head.short().to_string(),
+                })
+                .collect();
+            OakError::DirtyWorkingTree(format!(
+                "couldn't ask the server whether the commits in {} are pushed ({}): {error}. Try again online, or remove it anyway with `{force}`",
+                root.display(),
+                names.join(", ")
+            ))
+        })?;
+    if lost.is_empty() {
+        return Ok(work.into_iter().map(|work| work.head).collect());
     }
-    let Some(branch) = repo.get_current_branch_name()? else {
-        return Ok(());
-    };
-    let Some(local) = repo.get_branch_head(&branch)? else {
-        return Ok(());
-    };
-    // A branch with no commits of its own has nothing to lose.
-    if repo.get_branch_head(oak_core::DEFAULT_BRANCH)?.as_ref() == Some(&local) {
+    // The branch checked out goes first: pushing the others leaves it.
+    let current = repo.get_current_branch_name()?;
+    lost.sort_by_key(|work| work.branch != current);
+    let push: Vec<String> = lost
+        .iter()
+        .map(|work| match &work.branch {
+            Some(branch) if Some(branch) == current.as_ref() => "oak push".to_string(),
+            Some(branch) => format!("oak switch {} && oak push", output::shell_quote(branch)),
+            None => format!(
+                "oak switch -c NAME && oak restore --source {} --force && oak commit && oak push",
+                work.head
+            ),
+        })
+        .collect();
+    Err(OakError::DirtyWorkingTree(format!(
+        "{} has commits the server doesn't: {}. Push them with `{} && {}`, or drop them with `{force}`",
+        root.display(),
+        unpushed::describe(&lost),
+        cd_command(root),
+        push.join(" && ")
+    )))
+}
+
+fn check_clean(root: &Path) -> Result<()> {
+    let ctx = crate::resolve::resolve(root)?;
+    let repo = ctx.open()?;
+    if super::commit::worktree_is_clean_without_storing_blobs(repo.as_ref(), &ctx.work_tree)? {
         return Ok(());
     }
-    let remote = match (
-        repo.get_metadata(MetadataKey::RemoteUrl)?
-            .and_then(|url| super::push::normalize_remote_url(&url)),
-        super::read_repo_identity(repo.as_ref()),
-    ) {
-        (Some(remote), Ok((owner, name))) => {
-            let token = super::credentials::effective_token_for_repository(&remote, repo.as_ref());
-            super::push::fetch_remote_branch_head(
-                &crate::http::api_client(),
-                &remote,
-                &format!("{owner}/{name}"),
-                &branch,
-                token.as_deref(),
-            )
-            .await
-            .ok()
-        }
-        _ => None,
-    };
-    match remote {
-        Some(Some(head)) if head == local => Ok(()),
-        Some(_) => Err(OakError::DirtyWorkingTree(format!(
-            "branch '{branch}' in {} has commits the server doesn't. Push them there with `oak push`, or drop them with `{force}`",
-            root.display()
-        ))),
-        None => Err(OakError::DirtyWorkingTree(format!(
-            "couldn't ask the server whether branch '{branch}' in {} is pushed. Try again online, or remove it anyway with `{force}`",
-            root.display()
-        ))),
+    Err(OakError::DirtyWorkingTree(format!(
+        "{} has uncommitted changes. Commit and push them there, or discard them with `{}`",
+        root.display(),
+        force_command(root)
+    )))
+}
+
+/// The last look before deleting, with the registry locked: every branch is
+/// still at a commit in `pushed`, or in another checkout.
+fn check_no_new_work(root: &Path, pushed: &HashSet<Hash>) -> Result<()> {
+    let repo = crate::resolve::resolve(root)?.open()?;
+    let mut work = unpushed::local_work(repo.as_ref())?;
+    work.retain(|work| !pushed.contains(&work.head));
+    if unpushed::not_held_in(work, &other_checkouts(repo.as_ref(), root)).is_empty() {
+        return Ok(());
     }
+    Err(OakError::DirtyWorkingTree(format!(
+        "{} got new commits while it was being removed. Run the command again to check them",
+        root.display()
+    )))
+}
+
+/// The other checkouts of the repository at `root` that are still there.
+pub(crate) fn other_checkouts(repo: &dyn Repository, root: &Path) -> Vec<PathBuf> {
+    let registry = load_registry();
+    let root = canonical(root);
+    let identity = identity_for(&registry, repo, &root);
+    registry
+        .checkouts
+        .into_iter()
+        .filter(|entry| entry.repo == identity && entry.path != root)
+        .map(|entry| entry.path)
+        .collect()
 }
 
 /// `oak worktree prune`: forget checkouts whose folder is gone, and finish
