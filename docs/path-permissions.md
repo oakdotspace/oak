@@ -29,6 +29,8 @@ Readers and writers are lists of:
 
 Organization owners and admins always have full access. A repository with no rules has no restrictions.
 
+On the web, the Files tab says so where a rule applies. A folder or file with a rule has it at the end of its line: `restricted` when the rule limits who can read it, `public` when it opens the path to everyone, and the owner group. The line over an open file names the rules that cover it and their readers. Entries without a rule of their own say nothing, and follow the folder they are in. Group names and readers are shown to members of the organization.
+
 ## Nested rules
 
 A path belongs to its deepest rule.
