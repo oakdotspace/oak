@@ -399,6 +399,10 @@ pub(crate) const TEST_ONLY: &[&str] = &[
     // Kills the process at a named point of a working-tree update
     // (`worktree_update::CrashPoint`), for the interrupted-update tests.
     "OAK_TEST_CRASH_AT",
+    // Debug builds only: saves the listed files at such a point, as another
+    // program would, for the late-edit tests.
+    "OAK_TEST_SAVE_AT",
+    "OAK_TEST_SAVE_PATHS",
     // Debug builds only: forces the sibling-temp fallback of a working-tree
     // write (`worktree_update::Staging`).
     "OAK_TEST_NO_STAGING",

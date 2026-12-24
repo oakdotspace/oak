@@ -14,6 +14,7 @@ mod entry_identity;
 pub mod file_permissions;
 mod git_index;
 pub mod http;
+pub(crate) mod late_edits;
 pub mod materialize;
 #[cfg(test)]
 mod no_ui_in_tests;

@@ -220,6 +220,8 @@ pub(crate) enum OverlapKind {
     /// A tracked file with an uncommitted edit inside a directory the
     /// transition replaces with a file.
     ModifiedInReplacedDirectory,
+    /// Any of these, by a save made after the paths were classified.
+    SavedLate,
 }
 
 impl OverlapKind {
@@ -243,6 +245,7 @@ impl OverlapKind {
             OverlapKind::ModifiedInReplacedDirectory => {
                 "modified locally, in a directory the update replaces with a file"
             }
+            OverlapKind::SavedLate => "saved while the command was running",
         }
     }
 
@@ -253,6 +256,7 @@ impl OverlapKind {
             | OverlapKind::ModifiedRemovedByUpdate
             | OverlapKind::Deleted
             | OverlapKind::Untracked
+            | OverlapKind::SavedLate
             | OverlapKind::ModifiedInReplacedDirectory => false,
             OverlapKind::Ignored
             | OverlapKind::CaseTwin
@@ -275,6 +279,7 @@ impl OverlapKind {
             | OverlapKind::Untracked
             | OverlapKind::Ignored
             | OverlapKind::CaseTwin
+            | OverlapKind::SavedLate
             | OverlapKind::NotAFile => false,
         }
     }
@@ -729,30 +734,68 @@ impl WorktreeUpdate {
 /// update's record, and the record is marked before the first one is made,
 /// so recovery can remove exactly the files this update left and never a
 /// file of the user's that merely looks like one.
-pub(crate) struct Staging {
+pub(crate) struct Staging<'a> {
+    lock: &'a WorkdirLock,
+    root: &'a Path,
+    /// What a file saved since the lock was taken does to the update: kept
+    /// and reported when the update only ever goes forward, a refusal when
+    /// there is a record to put everything back from.
+    keeps_late: bool,
     dir: Option<PathBuf>,
     /// The state directory and id of the record covering these writes.
     record: Option<(PathBuf, String)>,
     marked: std::sync::Mutex<bool>,
 }
 
-impl Staging {
-    pub(crate) fn for_update(lock: &WorkdirLock) -> Self {
+impl<'a> Staging<'a> {
+    pub(crate) fn for_update(lock: &'a WorkdirLock, root: &'a Path) -> Self {
         let oak_dir = lock.oak_dir();
         let dir = Some(oak_dir.join(TEMP_DIR))
             .filter(|_| !staging_disabled_for_test())
             .filter(|dir| fs::create_dir_all(dir).is_ok());
-        let record = match read(oak_dir) {
-            Ok(Some(Record::Readable(journal))) if !journal.id.is_empty() => {
-                Some((oak_dir.to_path_buf(), journal.id.clone()))
-            }
+        let journal = match read(oak_dir) {
+            Ok(Some(Record::Readable(journal))) => Some(journal),
             _ => None,
         };
+        let keeps_late = journal
+            .as_ref()
+            .is_some_and(|journal| journal.recovery != Recovery::Rollback);
+        let record = journal
+            .filter(|journal| !journal.id.is_empty())
+            .map(|journal| (oak_dir.to_path_buf(), journal.id));
         Self {
+            lock,
+            root,
+            keeps_late,
             dir,
             record,
             marked: std::sync::Mutex::new(false),
         }
+    }
+
+    /// Fail when the file at `path` was saved since the command checked it.
+    /// Call it right before replacing or removing the file.
+    pub(crate) fn refuse_late(&self, path: &Path) -> Result<()> {
+        if !self.lock.is_late(path) {
+            return Ok(());
+        }
+        let relative = path.strip_prefix(self.root).unwrap_or(path);
+        Err(refusal(&[&Overlap {
+            path: crate::pathutil::tree_path(relative)
+                .map_or_else(|| relative.display().to_string(), |path| path.into_owned()),
+            kind: OverlapKind::SavedLate,
+        }]))
+    }
+
+    /// Whether `error`, from [`Self::refuse_late`], leaves that one file as
+    /// it is instead of stopping the update.
+    pub(crate) fn keeps(&self, error: &OakError) -> bool {
+        self.keeps_late && is_late(error)
+    }
+
+    /// This update has just written `path`.
+    pub(crate) fn wrote(&self, path: &Path) {
+        self.lock.wrote(path);
     }
 
     /// A fresh path in the staging directory, when there is one.
@@ -781,6 +824,12 @@ impl Staging {
             uuid::Uuid::new_v4().simple()
         )))
     }
+}
+
+/// Whether `error` says a file was saved after the command had checked it.
+pub(crate) fn is_late(error: &OakError) -> bool {
+    matches!(error, OakError::LocalChangesWouldBeOverwritten { paths, .. }
+        if paths.iter().any(|(_, why)| why == OverlapKind::SavedLate.describe()))
 }
 
 fn sibling_prefix(id: &str) -> String {
@@ -1547,7 +1596,7 @@ fn replay_journal(
     let first = classify(&Disk::new(root, repo), false)?;
     refuse(&first)?;
     report.removed = first.remove.iter().map(|e| e.path.clone()).collect();
-    replay(lock, root, repo, Vec::new(), first.remove)?;
+    let mut kept = replay(lock, root, repo, Vec::new(), first.remove)?;
     if let (Direction::Back, Some(before)) = (direction, &journal.sparse_paths) {
         // A cone change: what it added went while the new cone still covered
         // it; the old cone comes back to cover what it removed.
@@ -1557,8 +1606,70 @@ fn replay_journal(
     refuse(&second)?;
     report.written = second.write.iter().map(|e| e.path.clone()).collect();
     report.preserved = second.preserved;
-    replay(lock, root, repo, second.write, Vec::new())
+    kept.extend(replay(lock, root, repo, second.write, Vec::new())?);
+    for path in kept {
+        report.written.retain(|written| *written != path);
+        report.removed.retain(|removed| *removed != path);
+        if report.preserved.iter().all(|p| p.path != path) {
+            report.preserved.push(Preserved {
+                path,
+                reason: NOT_THE_UPDATES,
+            });
+        }
+    }
+    Ok(())
 }
+
+/// Put back what a transition covered by another journal has changed so far:
+/// each path that still holds `after` goes back to `before` (`None` is no
+/// file there). Anything else is left as it is.
+pub(crate) fn put_back(
+    lock: &WorkdirLock,
+    root: &Path,
+    repo: &dyn Repository,
+    paths: Vec<(String, FileState, FileState)>,
+) -> Result<()> {
+    let side = |state: FileState| match state {
+        Some((hash, mode)) => Side::File { hash, mode },
+        None => Side::Missing,
+    };
+    let journal = Journal {
+        version: VERSION,
+        operation: operation_name(),
+        pid: std::process::id(),
+        started_at: String::new(),
+        branch: None,
+        head: None,
+        branch_head: None,
+        refs_after: None,
+        recovery: Recovery::Rollback,
+        sparse_paths: None,
+        paths: paths
+            .into_iter()
+            .map(|(path, before, after)| PathChange {
+                path,
+                before: side(before),
+                after: side(after),
+            })
+            .collect(),
+        id: String::new(),
+        sibling_temps: false,
+    };
+    let mut report = Recovered {
+        operation: journal.operation.clone(),
+        action: "rolled_back",
+        superseded: false,
+        pull_paused: false,
+        written: Vec::new(),
+        removed: Vec::new(),
+        preserved: Vec::new(),
+        temp_files_removed: 0,
+    };
+    replay_journal(lock, root, repo, &journal, Direction::Back, &mut report)
+}
+
+/// A file's content and mode, or none there.
+pub(crate) type FileState = Option<(Hash, FileMode)>;
 
 #[derive(Default)]
 struct Classified {
@@ -1579,16 +1690,17 @@ impl Classified {
 
 /// Write `write` and delete `remove` through the one materializer, so
 /// file/directory transitions, empty-directory pruning and the stat cache
-/// follow the same rules as the update being replayed.
+/// follow the same rules as the update being replayed. Returns the paths it
+/// left alone because they were saved just now.
 fn replay(
     lock: &WorkdirLock,
     root: &Path,
     repo: &dyn Repository,
     mut write: Vec<ManifestEntry>,
     remove: Vec<ManifestEntry>,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     if write.is_empty() && remove.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     write.sort_by(|a, b| a.path.cmp(&b.path));
     let target = Manifest {
@@ -1612,7 +1724,7 @@ fn replay(
             ..ApplyOpts::default()
         },
     )
-    .map(|_| ())
+    .map(|report| report.kept)
 }
 
 /// Remove what an interrupted writer left behind: everything in the staging
@@ -1690,6 +1802,7 @@ impl CrashPoint {
     }
 
     pub(crate) fn reached(&self, point: &str) {
+        save_late_for_test(point);
         if self.0.as_deref() == Some(point) {
             die();
         }
@@ -1706,6 +1819,27 @@ impl CrashPoint {
             }
         }
     }
+}
+
+/// Test hook, debug builds only: `OAK_TEST_SAVE_AT=<point>` saves the files
+/// listed in `OAK_TEST_SAVE_PATHS` (absolute, one per line) the first time
+/// that [`CrashPoint`] is reached, as another program would between a check
+/// and the write after it.
+fn save_late_for_test(point: &str) {
+    #[cfg(debug_assertions)]
+    {
+        static SAVED: std::sync::Once = std::sync::Once::new();
+        if std::env::var("OAK_TEST_SAVE_AT").is_ok_and(|at| at == point) {
+            SAVED.call_once(|| {
+                let paths = std::env::var("OAK_TEST_SAVE_PATHS").unwrap_or_default();
+                for path in paths.lines() {
+                    fs::write(path, "saved late\n").expect("OAK_TEST_SAVE_PATHS");
+                }
+            });
+        }
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = point;
 }
 
 fn die() -> ! {
@@ -2423,6 +2557,7 @@ mod tests {
             ("worktree_update.rs", "apply_manifest_unrecorded(", 1, "recovery replays a recorded plan"),
             ("worktree_update.rs", "OnOverlap::Overwrite", 1, "the capture switch inside classify"),
             ("materialize.rs", "apply_manifest(", 1, "definition"),
+            ("materialize.rs", "apply_manifest_to_discard(", 2, "definition and its one caller, apply_manifest"),
             ("materialize.rs", "apply_manifest_unrecorded(", 2, "definition and its one caller"),
             ("materialize.rs", "materialize_path(", 1, "definition"),
             ("materialize.rs", "worktree_update::begin(", 1, "apply_manifest's own Clear record"),
@@ -2441,9 +2576,10 @@ mod tests {
             ("commands/pull.rs", "update_working_dir(", 3, "pull's own diff-based update (definition + 2 callers): WorktreeDiff, classified"),
             // Writing toward the snapshot the refs already name, at the
             // user's explicit request to discard.
-            ("commands/reset.rs", "apply_manifest(", 2, "oak reset: the user asks to discard"),
+            ("commands/reset.rs", "apply_manifest_to_discard(", 1, "oak reset: the user asks to discard"),
+            ("commands/reset.rs", "apply_manifest(", 1, "reset_to_manifest"),
             ("commands/reset.rs", "reset_to_manifest(", 1, "definition"),
-            ("commands/restore.rs", "apply_manifest(", 1, "oak restore: the user asks to discard"),
+            ("commands/restore.rs", "apply_manifest_to_discard(", 1, "oak restore: the user asks to discard"),
             ("commands/merge/conflicts.rs", "apply_manifest(", 1, "pull --abort: undoes exactly the paths the conflict write-out changed"),
             ("unmarked_conflicts.rs", "apply_manifest(", 1, "conflict take: the user picks a side for that path; pull --abort puts the branch's back"),
             ("commands/sync.rs", "reset_to_manifest(", 1, "pull --continue of a sync paused by an older binary: commits and resets to the user's resolved whole-tree snapshot"),
@@ -2461,6 +2597,7 @@ mod tests {
         const TOKENS: &[&str] = &[
             "apply_manifest(",
             "apply_manifest_unrecorded(",
+            "apply_manifest_to_discard(",
             "materialize_path(",
             "update_working_dir(",
             "reset_to_manifest(",
@@ -3037,7 +3174,7 @@ mod tests {
         let f = fixture();
         let lock = WorkdirLock::acquire(&f.oak_dir).unwrap();
         let update = begin(&lock, &f.repo, &f.root, Recovery::Clear, None).unwrap();
-        let staging = Staging::for_update(&lock);
+        let staging = Staging::for_update(&lock, &f.root);
         let record = |f: &Fixture| -> Journal {
             serde_json::from_slice(&fs::read(f.oak_dir.join(FILE)).unwrap()).unwrap()
         };

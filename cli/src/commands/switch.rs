@@ -271,7 +271,10 @@ fn switch_working_dir(
     // alone is already on disk, unchanged.
     ensure_manifest_blobs_available(ctx, move_plan.files(), &format!("branch '{target}'"))?;
     let journal = journal::Journal::begin(ctx, repo, &move_plan, target_name, target_head, None)?;
-    move_plan.apply(lock, root, repo)?.finish();
+    match move_plan.apply(lock, root, repo) {
+        Ok(update) => update.finish(),
+        Err(error) => return Err(journal.stopped(ctx, lock, repo, error)),
+    }
     Ok(journal)
 }
 
@@ -751,7 +754,10 @@ fn create_from_main_inner(
             seed_head.clone(),
             Some(branch.clone()),
         )?;
-        plan.apply(&lock, &root, repo.as_ref())?.finish();
+        match plan.apply(&lock, &root, repo.as_ref()) {
+            Ok(update) => update.finish(),
+            Err(error) => return Err(journal.stopped(&ctx, &lock, repo.as_ref(), error)),
+        }
         Some(journal)
     } else {
         None

@@ -38,6 +38,7 @@ mod hooks;
 mod integration;
 mod integrity_clone;
 mod integrity_evidence;
+mod late_edits;
 mod local_inspection;
 mod main_head_stub;
 mod materialize;

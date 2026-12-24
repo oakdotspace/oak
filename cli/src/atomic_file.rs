@@ -30,7 +30,7 @@ pub fn write_atomic_private(path: &Path, contents: impl AsRef<[u8]>) -> Result<(
 /// macOS `sync_all` is `F_FULLFSYNC` (a drive-cache flush), and two of them per
 /// file made a 200-file clone take ~2 s.
 pub fn write_worktree_file(path: &Path, contents: &[u8], perm: u32) -> Result<()> {
-    write_then_rename(&temp_sibling(path)?, path, contents, perm)
+    write_then_rename(&temp_sibling(path)?, path, contents, perm, None)
 }
 
 /// [`write_worktree_file`] for a recorded materialization: the bytes are
@@ -39,20 +39,28 @@ pub fn write_worktree_file(path: &Path, contents: &[u8], perm: u32) -> Result<()
 /// Where that rename is not possible, a sibling that `staging` names after
 /// the update is used instead.
 pub(crate) fn write_worktree_file_staged(
-    staging: &crate::worktree_update::Staging,
+    staging: &crate::worktree_update::Staging<'_>,
     path: &Path,
     contents: &[u8],
     perm: u32,
 ) -> Result<()> {
     if let Some(staged) = staging.staged() {
-        if write_then_rename(&staged, path, contents, perm).is_ok() {
-            return Ok(());
+        match write_then_rename(&staged, path, contents, perm, Some(staging)) {
+            Ok(()) => return Ok(()),
+            Err(error) if crate::worktree_update::is_late(&error) => return Err(error),
+            Err(_) => {}
         }
     }
-    write_then_rename(&staging.sibling(path)?, path, contents, perm)
+    write_then_rename(&staging.sibling(path)?, path, contents, perm, Some(staging))
 }
 
-fn write_then_rename(tmp_path: &Path, path: &Path, contents: &[u8], perm: u32) -> Result<()> {
+fn write_then_rename(
+    tmp_path: &Path,
+    path: &Path,
+    contents: &[u8],
+    perm: u32,
+    staging: Option<&crate::worktree_update::Staging<'_>>,
+) -> Result<()> {
     let write_result = (|| -> Result<()> {
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
@@ -76,7 +84,13 @@ fn write_then_rename(tmp_path: &Path, path: &Path, contents: &[u8], perm: u32) -
         file.write_all(contents)?;
         drop(file);
         crate::worktree_update::CrashPoint::from_env().reached("write:staged");
+        if let Some(staging) = staging {
+            staging.refuse_late(path)?;
+        }
         fs::rename(tmp_path, path)?;
+        if let Some(staging) = staging {
+            staging.wrote(path);
+        }
         Ok(())
     })();
 

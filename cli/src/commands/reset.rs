@@ -6,7 +6,7 @@ use super::restore::DiscardOutcome;
 use oak_core::Repository;
 use oak_core::{IgnorePatterns, OakError, Result};
 
-use crate::materialize::{apply_manifest, ApplyOpts, DeleteScope};
+use crate::materialize::{apply_manifest, apply_manifest_to_discard, ApplyOpts, DeleteScope};
 use crate::output;
 use crate::workdir_lock::WorkdirLock;
 
@@ -235,8 +235,9 @@ pub fn run_reporting(
         matches_target(path)
             && (planned.contains(path) || (scope.in_cone(path) && scope.is_withheld(path)))
     };
+    let mut kept = Vec::new();
     super::switch::apply_skipping_withheld(repo.as_ref(), &manifest, |missing_blobs, _| {
-        apply_manifest(
+        let mut report = apply_manifest_to_discard(
             &lock,
             root,
             repo.as_ref(),
@@ -258,8 +259,11 @@ pub fn run_reporting(
                 missing_blobs,
                 ..ApplyOpts::default()
             },
-        )
+        )?;
+        kept = std::mem::take(&mut report.kept);
+        Ok(report)
     })?;
+    crate::late_edits::kept_by_discard(&kept)?;
 
     if let Some(target) = target_path {
         output::success(&format!("Reset '{}'", target.display()));

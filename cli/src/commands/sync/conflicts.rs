@@ -521,7 +521,10 @@ fn scope_sync_commit_to_merge(
             if case_renames.claims(root, &entry.path) {
                 continue; // a final file spelled differently — renamed below
             }
-            if on_disk.blob_hash != entry.blob_hash || on_disk.mode != entry.mode {
+            if on_disk.blob_hash != entry.blob_hash
+                || on_disk.mode != entry.mode
+                || lock.is_late(&file_path)
+            {
                 continue; // locally modified — reported as dirty, kept
             }
             fs::remove_file(&file_path)?;

@@ -77,6 +77,8 @@ oak reset                     # discard every uncommitted change (asks first; -f
 oak reset src/                # …or only under a path
 ```
 
+A file you save while `oak reset`, `oak restore`, `oak switch` or `oak pull` is running is kept: the command names it and says what to do next.
+
 `oak switch -d <hash>` puts the working tree at an earlier commit to look around or build it. A new branch always starts from the latest `main`, so to work from the old files, create one and bring them back:
 
 ```bash

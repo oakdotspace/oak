@@ -425,6 +425,40 @@ impl Journal {
         Ok(())
     }
 
+    /// The move failed with `error`. When a file saved after the switch had
+    /// checked the tree is in the way, everything goes back to before the
+    /// switch, so that file can be committed where it was edited. Any other
+    /// failure keeps the journal for [`resume`].
+    pub(super) fn stopped(
+        self,
+        ctx: &crate::resolve::RepoContext,
+        lock: &WorkdirLock,
+        repo: &dyn Repository,
+        error: OakError,
+    ) -> OakError {
+        if !crate::worktree_update::is_late(&error)
+            && !matches!(error, OakError::DirtyWorkingTree(_))
+        {
+            return error;
+        }
+        let file = |state: State| match state {
+            State::File { hash, mode } => Some((hash, mode)),
+            State::Missing | State::Directory => None,
+        };
+        let paths = self
+            .paths
+            .into_iter()
+            .map(|path| (path.path, file(path.before), file(path.after)))
+            .collect();
+        let back = crate::worktree_update::put_back(lock, &ctx.work_tree, repo, paths)
+            .and_then(|()| Ok(fs::remove_file(ctx.oak_dir.join(FILE))?));
+        match back {
+            Ok(()) => error,
+            // Still pending: say how to go on from there.
+            Err(_) => ensure_no_pending(&ctx.oak_dir).err().unwrap_or(error),
+        }
+    }
+
     fn verify(&self, ctx: &crate::resolve::RepoContext, repo: &dyn Repository) -> Result<()> {
         let branch = repo.get_current_branch_name()?;
         let head = repo.get_head()?;
@@ -499,22 +533,30 @@ pub(super) fn resume(
         return Err(OakError::DirtyWorkingTree(format!("An interrupted switch is pending. Resume it with `oak switch {}` before switching elsewhere.", requested.unwrap_or("TARGET"))));
     }
     journal.verify(ctx, repo)?;
-    super::apply_skipping_withheld(repo, &journal.target, |missing_blobs, known_lost| {
-        apply_manifest(
-            lock,
-            &ctx.work_tree,
-            repo,
-            &journal.target,
-            ApplyOpts {
-                delete: DeleteScope::TrackedRemoved {
-                    old: &journal.dropped,
+    let applied =
+        super::apply_skipping_withheld(repo, &journal.target, |missing_blobs, known_lost| {
+            apply_manifest(
+                lock,
+                &ctx.work_tree,
+                repo,
+                &journal.target,
+                ApplyOpts {
+                    delete: DeleteScope::TrackedRemoved {
+                        old: &journal.dropped,
+                    },
+                    missing_blobs,
+                    remove_missing_paths: Some(known_lost),
+                    ..ApplyOpts::default()
                 },
-                missing_blobs,
-                remove_missing_paths: Some(known_lost),
-                ..ApplyOpts::default()
-            },
-        )
-    })?;
+            )
+        });
+    if let Err(error) = applied {
+        return Err(if crate::worktree_update::is_late(&error) {
+            journal.stopped(ctx, lock, repo, error)
+        } else {
+            error
+        });
+    }
     journal.finish(ctx, repo)?;
     crate::output::success(&format!(
         "Recovered interrupted switch to '{}'",

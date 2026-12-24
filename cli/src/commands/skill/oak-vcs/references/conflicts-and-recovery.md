@@ -13,7 +13,7 @@ Exit codes: `3` repo locked · `4` dirty tree or interrupted update · `5` confl
 
 ## Uncommitted work blocking an update
 
-Snapshot updates (`oak switch -c`, `oak pull`) only write files changed between snapshots and carry unrelated dirty edits. If an incoming file collides with uncommitted work (edit, untracked file, delete vs modify), Oak writes nothing and exits `4` with `error.code: "local_changes_would_be_overwritten"` and `error.local_changes` (`paths[]` of `{path, state}`, `total`, `truncated`); `oak pull --json` uses `parent_sync_error_code` / `parent_sync_local_changes`.
+Snapshot updates (`oak switch -c`, `oak pull`) only write files changed between snapshots and carry unrelated dirty edits. If an incoming file collides with uncommitted work (edit, untracked file, delete vs modify), Oak writes nothing and exits `4` with `error.code: "local_changes_would_be_overwritten"` and `error.local_changes` (`paths[]` of `{path, state}`, `total`, `truncated`); `oak pull --json` uses `parent_sync_error_code` / `parent_sync_local_changes`. A file saved while the command runs refuses the same way (`state` is `saved while the command was running`): what was written goes back first.
 
 Follow `recommended_next_commands`:
 
@@ -100,7 +100,7 @@ oak pull -f                     # discard local commits not on remote
 oak push -f                     # overwrite diverged remote with local history
 ```
 
-`reset`/`restore` prompt without `-f`. Force `pull`/`push` discard real history; confirm which side wins before using them.
+`reset`/`restore` prompt without `-f`. They discard only what was there when they started: a file saved while they run is kept and named (exit `4`, `dirty_worktree`); run them again to discard it too. Force `pull`/`push` discard real history; confirm which side wins before using them.
 
 ## Inspecting old states
 

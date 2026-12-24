@@ -87,6 +87,9 @@ pub struct ApplyReport {
     /// are the tracked file's, under the old spelling (see
     /// [`CaseRenames::respell`]). Each one is also warned about.
     pub kept_spellings: Vec<(String, String)>,
+    /// Paths left as they are because they were saved after the command had
+    /// checked them (see [`crate::late_edits`]).
+    pub kept: Vec<String>,
 }
 
 /// Make the working dir match `target`. Preserves proved-equal regular files,
@@ -120,6 +123,20 @@ pub fn apply_manifest(
     target: &Manifest,
     opts: ApplyOpts<'_>,
 ) -> Result<ApplyReport> {
+    let report = apply_manifest_to_discard(lock, root, repo, target, opts)?;
+    crate::late_edits::warn_kept(&report.kept);
+    Ok(report)
+}
+
+/// [`apply_manifest`] for a command that only discards: it reports the files
+/// in [`ApplyReport::kept`] itself.
+pub(crate) fn apply_manifest_to_discard(
+    lock: &WorkdirLock,
+    root: &Path,
+    repo: &dyn Repository,
+    target: &Manifest,
+    opts: ApplyOpts<'_>,
+) -> Result<ApplyReport> {
     let update = crate::worktree_update::begin(
         lock,
         repo,
@@ -146,7 +163,7 @@ pub(crate) fn apply_manifest_unrecorded(
     let crash = crate::worktree_update::CrashPoint::from_env();
     // Files are written here, inside `.oak/`, and renamed into place, so a
     // process killed mid-file leaves no temp file in the working tree.
-    let staging = crate::worktree_update::Staging::for_update(lock);
+    let staging = crate::worktree_update::Staging::for_update(lock, root);
     let activity = output::activity("Writing working tree...");
     let ignore = IgnorePatterns::new(root)?;
     // A sparse checkout scopes every materialization to the active cone: paths
@@ -199,7 +216,7 @@ pub(crate) fn apply_manifest_unrecorded(
     }
     crash.reached("materialize:before");
     for path in blockers {
-        fs::remove_file(root.join(path))?;
+        remove_checked(&staging, &root.join(path))?;
     }
 
     // Materialize every matching entry, collecting a fresh stat-cache row per
@@ -219,6 +236,7 @@ pub(crate) fn apply_manifest_unrecorded(
     let mut sink = Sink {
         materialized: HashSet::new(),
         cache_upserts: Vec::new(),
+        kept: Vec::new(),
         written: 0,
         crash: &crash,
     };
@@ -244,7 +262,13 @@ pub(crate) fn apply_manifest_unrecorded(
                                     file_path.display()
                                 )));
                             }
-                            Ok(_) => fs::remove_file(&file_path)?,
+                            Ok(_) => match remove_checked(&staging, &file_path) {
+                                Err(error) if staging.keeps(&error) => {
+                                    report.kept.push(entry.path.clone());
+                                    continue;
+                                }
+                                removed => removed?,
+                            },
                             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                             Err(error) => return Err(error.into()),
                         }
@@ -285,8 +309,10 @@ pub(crate) fn apply_manifest_unrecorded(
     let Sink {
         materialized,
         mut cache_upserts,
+        kept,
         ..
     } = sink;
+    report.kept.extend(kept);
 
     crate::commands::restricted::clear_restricted_blobs(repo, materialized_restricted)?;
 
@@ -300,6 +326,7 @@ pub(crate) fn apply_manifest_unrecorded(
                 &ignore,
                 &target_paths,
                 &matches,
+                &staging,
                 &mut case_renames,
                 &mut report,
             )?;
@@ -338,7 +365,13 @@ pub(crate) fn apply_manifest_unrecorded(
                     // another spelling (case or Unicode form).
                     Ok(md) if !md.is_dir() => {
                         if !case_renames.claims(root, &entry.path) {
-                            fs::remove_file(&file_path)?;
+                            match remove_checked(&staging, &file_path) {
+                                Err(error) if staging.keeps(&error) => {
+                                    report.kept.push(entry.path.clone());
+                                    continue;
+                                }
+                                removed => removed?,
+                            }
                         }
                     }
                     // Replaced by a real directory, or already gone — leave
@@ -380,6 +413,7 @@ pub(crate) fn apply_manifest_unrecorded(
 struct Sink<'a> {
     materialized: HashSet<&'a str>,
     cache_upserts: Vec<(String, oak_core::StatCacheEntry)>,
+    kept: Vec<String>,
     written: usize,
     crash: &'a crate::worktree_update::CrashPoint,
 }
@@ -491,7 +525,7 @@ impl<'a> WriteBatch<'a> {
     fn flush(
         &mut self,
         root: &Path,
-        staging: &crate::worktree_update::Staging,
+        staging: &crate::worktree_update::Staging<'_>,
         replaceable_paths: &ReplaceablePaths<'_>,
         sink: &mut Sink<'a>,
     ) -> Result<()> {
@@ -513,7 +547,8 @@ impl<'a> WriteBatch<'a> {
             if fs::symlink_metadata(path).is_ok_and(|md| md.is_dir()) {
                 return Ok(Written::Blocked);
             }
-            materialize_path_inner(path, entry.mode, content, None, Some(staging))?;
+            materialize_path_inner(path, entry.mode, content, None, Some(staging))
+                .map_err(|error| naming("write", &entry.path, error))?;
             Ok(Written::Wrote(cache_row(entry, path)))
         };
         let outcomes: Vec<Result<Written>> = if files.len() < Self::MIN_PARALLEL {
@@ -522,7 +557,14 @@ impl<'a> WriteBatch<'a> {
             files.par_iter().map(write).collect()
         };
         for ((entry, path, content), outcome) in files.iter().zip(outcomes) {
-            let row = match outcome? {
+            let outcome = match outcome {
+                Err(error) if staging.keeps(&error) => {
+                    sink.kept.push(entry.path.clone());
+                    continue;
+                }
+                outcome => outcome?,
+            };
+            let row = match outcome {
                 Written::Kept(md) => {
                     // Cache the metadata that was checked with these bytes, not a
                     // new path stat that might already describe an external
@@ -547,14 +589,20 @@ impl<'a> WriteBatch<'a> {
                     row
                 }
                 Written::Blocked => {
-                    materialize_path_for_apply(
+                    match materialize_path_for_apply(
                         root,
                         staging,
                         path,
                         entry.mode,
                         content,
                         replaceable_paths,
-                    )?;
+                    ) {
+                        Err(error) if staging.keeps(&error) => {
+                            sink.kept.push(entry.path.clone());
+                            continue;
+                        }
+                        written => written.map_err(|error| naming("write", &entry.path, error))?,
+                    }
                     sink.written += 1;
                     sink.crash.wrote(sink.written);
                     cache_row(entry, path)
@@ -759,7 +807,7 @@ fn matching_regular_file(
 
 fn materialize_path_for_apply(
     root: &Path,
-    staging: &crate::worktree_update::Staging,
+    staging: &crate::worktree_update::Staging<'_>,
     file_path: &Path,
     mode: FileMode,
     content: &[u8],
@@ -779,7 +827,7 @@ fn materialize_path_inner(
     mode: FileMode,
     content: &[u8],
     replaceable_dir_context: Option<(&Path, &ReplaceablePaths<'_>)>,
-    staging: Option<&crate::worktree_update::Staging>,
+    staging: Option<&crate::worktree_update::Staging<'_>>,
 ) -> Result<()> {
     match fs::symlink_metadata(file_path) {
         Ok(md) if md.file_type().is_dir() => {
@@ -801,7 +849,10 @@ fn materialize_path_inner(
                         file_path.display()
                     )));
                 }
-                fs::remove_dir_all(file_path)?;
+                match staging {
+                    Some(staging) => remove_checked_dir(staging, file_path)?,
+                    None => fs::remove_dir_all(file_path)?,
+                }
             } else {
                 fs::remove_dir(file_path)?;
             }
@@ -817,7 +868,13 @@ fn materialize_path_inner(
             let link_then_rename = |tmp_path: &Path| -> Result<()> {
                 let result = (|| -> Result<()> {
                     std::os::unix::fs::symlink(target, tmp_path)?;
+                    if let Some(staging) = staging {
+                        staging.refuse_late(file_path)?;
+                    }
                     fs::rename(tmp_path, file_path)?;
+                    if let Some(staging) = staging {
+                        staging.wrote(file_path);
+                    }
                     Ok(())
                 })();
                 if result.is_err() {
@@ -827,9 +884,13 @@ fn materialize_path_inner(
             };
             // Staged under `.oak/` like a regular file, with the same
             // fallback to a temp sibling.
-            let staged = staging
-                .and_then(|staging| staging.staged())
-                .is_some_and(|tmp| link_then_rename(&tmp).is_ok());
+            let staged = match staging.and_then(|staging| staging.staged()) {
+                Some(tmp) => match link_then_rename(&tmp) {
+                    Err(error) if crate::worktree_update::is_late(&error) => return Err(error),
+                    linked => linked.is_ok(),
+                },
+                None => false,
+            };
             if !staged {
                 link_then_rename(&match staging {
                     Some(staging) => staging.sibling(file_path)?,
@@ -857,6 +918,41 @@ fn materialize_path_inner(
         }
     }
     Ok(())
+}
+
+/// Remove the file (or symlink) at `path`, unless it was saved since the
+/// command checked it.
+pub(crate) fn remove_checked(
+    staging: &crate::worktree_update::Staging<'_>,
+    path: &Path,
+) -> Result<()> {
+    staging.refuse_late(path)?;
+    fs::remove_file(path)
+        .map_err(|error| naming("remove", &path.display().to_string(), error.into()))
+}
+
+/// Remove a directory whose files were all checked. One added since stops it.
+fn remove_checked_dir(staging: &crate::worktree_update::Staging<'_>, dir: &Path) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            remove_checked_dir(staging, &entry.path())?;
+        } else {
+            remove_checked(staging, &entry.path())?;
+        }
+    }
+    Ok(fs::remove_dir(dir)?)
+}
+
+/// `error` saying which file it was about, when it is the file system's.
+fn naming(action: &str, path: &str, error: OakError) -> OakError {
+    match error {
+        OakError::Io(error) => OakError::Io(std::io::Error::new(
+            error.kind(),
+            format!("could not {action} '{path}': {error}"),
+        )),
+        error => error,
+    }
 }
 
 /// Tracked paths a file may replace a directory over: the files at HEAD plus
@@ -1178,12 +1274,14 @@ fn dir_has_entries(path: &Path) -> Result<bool> {
 /// Delete files not in the manifest (and matching the caller's filter),
 /// recording what was removed. A file that is a target path under another
 /// spelling (case or Unicode form) is left for [`CaseRenames::respell`].
+#[allow(clippy::too_many_arguments)]
 fn delete_untracked(
     dir: &Path,
     root: &Path,
     ignore: &IgnorePatterns,
     target_paths: &HashSet<&str>,
     matches: &dyn Fn(&str) -> bool,
+    staging: &crate::worktree_update::Staging<'_>,
     case_renames: &mut CaseRenames<'_>,
     report: &mut ApplyReport,
 ) -> Result<()> {
@@ -1218,13 +1316,22 @@ fn delete_untracked(
                 ignore,
                 target_paths,
                 matches,
+                staging,
                 case_renames,
                 report,
             )?;
         } else {
             if !target_paths.contains(rel_str.as_ref()) && matches(&rel_str) {
                 if !case_renames.claims(root, &rel_str) {
-                    fs::remove_file(&path)?;
+                    match remove_checked(staging, &path) {
+                        // Nothing is written at this path, so it stays
+                        // without mixing two snapshots.
+                        Err(error) if crate::worktree_update::is_late(&error) => {
+                            report.kept.push(rel_str.into_owned());
+                            continue;
+                        }
+                        removed => removed?,
+                    }
                 }
                 report.deleted.push(rel_str.into_owned());
             }
@@ -1760,7 +1867,6 @@ mod tests {
         fs::create_dir_all(root.join(".oak")).unwrap();
         fs::create_dir(root.join("lib")).unwrap();
         let repo = SqliteRepository::open(&root.join(".oak/oak.db")).unwrap();
-        let lock = WorkdirLock::acquire(&root.join(".oak")).unwrap();
         let entry = |path: &str| {
             fs::write(root.join(path), path).unwrap();
             ManifestEntry {
@@ -1771,6 +1877,7 @@ mod tests {
         };
         let old = Manifest::new(vec![entry("lib/.git"), entry("lib/a"), entry("lib/b")]);
         let target = Manifest::new(vec![entry("lib/a")]);
+        let lock = WorkdirLock::acquire(&root.join(".oak")).unwrap();
         apply_manifest(
             &lock,
             root,
@@ -1918,6 +2025,14 @@ mod tests {
         assert!(!root.join(".oak/hooks/pre-commit").exists());
     }
 
+    /// Take the lock again, as the next command would: what the test did to
+    /// the tree so far then came before it.
+    fn relock(lock: WorkdirLock) -> WorkdirLock {
+        let oak_dir = lock.oak_dir().to_path_buf();
+        drop(lock);
+        WorkdirLock::acquire(&oak_dir).unwrap()
+    }
+
     #[cfg(unix)]
     fn preservation_fixture(mode: FileMode) -> (TempDir, SqliteRepository, WorkdirLock, Manifest) {
         let temp = TempDir::new().unwrap();
@@ -1947,11 +2062,12 @@ mod tests {
     fn apply_preserves_exact_regular_and_executable_files_but_repairs_same_size_edits() {
         use std::os::unix::fs::MetadataExt;
         for mode in [FileMode::Regular, FileMode::Executable] {
-            let (temp, repo, lock, manifest) = preservation_fixture(mode);
+            let (temp, repo, mut lock, manifest) = preservation_fixture(mode);
             let root = temp.path().join("work");
             let file = root.join("file");
             let before = fs::metadata(&file).unwrap();
             fs::write(root.join("remove-me"), "untracked").unwrap();
+            lock = relock(lock);
             apply_manifest(&lock, &root, &repo, &manifest, ApplyOpts::default()).unwrap();
             let after = fs::metadata(&file).unwrap();
             assert_eq!(before.ino(), after.ino());
@@ -1969,6 +2085,7 @@ mod tests {
                 .unwrap()
                 .set_times(fs::FileTimes::new().set_modified(before.modified().unwrap()))
                 .unwrap();
+            lock = relock(lock);
             apply_manifest(&lock, &root, &repo, &manifest, ApplyOpts::default()).unwrap();
             assert_eq!(fs::read(&file).unwrap(), b"target\n");
             assert_ne!(fs::metadata(&file).unwrap().ino(), after.ino());
@@ -1980,7 +2097,7 @@ mod tests {
     fn apply_normalizes_all_permission_bits_before_preserving_files() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         for (mode, wanted) in [(FileMode::Regular, 0o644), (FileMode::Executable, 0o755)] {
-            let (temp, repo, lock, manifest) = preservation_fixture(mode);
+            let (temp, repo, mut lock, manifest) = preservation_fixture(mode);
             let root = temp.path().join("work");
             let file = root.join("file");
             for dirty_mode in [
@@ -1995,6 +2112,7 @@ mod tests {
                 // the caller isn't in the file's group (Linux, macOS), sticky
                 // on a regular file (macOS). Judge by the mode that landed.
                 let _ = fs::set_permissions(&file, fs::Permissions::from_mode(dirty_mode));
+                lock = relock(lock);
                 let before = fs::metadata(&file).unwrap();
                 apply_manifest(&lock, &root, &repo, &manifest, ApplyOpts::default()).unwrap();
                 let after = fs::metadata(&file).unwrap();
@@ -2018,18 +2136,20 @@ mod tests {
     fn apply_replaces_symlinks_hardlinks_and_special_files_without_reading_aliases() {
         use std::os::unix::fs::{symlink, FileTypeExt, MetadataExt};
         use std::os::unix::net::UnixListener;
-        let (temp, repo, lock, manifest) = preservation_fixture(FileMode::Regular);
+        let (temp, repo, mut lock, manifest) = preservation_fixture(FileMode::Regular);
         let root = temp.path().join("work");
         let file = root.join("file");
         let outside = temp.path().join("outside");
         fs::write(&outside, b"target\n").unwrap();
         fs::remove_file(&file).unwrap();
         symlink(&outside, &file).unwrap();
+        lock = relock(lock);
         apply_manifest(&lock, &root, &repo, &manifest, ApplyOpts::default()).unwrap();
         assert!(fs::symlink_metadata(&file).unwrap().is_file());
         assert_eq!(fs::read(&outside).unwrap(), b"target\n");
         fs::remove_file(&file).unwrap();
         fs::hard_link(&outside, &file).unwrap();
+        lock = relock(lock);
         apply_manifest(&lock, &root, &repo, &manifest, ApplyOpts::default()).unwrap();
         assert_ne!(
             fs::metadata(&outside).unwrap().ino(),
@@ -2040,12 +2160,14 @@ mod tests {
         fs::remove_file(&file).unwrap();
         let listener = UnixListener::bind(&file).unwrap();
         assert!(fs::symlink_metadata(&file).unwrap().file_type().is_socket());
+        lock = relock(lock);
         apply_manifest(&lock, &root, &repo, &manifest, ApplyOpts::default()).unwrap();
         assert_eq!(fs::read(&file).unwrap(), b"target\n");
         drop(listener);
         fs::remove_file(&file).unwrap();
         let name = std::ffi::CString::new(file.as_os_str().as_encoded_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        lock = relock(lock);
         apply_manifest(&lock, &root, &repo, &manifest, ApplyOpts::default()).unwrap();
         assert_eq!(fs::read(&file).unwrap(), b"target\n");
     }
@@ -2204,6 +2326,7 @@ mod tests {
                     },
                     ..ApplyOpts::default()
                 };
+                let lock = relock(lock);
                 apply_manifest(&lock, temp.path(), &repo, &target, opts).unwrap();
                 assert_eq!(fs::read(old_path.join("deep/file")).unwrap(), b"new");
             }
@@ -2341,6 +2464,7 @@ mod tests {
             mode: FileMode::Regular,
         }]);
 
+        let lock = relock(lock);
         apply_manifest(&lock, temp.path(), &repo, &target, ApplyOpts::default()).unwrap();
 
         assert_eq!(
@@ -2832,6 +2956,7 @@ mod tests {
             delete: DeleteScope::TrackedRemoved { old: &old },
             ..ApplyOpts::default()
         };
+        let lock = relock(lock);
         apply_manifest(&lock, root, &repo, &target, opts).unwrap();
         assert_eq!(on_disk(root), ["kept.txt"]);
         assert_eq!(fs::read(root.join("kept.txt")).unwrap(), b"k\n");

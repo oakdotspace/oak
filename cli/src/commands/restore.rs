@@ -8,7 +8,7 @@ use oak_core::{
     SqliteRepository,
 };
 
-use crate::materialize::{apply_manifest, ApplyOpts, DeleteScope};
+use crate::materialize::{apply_manifest_to_discard, ApplyOpts, DeleteScope};
 use crate::output;
 use crate::workdir_lock::WorkdirLock;
 
@@ -368,8 +368,9 @@ pub fn run_reporting(
     // empty dirs on a whole-tree restore, refreshes the stat cache. Withheld
     // content is skipped with the access note (switch's policy), never
     // reported as incomplete local data.
+    let mut kept = Vec::new();
     super::switch::apply_skipping_withheld(repo.as_ref(), &manifest, |missing_blobs, _| {
-        apply_manifest(
+        let mut report = apply_manifest_to_discard(
             &lock,
             root,
             repo.as_ref(),
@@ -395,8 +396,11 @@ pub fn run_reporting(
                 missing_blobs,
                 ..ApplyOpts::default()
             },
-        )
+        )?;
+        kept = std::mem::take(&mut report.kept);
+        Ok(report)
     })?;
+    crate::late_edits::kept_by_discard(&kept)?;
 
     if source.is_some() {
         output::success(&format!("Restored to {}", &commit_hash.to_string()[..12]));

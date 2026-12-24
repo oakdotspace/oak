@@ -6,6 +6,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use oak_core::{OakError, Result};
 
+use crate::late_edits::LateEdits;
+
 /// A process-level lock on the working directory to prevent concurrent
 /// CLI write operations (commit, reset, restore, merge, pull) from
 /// corrupting repository state.
@@ -33,6 +35,7 @@ use oak_core::{OakError, Result};
 /// Where the file system has no advisory locks, the second lock works alone.
 pub struct WorkdirLock {
     lock_path: PathBuf,
+    late: LateEdits,
     /// Let go of after [`Drop`] has removed the lock file.
     _held: Option<HeldLock>,
 }
@@ -83,6 +86,17 @@ impl WorkdirLock {
         self.lock_path.parent().unwrap_or(Path::new("."))
     }
 
+    /// Whether the file at `path` was saved, by another program, after this
+    /// lock was taken (see [`crate::late_edits`]).
+    pub(crate) fn is_late(&self, path: &Path) -> bool {
+        self.late.is_late(self.oak_dir(), path)
+    }
+
+    /// Tell [`Self::is_late`] that this process has just written `path`.
+    pub(crate) fn wrote(&self, path: &Path) {
+        self.late.wrote(path);
+    }
+
     fn acquire_inner(oak_dir: &Path, recovery: bool) -> Result<Self> {
         fs::create_dir_all(oak_dir)?;
         let lock_path = oak_dir.join("wdlock");
@@ -94,8 +108,10 @@ impl WorkdirLock {
         loop {
             match create_lock_file(&lock_path, held.as_mut()) {
                 Ok(()) => {
+                    let late = LateEdits::since(&lock_path);
                     let lock = WorkdirLock {
                         lock_path,
+                        late,
                         _held: held,
                     };
                     if !recovery {

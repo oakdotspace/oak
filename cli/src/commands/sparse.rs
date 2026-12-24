@@ -238,6 +238,7 @@ fn apply_cone(
             on_overlap: crate::worktree_update::OnOverlap::Refuse,
         }),
     )?;
+    let staging = crate::worktree_update::Staging::for_update(&lock, root);
     let mut removed: Vec<String> = Vec::new();
     for entry in &manifest.entries {
         if in_next(&entry.path) {
@@ -245,11 +246,18 @@ fn apply_cone(
         }
         let file_path = root.join(&entry.path);
         match std::fs::symlink_metadata(&file_path) {
-            Ok(md) if !md.is_dir() => std::fs::remove_file(&file_path)?,
+            Ok(md) if !md.is_dir() => {
+                if let Err(error) = crate::materialize::remove_checked(&staging, &file_path) {
+                    drop(staging);
+                    update.abandon(&lock, root, repo);
+                    return Err(error);
+                }
+            }
             _ => {}
         }
         removed.push(entry.path.clone());
     }
+    drop(staging);
     if !removed.is_empty() {
         repo.update_stat_cache(&[], &removed)?;
         let ignore = oak_core::IgnorePatterns::new(root)?;
