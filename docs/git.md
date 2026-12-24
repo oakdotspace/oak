@@ -160,7 +160,7 @@ Your `.gitignore` keeps working: Oak reads it when there's no `.oakignore`.
 
 ## Upload a folder
 
-When creating a repo on oak.space, you can upload a folder from your computer instead of starting empty. The import form has presets for Godot, Unity, and Unreal projects that skip their generated directories. Files can also be uploaded into an existing repo from its page.
+When creating a repo on oak.space, you can upload a folder from your computer instead of starting empty: choose **Upload a folder**, or drop one on the page. Anything in a dropped folder that the browser can't read is named before you import. The import form has presets for Godot, Unity, and Unreal projects that skip their generated directories. Files can also be uploaded into an existing repo from its page.
 
 ## Export back to Git
 
