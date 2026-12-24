@@ -25,6 +25,7 @@ use std::time::Instant;
 use gix::ObjectId;
 use oak_core::{Branch, Hash, MetadataKey, OakError, Repository, Result, SqliteRepository};
 
+use crate::commands::access::RepoTarget;
 use crate::commands::git_clone::{self, ImportReport, TreeConversion};
 use crate::commands::push::{self, ImportWindow, RemoteRepoPreflight};
 use crate::output;
@@ -401,6 +402,17 @@ pub async fn run(options: &ImportOptions) -> Result<ImportOutcome> {
     } else {
         server_state(&client, &remote, &spec, api_key.as_deref(), &scratch).await?
     };
+    // Read before anything is uploaded: a window sends its file contents
+    // before the commits that say where they belong.
+    let encrypted: Vec<String> = match RepoTarget::for_endpoint(&remote, &spec, api_key.as_deref())
+    {
+        Some(target) if !options.dry_run => crate::crypt_state::fetch(&target)
+            .await?
+            .into_iter()
+            .map(|path| path.path)
+            .collect(),
+        _ => Vec::new(),
+    };
     let resumed_commits = published.order.len();
 
     output::info(&format!(
@@ -509,6 +521,12 @@ pub async fn run(options: &ImportOptions) -> Result<ImportOutcome> {
         report: ImportReport::default(),
         commit_map: None,
     };
+    // Every window passes here before any of it is sent.
+    let admit = |window: Result<ConvertedWindow>| -> Result<ConvertedWindow> {
+        let window = window?;
+        crate::crypt_state::refuse_plain_trees(&store, window.commits.iter(), &encrypted)?;
+        Ok(window)
+    };
     let mut failure: Option<OakError> = None;
     // The next window, received early so its blobs could go up while this
     // one published, and what that upload sent.
@@ -520,7 +538,7 @@ pub async fn run(options: &ImportOptions) -> Result<ImportOutcome> {
         let (window, preloaded) = match lookahead.take() {
             Some(next) => next,
             None => match receiver.recv().await {
-                Some(window) => (window, None),
+                Some(window) => (admit(window), None),
                 None => break,
             },
         };
@@ -594,7 +612,7 @@ pub async fn run(options: &ImportOptions) -> Result<ImportOutcome> {
             // content-addressed and move no head, so they don't depend on
             // this publication, and a failure here leaves them as harmless
             // unreferenced content that a resume checks for.
-            let next = receiver.try_recv().ok();
+            let next = receiver.try_recv().ok().map(&admit);
             let publish_transfer = TransferSession::new();
             let publish = push::publish_import_window(
                 &store,

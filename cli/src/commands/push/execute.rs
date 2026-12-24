@@ -541,6 +541,8 @@ pub(super) async fn push_async_with_endpoint_outcome(
                 .await?;
                 let operation_commits: Vec<&oak_core::Commit> =
                     main_commits.iter().chain(&branch_commits).collect();
+                // Before `main`'s first batch goes up, not only before its own.
+                crate::crypt_state::refuse_plain_commits(repo, operation_commits.iter().copied())?;
                 let objects = collect_planned_objects(repo, &operation_commits)?;
                 if !objects.missing_blobs.is_empty() {
                     let mut hashes: Vec<String> = objects

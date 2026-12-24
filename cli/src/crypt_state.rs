@@ -12,7 +12,7 @@ use oak_core::crypt::keylist::KeyList;
 use oak_core::crypt::keyring::Keyring;
 use oak_core::crypt::notes::{self, SealedNote};
 use oak_core::crypt::{EncryptedPath, EncryptedPaths, PathState, WorktreeCodec};
-use oak_core::{FileChange, MetadataKey, OakError, Repository, Result};
+use oak_core::{FileChange, Hash, MetadataKey, OakError, Repository, Result, Tree, TreeEntryKind};
 use serde::{Deserialize, Serialize};
 
 use crate::commands::access::RepoTarget;
@@ -596,7 +596,8 @@ pub fn leaving(repo: &dyn Repository, changes: &[FileChange]) -> Result<Vec<Stri
 }
 
 /// Stop before plaintext is sent: a commit made before this checkout knew its
-/// path was encrypted holds plain names and contents there.
+/// path was encrypted holds plain names and contents there. A commit imported
+/// from Git lists no files, so its trees are read instead.
 pub fn refuse_plain_commits<'a>(
     repo: &dyn Repository,
     commits: impl Iterator<Item = &'a oak_core::Commit>,
@@ -604,20 +605,17 @@ pub fn refuse_plain_commits<'a>(
     let Some(codec) = repo.codec()? else {
         return Ok(());
     };
+    let encrypted: Vec<String> = paths(repo)?.into_iter().map(|state| state.path).collect();
     for commit in commits {
+        if commit.files.is_empty() {
+            refuse_plain_trees(repo, std::iter::once(commit), &encrypted)?;
+        }
         for change in &commit.files {
             let (Some(state), Some(hash)) = (codec.covering(&change.path), &change.new_blob_hash)
             else {
                 continue;
             };
-            let below = change.path[state.path.len()..].trim_start_matches('/');
-            let plain_name =
-                !below.is_empty() && !below.split('/').all(oak_core::crypt::is_encrypted_name);
-            let plain_content = !plain_name
-                && repo.get_blob(hash)?.is_some_and(|blob| {
-                    oak_core::crypt::BlobHeader::parse(&blob.content).is_none()
-                });
-            if plain_name || plain_content {
+            if is_plain(repo, &state.path, &change.path, hash)? {
                 return Err(OakError::EncryptedPath(format!(
                     "commit {} holds {} in plaintext, from before this checkout knew {} is \
                      encrypted. Nothing was sent. Move the file aside, start a new branch with \
@@ -630,6 +628,81 @@ pub fn refuse_plain_commits<'a>(
         }
     }
     Ok(())
+}
+
+/// Refuse `commits` that put a plaintext file under one of the `encrypted`
+/// paths, by what their trees hold there that their first parent's don't.
+///
+/// A tree that isn't stored here is taken as empty: an object that isn't
+/// local can't be sent from here, and the server checks what it holds.
+pub fn refuse_plain_trees<'a>(
+    repo: &dyn Repository,
+    commits: impl Iterator<Item = &'a oak_core::Commit>,
+    encrypted: &[String],
+) -> Result<()> {
+    if encrypted.is_empty() {
+        return Ok(());
+    }
+    let mut fetch = |hash: &Hash| -> Result<Tree> {
+        Ok(repo.get_tree(hash)?.unwrap_or_else(|| Tree {
+            hash: hash.clone(),
+            entries: Vec::new(),
+        }))
+    };
+    for commit in commits {
+        let parent = match &commit.parent_hash {
+            Some(hash) => repo.get_commit_links(hash)?.map(|c| c.manifest_hash),
+            None => None,
+        };
+        for path in encrypted {
+            let Some(new) = oak_core::resolve_path(&commit.manifest_hash, path, &mut fetch)? else {
+                continue;
+            };
+            let old = match &parent {
+                Some(root) => oak_core::resolve_path(root, path, &mut fetch)?,
+                None => None,
+            };
+            if old.as_ref().is_some_and(|old| old.hash == new.hash) {
+                continue;
+            }
+            let files = if new.kind == TreeEntryKind::Tree {
+                let old = old.filter(|old| old.kind == TreeEntryKind::Tree);
+                oak_core::diff_tree_entries(
+                    old.as_ref().map(|old| &old.hash),
+                    Some(&new.hash),
+                    &mut fetch,
+                )?
+                .1
+                .into_iter()
+                .map(|file| (format!("{path}/{}", file.path), file.blob_hash))
+                .collect()
+            } else {
+                vec![(path.clone(), new.hash)]
+            };
+            for (file, hash) in files {
+                if is_plain(repo, path, &file, &hash)? {
+                    return Err(OakError::EncryptedPath(format!(
+                        "commit {} holds {file} in plaintext, and {path} is an encrypted path. \
+                         Nothing of it was sent. Leave {path} out of the imported history, or \
+                         import into a repository where it isn't encrypted",
+                        commit.hash.short()
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether `file`, at or under the encrypted path `encrypted`, has a plain
+/// name or plain content.
+fn is_plain(repo: &dyn Repository, encrypted: &str, file: &str, hash: &Hash) -> Result<bool> {
+    let below = file[encrypted.len()..].trim_start_matches('/');
+    let plain_name = !below.is_empty() && !below.split('/').all(oak_core::crypt::is_encrypted_name);
+    Ok(plain_name
+        || repo
+            .get_blob(hash)?
+            .is_some_and(|blob| oak_core::crypt::BlobHeader::parse(&blob.content).is_none()))
 }
 
 // ---------------------------------------------------------------------------
