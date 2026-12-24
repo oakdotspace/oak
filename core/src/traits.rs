@@ -33,6 +33,26 @@ pub struct StatCacheEntry {
     pub blob_hash: Hash,
 }
 
+impl StatCacheEntry {
+    /// The size to keep for a file last known to hold `blob_hash` when the
+    /// clock that stamps files read `clock`.
+    ///
+    /// File systems stamp files in ticks, from nanoseconds to two seconds
+    /// long. A file stamped in the tick `clock` is in can be edited again
+    /// within it and come out with the same times (and size), so its times
+    /// can't vouch for its content: git calls it "racily clean". Such a row
+    /// gets a size no file has. It never matches, so the next scan reads the
+    /// file, and settles the row if the content is still what `blob_hash`
+    /// says.
+    pub fn size_as_of(&self, clock: i64) -> i64 {
+        if self.mtime_ns < clock && self.ctime_ns < clock {
+            self.size
+        } else {
+            -1
+        }
+    }
+}
+
 /// Every row of the stat cache, in no particular order. All the text is in one
 /// buffer: a large tree has a row per file, and two strings for each cost more
 /// to allocate and free than the rows take to read.
@@ -812,7 +832,8 @@ pub trait Repository: Send + Sync {
     /// Apply a batch of stat-cache changes: upsert `upserts` (path + entry) and
     /// delete the paths in `removed`. Implementations should run this as one
     /// transaction. An empty batch must be a no-op so an unchanged `oak status`
-    /// performs zero writes.
+    /// performs zero writes. A file changed too recently for its times to be
+    /// trusted is kept as [`StatCacheEntry::size_as_of`] says.
     fn update_stat_cache(
         &self,
         upserts: &[(String, StatCacheEntry)],
@@ -820,6 +841,13 @@ pub trait Repository: Send + Sync {
     ) -> Result<()> {
         let _ = (upserts, removed);
         Ok(())
+    }
+
+    /// What the file system would stamp a file written now with, on the clock
+    /// and in the ticks of the working tree's files (which on a network mount
+    /// aren't this machine's). `None` when it can't be told.
+    fn stat_cache_clock(&self) -> Option<i64> {
+        None
     }
 
     // Chunk operations

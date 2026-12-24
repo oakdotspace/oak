@@ -49,10 +49,12 @@ fn assert_valid_stat_cache(destination: &std::path::Path, expected: &[(&str, &oa
         #[cfg(not(unix))]
         let ctime_ns = 0;
         assert_eq!(entry.blob_hash, **blob_hash, "wrong cached blob for {path}");
-        assert_eq!(
-            entry.size,
-            metadata.len() as i64,
-            "wrong cached size for {path}"
+        // -1 when the file system stamps files in ticks and the clone ended
+        // in the one this file was written in.
+        assert!(
+            [metadata.len() as i64, -1].contains(&entry.size),
+            "wrong cached size for {path}: {}",
+            entry.size
         );
         assert_eq!(entry.mtime_ns, mtime_ns, "stale cached mtime for {path}");
         assert_eq!(entry.ctime_ns, ctime_ns, "stale cached ctime for {path}");

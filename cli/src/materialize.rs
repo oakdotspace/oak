@@ -1694,6 +1694,14 @@ mod tests {
     use oak_core::{FileMode, Hash, Manifest, ManifestEntry, SqliteRepository};
     use tempfile::TempDir;
 
+    /// What `row` should record for the file `md` describes. Its size is -1
+    /// when the file system stamps files in ticks and the file was written in
+    /// the one the row was (see `StatCacheEntry::size_as_of`).
+    fn recorded_stat(md: &fs::Metadata, row: &oak_core::StatCacheEntry) -> Option<(i64, i64, i64)> {
+        let (size, mtime_ns, ctime_ns) = crate::commands::commit::file_stat_for_cache(md);
+        Some((mtime_ns?, ctime_ns, if row.size == -1 { -1 } else { size }))
+    }
+
     #[cfg(unix)]
     #[test]
     fn tracked_removal_never_follows_a_newly_materialized_symlink_ancestor() {
@@ -1914,8 +1922,8 @@ mod tests {
             let cached = cache.get("file").unwrap();
             assert_eq!(cached.blob_hash, manifest.entries[0].blob_hash);
             assert_eq!(
-                (cached.size, Some(cached.mtime_ns), cached.ctime_ns),
-                crate::commands::commit::file_stat_for_cache(&after)
+                Some((cached.mtime_ns, cached.ctime_ns, cached.size)),
+                recorded_stat(&after, cached)
             );
             fs::write(&file, b"dirty!\n").unwrap();
             fs::File::open(&file)
@@ -2542,8 +2550,8 @@ mod tests {
                 assert_eq!(row.blob_hash, entry.blob_hash);
                 let md = fs::metadata(root.join(&entry.path)).unwrap();
                 assert_eq!(
-                    (row.size, Some(row.mtime_ns), row.ctime_ns),
-                    crate::commands::commit::file_stat_for_cache(&md),
+                    Some((row.mtime_ns, row.ctime_ns, row.size)),
+                    recorded_stat(&md, row),
                     "{} tracked_removed: {tracked_removed}",
                     entry.path
                 );
@@ -2744,8 +2752,8 @@ mod tests {
                     assert_eq!(row.blob_hash, entry.blob_hash);
                     let md = fs::metadata(root.join(&entry.path)).unwrap();
                     assert_eq!(
-                        (row.size, Some(row.mtime_ns), row.ctime_ns),
-                        crate::commands::commit::file_stat_for_cache(&md),
+                        Some((row.mtime_ns, row.ctime_ns, row.size)),
+                        recorded_stat(&md, row),
                         "{} {label}",
                         entry.path
                     );

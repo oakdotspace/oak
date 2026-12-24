@@ -536,6 +536,12 @@ fn scan_working_dir_inner(
         }
     }
 
+    // Before any of them is read: an edit after its file was read can only
+    // hide behind times from this moment on.
+    let clock = (policy.update_cache && !misses.is_empty())
+        .then(|| repo.stat_cache_clock())
+        .flatten();
+
     // Hand the backend deferred readers, not pre-read contents: the backend
     // fuses read + hash + encode per file and streams the results straight
     // into its store, so one file's read overlaps another's hashing AND the
@@ -636,19 +642,22 @@ fn scan_working_dir_inner(
         // A scan that stores nothing can only vouch for bytes the store has:
         // those the file's old row named. They are what a copied or touched
         // file holds, which every status would otherwise read again.
-        let stored = policy.store_misses
-            || cached_row(&cache, &f.rel_path)
-                .is_some_and(|row| row.blob_hash == blob_hash.as_str());
+        let old = cached_row(&cache, &f.rel_path);
+        let stored =
+            policy.store_misses || old.is_some_and(|row| row.blob_hash == blob_hash.as_str());
         if let (Some(mtime_ns), true) = (f.mtime_ns, stored && policy.update_cache) {
-            upserts.push((
-                f.rel_path.clone(),
-                StatCacheEntry {
-                    mtime_ns,
-                    ctime_ns: f.ctime_ns,
-                    size: f.size,
-                    blob_hash: blob_hash.clone(),
-                },
-            ));
+            let mut row = StatCacheEntry {
+                mtime_ns,
+                ctime_ns: f.ctime_ns,
+                size: f.size,
+                blob_hash: blob_hash.clone(),
+            };
+            if let Some(clock) = clock {
+                row.size = row.size_as_of(clock);
+            }
+            if old.is_none_or(|old| old.to_entry() != row) {
+                upserts.push((f.rel_path.clone(), row));
+            }
         }
         entries.push(ManifestEntry {
             path: f.rel_path,
@@ -3418,7 +3427,7 @@ mod tests {
         assert_eq!(scan(), first);
 
         // Served from the cache: a row that says otherwise is believed.
-        let mut row = repo.load_stat_cache().unwrap()["a"].clone();
+        let mut row = settled_row(&repo, "a", &root.join("a"));
         row.blob_hash = oak_core::hash_bytes(b"planted");
         repo.update_stat_cache(&[("a".to_string(), row)], &[])
             .unwrap();
@@ -3441,6 +3450,77 @@ mod tests {
         assert_eq!(cached(), ["a", "sub/b", "sub/deep/c"]);
     }
 
+    /// On a file system with coarse ticks, an edit right after a commit can
+    /// leave a file with the size and times it was committed with. The scan
+    /// must not have vouched for them. Times in the future stand in for the
+    /// current tick here.
+    #[test]
+    fn an_edit_in_the_tick_of_the_scan_is_not_taken_for_the_scanned_content() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().join("work");
+        fs::create_dir(&root).unwrap();
+        let path = root.join("a");
+        fs::write(&path, "one").unwrap();
+        let future = std::time::SystemTime::now() + Duration::from_secs(3600);
+        let stamp = || {
+            let file = fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(future).unwrap();
+        };
+        stamp();
+        let repo = oak_core::SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        let ignore = IgnorePatterns::empty(&root);
+        let hash = |content: &[u8]| oak_core::hash_bytes(content);
+        let scan = || scan_working_dir(&root, &root, &repo, &ignore).unwrap()[0].clone();
+        assert_eq!(scan().blob_hash, hash(b"one"));
+
+        // An unsettled row is not written again while nothing changes.
+        let row = repo.load_stat_cache().unwrap()["a"].clone();
+        assert_eq!((row.size, &row.blob_hash), (-1, &hash(b"one")));
+        assert_eq!(scan().blob_hash, hash(b"one"));
+        assert_eq!(repo.load_stat_cache().unwrap()["a"], row);
+
+        // The same tick: everything the row records is as it was.
+        fs::write(&path, "two").unwrap();
+        stamp();
+        let md = fs::metadata(&path).unwrap();
+        let mut same_times = row;
+        (_, _, same_times.ctime_ns) = file_stat_for_cache(&md);
+        repo.update_stat_cache(&[("a".to_string(), same_times)], &[])
+            .unwrap();
+        assert_eq!(scan().blob_hash, hash(b"two"));
+
+        // Once the tick is over, one read settles it.
+        let file = fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1))
+            .unwrap();
+        drop(file);
+        settled_row(&repo, "a", &path);
+        scan();
+        assert_eq!(repo.load_stat_cache().unwrap()["a"].size, 3);
+    }
+
+    /// Wait until the file system's clock is past the times of the file at
+    /// `path`, so a scan from here on trusts them, and give the row it would
+    /// keep with the hash recorded for `rel_path` (or none).
+    fn settled_row(
+        repo: &oak_core::SqliteRepository,
+        rel_path: &str,
+        path: &Path,
+    ) -> StatCacheEntry {
+        let (size, mtime_ns, ctime_ns) = file_stat_for_cache(&fs::metadata(path).unwrap());
+        let mtime_ns = mtime_ns.unwrap();
+        while repo.stat_cache_clock().unwrap() <= mtime_ns.max(ctime_ns) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let row = repo.load_stat_cache().unwrap().remove(rel_path);
+        StatCacheEntry {
+            mtime_ns,
+            ctime_ns,
+            size,
+            blob_hash: row.map_or_else(|| oak_core::hash_bytes(b""), |row| row.blob_hash),
+        }
+    }
+
     /// Status remembers a file it read and found to be what its row said, as
     /// after a checkout is copied, and never one whose bytes aren't stored.
     #[test]
@@ -3458,6 +3538,7 @@ mod tests {
         fs::write(root.join("same"), "same").unwrap();
         fs::write(root.join("edited"), "after!").unwrap();
         fs::write(root.join("new"), "new").unwrap();
+        settled_row(&repo, "new", &root.join("new"));
         for _ in 0..2 {
             scan_working_dir_for_changes(&root, &root, &repo, &ignore).unwrap();
         }

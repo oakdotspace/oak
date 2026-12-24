@@ -384,6 +384,22 @@ pub(crate) fn encode_blob_bytes(content: &[u8]) -> Result<(std::borrow::Cow<'_, 
     encode_blob(content)
 }
 
+/// The time a file made in `dir` now gets, by making one.
+fn file_clock(dir: &Path) -> Option<i64> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let path = dir.join(format!(
+        "clock-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let modified = std::fs::File::create_new(&path)
+        .and_then(|file| file.metadata())
+        .and_then(|metadata| metadata.modified());
+    let _ = std::fs::remove_file(&path);
+    let since_epoch = modified.ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(since_epoch.as_nanos() as i64)
+}
+
 /// [`decode_blob`] for a stored row, whose size is known: one decompression
 /// context serves every blob a thread reads. A row that doesn't decode to its
 /// size that way, or is large, goes through [`decode_blob`].
@@ -875,9 +891,11 @@ fn begin_write(conn: &mut Connection) -> Result<WriteTxn<'_>> {
     .map_err(|e| OakError::Database(e.to_string()))
 }
 
-/// Apply a batch of stat-cache changes in one transaction.
+/// Apply a batch of stat-cache changes in one transaction. Files were being
+/// stamped `clock` when it was made.
 fn write_stat_cache(
     conn: &mut Connection,
+    clock: Option<i64>,
     upserts: &[(String, StatCacheEntry)],
     removed: &[String],
 ) -> Result<()> {
@@ -899,7 +917,7 @@ fn write_stat_cache(
                     path,
                     entry.mtime_ns,
                     entry.ctime_ns,
-                    entry.size,
+                    clock.map_or(entry.size, |clock| entry.size_as_of(clock)),
                     entry.blob_hash.as_str()
                 ])
                 .map_err(|e| OakError::Database(e.to_string()))?;
@@ -3951,6 +3969,9 @@ impl Repository for SqliteRepository {
         if upserts.is_empty() && removed.is_empty() {
             return Ok(());
         }
+        let clock = (!upserts.is_empty())
+            .then(|| self.stat_cache_clock())
+            .flatten();
         let mut conn = self.conn.lock().unwrap();
         // Rows a power loss takes back only cost reading those files again,
         // so this commit doesn't wait for the disk. (It can still not be torn:
@@ -3960,12 +3981,17 @@ impl Repository for SqliteRepository {
                 .query_row("PRAGMA synchronous", [], |row| row.get::<_, i64>(0))
                 .is_ok_and(|level| level == 2)
             && conn.execute_batch("PRAGMA synchronous=NORMAL").is_ok();
-        let updated = write_stat_cache(&mut conn, upserts, removed);
+        let updated = write_stat_cache(&mut conn, clock, upserts, removed);
         if full {
             conn.execute_batch("PRAGMA synchronous=FULL")
                 .map_err(|e| OakError::Database(e.to_string()))?;
         }
         updated
+    }
+
+    fn stat_cache_clock(&self) -> Option<i64> {
+        // The database is in `.oak`, on the working tree's file system.
+        file_clock(self.database_path().ok()?.parent()?)
     }
 
     // --- Chunk operations ---
@@ -5147,6 +5173,51 @@ mod tests {
         repo.bulk_commit().unwrap();
         assert_eq!(synchronous(), 2);
         assert_eq!(repo.load_stat_cache().unwrap()["a"], entry);
+    }
+
+    /// A file stamped no earlier than the clock reads could be edited again
+    /// without its times changing: its row keeps the hash but matches no file.
+    #[test]
+    fn stat_cache_rows_of_files_changed_just_now_match_nothing() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        let clock = repo.stat_cache_clock().unwrap();
+        let hour = 3600 * 1_000_000_000;
+        let row = |mtime_ns, ctime_ns| StatCacheEntry {
+            mtime_ns,
+            ctime_ns,
+            size: 3,
+            blob_hash: hash_bytes(b"x"),
+        };
+        repo.update_stat_cache(
+            &[
+                ("old".into(), row(clock - hour, clock - hour)),
+                ("written".into(), row(clock + hour, clock - hour)),
+                ("touched".into(), row(clock - hour, clock + hour)),
+            ],
+            &[],
+        )
+        .unwrap();
+        let rows = repo.load_stat_cache().unwrap();
+        assert_eq!(rows["old"], row(clock - hour, clock - hour));
+        assert_eq!(rows["written"].size, -1);
+        assert_eq!(rows["touched"].size, -1);
+        assert_eq!(rows["touched"].blob_hash, hash_bytes(b"x"));
+
+        // The same tick is as bad as a later one.
+        assert_eq!(row(7, 6).size_as_of(7), -1);
+        assert_eq!(row(6, 7).size_as_of(7), -1);
+        assert_eq!(row(6, 6).size_as_of(7), 3);
+        assert_eq!(
+            std::fs::read_dir(temp.path())
+                .unwrap()
+                .filter(|entry| {
+                    let name = entry.as_ref().unwrap().file_name();
+                    name.to_string_lossy().starts_with("clock-")
+                })
+                .count(),
+            0
+        );
     }
 
     #[test]

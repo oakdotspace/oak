@@ -114,7 +114,8 @@ impl Fixture {
         let rows = repo.load_stat_cache().unwrap();
         for (path, row) in &rows {
             let md = fs::symlink_metadata(worktree.join(path)).unwrap();
-            assert_eq!(md.size() as i64, row.size, "{path}");
+            // -1 when it was copied in the file system's current tick.
+            assert!([md.size() as i64, -1].contains(&row.size), "{path}");
             assert_eq!(
                 md.ctime() * 1_000_000_000 + md.ctime_nsec(),
                 row.ctime_ns,

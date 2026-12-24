@@ -1022,6 +1022,10 @@ mod tests {
             size,
             blob_hash: repo.worktree_hash("same.txt", b"other").unwrap(),
         };
+        // A row is only trusted once the file system's clock is past the file.
+        while repo.stat_cache_clock().unwrap() <= row.mtime_ns.max(ctime_ns) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         repo.update_stat_cache(&[("same.txt".to_string(), row)], &[])
             .unwrap();
         let cache = repo.load_stat_cache().unwrap();
