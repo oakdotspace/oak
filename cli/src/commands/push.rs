@@ -22,6 +22,7 @@ use blobs::{
     preflight_staged_blob_batches, prepare_staged_mapping_proofs, split_staged_blob_batches,
     split_staged_tree_batches_with_limits,
 };
+pub(crate) use execute::ask_capabilities_ahead;
 use execute::push_async_with_endpoint_outcome;
 pub use execute::push_branch_metadata;
 #[cfg(test)]

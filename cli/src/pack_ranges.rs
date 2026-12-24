@@ -29,6 +29,39 @@ pub(crate) async fn fetch(client: &reqwest::Client, range: &PackRange) -> Result
     cut(range, &bytes)
 }
 
+/// Downloads up to this size in all go over the API's own connection when
+/// they come from the same server: opening another one takes two round trips
+/// before its first byte. Larger ones are worth several connections.
+const API_CONNECTION_BYTES: u64 = 2 * 1024 * 1024;
+
+/// The client to download `ranges` with: the API's when the server `remote`
+/// has them itself and they are small, otherwise `download`.
+pub(crate) fn client_for(
+    ranges: &[PackRange],
+    batch_url: Option<&str>,
+    remote: &str,
+    download: &reqwest::Client,
+) -> reqwest::Client {
+    if small_and_from(ranges, batch_url, remote) {
+        crate::http::api_client()
+    } else {
+        download.clone()
+    }
+}
+
+fn small_and_from(ranges: &[PackRange], batch_url: Option<&str>, remote: &str) -> bool {
+    let origin = |url: &str| reqwest::Url::parse(url).ok().map(|url| url.origin());
+    let Some(server) = origin(remote) else {
+        return false;
+    };
+    ranges.iter().map(|range| range.len).sum::<u64>() <= API_CONNECTION_BYTES
+        && ranges
+            .iter()
+            .map(|range| range.download_url.as_str())
+            .chain(batch_url)
+            .all(|url| origin(url).as_ref() == Some(&server))
+}
+
 /// Ranges no larger than this are worth asking for together.
 const BATCH_RANGE_BYTES: u64 = 256 * 1024;
 /// What one batch asks for at most (the server takes 64 ranges and 8 MiB).
@@ -187,6 +220,37 @@ mod tests {
                 ("b".to_string(), b"bbbb".to_vec())
             ]
         );
+    }
+
+    #[test]
+    fn only_small_downloads_from_the_server_itself_share_its_connection() {
+        let at = |url: &str, len: u64| PackRange {
+            download_url: url.to_string(),
+            ..range(len, &[])
+        };
+        let here = "https://oak.example/api/pack-range/1/2?start=0";
+        let remote = "https://oak.example";
+        assert!(small_and_from(&[at(here, 1000)], None, remote));
+        assert!(small_and_from(
+            &[at(here, 1000)],
+            Some("https://oak.example:443/api/pack-range/batch"),
+            remote
+        ));
+        // Another host, port or scheme is another connection.
+        for other in [
+            "https://cdn.example/x",
+            "https://oak.example:8443/x",
+            "http://oak.example/x",
+            "not a url",
+        ] {
+            assert!(!small_and_from(&[at(other, 1)], None, remote), "{other}");
+            assert!(!small_and_from(&[at(here, 1)], Some(other), remote));
+        }
+        assert!(!small_and_from(
+            &[at(here, API_CONNECTION_BYTES), at(here, 1)],
+            None,
+            remote
+        ));
     }
 
     #[test]

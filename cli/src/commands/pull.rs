@@ -815,12 +815,18 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
             ));
         }
         let pack_batch_url = dl_result.pack_batch_url.take().map(Arc::<str>::from);
+        let range_client = crate::pack_ranges::client_for(
+            &dl_result.pack_ranges,
+            pack_batch_url.as_deref(),
+            remote,
+            &dl_client,
+        );
         let groups = crate::pack_ranges::plan(
             std::mem::take(&mut dl_result.pack_ranges),
             pack_batch_url.as_deref(),
         );
         for group in groups {
-            let client = dl_client.clone();
+            let client = range_client.clone();
             let sem = semaphore.clone();
             let batch_url = pack_batch_url.clone();
             let arrivals = arrivals.clone();
@@ -1974,6 +1980,18 @@ async fn run_once(
     let branch_open_at_pull_start = current_open_branch_name(path)?;
     let before = observe_pull_state(path)?;
 
+    // Phase 3 starts by asking for `main`'s head, which doesn't depend on
+    // what phase 2 finds: ask for both now.
+    let ahead = branch_open_at_pull_start.is_some()
+        && !options.branch_only
+        && before.parent.as_deref() == Some(oak_core::DEFAULT_BRANCH);
+    let ahead_repo = ahead
+        .then(|| crate::resolve::resolve(path)?.open())
+        .transpose()?;
+    if let Some(repo) = &ahead_repo {
+        super::sync::ask_remote_head_ahead(repo.as_ref(), Some(remote_url));
+    }
+
     // Phase 2: fetch current branch. A divergence re-parent whose overlay
     // overlaps local edits pauses in the ordinary conflict flow; report it
     // in the receipt like a parent-sync conflict (same exit code).
@@ -1984,6 +2002,19 @@ async fn run_once(
             Err(error) => return Err(error),
         };
     let after_fetch = observe_pull_state(path)?;
+    if let Some(repo) = &ahead_repo {
+        // The branch moved: what moved it may have moved `main` too, after
+        // it was asked for.
+        if fetch_conflict.is_some()
+            || after_fetch.branch != before.branch
+            || after_fetch.head != before.head
+            || after_fetch.parent_head != before.parent_head
+            || current_open_branch_name(path)? != branch_open_at_pull_start
+        {
+            super::sync::forget_remote_head(repo.as_ref(), Some(remote_url));
+        }
+    }
+    drop(ahead_repo);
     let local_commits = match fetch_conflict {
         Some(_) => Some(LocalCommitsOutcome::Conflict),
         None => stats.as_ref().and_then(|stats| stats.local_commits),
@@ -3424,6 +3455,8 @@ async fn reparent_after_divergence(
     }
     let (owner, repo_name) = super::read_repo_identity(repo)?;
 
+    // The server moved this branch, maybe since `main` was asked for.
+    super::sync::forget_remote_head(repo, Some(remote));
     // Refresh canonical main first: stores the server's main head verbatim,
     // backfills ancestry for the LCA finder, and repoints anything still
     // anchored on a synthetic main duplicate (Invariant 1). Best-effort —

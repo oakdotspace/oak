@@ -3497,6 +3497,7 @@ dependencies = [
  "dirs",
  "futures-util",
  "gix",
+ "http",
  "indicatif",
  "libc",
  "oakvcs-core",

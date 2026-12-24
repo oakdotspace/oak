@@ -233,6 +233,9 @@ pub async fn run(
             return Err(OakError::EncryptedPathLocked { path: state.path });
         }
     }
+    // The new branch starts from the remote's `main`, checked below; ask now,
+    // while the name is looked up and the worktree is made.
+    super::sync::ask_remote_head_ahead(repo.as_ref(), None);
     let branch = match name {
         Some(name) => {
             super::branch::validate_branch_name(name)?;
@@ -364,6 +367,11 @@ pub async fn run(
     } else if !is_linked {
         receipt.push_skipped_reason = Some("not_linked".to_string());
     } else {
+        if let (Some(_), Ok(remote)) =
+            (&intended_head, super::push::resolve_push_remote(path, None))
+        {
+            super::push::ask_capabilities_ahead(ctx.open()?.as_ref(), &remote.url);
+        }
         // Metadata visibility and content publication are separate outcomes.
         // A headless row is not a cloneable branch.
         let described = match &options.private {

@@ -308,6 +308,17 @@ pub(crate) fn clone(cwd: &Path, rt: &Runtime, args: CloneArgs) -> oak_core::Resu
                     else {
                         return Ok(None);
                     };
+                    if sparse.is_none() {
+                        // Most repos have no path rules to change the clone:
+                        // ask for its first answers along with the rules.
+                        let _runtime = rt.enter();
+                        commands::repo::ask_clone_ahead(
+                            &remote,
+                            &target.slug(),
+                            shallow,
+                            branch.is_none() && expected_head.is_none(),
+                        );
+                    }
                     let Some(rules) = rt
                         .block_on(commands::access::clone_rules(&target))
                         .ok()

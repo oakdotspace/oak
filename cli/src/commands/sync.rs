@@ -18,16 +18,16 @@ pub(crate) use commit_meta::{
 };
 pub(crate) use conflicts::write_sync_conflict_state;
 pub use conflicts::{sync_abort, sync_continue, sync_continue_with, SyncContinued};
+pub(crate) use parent_fetch::{
+    ask_remote_head_ahead, entries_from_trees, fetch_parent_from_server,
+    fetch_parent_from_server_with_remote, fetch_parent_from_server_with_remote_quiet,
+    fetch_parent_with_bounds, forget_remote_head, parent_fetch_integrity_error,
+    record_parent_integrity_failure_if_any, AncestryNeed, FetchBounds,
+};
 #[cfg(test)]
 use parent_fetch::{
     backfill_parent_ancestor_chain, changed_since_hydrated_head, parent_snapshot_is_hydrated,
     record_hydrated_head, trees_complete,
-};
-pub(crate) use parent_fetch::{
-    entries_from_trees, fetch_parent_from_server, fetch_parent_from_server_with_remote,
-    fetch_parent_from_server_with_remote_quiet, fetch_parent_with_bounds,
-    parent_fetch_integrity_error, record_parent_integrity_failure_if_any, AncestryNeed,
-    FetchBounds,
 };
 pub(crate) use reparent::{
     complete_reparent, local_history_contains, prepare_reparent, ReparentCheck,

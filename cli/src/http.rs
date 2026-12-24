@@ -668,6 +668,8 @@ fn runtime_scoped_api_client() -> reqwest::Client {
     client
 }
 
+pub(crate) mod ahead;
+
 const IDEMPOTENT_MAX_ATTEMPTS: usize = 5;
 const IDEMPOTENT_MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(5);
 

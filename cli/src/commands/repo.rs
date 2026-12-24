@@ -607,6 +607,14 @@ pub async fn clone_repo_with_seed(
     }
 }
 
+/// Ask now for what [`clone_repo_with_seed`] asks for first. `repo` is
+/// `owner/name`; an `ordinary` clone names no branch, head or paths. If the
+/// clone turns out to go through a view, these answers are not used.
+pub fn ask_clone_ahead(remote: &str, repo: &str, shallow: bool, ordinary: bool) {
+    let token = super::integrity::effective_token(remote);
+    super::integrity::ask_clone_preflight_ahead(remote, repo, shallow, ordinary, token.as_deref());
+}
+
 #[derive(Clone)]
 struct CloneOptions<'a> {
     shallow: bool,

@@ -1448,6 +1448,115 @@ async fn fetching_main_asks_for_many_changed_files_in_one_batch() {
     }
 }
 
+/// Many changed files and main's missing history are fetched side by side.
+/// The files' chunks are asked for only when the server doesn't have a file
+/// as the one chunk its size implies, and the history is linked either way.
+#[tokio::test(flavor = "current_thread")]
+async fn a_batch_of_small_files_skips_a_request_and_still_links_history() {
+    for one_chunk_each in [true, false] {
+        let temp = TempDir::new().unwrap();
+        let server = MockServer::start().await;
+        let repo = open_linked_repo(&temp, &server.uri());
+        let upstream = SqliteRepository::open(&temp.path().join("upstream.db")).unwrap();
+        let contents: Vec<Vec<u8>> = (0..40).map(|i| format!("{i}\n").into_bytes()).collect();
+        let entries: Vec<oak_core::TreeEntry> = contents
+            .iter()
+            .enumerate()
+            .map(|(i, content)| oak_core::TreeEntry {
+                name: format!("f{i}.txt"),
+                kind: oak_core::TreeEntryKind::Blob,
+                hash: upstream.put_blob(content.clone()).unwrap(),
+                mode: FileMode::Regular,
+                size: Some(content.len() as u64),
+            })
+            .collect();
+        let tree = oak_core::Tree::new(entries).unwrap();
+        let old = main_commit_with_manifest(oak_core::Tree::empty_hash(), None, "old main");
+        let head = main_commit_with_manifest(tree.hash.clone(), Some(old.hash.clone()), "new main");
+        let trees = vec![serde_json::to_value(oak_core::protocol::tree_to_wire(&tree)).unwrap()];
+        mount_main_head_with_commits(&server, &head, vec![&head, &old], trees).await;
+        let hash = |content: &Vec<u8>| oak_core::hash_bytes(content).to_string();
+        if one_chunk_each {
+            let chunks: Vec<_> = contents
+                .iter()
+                .map(|content| serde_json::json!({"hash": hash(content), "content": content}))
+                .collect();
+            Mock::given(method("POST"))
+                .and(urlpath("/api/oak/oak/chunks/download"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({"chunks": chunks})),
+                )
+                .mount(&server)
+                .await;
+        }
+        let blobs: Vec<_> = contents
+            .iter()
+            .map(|content| {
+                serde_json::json!({
+                    "hash": hash(content), "content": content, "size": content.len(), "chunks": [],
+                })
+            })
+            .collect();
+        Mock::given(method("POST"))
+            .and(urlpath("/api/oak/oak/blobs/info"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"blobs": blobs})),
+            )
+            .mount(&server)
+            .await;
+
+        fetch_parent_from_server(&repo, "main", AncestryNeed::Complete)
+            .await
+            .unwrap();
+
+        for content in &contents {
+            assert!(repo.has_blob(&oak_core::hash_bytes(content)).unwrap());
+        }
+        assert!(repo.get_commit(&old.hash).unwrap().is_some());
+        let asked = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.url.path().ends_with("/blobs/info"))
+            .count();
+        assert_eq!(asked, usize::from(!one_chunk_each));
+    }
+}
+
+/// `main`'s head asked for ahead is used once, and not at all once forgotten.
+#[tokio::test(flavor = "current_thread")]
+async fn main_asked_for_ahead_is_used_once_unless_forgotten() {
+    let temp = TempDir::new().unwrap();
+    let server = MockServer::start().await;
+    let repo = open_linked_repo(&temp, &server.uri());
+    let head = main_commit_with_manifest(oak_core::Tree::empty_hash(), None, "main");
+    mount_main_head(&server, &head, vec![]).await;
+    let asked = || async {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.url.path() == "/api/oak/oak")
+            .count()
+    };
+    for (forget, total) in [(false, 1), (true, 3)] {
+        ask_remote_head_ahead(&repo, None);
+        while asked().await < total.min(2) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        if forget {
+            forget_remote_head(&repo, None);
+        }
+        let fetched = fetch_parent_from_server(&repo, "main", AncestryNeed::HeadOnly)
+            .await
+            .unwrap();
+        assert_eq!(fetched, Some(head.hash.clone()));
+        assert_eq!(asked().await, total);
+    }
+}
+
 /// Names that mean something in a URL are still names.
 #[tokio::test(flavor = "current_thread")]
 async fn fetching_main_reads_files_whatever_their_names() {

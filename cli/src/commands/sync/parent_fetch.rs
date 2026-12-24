@@ -174,19 +174,17 @@ pub(crate) async fn fetch_parent_with_bounds(
     // follow.
     let info_url = format!("{remote}/api/{owner}/{repo_name}");
     let head_request = with_auth(client.get(&info_url), api_key.as_deref());
-    let resp =
-        match bounds {
-            FetchBounds::Unbounded => head_request
-                .send()
+    let resp = match bounds {
+        FetchBounds::Unbounded => crate::http::ahead::send(head_request)
+            .await
+            .map_err(|e| OakError::Http(e.to_string()))?,
+        FetchBounds::HeadProbe => {
+            let timeout = crate::http::head_probe_timeout();
+            crate::http::ahead::send(head_request.timeout(timeout))
                 .await
-                .map_err(|e| OakError::Http(e.to_string()))?,
-            FetchBounds::HeadProbe => {
-                let timeout = crate::http::head_probe_timeout();
-                head_request.timeout(timeout).send().await.map_err(|e| {
-                    OakError::Http(crate::http::transport_failure_reason(&e, timeout))
-                })?
-            }
-        };
+                .map_err(|e| OakError::Http(crate::http::transport_failure_reason(&e, timeout)))?
+        }
+    };
     if !resp.status().is_success() {
         return Err(crate::http::server_error(resp).await);
     }
@@ -377,19 +375,21 @@ pub(crate) async fn fetch_parent_with_bounds(
             wanted.push(entry);
         }
     }
-    let ancestors = backfill_parent_ancestor_chain(
-        repo,
-        &client,
-        &remote,
-        &owner,
-        &repo_name,
-        vec![meta.parent_hash.clone(), meta.merge_parent_hash.clone()],
-        api_key.as_deref(),
-    );
+    let ancestors = || {
+        backfill_parent_ancestor_chain(
+            repo,
+            &client,
+            &remote,
+            &owner,
+            &repo_name,
+            vec![meta.parent_hash.clone(), meta.merge_parent_hash.clone()],
+            api_key.as_deref(),
+        )
+    };
     let batched = repo
         .as_sqlite()
         .filter(|_| wanted.len() > RAW_FETCH_MAX_FILES);
-    let report = if let Some(repo) = batched {
+    let report = if let Some(sqlite) = batched {
         let hashes: Vec<Hash> = wanted.iter().map(|entry| entry.blob_hash.clone()).collect();
         // The trees the server sent carry each file's size.
         let sizes: blob_fetch::BlobSizes = meta
@@ -399,19 +399,34 @@ pub(crate) async fn fetch_parent_with_bounds(
             .filter(|entry| entry.kind == oak_core::TreeEntryKind::Blob)
             .filter_map(|entry| Some((entry.hash.clone(), entry.size?)))
             .collect();
-        for page in hashes.chunks(BATCH_FETCH_PAGE_FILES) {
-            blob_fetch::ensure_blobs_local_sized(
-                repo,
-                &remote,
-                &owner,
-                &repo_name,
-                api_key.as_deref(),
-                page,
-                &sizes,
-            )
-            .await?;
+        let (remote, owner, name) = (remote.as_str(), owner.as_str(), repo_name.as_str());
+        let key = api_key.as_deref();
+        let blobs = async {
+            for page in hashes.chunks(BATCH_FETCH_PAGE_FILES) {
+                blob_fetch::ensure_single_chunk_blobs_local(
+                    sqlite, remote, owner, name, key, page, &sizes,
+                )
+                .await?;
+            }
+            Ok(())
+        };
+        match tokio::join!(blobs, ancestors()) {
+            (Ok(()), report) => report?,
+            (Err(error @ OakError::Http(_)), _) => return Err(error),
+            // Not every file is stored the way its size says, or something is
+            // withheld: ask first. The ancestors' own answer may have failed
+            // too; what they stored is not asked for again.
+            (Err(error), _) => {
+                output::vlog(&format!("asking for the files' chunks after all: {error}"));
+                for page in hashes.chunks(BATCH_FETCH_PAGE_FILES) {
+                    blob_fetch::ensure_blobs_local_sized(
+                        sqlite, remote, owner, name, key, page, &sizes,
+                    )
+                    .await?;
+                }
+                ancestors().await?
+            }
         }
-        ancestors.await?
     } else {
         let files = fetch_raw_files(
             &client,
@@ -419,7 +434,7 @@ pub(crate) async fn fetch_parent_with_bounds(
             &wanted,
             api_key.as_deref(),
         );
-        let (files, report) = tokio::join!(files, ancestors);
+        let (files, report) = tokio::join!(files, ancestors());
         for blob in files? {
             repo.store_blob(&blob)?;
         }
@@ -509,6 +524,39 @@ pub(super) const RAW_FETCH_MAX_FILES: usize = 16;
 
 /// Files per batch, so an interrupted fetch keeps the ones before.
 const BATCH_FETCH_PAGE_FILES: usize = 4096;
+
+/// Ask for the remote's `main` head now, for a parent fetch that will want it
+/// soon ([`crate::http::ahead`]). The caller makes sure it is still the answer
+/// by then, or calls [`forget_remote_head`].
+pub(crate) fn ask_remote_head_ahead(repo: &dyn Repository, remote_override: Option<&str>) {
+    if let Some((url, api_key)) = remote_head_url(repo, remote_override) {
+        crate::http::ahead::start(with_auth(
+            crate::http::api_client().get(url),
+            api_key.as_deref(),
+        ));
+    }
+}
+
+/// Drop an answer to [`ask_remote_head_ahead`]: the next fetch asks again.
+pub(crate) fn forget_remote_head(repo: &dyn Repository, remote_override: Option<&str>) {
+    if let Some((url, _)) = remote_head_url(repo, remote_override) {
+        crate::http::ahead::forget(&url);
+    }
+}
+
+fn remote_head_url(
+    repo: &dyn Repository,
+    remote_override: Option<&str>,
+) -> Option<(String, Option<String>)> {
+    let remote = match remote_override {
+        Some(remote) => remote.to_string(),
+        None => repo.get_metadata(MetadataKey::RemoteUrl).ok()??,
+    };
+    let remote = remote.trim_end_matches('/');
+    let (owner, name) = commands::read_repo_identity(repo).ok()?;
+    let api_key = credentials::effective_token_for_repository(remote, repo);
+    Some((format!("{remote}/api/{owner}/{name}"), api_key))
+}
 
 /// The files of `entries`, read from a commit's raw endpoint and checked
 /// against the hashes the server named.

@@ -193,6 +193,16 @@ pub async fn push_branch_metadata(
     Ok(())
 }
 
+/// Ask what `remote` supports now, for a [`publish_inherited_branch_head`]
+/// soon to follow.
+pub(crate) fn ask_capabilities_ahead(repo: &dyn Repository, remote: &str) {
+    let api_key = crate::commands::credentials::effective_token_for_repository(remote, repo);
+    crate::http::ahead::start(with_auth(
+        crate::http::api_client().get(format!("{remote}/api/capabilities")),
+        api_key.as_deref(),
+    ));
+}
+
 /// Set a new branch's head to its already-published parent snapshot. This is
 /// separate from object ingestion: commit identity includes its original branch.
 #[allow(clippy::too_many_arguments)]
@@ -219,9 +229,9 @@ pub(super) async fn publish_inherited_branch_head(
                 .to_string(),
         )
     })?;
-    let response = with_auth(client.get(format!("{remote}/api/capabilities")), api_key)
-        .timeout(std::time::Duration::from_secs(10))
-        .send()
+    let request = with_auth(client.get(format!("{remote}/api/capabilities")), api_key)
+        .timeout(std::time::Duration::from_secs(10));
+    let response = crate::http::ahead::send(request)
         .await
         .map_err(|error| OakError::Http(error.without_url().to_string()))?;
     if !response.status().is_success() {

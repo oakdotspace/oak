@@ -400,12 +400,12 @@ pub(crate) fn effective_token(remote: &str) -> Option<String> {
     super::credentials::effective_token(remote)
 }
 
-async fn fetch_report(
+fn report_request(
     remote: &str,
     repo: &str,
-    options: FetchRequest<'_>,
+    options: &FetchRequest<'_>,
     auth_token: Option<&str>,
-) -> Result<FetchResult> {
+) -> Result<reqwest::RequestBuilder> {
     let (owner, name) = super::parse_owner_repo(repo)?;
     let url = format!("{remote}/api/{owner}/{name}/integrity");
     let client = crate::http::api_client();
@@ -453,6 +453,17 @@ async fn fetch_report(
     if let Some(token) = auth_token {
         request = request.header("authorization", format!("Bearer {token}"));
     }
+    Ok(request)
+}
+
+async fn fetch_report(
+    remote: &str,
+    repo: &str,
+    options: FetchRequest<'_>,
+    auth_token: Option<&str>,
+) -> Result<FetchResult> {
+    let (owner, name) = super::parse_owner_repo(repo)?;
+    let request = report_request(remote, repo, &options, auth_token)?;
     let response = send_with_bounded_admission(request, options.admission_wait).await?;
     if response.status().as_u16() == 404 {
         return Ok(FetchResult::UnsupportedOrHidden);
@@ -640,8 +651,7 @@ async fn send_with_bounded_admission(
         let attempt = request.try_clone().ok_or_else(|| {
             OakError::InvalidArgument("integrity request cannot be replayed safely".to_string())
         })?;
-        let response = attempt
-            .send()
+        let response = crate::http::ahead::send(attempt)
             .await
             .map_err(|error| OakError::Http(error.to_string()))?;
         if response.status() != reqwest::StatusCode::TOO_MANY_REQUESTS {
@@ -967,6 +977,9 @@ pub(crate) async fn preflight_clone_acquisition_with_policy_and_token(
             ));
         }
     }
+    let ordinary =
+        branch.is_none() && selected_branch.is_none() && paths.is_none_or(|paths| paths.is_empty());
+    ask_clone_preflight_ahead(remote, repo, shallow, ordinary, auth_token);
     let (credential_accepted, sparse_materialization_v1, selected_branch_acquisition) =
         match probe_clone_preflight_capability(remote, repo, auth_token).await? {
             ClonePreflightCapability::BoundedV1 {
@@ -1045,6 +1058,73 @@ pub(crate) async fn preflight_clone_acquisition_with_policy_and_token(
     })
 }
 
+fn clone_preflight_request<'a>(
+    verification: Verification,
+    shallow: bool,
+    branch: Option<&'a str>,
+    selected_branch: Option<&'a str>,
+    expected_head: Option<&'a str>,
+    paths: Option<&'a [String]>,
+    sparse_materialization_v1: bool,
+) -> FetchRequest<'a> {
+    FetchRequest {
+        verification,
+        depth: shallow.then_some(1),
+        blob: None,
+        branch,
+        selected_branch,
+        expected_head,
+        paths,
+        max_chunks: None,
+        max_bytes: None,
+        proof_profile: Some("bounded_v1"),
+        sparse_materialization_protocol: sparse_materialization_v1
+            .then_some(SPARSE_MATERIALIZATION_PROTOCOL),
+        known_loss_protocol: Some(oak_core::protocol::KNOWN_LOSS_PROTOCOL),
+        admission_wait: INTEGRITY_ADMISSION_WAIT,
+    }
+}
+
+fn capability_request(
+    remote: &str,
+    owner: &str,
+    name: &str,
+    auth_token: Option<&str>,
+) -> reqwest::RequestBuilder {
+    let request = crate::http::api_client().get(format!(
+        "{remote}/api/{owner}/{name}/integrity/capabilities"
+    ));
+    match auth_token {
+        Some(token) => request.header("authorization", format!("Bearer {token}")),
+        None => request,
+    }
+}
+
+/// Send a clone's first requests now ([`crate::http::ahead`]): what the server
+/// can prove, and for an `ordinary` clone the proof itself. One that names a
+/// branch or paths waits, because how it is asked for depends on the first
+/// answer.
+pub(crate) fn ask_clone_preflight_ahead(
+    remote: &str,
+    repo: &str,
+    shallow: bool,
+    ordinary: bool,
+    auth_token: Option<&str>,
+) {
+    let Ok((owner, name)) = super::parse_owner_repo(repo) else {
+        return;
+    };
+    crate::http::ahead::start(capability_request(remote, &owner, &name, auth_token));
+    if !ordinary {
+        return;
+    }
+    let verification = clone_preflight_verification();
+    let proof = clone_preflight_request(verification, shallow, None, None, None, None, false);
+    if let Ok(proof) = report_request(remote, repo, &proof, auth_token) {
+        crate::http::ahead::start(proof);
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ClonePreflightDisposition {
     Verified,
@@ -1109,12 +1189,10 @@ async fn probe_clone_preflight_capability(
         Some(token) => request.header("authorization", format!("Bearer {token}")),
         None => request,
     };
-    let capability = authorize(client.get(format!(
-        "{remote}/api/{owner}/{name}/integrity/capabilities"
-    )))
-    .send()
-    .await
-    .map_err(|error| OakError::Http(error.to_string()))?;
+    let capability =
+        crate::http::ahead::send(capability_request(remote, &owner, &name, auth_token))
+            .await
+            .map_err(|error| OakError::Http(error.to_string()))?;
     if capability.status().is_success() {
         let value = capability
             .json::<serde_json::Value>()
@@ -1194,27 +1272,18 @@ async fn preflight_clone_with_policy_and_verification(
     ClonePreflightDisposition,
 )> {
     let (verification, auth_token, sparse_materialization_v1) = proof;
-    let admission_wait = INTEGRITY_ADMISSION_WAIT;
-    let depth = shallow.then_some(1);
     let result = fetch_report(
         remote,
         repo,
-        FetchRequest {
+        clone_preflight_request(
             verification,
-            depth,
-            blob: None,
+            shallow,
             branch,
             selected_branch,
             expected_head,
             paths,
-            max_chunks: None,
-            max_bytes: None,
-            proof_profile: Some("bounded_v1"),
-            sparse_materialization_protocol: sparse_materialization_v1
-                .then_some(SPARSE_MATERIALIZATION_PROTOCOL),
-            known_loss_protocol: Some(oak_core::protocol::KNOWN_LOSS_PROTOCOL),
-            admission_wait,
-        },
+            sparse_materialization_v1,
+        ),
         auth_token,
     )
     .await?;
@@ -1661,6 +1730,76 @@ mod tests {
         assert!(message.contains("content_incomplete"));
         assert!(message.contains("stopped before download"));
         assert!(message.contains("oak clone oak/repo --shallow"));
+    }
+
+    /// Asked ahead or not, a proof is asked for once, and names a branch only
+    /// when the server said it can.
+    #[tokio::test]
+    async fn preflight_asks_for_one_proof() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        for (branch, acquires, names_branch) in [
+            (None, true, false),
+            (None, false, false),
+            (Some("task"), true, true),
+            (Some("task"), false, false),
+        ] {
+            let server = MockServer::start().await;
+            let mut capability = serde_json::json!({
+                "schema_version": 1,
+                "clone_preflight_profile": "bounded_v1",
+                "credential_accepted": true,
+            });
+            if acquires {
+                capability["selected_branch_acquisition"] = SELECTED_BRANCH_ACQUISITION.into();
+            }
+            Mock::given(method("GET"))
+                .and(path("/api/oak/repo/integrity/capabilities"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(capability))
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/api/oak/repo/integrity"))
+                .respond_with(ResponseTemplate::new(503))
+                .mount(&server)
+                .await;
+            ask_clone_preflight_ahead(
+                &server.uri(),
+                "oak/repo",
+                false,
+                branch.is_none(),
+                Some("key"),
+            );
+            preflight_clone_acquisition_with_policy_and_token(
+                &server.uri(),
+                "oak/repo",
+                false,
+                None,
+                branch,
+                None,
+                false,
+                None,
+                CloneIntegrityPolicy::default(),
+                Some("key"),
+            )
+            .await
+            .err()
+            .expect("the server refused the proof");
+            let proofs: Vec<bool> = server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|request| request.url.path().ends_with("/integrity"))
+                .map(|request| {
+                    let query = request.url.query().unwrap();
+                    query.contains("selected_branch=task")
+                })
+                .collect();
+            assert_eq!(proofs, [names_branch], "{branch:?} {acquires}");
+        }
     }
 
     #[tokio::test]

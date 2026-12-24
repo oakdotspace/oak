@@ -206,6 +206,9 @@ struct ChunkDownloadResponse {
     /// Requested chunks the server keeps packed with others, as ranges.
     #[serde(default)]
     pack_ranges: Vec<oak_core::protocol::PackRange>,
+    /// Where several of them can be fetched with one request.
+    #[serde(default)]
+    pack_batch_url: Option<String>,
 }
 
 fn with_auth(builder: reqwest::RequestBuilder, api_key: Option<&str>) -> reqwest::RequestBuilder {
@@ -625,6 +628,7 @@ pub async fn ensure_blobs_local(
         None,
         false,
         None,
+        false,
     )
     .await
     .map(|_| ())
@@ -651,6 +655,41 @@ pub async fn ensure_blobs_local_sized(
         None,
         false,
         Some(sizes),
+        false,
+    )
+    .await
+    .map(|_| ())
+}
+
+/// A file no larger than this is always one chunk, itself: the chunker's
+/// minimum, which servers go by too.
+const SINGLE_CHUNK_MAX: u64 = 256 * 1024;
+
+/// [`ensure_blobs_local_sized`] without asking for the chunks of files small
+/// enough to have only one, which saves a wait on the server. The bytes are
+/// checked against the files' hashes as always. When the server has or gives
+/// out something other than that, this fails with no file stored, and
+/// [`ensure_blobs_local_sized`] finds out what.
+pub async fn ensure_single_chunk_blobs_local(
+    repo: &SqliteRepository,
+    remote_url: &str,
+    owner: &str,
+    repo_name: &str,
+    api_key: Option<&str>,
+    blob_hashes: &[Hash],
+    sizes: &BlobSizes,
+) -> Result<()> {
+    ensure_blobs_local_with_legacy_branch(
+        repo,
+        remote_url,
+        owner,
+        repo_name,
+        api_key,
+        blob_hashes,
+        None,
+        false,
+        Some(sizes),
+        true,
     )
     .await
     .map(|_| ())
@@ -680,6 +719,7 @@ pub async fn ensure_blobs_local_allowing_restricted(
         None,
         true,
         None,
+        false,
     )
     .await
 }
@@ -707,6 +747,7 @@ pub async fn ensure_blobs_local_for_legacy_push(
         Some(branch_name),
         false,
         None,
+        false,
     )
     .await
     .map(|_| ())
@@ -723,6 +764,7 @@ async fn ensure_blobs_local_with_legacy_branch(
     legacy_branch_name: Option<&str>,
     allow_restricted: bool,
     sizes: Option<&BlobSizes>,
+    assume_single_chunks: bool,
 ) -> Result<Vec<Hash>> {
     // Filter to blobs that aren't already present locally. The empty blob
     // never needs the network: its bytes are implied by its hash, so
@@ -776,7 +818,23 @@ async fn ensure_blobs_local_with_legacy_branch(
                     chunks: chunk_refs,
                 });
             }
-            _ => need_info.push(hash.clone()),
+            _ => match sizes
+                .filter(|_| assume_single_chunks)
+                .and_then(|sizes| sizes.get(&Hash(hash.clone())).copied())
+                .filter(|size| (1..=SINGLE_CHUNK_MAX).contains(size))
+            {
+                Some(size) => info_blobs.push(BlobData {
+                    hash: hash.clone(),
+                    content: Vec::new(),
+                    size,
+                    chunks: vec![ChunkRef {
+                        hash: hash.clone(),
+                        offset: 0,
+                        size: size as u32,
+                    }],
+                }),
+                None => need_info.push(hash.clone()),
+            },
         }
     }
 
@@ -927,6 +985,7 @@ async fn ensure_blobs_local_with_legacy_branch(
             chunks: Vec::new(),
             restricted: Vec::new(),
             pack_ranges: Vec::new(),
+            pack_batch_url: None,
         };
         for hashes in needed_chunk_hashes.chunks(oak_core::protocol::CHUNK_BATCH_MAX_HASHES) {
             let requested_page = hashes.to_vec();
@@ -970,6 +1029,7 @@ async fn ensure_blobs_local_with_legacy_branch(
                 "chunk download response",
             )?;
             dl.pack_ranges.extend(page.pack_ranges);
+            dl.pack_batch_url = dl.pack_batch_url.or(page.pack_batch_url);
             dl.chunks.extend(page.chunks);
             dl.restricted.extend(page.restricted);
         }
@@ -1065,17 +1125,26 @@ async fn ensure_blobs_local_with_legacy_branch(
             }
         }
 
-        // Chunks the server keeps packed together: one download per range.
+        // Chunks the server keeps packed together, a range or a batch of
+        // small ranges per download.
         let mut range_tasks: JoinSet<Result<crate::pack_ranges::RangeFiles>> = JoinSet::new();
-        for range in dl.pack_ranges {
-            let client = dl_client.clone();
+        let batch_url = dl.pack_batch_url.map(Arc::<str>::from);
+        let range_client = crate::pack_ranges::client_for(
+            &dl.pack_ranges,
+            batch_url.as_deref(),
+            remote_url,
+            &dl_client,
+        );
+        for group in crate::pack_ranges::plan(dl.pack_ranges, batch_url.as_deref()) {
+            let client = range_client.clone();
+            let batch_url = batch_url.clone();
             let sem = semaphore.clone();
             range_tasks.spawn(async move {
                 let _permit = sem
                     .acquire_owned()
                     .await
                     .map_err(|e| OakError::Http(e.to_string()))?;
-                crate::pack_ranges::fetch(&client, &range).await
+                crate::pack_ranges::fetch_group(&client, group, batch_url.as_deref()).await
             });
         }
 
@@ -1439,6 +1508,120 @@ mod tests {
         );
         assert_eq!(bodies[0]["sizes"], serde_json::json!([42, null]));
         assert!(bodies[1].get("sizes").is_none(), "{bodies:?}");
+    }
+
+    /// Files of up to the single-chunk size are downloaded without asking for
+    /// their chunks first; larger ones and those of unknown size are asked for.
+    #[tokio::test(flavor = "current_thread")]
+    async fn small_files_are_downloaded_without_asking_for_their_chunks() {
+        let small = b"small\n".to_vec();
+        let small_hash = oak_core::hash_bytes(&small);
+        let limit = SINGLE_CHUNK_MAX;
+        for (size, asked) in [
+            (Some(small.len() as u64), false),
+            (Some(limit + 1), true),
+            (Some(0), true),
+            (None, true),
+        ] {
+            let temp = TempDir::new().unwrap();
+            let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(urlpath("/api/oak/oak/blobs/info"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "blobs": [{
+                        "hash": small_hash.as_str(),
+                        "content": small,
+                        "size": small.len(),
+                        "chunks": [],
+                    }],
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(urlpath("/api/oak/oak/chunks/download"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "chunks": [{"hash": small_hash.as_str(), "content": small}],
+                })))
+                .mount(&server)
+                .await;
+            let sizes: BlobSizes = size
+                .map(|size| (small_hash.clone(), size))
+                .into_iter()
+                .collect();
+            ensure_single_chunk_blobs_local(
+                &repo,
+                &server.uri(),
+                "oak",
+                "oak",
+                None,
+                std::slice::from_ref(&small_hash),
+                &sizes,
+            )
+            .await
+            .unwrap();
+            assert!(repo.has_blob(&small_hash).unwrap());
+            let paths: Vec<String> = server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .map(|request| request.url.path().to_string())
+                .collect();
+            let expected = if asked {
+                "/api/oak/oak/blobs/info"
+            } else {
+                "/api/oak/oak/chunks/download"
+            };
+            assert_eq!(paths, [expected], "size {size:?}");
+        }
+    }
+
+    /// Content the server withholds, leaves out or gets wrong is an error, and
+    /// nothing of the batch is stored.
+    #[tokio::test(flavor = "current_thread")]
+    async fn small_files_the_server_does_not_give_out_store_nothing() {
+        let given = b"given\n".to_vec();
+        let given_hash = oak_core::hash_bytes(&given);
+        let other = oak_core::hash_bytes(b"other\n");
+        let good = serde_json::json!({"hash": given_hash.as_str(), "content": given});
+        for answer in [
+            serde_json::json!({"chunks": [good], "restricted": [other.as_str()]}),
+            serde_json::json!({"chunks": [good]}),
+            serde_json::json!({"chunks": [
+                good, {"hash": other.as_str(), "content": b"wrong\n".to_vec()},
+            ]}),
+        ] {
+            let temp = TempDir::new().unwrap();
+            let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(urlpath("/api/oak/oak/chunks/download"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(answer.clone()))
+                .mount(&server)
+                .await;
+            let sizes: BlobSizes = [(given_hash.clone(), 6), (other.clone(), 6)]
+                .into_iter()
+                .collect();
+            ensure_single_chunk_blobs_local(
+                &repo,
+                &server.uri(),
+                "oak",
+                "oak",
+                None,
+                &[given_hash.clone(), other.clone()],
+                &sizes,
+            )
+            .await
+            .expect_err(&format!("{answer}"));
+            for hash in [&given_hash, &other] {
+                assert!(!repo.has_blob(hash).unwrap(), "{answer}");
+                assert!(repo
+                    .get_blob_chunks(hash)
+                    .unwrap()
+                    .is_none_or(|c| c.is_empty()));
+            }
+        }
     }
 
     /// Another `oak` command may write to the database while a download waits
