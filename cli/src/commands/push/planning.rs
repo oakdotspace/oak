@@ -588,6 +588,21 @@ pub(super) fn collect_planned_objects_with_known(
     let mut direct_tree_entries = 0usize;
     let mut tree_metadata_bytes = 0usize;
     for commit in commits {
+        // Oak before 0.140 committed the `.git` file of a submodule or a
+        // linked git worktree. No server takes one.
+        if let Some(file) = commit.files.iter().find(|file| {
+            file.new_blob_hash.is_some()
+                && file
+                    .path
+                    .split('/')
+                    .any(|part| oak_core::is_metadata_dir_component(part, ".git"))
+        }) {
+            return Err(OakError::InvalidPath(format!(
+                "commit {} holds '{}', and Oak doesn't take '.git' files. Nothing was sent. `oak docs git` says how to leave that commit out.",
+                commit.hash.short(),
+                file.path
+            )));
+        }
         let wire = commit_to_wire(commit);
         oak_core::protocol::commit_data_to_core(&wire).map_err(|error| {
             OakError::InvalidArgument(format!(

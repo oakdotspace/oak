@@ -229,7 +229,7 @@ fn install_over(current_exe: &std::path::Path, binary_data: &[u8], windows: bool
     let temp_path = current_exe.with_extension("new");
 
     output::info("Installing new version...");
-    fs::write(&temp_path, binary_data)?;
+    fs::write(&temp_path, binary_data).map_err(|e| cannot_replace(current_exe, e))?;
 
     // Make it executable (unix only)
     #[cfg(unix)]
@@ -241,7 +241,7 @@ fn install_over(current_exe: &std::path::Path, binary_data: &[u8], windows: bool
 
     // Backup current binary
     if current_exe.exists() {
-        fs::rename(current_exe, &backup_path)?;
+        fs::rename(current_exe, &backup_path).map_err(|e| cannot_replace(current_exe, e))?;
     }
 
     // Move new binary into place
@@ -256,6 +256,24 @@ fn install_over(current_exe: &std::path::Path, binary_data: &[u8], windows: bool
     // Remove backup
     let _ = fs::remove_file(&backup_path);
     Ok(())
+}
+
+/// A permission error says which program couldn't be replaced, and by whom it
+/// could be.
+fn cannot_replace(current_exe: &std::path::Path, error: std::io::Error) -> OakError {
+    if error.kind() != std::io::ErrorKind::PermissionDenied {
+        return OakError::Io(error);
+    }
+    OakError::Io(std::io::Error::new(
+        error.kind(),
+        format!(
+            "you can't write to {}, where oak is installed. Run `oak upgrade` as a user who can, or run the installer again to install it in your home directory.",
+            current_exe
+                .parent()
+                .unwrap_or(current_exe)
+                .display()
+        ),
+    ))
 }
 
 /// Where the running binary is moved. Windows can't delete a program while it
@@ -273,6 +291,11 @@ fn backup_path(current_exe: &std::path::Path, windows: bool) -> std::path::PathB
 fn confirm_upgrade(force: bool) -> Result<bool> {
     if force {
         return Ok(true);
+    }
+    if !output::can_prompt() {
+        return Err(OakError::InvalidArgument(
+            "there is no terminal to ask on; run `oak upgrade --yes` to upgrade".to_string(),
+        ));
     }
     let confirm = Confirm::new()
         .with_prompt("Do you want to upgrade?")
@@ -392,6 +415,22 @@ mod tests {
             include_str!("upgrade/test-manifest.txt").to_string(),
             include_str!("upgrade/test-manifest.txt.sig").to_string(),
         )
+    }
+
+    #[test]
+    fn without_a_terminal_the_way_to_say_yes_is_named() {
+        assert!(confirm_upgrade(true).unwrap());
+        // Tests run with no terminal to ask on.
+        let error = confirm_upgrade(false).unwrap_err();
+        assert!(error.to_string().contains("oak upgrade --yes"), "{error}");
+    }
+
+    #[test]
+    fn a_folder_that_cant_be_written_is_named() {
+        let denied = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let error = cannot_replace(std::path::Path::new("/opt/tools/oak"), denied());
+        let said = error.to_string();
+        assert!(said.contains("can't write to /opt/tools,"), "{said}");
     }
 
     #[test]

@@ -120,12 +120,21 @@ pub(crate) fn clone(cwd: &Path, rt: &Runtime, args: CloneArgs) -> oak_core::Resu
         full: _,
     } = args;
 
-    if from.is_some()
-        && (name.is_none()
-            || name
-                .as_deref()
-                .is_some_and(commands::git_clone::looks_like_git_url))
+    // A git repository goes to the git converter instead of being treated as
+    // an Oak `owner/repo` spec.
+    let git_source = name
+        .as_deref()
+        .and_then(|name| commands::git_clone::git_source(name, cwd));
+    if git_source.is_some()
+        && (shallow || remote.is_some() || allow_unverified_integrity || allow_legacy_scope)
     {
+        return Err(oak_core::OakError::InvalidArgument(
+            "clone --shallow, --server, --allow-unverified-integrity and --allow-legacy-scope are only supported for Oak repositories: a git repository is imported with its whole history"
+                .to_string(),
+        ));
+    }
+
+    if from.is_some() && (name.is_none() || git_source.is_some()) {
         return Err(oak_core::OakError::InvalidArgument(
             "clone --from requires an ORG/REPO Oak spec (not the interactive picker or a git URL)"
                 .to_string(),
@@ -163,12 +172,7 @@ pub(crate) fn clone(cwd: &Path, rt: &Runtime, args: CloneArgs) -> oak_core::Resu
             .flat_map(|p| p.split(','))
             .filter(|p| !matches!(p.trim(), "." | "./")),
     );
-    if sparse.is_some()
-        && (name.is_none()
-            || name
-                .as_deref()
-                .is_some_and(commands::git_clone::looks_like_git_url))
-    {
+    if sparse.is_some() && (name.is_none() || git_source.is_some()) {
         return Err(oak_core::OakError::InvalidArgument(
             "clone --path requires an ORG/REPO Oak spec (not the interactive picker or a git URL)"
                 .to_string(),
@@ -211,9 +215,7 @@ pub(crate) fn clone(cwd: &Path, rt: &Runtime, args: CloneArgs) -> oak_core::Resu
             }
         }
         Some(name) => {
-            // If `name` looks like a git remote URL, hand off to the git
-            // converter instead of treating it as an oak `owner/repo` spec.
-            if commands::git_clone::looks_like_git_url(&name) {
+            if let Some(git_source) = git_source {
                 if json {
                     Err(oak_core::OakError::InvalidArgument(
                         "clone --json is only supported for Oak repositories".to_string(),
@@ -223,7 +225,7 @@ pub(crate) fn clone(cwd: &Path, rt: &Runtime, args: CloneArgs) -> oak_core::Resu
                         "clone --branch/--detached is only supported for Oak repositories",
                     )))
                 } else {
-                    commands::git_clone::run(&name, dest, cwd)
+                    commands::git_clone::run(&git_source, dest, cwd)
                 }
             } else {
                 // If no destination is given, derive it from the repo name (the
@@ -314,7 +316,11 @@ pub(crate) fn clone(cwd: &Path, rt: &Runtime, args: CloneArgs) -> oak_core::Resu
                             .and_then(|()| commands::view::record_view(&full_dest, &view))
                     }
                     None => clone(&name, sparse.clone()),
+                }?;
+                if let Some(cone) = &sparse {
+                    commands::view::warn_about_empty_dirs(&full_dest, cone.prefixes())?;
                 }
+                Ok(())
             }
         }
     }

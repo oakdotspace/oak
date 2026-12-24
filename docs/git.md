@@ -66,15 +66,16 @@ GitHub gets what every reader of the Oak repository may read: anyone, for a publ
 oak clone https://github.com/acme/web.git
 oak clone git@github.com:acme/web.git
 oak clone https://git.example.com/acme/web.git my-dir    # choose the directory
+oak clone ../web my-dir                                  # a git repository on this machine
 ```
 
-Oak runs `git clone --no-checkout` (your git credentials apply), creates an Oak repository, replays the history onto `main`, writes the files of the tip, and leaves you on a branch of your own there. It then offers to delete the `.git` directory, and keeps it if you decline or there's no terminal.
+Oak runs `git clone --no-checkout` (your git credentials apply), creates an Oak repository, replays the history of the repository's default branch onto `main`, writes the files of the tip, and leaves you on a branch of your own there. It then offers to delete the `.git` directory it made, and keeps it if you decline or there's no terminal.
 
 A large history takes a while to convert. If the conversion stops part-way (Ctrl-C, a crash, a full disk), run the same command again: it picks up after the last commits it stored instead of starting over. It keeps its place in `.oak/git-import` until it finishes. The conversion stops on its own, keeping its place, when less than 2 GB of disk is left; free up space and run the command again. If `git clone` itself fails, git removes what it downloaded, and the next run starts from the beginning.
 
-**What counts as a Git URL:** anything starting with `git@`, `ssh://`, or `git://`; anything ending in `.git`; and github.com, gitlab.com, and bitbucket.org URLs. For a self-hosted server over HTTPS, make sure the URL ends in `.git` so Oak doesn't read it as an Oak `org/repo`.
+**What counts as a Git URL:** anything starting with `git@`, `ssh://`, `git://`, or `file://`; anything ending in `.git`; and github.com, gitlab.com, and bitbucket.org URLs, with or without `https://`. A path to a local folder that holds a git repository works too; start one next to you with `./`, since `acme/web` is always an Oak repository. For a self-hosted server over HTTPS, make sure the URL ends in `.git` so Oak doesn't read it as an Oak `org/repo`.
 
-Oak-only flags (`--branch`, `--path`, `--detached`, `--from`, `--json`) are rejected with a Git URL. The importer always brings the checked-out history.
+Oak-only flags (`--branch`, `--path`, `--detached`, `--from`, `--shallow`, `--server`, `--json`) are rejected with a Git URL. The importer always brings the whole history.
 
 ## Convert a checkout in place
 
@@ -83,11 +84,13 @@ cd my-existing-git-repo
 oak init --import-git
 ```
 
-Oak replays the Git history onto `main` and puts you on a personal branch at the tip. Your files are left exactly as they are: anything that differs from the last Git commit, like uncommitted changes, untracked files, or line endings Git converted on checkout, shows up in `oak status`. Your `.git` directory is untouched, so you can keep using Git alongside for a while; on a terminal Oak offers to remove it.
+Oak replays the Git history onto `main` and puts you on a personal branch at the tip. Your files are left exactly as they are: anything that differs from the last Git commit, like uncommitted changes, untracked files, or line endings Git converted on checkout, shows up in `oak status`. Your `.git` directory is untouched, so you can keep using Git alongside for a while. The import lists what is only there: branches with commits it didn't bring, tags, and stashes. Oak never deletes it. Before you do, check that you don't need any of those.
+
+What Git has checked out becomes `main`. If that isn't the default branch (the one `origin` names, or else `main` or `master`), or no branch is checked out, Oak asks first. Without a terminal it refuses and imports nothing: run `git switch main`, then import. If the remote's default branch has changed since you cloned, `git remote set-head origin --auto` updates what Git knows. The output and the receipt's `git_branch` name the branch that was imported.
 
 The one exception is files Git never checked out, as in a `git clone --no-checkout` or the folders a sparse checkout leaves out. Oak writes those from the last commit, so they don't show as deleted. A file you deleted yourself stays deleted.
 
-On a terminal, plain `oak init` asks whether to import. Without one (scripts, agents, `--json`) it refuses until you choose: `--import-git` to import, or `--no-import-git` to start an empty repository beside the Git history. With `--json`, the receipt's `git_import` field lists what was imported and anything left out.
+On a terminal, plain `oak init` asks whether to import. Without one (scripts, agents, `--json`) it refuses until you choose: `--import-git` to import, or `--no-import-git` to start an empty repository beside the Git history. The same goes for a folder inside a Git repository: run the import in the repository's own folder, or start empty. With `--json`, the receipt's `git_import` field lists what was imported and anything left out.
 
 ## Publish what you imported
 
@@ -100,6 +103,18 @@ oak push --repo acme/web
 `oak push --plan --json --repo acme/web` shows what that first push would send, without sending anything. A history too large for one push is refused before anything is sent, with a pointer to `oak import`.
 
 Then start working; see the [Quickstart](quickstart.md).
+
+### If a push names a '.git' file
+
+Oak 0.139 and earlier could commit the `.git` file of a checked-out submodule or linked worktree, and a push of that commit is refused. Move your work to a new branch without it:
+
+```bash
+oak commit                          # drops the .git file; prints a commit hash
+oak switch -c my-work --clean       # a new branch from main
+oak restore --source HASH --force   # the files of that commit
+oak commit
+oak push
+```
 
 ## Import a large repository
 
@@ -128,7 +143,7 @@ When it's done, get a checkout with `oak clone acme/linux --shallow`. The same t
 
 **Left out, and listed when it happens:**
 
-- **Submodules.** Oak has no submodule concept.
+- **Submodules.** Oak has no submodule concept. In a checkout you convert in place, the files of a submodule you have checked out show up as new files; the `.git` file in it is never committed.
 - **Paths Oak can't track**: names that aren't valid UTF-8 or that hold control characters, any `.git` or `.oakroot` path component, and anything under `.oak/`. They're dropped from every commit.
 - **Octopus merges** (three or more parents) keep their first two parents.
 - **History before a shallow clone's cut-off.** A shallow Git clone imports from its oldest fetched commits.
@@ -137,7 +152,7 @@ When it's done, get a checkout with `oak clone acme/linux --shallow`. The same t
 
 - **Only one line of history** comes across: the checked-out `HEAD`. Other branches aren't recreated.
 - **Tags.** Oak has no tags; refer to commits by hash.
-- **Git LFS content.** Files tracked by LFS come across as their pointer files.
+- **Git LFS content.** Files tracked by LFS come across as their pointer files, and the import lists them. To bring the current content, clone with Git with `git-lfs` installed, run `oak init --import-git` there, and `oak commit`: the real files differ from the pointers, so the commit stores them. Older versions stay pointers.
 
 `oak clone <git-url>` refuses a repository whose tip tracks files under `.oak/hooks` (or anything else under `.oak/` besides what Oak tracks), because Oak runs `.oak/hooks` on commit.
 

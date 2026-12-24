@@ -404,7 +404,8 @@ pub async fn run(options: &ImportOptions) -> Result<ImportOutcome> {
     let resumed_commits = published.order.len();
 
     output::info(&format!(
-        "Reading the git history at {}...",
+        "Reading the git history of {} at {}, to publish as main...",
+        git_clone::check_importable(&options.git_path)?.source,
         options.git_path.display()
     ));
     let history_started = Instant::now();
@@ -784,6 +785,10 @@ impl ConversionJob {
             shallow: !self.shallow.is_empty(),
             ..ImportReport::default()
         };
+        // The history's last commit is git's HEAD.
+        if let Some(head) = self.order.last() {
+            report.describe_git(&self.sync.to_thread_local(), *head, &self.order)?;
+        }
         if let Err(error) = self.convert(&sender, &mut report) {
             let _ = sender.blocking_send(Err(error));
         }

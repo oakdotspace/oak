@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::IsTerminal;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use dialoguer::Confirm;
 use oak_core::{Branch, MetadataKey, OakError, Result};
@@ -24,7 +24,7 @@ pub(crate) fn oak_dir_holds_repository(oak_dir: &Path) -> bool {
 /// Initialize a new local-only Oak repository.
 ///
 /// `interactive` controls the optional setup prompts (git-history import,
-/// `.oakignore`, `AGENTS.md`, `.git` cleanup). The caller decides — rather
+/// `AGENTS.md`). The caller decides — rather
 /// than this function probing the TTY itself — so in-process callers like
 /// tests can force a non-interactive init even when stdin happens to be a
 /// terminal. The real CLI passes `std::io::stdin().is_terminal()`.
@@ -48,6 +48,20 @@ fn remove_new_repository(oak_dir: &Path, oak_dir_existed: bool) {
     if !oak_dir_existed {
         let _ = fs::remove_dir(oak_dir);
     }
+}
+
+/// The git repository `path` is a subfolder of. A git repository in the home
+/// directory (dotfiles) isn't about the projects under it.
+fn enclosing_git_repository(path: &Path) -> Option<PathBuf> {
+    let path = crate::pathutil::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    path.ancestors()
+        .skip(1)
+        .take_while(|dir| {
+            !oak_dir_holds_repository(&dir.join(".oak"))
+                && crate::resolve::global_state_reason(dir).is_none()
+        })
+        .find(|dir| dir.join(".git").exists())
+        .map(Path::to_path_buf)
 }
 
 /// What `oak init` does with an existing `.git` directory in the target.
@@ -94,17 +108,46 @@ pub fn run_reporting(path: &Path, interactive: bool, git: GitHistory) -> Result<
         return Err(OakError::RepoAlreadyExists);
     }
 
-    // If we're inside an existing git working tree, offer to import its
+    // If this is a git working tree, offer to import its
     // history rather than starting from an empty oak repo. Same pipeline that
     // `oak clone <git-url>` uses — we just point it at the local work tree
     // instead of cloning first.
     let git_dir = path.join(".git");
     let import_git = if !git_dir.exists() {
-        if git == GitHistory::Import {
-            return Err(OakError::InvalidArgument(format!(
-                "--import-git: {} has no .git to import",
-                path.display()
-            )));
+        let around = enclosing_git_repository(path);
+        match (git, around) {
+            (GitHistory::Import, Some(root)) => {
+                return Err(OakError::InvalidArgument(format!(
+                    "--import-git: {} has no .git to import; it is inside the git repository at {}. Run `oak init --import-git` there.",
+                    path.display(),
+                    root.display()
+                )));
+            }
+            (GitHistory::Import, None) => {
+                return Err(OakError::InvalidArgument(format!(
+                    "--import-git: {} has no .git to import",
+                    path.display()
+                )));
+            }
+            (GitHistory::Ask, Some(root)) => {
+                let start_empty = interactive
+                    && Confirm::new()
+                        .with_prompt(format!(
+                            "This folder is inside the git repository at {}. Start an empty Oak repository here, without its history?",
+                            root.display()
+                        ))
+                        .default(false)
+                        .interact()
+                        .map_err(|e| OakError::Io(std::io::Error::other(e)))?;
+                if !start_empty {
+                    return Err(OakError::InvalidArgument(format!(
+                        "{} is inside the git repository at {}. Run `oak init --import-git` there to bring its history into Oak, or `oak init --no-import-git` here to start an empty repository.",
+                        path.display(),
+                        root.display()
+                    )));
+                }
+            }
+            (GitHistory::Ask, None) | (GitHistory::Skip, _) => {}
         }
         false
     } else {
@@ -127,9 +170,36 @@ pub fn run_reporting(path: &Path, interactive: bool, git: GitHistory) -> Result<
         }
     };
     // Read the git history before creating anything, so a repository Oak
-    // can't open (or a corrupt one) leaves no half-made `.oak/` behind.
+    // can't open (or a corrupt one) leaves no half-made `.oak/` behind. What
+    // git has checked out becomes `main`, so don't take a side branch or an
+    // old commit for it unasked.
     if import_git {
-        crate::commands::git_clone::check_importable(path)?;
+        let head = crate::commands::git_clone::check_importable(path)?;
+        if let Some(default) = &head.unexpected {
+            let expected = match default {
+                Some(name) => format!("not {name}"),
+                None => "not a branch".to_string(),
+            };
+            let import_anyway = interactive
+                && Confirm::new()
+                    .with_prompt(format!(
+                        "Git has {} checked out, {expected}. Import it as Oak's main?",
+                        head.source
+                    ))
+                    .default(false)
+                    .interact()
+                    .map_err(|e| OakError::Io(std::io::Error::other(e)))?;
+            if !import_anyway {
+                let switch = match default {
+                    Some(name) => format!("Run `git switch {name}`"),
+                    None => "Switch git to the branch you want".to_string(),
+                };
+                return Err(OakError::InvalidArgument(format!(
+                    "git has {} checked out, {expected}, and an import makes what is checked out Oak's main. Nothing was imported. {switch}, then run `oak init --import-git` again. To import {} as main, run it on a terminal and say yes.",
+                    head.source, head.source
+                )));
+            }
+        }
     }
 
     // Create .oak directory
@@ -198,16 +268,18 @@ pub fn run_reporting(path: &Path, interactive: bool, git: GitHistory) -> Result<
     };
     let imported = report.as_ref().map_or(0, |r| r.commits);
 
-    let quiet_stdout = !std::io::stdout().is_terminal();
+    // An import always says what it did.
+    let quiet_stdout = !import_git && !std::io::stdout().is_terminal();
 
     if !quiet_stdout {
         if imported > 0 {
             output::success(&format!(
-                "Initialized repository in {}{}{} with {} commit(s) imported from git",
+                "Initialized repository in {}{}{} with {} commit(s) from git {} as main",
                 output::colors::CYAN,
                 oak_dir.display(),
                 output::colors::RESET,
                 imported,
+                report.as_ref().map(|r| r.source()).unwrap_or_default(),
             ));
         } else {
             if import_git {
@@ -229,6 +301,13 @@ pub fn run_reporting(path: &Path, interactive: bool, git: GitHistory) -> Result<
     }
     if let Some(report) = &report {
         report.warn_about_skips();
+        // `.git` is the user's own, and may be all that holds this work.
+        output::info(&match report.not_imported() {
+            Some(left) => {
+                format!("Not imported: {left}. They are still in .git, which Oak leaves alone.")
+            }
+            None => "Your .git is still here. Oak no longer reads it.".to_string(),
+        });
     }
 
     // Offer to write an AGENTS.md so coding agents know this is an Oak repo.
@@ -255,36 +334,6 @@ pub fn run_reporting(path: &Path, interactive: bool, git: GitHistory) -> Result<
                     "Created AGENTS.md (+ CLAUDE.md import) with Oak context for AI coding agents",
                 );
             }
-        }
-    }
-
-    // Offer to remove the .git directory now that the history lives in oak.
-    // Only when we actually imported — if the user declined the import we
-    // leave .git alone because they likely still use it.
-    if imported > 0 && git_dir.exists() && interactive {
-        if !quiet_stdout {
-            output::blank();
-        }
-        let prompt = format!(
-            "Conversion complete. Would you like to clean up the temporary '{}' directory?",
-            git_dir.display()
-        );
-        let remove = Confirm::new()
-            .with_prompt(prompt)
-            .default(false)
-            .interact()
-            .map_err(|e| OakError::Io(std::io::Error::other(e)))?;
-        if remove {
-            fs::remove_dir_all(&git_dir)?;
-            if !quiet_stdout {
-                output::success(&format!("Removed {}", git_dir.display()));
-            }
-        } else if !quiet_stdout {
-            output::info(&format!(
-                "Left '{}' in place. You can delete it later with `rm -rf {}`.",
-                git_dir.display(),
-                git_dir.display()
-            ));
         }
     }
 

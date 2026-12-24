@@ -16,7 +16,14 @@ On **Windows** (x86_64, or Windows 11 on Arm), in PowerShell:
 irm https://oak.space/install.ps1 | iex
 ```
 
-The installer uses OpenSSH (`ssh-keygen -Y verify`) to verify the signed release manifest, then checks the binary against it before installing it at `~/.local/bin/oak` (`%USERPROFILE%\.local\bin\oak.exe` on Windows). If that directory isn't on your `PATH`, the installer prints the line to add; on Windows it adds it.
+The installer uses OpenSSH (`ssh-keygen -Y verify`) to verify the signed release manifest, then checks the binary against it before installing it at `~/.local/bin/oak` (`%USERPROFILE%\.local\bin\oak.exe` on Windows). If that directory isn't on your `PATH`, the installer prints the command that adds it to your shell's startup file; on Windows it adds it itself. If another `oak` comes first on your `PATH`, it says which.
+
+Minimal containers, such as the ones cloud agents run in, often come without `ssh-keygen`. The installer then stops and prints the command that installs it. On Debian or Ubuntu, a setup script that runs as root needs:
+
+```bash
+apt-get update && apt-get install -y openssh-client
+curl -fsSL https://oak.space/install | sh
+```
 
 | Installer variable | Effect |
 |---|---|
@@ -63,7 +70,7 @@ Every command that talks to a server takes `--server <URL>` (default `https://oa
 ## Keep it up to date
 
 ```bash
-oak upgrade
+oak upgrade          # asks first; --yes skips the question
 ```
 
 Upgrades verify the signed manifest inside Oak. For versions 0.107.0 through 0.123.0, run `oak upgrade` twice. The first upgrade installs 0.138.0, which can verify newer releases. For 0.106.0 and earlier, rerun the installer. Those versions still check GitHub. The CLI checks for a new version at most once a day and prints a one-line notice; `OAK_NO_UPDATE_CHECK=1` turns that off.
@@ -93,6 +100,6 @@ More in [agents](agents.md).
 
 ## Uninstall
 
-Delete the binary (`~/.local/bin/oak`, or `%USERPROFILE%\.local\bin\oak.exe`) and, to drop your login and other local state, `~/.config/oak/`. Each checkout keeps its Oak data in its own `.oak/` folder.
+Delete the binary (`~/.local/bin/oak`, or `%USERPROFILE%\.local\bin\oak.exe`) and, to drop your login and other local state, `~/.config/oak/`. If you used them, also delete the completion script (see [Shell completion](#shell-completion) for where it is), the skill (`~/.claude/skills/oak-vcs/`), and what an unfinished `oak import` left in your cache directory (`~/Library/Caches/oak` on macOS, `~/.cache/oak` on Linux). Take the `PATH` line out of your shell's startup file. Each checkout keeps its Oak data in its own `.oak/` folder.
 
 Next: [quickstart](quickstart.md).

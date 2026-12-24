@@ -341,3 +341,32 @@ fn sparse_remove_drops_one_prefix_and_refuses_to_empty_the_cone() {
     );
     assert_eq!(head_paths(root), ["docs/guide.md", "src/app.rs"]);
 }
+
+#[test]
+fn a_directory_with_no_files_is_pointed_out() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    init_repo(root);
+    write_file(root, "src/app.rs", "a\n");
+    write_file(root, "docs/guide.md", "b\n");
+    oak_cli::commands::commit::run(root).unwrap();
+
+    let sparse = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_oak"))
+            .arg("sparse")
+            .args(args)
+            .current_dir(root)
+            .env("OAK_NO_UPDATE_CHECK", "1")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stderr).unwrap()
+    };
+    let said = sparse(&["set", "src", "dosc"]);
+    assert!(said.contains("There are no files at 'dosc'"), "{said}");
+    assert!(!said.contains("'src'"), "{said}");
+    // Only what this command asked for.
+    let said = sparse(&["add", "docs"]);
+    assert!(!said.contains("There are no files"), "{said}");
+}

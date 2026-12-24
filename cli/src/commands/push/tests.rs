@@ -1287,3 +1287,42 @@ fn trees_over_the_batch_cap_split_into_batches() {
         "three trees exceed the test cap of two"
     );
 }
+
+/// Oak once committed the `.git` file of a submodule. The commit that did is
+/// named here, since the server refuses it without saying which one it was.
+#[test]
+fn a_commit_that_adds_a_git_file_is_named_before_anything_is_sent() {
+    let (_dir, repo) = temp_repo();
+    let blob_hash = repo.put_blob(b"gitdir: elsewhere\n".to_vec()).unwrap();
+    let file = ManifestEntry {
+        path: "vendor/sub/.git".to_string(),
+        blob_hash,
+        mode: FileMode::Regular,
+    };
+    let with = oak_core::Manifest::new(vec![file]);
+    let without = oak_core::Manifest::new(Vec::new());
+    let commit = |changes| {
+        Commit::with_timestamp(
+            "work".to_string(),
+            None,
+            None,
+            oak_core::Tree::empty_hash(),
+            "ada".to_string(),
+            None,
+            changes,
+            chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+        )
+        .unwrap()
+    };
+    let adds = commit(without.diff(&with));
+    let error = collect_planned_objects(&repo, &[&adds]).err().unwrap();
+    let said = error.to_string();
+    assert!(
+        said.contains(adds.hash.short()) && said.contains("vendor/sub/.git"),
+        "{said}"
+    );
+    // The commit that takes it out again is fine.
+    let removes = commit(with.diff(&without));
+    assert_eq!(removes.files.len(), 1);
+    collect_planned_objects(&repo, &[&removes]).unwrap();
+}

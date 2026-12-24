@@ -239,6 +239,31 @@ pub fn outside_view_error(paths: Vec<String>) -> OakError {
     }
 }
 
+/// Warn about each of `dirs` that holds no file at the checkout's head: most
+/// likely a typo. It stays checked out, so files can be added there.
+pub fn warn_about_empty_dirs(work_tree: &Path, dirs: &[String]) -> Result<()> {
+    let ctx = crate::resolve::resolve(work_tree)?;
+    let repo = SqliteRepository::open(&ctx.db_path()?)?;
+    let head = match repo.get_current_branch_name()? {
+        Some(branch) => repo.get_branch_head(&branch)?,
+        None => repo.get_head()?,
+    };
+    let Some(commit) = head.and_then(|head| repo.get_commit(&head).transpose()) else {
+        return Ok(());
+    };
+    let Some(manifest) = repo.get_manifest(&commit?.manifest_hash)? else {
+        return Ok(());
+    };
+    for dir in dirs {
+        if !manifest.entries.iter().any(|e| covers(dir, &e.path)) {
+            output::warning(&format!(
+                "There are no files at '{dir}'. If that's a typo, `oak sparse` changes what is checked out."
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Mark the checkout at `work_tree` as holding `view`, so every later command
 /// there sends it.
 pub fn record_view(work_tree: &Path, view: &ActiveView) -> Result<()> {
@@ -355,6 +380,13 @@ fn show_change(
         return show(work_tree, active, current, None, json);
     }
     let (view, changed) = change(rt, work_tree, repo, active, current, next.clone(), json)?;
+    let added: Vec<String> = next
+        .include()
+        .iter()
+        .filter(|dir| !current.include().contains(dir))
+        .cloned()
+        .collect();
+    warn_about_empty_dirs(work_tree, &added)?;
     show(work_tree, &view, &next, Some(changed), json)
 }
 

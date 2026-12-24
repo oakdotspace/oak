@@ -23,10 +23,10 @@
 ## Create or get a repo
 
 ### oak init [PATH] [--json] [--import-git | --no-import-git]
-Initialize a repo in the current (or given) directory. In a git checkout, `--import-git` imports history (working files stay untouched; diffs vs last git commit appear in `oak status`), `--no-import-git` starts empty beside it. Prompts on a TTY; exits `2` unattended until chosen. `--json` never prompts (`kind: init`, `path`, `branch`, `imported_commit_count`, `git_import: {skipped_paths, skipped_submodules, octopus_merge_count, shallow_git_history}`). Oak does not open plain `.git` repos directly; run `oak init --import-git`.
+Initialize a repo in the current (or given) directory. In a git checkout, `--import-git` imports history (working files stay untouched; diffs vs last git commit appear in `oak status`), `--no-import-git` starts empty beside it. Prompts on a TTY; exits `2` unattended until chosen, also in a subfolder of a git repo. The checked-out git branch becomes `main`: unless it is the default branch, unattended import exits `2` (`git switch` to it first). `.git` is never deleted. `--json` never prompts (`kind: init`, `path`, `branch`, `imported_commit_count`, `git_import: {skipped_paths, skipped_submodules, octopus_merge_count, shallow_git_history, git_branch, git_commit, not_imported: {branches, tag_count, stash_count}, lfs_pointers}`). Oak does not open plain `.git` repos directly; run `oak init --import-git`.
 
 ### oak clone [ORG/REPO] [DEST]
-Clone from the server (bare `repo` defaults to personal org; omitting repo opens an interactive picker, so always pass it unattended). A git URL imports git history into Oak.
+Clone from the server (bare `repo` defaults to personal org; omitting repo opens an interactive picker, so always pass it unattended). A git URL, or a path to a local git repo (`./dir`), imports git history into Oak; the flags below are refused with one.
 - `--branch NAME` — select open remote branch (bound directly on capable servers; legacy servers clone then fetch).
 - `--expected-head FULL` — with `--branch` or `--detached` (pins `main`), server must prove exact open head before creating DEST; never falls back/retries at another head. Combine with `--shallow` independently.
 - `--shallow` — newest commit only on selected branch; complete working tree, narrower local history/proof/recovery scope.

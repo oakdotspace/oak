@@ -195,8 +195,15 @@ impl IgnorePatterns {
         if path.starts_with(".oak") || path_str.contains("/.oak/") {
             return true;
         }
-        // Always ignore .git directory
-        if path.starts_with(".git") || path_str.contains("/.git/") {
+        // Always ignore `.git`: git's directory, or the file that stands in for
+        // it in a submodule or a linked worktree.
+        if path.starts_with(".git")
+            || path_str.contains("/.git/")
+            || path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| crate::tree::is_metadata_dir_component(name, ".git"))
+        {
             return true;
         }
         if path
@@ -297,6 +304,11 @@ mod tests {
         let patterns = IgnorePatterns::empty(temp.path());
         assert!(patterns.is_ignored(Path::new(".git"), true));
         assert!(patterns.is_ignored(Path::new(".git/config"), false));
+        // The file a submodule or a linked worktree has in its place.
+        assert!(patterns.is_ignored(Path::new(".git"), false));
+        assert!(patterns.is_ignored(Path::new("vendor/sub/.git"), false));
+        assert!(patterns.is_ignored(Path::new("vendor/sub/.GIT"), false));
+        assert!(!patterns.is_ignored(Path::new("vendor/sub/.gitmodules"), false));
     }
 
     #[test]

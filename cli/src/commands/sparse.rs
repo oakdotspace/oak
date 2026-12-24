@@ -281,6 +281,16 @@ fn apply_cone(
     update.finish();
 
     report_change(current, &next);
+    if let Some(cone) = &next {
+        let before = current.as_ref().map(|c| c.prefixes()).unwrap_or_default();
+        let added: Vec<String> = cone
+            .prefixes()
+            .iter()
+            .filter(|dir| !before.contains(dir))
+            .cloned()
+            .collect();
+        super::view::warn_about_empty_dirs(root, &added)?;
+    }
     if !removed.is_empty() {
         output::info(&format!(
             "Removed {} file(s) now outside the cone.",

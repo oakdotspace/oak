@@ -30,6 +30,44 @@ pub fn looks_like_git_url(s: &str) -> bool {
         || s.starts_with("http://bitbucket.org/")
 }
 
+/// What `git clone` should be given for `name`, when it names a git
+/// repository rather than an Oak one: a git URL, a `github.com/…` address
+/// without its scheme, or a local folder holding a git repository.
+/// `ORG/REPO` always means Oak, whatever folders are here.
+pub fn git_source(name: &str, cwd: &Path) -> Option<String> {
+    if let Some(folder) = local_git_repository(name, cwd) {
+        return Some(folder);
+    }
+    if ["github.com/", "gitlab.com/", "bitbucket.org/"]
+        .iter()
+        .any(|host| name.starts_with(host))
+    {
+        return Some(format!("https://{name}"));
+    }
+    (name.starts_with("file://") || looks_like_git_url(name)).then(|| name.to_string())
+}
+
+fn local_git_repository(name: &str, cwd: &Path) -> Option<String> {
+    let is_path = name.contains('/') || (cfg!(windows) && name.contains('\\'));
+    if !is_path || super::parse_owner_repo(name).is_ok() {
+        return None;
+    }
+    let mut folder = crate::pathutil::canonicalize(cwd.join(name)).ok()?;
+    if folder.file_name().is_some_and(|leaf| leaf == ".git") {
+        folder.pop();
+    }
+    let bare = folder.join("HEAD").is_file() && folder.join("objects").is_dir();
+    if !bare && !folder.join(".git").exists() {
+        return None;
+    }
+    let folder = folder.to_str()?;
+    Some(if cfg!(windows) {
+        folder.replace('\\', "/")
+    } else {
+        folder.to_string()
+    })
+}
+
 /// Pull the leaf repo name from a git URL, stripping any trailing `.git`.
 /// Examples:
 ///   `git@github.com:user/repo.git`     -> `repo`
@@ -37,6 +75,8 @@ pub fn looks_like_git_url(s: &str) -> bool {
 ///   `https://github.com/user/repo`     -> `repo`
 pub(crate) fn derive_dest_dir_from_git_url(url: &str) -> String {
     let trimmed = url.trim_end_matches('/');
+    // `…/repo/.git` is the repository of `repo`.
+    let trimmed = trimmed.strip_suffix("/.git").unwrap_or(trimmed);
     let leaf = trimmed.rsplit(['/', ':']).next().unwrap_or(trimmed);
     leaf.strip_suffix(".git").unwrap_or(leaf).to_string()
 }
@@ -161,8 +201,9 @@ pub fn run(url: &str, dest: Option<PathBuf>, cwd: &Path) -> Result<()> {
         output::info("Git repository has no commits; oak repo initialized empty.");
     } else {
         output::success(&format!(
-            "Imported {} commit(s) from git into oak",
-            report.commits
+            "Imported {} commit(s) from git {} as main",
+            report.commits,
+            report.source()
         ));
     }
     output::item(&format!(
@@ -574,6 +615,17 @@ fn stopped_import_error(error: OakError, full_dest: &Path, resume_command: &str)
 pub struct ImportReport {
     /// Commits replayed onto `main`.
     pub commits: usize,
+    /// The git branch that became `main` (`None` when HEAD was detached).
+    pub git_branch: Option<String>,
+    /// The git commit that became `main`'s head.
+    pub git_commit: Option<String>,
+    /// Local git branches with commits that weren't imported.
+    pub other_branches: Vec<String>,
+    /// Tags and stash entries, which are never imported.
+    pub tags: usize,
+    pub stashes: usize,
+    /// Files of the imported tip that are Git LFS pointers.
+    pub lfs_pointers: Vec<String>,
     /// Paths Oak can't track (see [`untrackable_reason`]), each with why.
     /// Keyed by the first place each one was seen.
     pub skipped_paths: BTreeMap<String, &'static str>,
@@ -596,6 +648,69 @@ pub struct ImportReport {
 }
 
 impl ImportReport {
+    /// What became `main`: `branch wip`, or `commit 1a2b3c4d`.
+    pub fn source(&self) -> String {
+        describe_head(self.git_branch.as_deref(), self.git_commit.as_deref())
+    }
+
+    /// What the git repository holds that wasn't imported, as a list for a
+    /// sentence, or `None` when that is nothing.
+    pub fn not_imported(&self) -> Option<String> {
+        const SHOWN: usize = 10;
+        let mut left = Vec::new();
+        if !self.other_branches.is_empty() {
+            let mut names = self.other_branches[..self.other_branches.len().min(SHOWN)].join(", ");
+            if self.other_branches.len() > SHOWN {
+                names.push_str(&format!(" and {} more", self.other_branches.len() - SHOWN));
+            }
+            left.push(format!("branches with other commits ({names})"));
+        }
+        if self.tags > 0 {
+            left.push(format!("{} tag(s)", self.tags));
+        }
+        if self.stashes > 0 {
+            left.push(format!("{} stash(es)", self.stashes));
+        }
+        (!left.is_empty()).then(|| left.join(", "))
+    }
+
+    /// Record which commit became `main`, and what of the git repository
+    /// besides `imported` stays behind.
+    pub(crate) fn describe_git(
+        &mut self,
+        git: &gix::Repository,
+        head: ObjectId,
+        imported: &[ObjectId],
+    ) -> Result<()> {
+        fn err(e: impl std::fmt::Display) -> OakError {
+            OakError::Git(e.to_string())
+        }
+        let imported: HashSet<&ObjectId> = imported.iter().collect();
+        self.git_branch = head_branch(git)?;
+        self.git_commit = Some(head.to_string());
+        let refs = git.references().map_err(err)?;
+        for branch in refs.local_branches().map_err(err)? {
+            // A broken ref holds nothing to list, and isn't worth failing for.
+            let Ok(branch) = branch else { continue };
+            let name = branch.name().shorten().to_string();
+            let here = branch
+                .into_fully_peeled_id()
+                .is_ok_and(|id| imported.contains(&id.detach()));
+            if !here {
+                self.other_branches.push(name);
+            }
+        }
+        self.tags = refs.tags().map_err(err)?.count();
+        if let Some(stash) = git.try_find_reference("refs/stash").map_err(err)? {
+            self.stashes = match stash.log_iter().all() {
+                Ok(Some(entries)) => entries.count().max(1),
+                _ => 1,
+            };
+        }
+        self.lfs_pointers = lfs_pointers(git, head)?;
+        Ok(())
+    }
+
     /// Print what was left out, if anything, as warnings.
     pub fn warn_about_skips(&self) {
         const SHOWN: usize = 10;
@@ -621,6 +736,13 @@ impl ImportReport {
                     .cloned()
                     .collect::<Vec<_>>()
                     .join(", ")
+            ));
+        }
+        if !self.lfs_pointers.is_empty() {
+            output::warning(&format!(
+                "{} file(s) are Git LFS pointers in this history, not their content (see `oak docs git`): {}",
+                self.lfs_pointers.len(),
+                self.lfs_pointers[..self.lfs_pointers.len().min(SHOWN)].join(", ")
             ));
         }
         if self.octopus_merges > 0 {
@@ -662,6 +784,14 @@ impl ImportReport {
             "octopus_only_commit_count": self.octopus_only_commits,
             "shallow_git_history": self.shallow,
             "checked_out_file_count": self.checked_out_files,
+            "git_branch": self.git_branch,
+            "git_commit": self.git_commit,
+            "not_imported": {
+                "branches": self.other_branches,
+                "tag_count": self.tags,
+                "stash_count": self.stashes,
+            },
+            "lfs_pointers": self.lfs_pointers,
         })
     }
 }
@@ -740,13 +870,146 @@ pub(crate) fn write_files_git_never_checked_out(
     Ok(written)
 }
 
-/// Open the git repository at `work_tree` and resolve its HEAD, so an import
+fn describe_head(branch: Option<&str>, commit: Option<&str>) -> String {
+    match (branch, commit) {
+        (Some(branch), _) => format!("branch {branch}"),
+        (None, Some(commit)) => format!("commit {}", &commit[..commit.len().min(12)]),
+        (None, None) => "HEAD".to_string(),
+    }
+}
+
+/// The branch git has checked out, or `None` when HEAD is detached.
+fn head_branch(git: &gix::Repository) -> Result<Option<String>> {
+    let head = git.head().map_err(|e| OakError::Git(e.to_string()))?;
+    Ok(head.referent_name().map(|name| name.shorten().to_string()))
+}
+
+/// What git has checked out, which an import turns into `main`.
+pub(crate) struct GitHead {
+    /// `branch wip`, or `commit 1a2b3c4d` when HEAD is detached.
+    pub source: String,
+    /// Set when that isn't what someone would expect `main` to be: the
+    /// branch they more likely mean, or `None` if there's no telling.
+    pub unexpected: Option<Option<String>>,
+}
+
+/// Open the git repository at `work_tree` and read its HEAD, so an import
 /// that can't start fails before anything is created.
-pub(crate) fn check_importable(work_tree: &Path) -> Result<()> {
+///
+/// The expected `main` is the branch `origin` calls its default, or without
+/// one, `main` or `master`. HEAD is as good when it's at the same commit.
+/// `origin/HEAD` is written once, at clone time, so it can name a branch the
+/// remote has since renamed; it doesn't count once that one is gone.
+pub(crate) fn check_importable(work_tree: &Path) -> Result<GitHead> {
+    fn err(e: impl std::fmt::Display) -> OakError {
+        OakError::Git(e.to_string())
+    }
     let git = open_git(work_tree)?;
-    git.head()
+    let head = git
+        .head()
         .map_err(|e| OakError::Git(format!("can't read HEAD of {}: {e}", work_tree.display())))?;
-    Ok(())
+    let id = head.id().map(|id| id.detach());
+    let branch = head_branch(&git)?;
+    let source = describe_head(branch.as_deref(), id.map(|id| id.to_string()).as_deref());
+
+    const ORIGIN: &str = "refs/remotes/origin/";
+    let origin_default = git
+        .try_find_reference(&format!("{ORIGIN}HEAD"))
+        .map_err(err)?
+        .and_then(|reference| match reference.target() {
+            gix::refs::TargetRef::Symbolic(name) => name
+                .as_bstr()
+                .to_string()
+                .strip_prefix(ORIGIN)
+                .map(str::to_string),
+            gix::refs::TargetRef::Object(_) => None,
+        })
+        .filter(|name| {
+            matches!(
+                git.try_find_reference(&format!("{ORIGIN}{name}")),
+                Ok(Some(_))
+            )
+        });
+    let default = match origin_default {
+        Some(name) => Some(name),
+        None if matches!(branch.as_deref(), Some("main" | "master")) => branch.clone(),
+        None => {
+            let mut found = None;
+            for name in ["main", "master"] {
+                let reference = git
+                    .try_find_reference(&format!("refs/heads/{name}"))
+                    .map_err(err)?;
+                if reference.is_some() {
+                    found = Some(name.to_string());
+                    break;
+                }
+            }
+            found
+        }
+    };
+    let expected = match &default {
+        None => branch.is_some(),
+        Some(name) if branch.as_ref() == Some(name) => true,
+        Some(name) => {
+            let mut same = false;
+            for full in [format!("refs/heads/{name}"), format!("{ORIGIN}{name}")] {
+                if let Some(reference) = git.try_find_reference(&full).map_err(err)? {
+                    same = reference
+                        .into_fully_peeled_id()
+                        .is_ok_and(|tip| id == Some(tip.detach()));
+                    break;
+                }
+            }
+            same
+        }
+    };
+    Ok(GitHead {
+        source,
+        unexpected: (!expected).then_some(default),
+    })
+}
+
+/// The files at `commit` that are Git LFS pointers, sorted. Only looked for
+/// when a `.gitattributes` there sends files through LFS.
+fn lfs_pointers(git: &gix::Repository, commit: ObjectId) -> Result<Vec<String>> {
+    const POINTER: &[u8] = b"version https://git-lfs.github.com/spec/";
+    /// Git LFS keeps its pointers under this size.
+    const MAX_POINTER_BYTES: u64 = 1024;
+    fn err(e: impl std::fmt::Display) -> OakError {
+        OakError::Git(e.to_string())
+    }
+    let read = |id: ObjectId| git.find_object(id).map_err(err).map(|o| o.detach().data);
+    let tree = git.find_commit(commit).map_err(err)?.tree().map_err(err)?;
+    let files: Vec<_> = tree
+        .traverse()
+        .breadthfirst
+        .files()
+        .map_err(err)?
+        .into_iter()
+        .filter(|file| file.mode.is_blob())
+        .collect();
+    let mut uses_lfs = false;
+    for file in &files {
+        let name: &[u8] = &file.filepath;
+        if name == b".gitattributes" || name.ends_with(b"/.gitattributes") {
+            uses_lfs = String::from_utf8_lossy(&read(file.oid)?).contains("filter=lfs");
+            if uses_lfs {
+                break;
+            }
+        }
+    }
+    if !uses_lfs {
+        return Ok(Vec::new());
+    }
+    let mut pointers = Vec::new();
+    for file in &files {
+        let size = git.find_header(file.oid).map_err(err)?.size();
+        if size < MAX_POINTER_BYTES && read(file.oid)?.starts_with(POINTER) {
+            pointers.push(file.filepath.to_string());
+        }
+    }
+    pointers.sort();
+    Ok(pointers)
 }
 
 pub(crate) fn open_git(work_tree: &Path) -> Result<gix::Repository> {
@@ -867,6 +1130,7 @@ pub(crate) fn convert_history(
     }
 
     report.commits = ordered.len();
+    report.describe_git(&git, head_id, &ordered)?;
     Ok(report)
 }
 
@@ -1588,6 +1852,27 @@ mod tests {
             .status()
             .expect("run git");
         assert!(status.success(), "git {args:?} failed");
+    }
+
+    #[test]
+    fn a_git_source_is_a_url_or_a_folder_but_never_an_oak_spec() {
+        let tmp = tempfile::tempdir().unwrap();
+        // `acme/web` is an Oak repository even beside a folder of that name.
+        fs::create_dir_all(tmp.path().join("acme/web/.git")).unwrap();
+        for name in ["acme/web", "web", "https://oak.space/acme/web", "../nope"] {
+            assert_eq!(git_source(name, tmp.path()), None, "{name}");
+        }
+        for (name, source) in [
+            ("github.com/acme/web", "https://github.com/acme/web"),
+            ("file:///srv/web", "file:///srv/web"),
+            ("git@example.com:web", "git@example.com:web"),
+        ] {
+            assert_eq!(git_source(name, tmp.path()).as_deref(), Some(source));
+        }
+        let folder = git_source("./acme/web", tmp.path()).unwrap();
+        assert_eq!(derive_dest_dir_from_git_url(&folder), "web");
+        assert_eq!(git_source("./acme/web/.git", tmp.path()), Some(folder));
+        assert_eq!(derive_dest_dir_from_git_url("file:///srv/web/.git"), "web");
     }
 
     #[test]

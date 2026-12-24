@@ -497,6 +497,185 @@ fn import_git_needs_a_git_repository() {
     assert!(!dir.join(".oak").exists());
 }
 
+/// A git repository at `name` with one commit on `main`.
+fn one_commit_repo(sb: &Sandbox, name: &str) -> PathBuf {
+    let dir = sb.path(name);
+    fs::create_dir_all(&dir).unwrap();
+    sb.git(&dir, &["init", "-q"]);
+    commit_file(sb, &dir, "a.txt", "a\n");
+    dir
+}
+
+fn commit_file(sb: &Sandbox, dir: &Path, path: &str, content: &str) {
+    write(dir, path, content);
+    sb.git(dir, &["add", "-A"]);
+    sb.git(dir, &["commit", "-q", "-m", path]);
+}
+
+/// What `oak` printed, after checking how it exited.
+fn said(out: &Output, code: i32) -> String {
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.status.code(), Some(code), "{said}");
+    said
+}
+
+#[test]
+fn an_import_lists_what_stays_in_git_and_leaves_it_there() {
+    let sb = Sandbox::new();
+    let dir = one_commit_repo(&sb, "repo");
+    sb.git(&dir, &["tag", "v1"]);
+    sb.git(&dir, &["branch", "merged"]);
+    sb.git(&dir, &["switch", "-q", "-c", "wip"]);
+    commit_file(&sb, &dir, "wip.txt", "wip\n");
+    write(&dir, "wip.txt", "later\n");
+    sb.git(&dir, &["stash", "-q"]);
+    sb.git(&dir, &["switch", "-q", "main"]);
+
+    // Piped, so an agent reads the same thing a person does.
+    let text = said(&sb.oak(&dir, &["init", "--import-git"]), 0);
+    assert!(
+        text.contains("1 commit(s) from git branch main as main"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Not imported: branches with other commits (wip), 1 tag(s), 1 stash(es)."),
+        "{text}"
+    );
+    assert_eq!(sb.git(&dir, &["stash", "list"]).lines().count(), 1);
+
+    fs::remove_dir_all(dir.join(".oak")).unwrap();
+    let receipt = sb.oak_json(&dir, &["init", "--import-git", "--json"]);
+    let import = &receipt["git_import"];
+    assert_eq!(import["git_branch"], "main");
+    assert_eq!(import["git_commit"], sb.git(&dir, &["rev-parse", "HEAD"]));
+    assert_eq!(
+        import["not_imported"],
+        serde_json::json!({"branches": ["wip"], "tag_count": 1, "stash_count": 1})
+    );
+}
+
+/// What git has checked out becomes `main`, so a side branch or an old
+/// commit isn't taken for it unasked.
+#[test]
+fn an_import_refuses_a_checkout_that_isnt_the_default_branch() {
+    let sb = Sandbox::new();
+    let dir = one_commit_repo(&sb, "repo");
+    // At the same commit there is nothing to mix up.
+    sb.git(&dir, &["switch", "-q", "-c", "wip"]);
+    sb.oak_json(&dir, &["init", "--import-git", "--json"]);
+    fs::remove_dir_all(dir.join(".oak")).unwrap();
+
+    commit_file(&sb, &dir, "wip.txt", "wip\n");
+    let refused = |dir: &Path, what: &str| {
+        let text = said(&sb.oak(dir, &["init", "--import-git"]), 2);
+        assert!(text.contains(what), "{text}");
+        assert!(!dir.join(".oak").exists(), "nothing created");
+    };
+    refused(&dir, "branch wip checked out, not main");
+    sb.git(&dir, &["switch", "-q", "main"]);
+    commit_file(&sb, &dir, "b.txt", "b\n");
+    sb.git(&dir, &["switch", "-q", "--detach", "HEAD~1"]);
+    refused(&dir, "checked out, not main");
+
+    // A clone knows its remote's default branch, whatever it's called.
+    sb.git(&dir, &["switch", "-q", "wip"]);
+    let clone = sb.path("clone");
+    sb.git(
+        sb.temp.path(),
+        &[
+            "clone",
+            "-q",
+            dir.to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ],
+    );
+    sb.git(&clone, &["switch", "-q", "main"]);
+    refused(&clone, "branch main checked out, not wip");
+    sb.git(&clone, &["switch", "-q", "wip"]);
+    let receipt = sb.oak_json(&clone, &["init", "--import-git", "--json"]);
+    assert_eq!(receipt["git_import"]["git_branch"], "wip");
+    fs::remove_dir_all(clone.join(".oak")).unwrap();
+
+    // Until the remote renames it, and the old name is pruned.
+    sb.git(&clone, &["switch", "-q", "main"]);
+    sb.git(&clone, &["update-ref", "-d", "refs/remotes/origin/wip"]);
+    sb.oak_json(&clone, &["init", "--import-git", "--json"]);
+}
+
+#[test]
+fn init_in_a_folder_of_a_git_repository_names_the_repository() {
+    let sb = Sandbox::new();
+    let dir = one_commit_repo(&sb, "repo");
+    let sub = dir.join("src");
+    fs::create_dir_all(&sub).unwrap();
+    let root = dir.canonicalize().unwrap().display().to_string();
+    for args in [&["init"][..], &["init", "--import-git"]] {
+        let text = said(&sb.oak(&sub, args), 2);
+        assert!(
+            text.contains(&format!("inside the git repository at {root}")),
+            "{text}"
+        );
+        assert!(!sub.join(".oak").exists(), "nothing created");
+    }
+    sb.oak_json(&sub, &["init", "--no-import-git", "--json"]);
+
+    // Dotfiles kept in git in the home directory say nothing about projects.
+    sb.git(&sb.home(), &["init", "-q"]);
+    let project = sb.home().join("project");
+    fs::create_dir_all(&project).unwrap();
+    sb.oak_json(&project, &["init", "--json"]);
+}
+
+/// A submodule or a linked worktree has a `.git` file, which no tree holds.
+#[test]
+fn a_submodules_git_file_is_never_committed() {
+    let sb = Sandbox::new();
+    let dir = one_commit_repo(&sb, "repo");
+    sb.oak_json(&dir, &["init", "--import-git", "--json"]);
+    write(&dir, "vendor/sub/.git", "gitdir: ../../.git/modules/sub\n");
+    write(&dir, "vendor/sub/s.txt", "s\n");
+    assert_eq!(
+        status_changes(&sb, &dir)
+            .iter()
+            .map(|(path, _)| path.as_str())
+            .collect::<Vec<_>>(),
+        ["vendor/sub/s.txt"]
+    );
+    sb.oak_ok(&dir, &["commit"]);
+    let out = sb.path("out");
+    sb.oak_ok(&dir, &["export", out.to_str().unwrap()]);
+    assert!(out.join("vendor/sub/s.txt").exists());
+}
+
+#[test]
+fn git_lfs_pointers_are_reported() {
+    let sb = Sandbox::new();
+    let dir = one_commit_repo(&sb, "repo");
+    write(&dir, "art/.gitattributes", "*.bin filter=lfs -text\n");
+    let pointer = format!(
+        "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 12345\n",
+        "4d".repeat(32)
+    );
+    write(&dir, "art/big.bin", &pointer);
+    write(&dir, "art/small.txt", "small\n");
+    // Stored as it is, whether or not git-lfs is installed here.
+    sb.git(&dir, &["-c", "filter.lfs.clean=cat", "add", "-A"]);
+    sb.git(&dir, &["commit", "-q", "-m", "lfs"]);
+
+    let out = sb.oak(&dir, &["init", "--import-git", "--json"]);
+    let text = said(&out, 0);
+    assert!(text.contains("1 file(s) are Git LFS pointers"), "{text}");
+    let receipt: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        receipt["git_import"]["lfs_pointers"],
+        serde_json::json!(["art/big.bin"])
+    );
+}
+
 #[test]
 fn importing_an_empty_git_repository_makes_an_empty_oak_repository() {
     let sb = Sandbox::new();
@@ -647,6 +826,38 @@ fn clone_imports_a_git_url() {
         &["export", out.to_str().unwrap(), "--git-branch", "main"],
     );
     assert_eq!(git_log(&sb, &out), git_log(&sb, &source));
+}
+
+/// A local git folder is cloned from its path, or from its `.git`, and
+/// flags that would be ignored are refused.
+#[test]
+fn clone_takes_a_local_git_folder() {
+    let sb = Sandbox::new();
+    one_commit_repo(&sb, "source");
+    let here = sb.path("here");
+    fs::create_dir_all(&here).unwrap();
+    for (name, dest) in [("../source", "source"), ("../source/.git", "again")] {
+        let mut args = vec!["clone", name];
+        if dest == "again" {
+            args.push(dest);
+        }
+        let text = said(&sb.oak(&here, &args), 0);
+        assert!(text.contains("from git branch main as main"), "{text}");
+        assert!(here.join(dest).join("a.txt").exists());
+    }
+    for flag in [
+        &["--shallow"][..],
+        &["--server", "http://127.0.0.1:9"],
+        &["--allow-legacy-scope"],
+    ] {
+        let args = [&["clone", "../source", "third"][..], flag].concat();
+        let text = said(&sb.oak(&here, &args), 2);
+        assert!(
+            text.contains("only supported for Oak repositories"),
+            "{text}"
+        );
+    }
+    assert!(!here.join("third").exists());
 }
 
 /// Oak's own history (checkpoints with no message, deletes, mode changes)

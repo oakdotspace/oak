@@ -38,7 +38,7 @@ Most commands take `--json` for machine-readable output. Environment variables a
 oak init [PATH] [--json] [--import-git | --no-import-git]
 ```
 
-Create a repository in `PATH` (default: the current directory) and put you on a personal branch parented onto `main`. `--json` prints one receipt and never prompts. On a terminal it offers to import an existing `.git` history and to write an `AGENTS.md` for coding agents. Without a terminal, a directory with a `.git` needs `--import-git` (bring the history over, see [Git import](git.md)) or `--no-import-git` (start empty beside it). Refuses to run in your home directory.
+Create a repository in `PATH` (default: the current directory) and put you on a personal branch parented onto `main`. `--json` prints one receipt and never prompts. On a terminal it offers to import an existing `.git` history and to write an `AGENTS.md` for coding agents. Without a terminal, a directory with a `.git`, or inside a Git repository, needs `--import-git` (bring the history over, see [Git import](git.md)) or `--no-import-git` (start empty beside it). What Git has checked out becomes `main`; if that isn't its default branch, Oak asks first, or refuses without a terminal. Refuses to run in your home directory.
 
 ### oak clone
 
@@ -46,14 +46,14 @@ Create a repository in `PATH` (default: the current directory) and put you on a 
 oak clone [ORG/REPO | GIT-URL] [DEST]
 ```
 
-Clone a repository and put you on a personal branch. A clone takes `main`'s history and the branch it checks out; other branches are fetched when you switch to them. With no argument, pick from a list. A bare `REPO` means your personal organization. A git URL is imported instead; see [git](git.md).
+Clone a repository and put you on a personal branch. A clone takes `main`'s history and the branch it checks out; other branches are fetched when you switch to them. With no argument, pick from a list. A bare `REPO` means your personal organization. A git URL, or a path to a local git repository, is imported instead; see [git](git.md).
 
 | Flag | Effect |
 |---|---|
 | `--branch <NAME>` | Switch to this remote branch after cloning. |
 | `--expected-head <HASH>` | With `--branch`: fail unless the branch is open at exactly this commit. |
 | `--shallow` | Only the newest commit on the selected branch (`main` by default). |
-| `--path <PREFIX>` | Only these directories. Repeatable or comma-separated. The other directories aren't in the tree at all. `--path /` takes everything. See [Sparse clones](sparse-clones.md). |
+| `--path <PREFIX>` | Only these directories. Repeatable or comma-separated. The other directories aren't in the tree at all. `--path /` takes everything. A directory with no files gets a warning. See [Sparse clones](sparse-clones.md). |
 | `--detached` | Check out `main`'s head with no personal branch. |
 | `--from <CHECKOUT>` | Reuse content from another local checkout of the same repo. |
 | `--json` | Print a machine-readable receipt. |
