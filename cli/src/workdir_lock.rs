@@ -1,5 +1,5 @@
 use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -10,9 +10,31 @@ use oak_core::{OakError, Result};
 /// CLI write operations (commit, reset, restore, merge, pull) from
 /// corrupting repository state.
 ///
-/// The lock is released automatically when the guard is dropped.
+/// The lock is released automatically when the guard is dropped, and by the
+/// operating system when the process dies, however it dies.
+///
+/// It is two locks, taken in this order and released in the other:
+///
+/// 1. An OS advisory lock (`File::try_lock`: flock on Unix, LockFileEx on
+///    Windows) on `wdlock.held`, a file that is never deleted. This is what
+///    clients with this code exclude each other by.
+/// 2. `wdlock`, a file created exclusively that holds the owner's pid. It is
+///    all that clients up to 0.139 know, and what excludes them and is
+///    excluded by them: whoever creates the file has the lock, and they take
+///    it over only once that pid is gone.
+///
+/// A killed owner leaves `wdlock` behind. Whoever gets the OS lock next knows
+/// that the client that held it last is gone, whatever its pid names now, so
+/// before creating `wdlock` each client notes in `wdlock.held` which file it
+/// is about to create (see [`HeldLock`]), and the next one deletes exactly
+/// that file. A `wdlock` that isn't the noted one is an older client's, and is
+/// judged by its pid as those clients judge it ([`reap_if_owner_dead`]).
+///
+/// Where the file system has no advisory locks, the second lock works alone.
 pub struct WorkdirLock {
     lock_path: PathBuf,
+    /// Let go of after [`Drop`] has removed the lock file.
+    _held: Option<HeldLock>,
 }
 
 impl WorkdirLock {
@@ -64,24 +86,18 @@ impl WorkdirLock {
     fn acquire_inner(oak_dir: &Path, recovery: bool) -> Result<Self> {
         fs::create_dir_all(oak_dir)?;
         let lock_path = oak_dir.join("wdlock");
-        let pid = std::process::id();
+        let mut held = HeldLock::try_acquire(&lock_path)?;
+        if let Some(held) = &mut held {
+            held.remove_leftover(&lock_path)?;
+        }
 
         loop {
-            match while_being_deleted(|| {
-                OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&lock_path)
-            }) {
-                Ok(mut file) => {
-                    // Not synced: the owner's pid means nothing after a
-                    // power loss, and a lock file that survives one with or
-                    // without it is reaped (see `stale_lock_snapshot`).
-                    if let Err(e) = write!(file, "{pid}") {
-                        let _ = fs::remove_file(&lock_path);
-                        return Err(OakError::Io(e));
-                    }
-                    let lock = WorkdirLock { lock_path };
+            match create_lock_file(&lock_path, held.as_mut()) {
+                Ok(()) => {
+                    let lock = WorkdirLock {
+                        lock_path,
+                        _held: held,
+                    };
                     if !recovery {
                         crate::commands::switch::ensure_no_pending(oak_dir)?;
                         // Nothing may read or rewrite a tree an interrupted
@@ -133,6 +149,141 @@ impl WorkdirLock {
             }
         }
     }
+}
+
+/// Create `lock_path` holding this process's pid, or fail with
+/// `AlreadyExists`.
+///
+/// With the OS lock held, the file appears with the pid already in it: written
+/// under another name first, then hard-linked into place. A process killed at
+/// any point then leaves either no lock file or one naming it, never an empty
+/// one that says nothing about its owner.
+fn create_lock_file(lock_path: &Path, held: Option<&mut HeldLock>) -> std::io::Result<()> {
+    if let Some(held) = held {
+        match held.link_lock_file(lock_path) {
+            Err(e) if e.kind() != ErrorKind::AlreadyExists => {}
+            done => return done,
+        }
+        // No hard links here (exFAT, some network shares).
+    }
+    let mut file = while_being_deleted(|| {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(lock_path)
+    })?;
+    // Not synced: the owner's pid means nothing after a power loss, and a
+    // lock file that survives one with or without it is reaped (see
+    // `stale_lock_snapshot`).
+    if let Err(e) = write!(file, "{}", std::process::id()) {
+        let _ = fs::remove_file(lock_path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// The OS lock on `<lock>.held`, released when dropped or when the process
+/// dies.
+///
+/// The file holds a note naming the lock file its last holder created:
+/// `<pid> <modification time in ns>`. The note is written before the lock file
+/// appears, so there is no moment to be killed in that leaves a lock file
+/// without it.
+struct HeldLock {
+    file: fs::File,
+}
+
+impl HeldLock {
+    /// `None` where it can't be used: no advisory locks on this file system,
+    /// or a file this user can't open. An error is another holder.
+    fn try_acquire(lock_path: &Path) -> Result<Option<Self>> {
+        let path = sibling(lock_path, ".held");
+        // Another user's file can still be locked, only not written to.
+        let Ok(file) = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .or_else(|_| fs::File::open(&path))
+        else {
+            return Ok(None);
+        };
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self { file })),
+            Err(fs::TryLockError::WouldBlock) => Err(OakError::RepoLocked),
+            Err(fs::TryLockError::Error(_)) => Ok(None),
+        }
+    }
+
+    /// Whether `snapshot` is the lock file the last holder created.
+    fn noted(&mut self, snapshot: &LockSnapshot) -> bool {
+        let mut note = String::new();
+        let read = self
+            .file
+            .seek(SeekFrom::Start(0))
+            .and_then(|_| self.file.read_to_string(&mut note));
+        read.is_ok()
+            && snapshot
+                .modified
+                .is_some_and(|modified| note == lock_file_note(snapshot.contents.trim(), modified))
+    }
+
+    /// Delete the lock file the last holder left. This process has the OS
+    /// lock now, so that holder is gone.
+    fn remove_leftover(&mut self, lock_path: &Path) -> Result<()> {
+        let leftover = match lock_snapshot(lock_path)? {
+            Some(snapshot) if self.noted(&snapshot) => snapshot,
+            _ => return Ok(()),
+        };
+        // An older client may be taking it over at this moment.
+        if let Some(_reaper) = ReaperMutex::try_acquire(lock_path) {
+            remove_if_unchanged(lock_path, &leftover)?;
+        }
+        Ok(())
+    }
+
+    fn link_lock_file(&mut self, lock_path: &Path) -> std::io::Result<()> {
+        let pid = std::process::id().to_string();
+        // Only the holder of the OS lock uses this name.
+        let staged = sibling(lock_path, ".new");
+        let _ = fs::remove_file(&staged);
+        fs::write(&staged, &pid)?;
+        let note = lock_file_note(&pid, fs::metadata(&staged)?.modified()?);
+        // A note that can't be written costs only certainty: the lock file is
+        // then judged by its pid.
+        let _ = self
+            .file
+            .set_len(0)
+            .and_then(|()| self.file.seek(SeekFrom::Start(0)))
+            .and_then(|_| self.file.write_all(note.as_bytes()));
+        let linked = while_being_deleted(|| fs::hard_link(&staged, lock_path));
+        let _ = fs::remove_file(&staged);
+        linked
+    }
+}
+
+impl Drop for HeldLock {
+    fn drop(&mut self) {
+        // Closing would do, but not while a process being started still has a
+        // copy of the handle.
+        let _ = self.file.unlock();
+    }
+}
+
+fn lock_file_note(pid: &str, modified: SystemTime) -> String {
+    let nanos = modified
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!("{pid} {nanos}")
+}
+
+/// `<lock><suffix>`, beside the lock file.
+fn sibling(lock_path: &Path, suffix: &str) -> PathBuf {
+    let mut name = lock_path.file_name().unwrap_or_default().to_os_string();
+    name.push(suffix);
+    lock_path.with_file_name(name)
 }
 
 /// Run `open` on a lock file, waiting out its deletion. Windows answers
@@ -194,7 +345,9 @@ fn random_u64() -> u64 {
     RandomState::new().hash_one(std::process::id())
 }
 
-/// Remove a lock file only when its recorded owner is provably gone.
+/// Remove a lock file only when its recorded owner is provably gone, going by
+/// its pid: all there is to go by for an older client's working-directory
+/// lock, and for the credentials lock.
 ///
 /// Returns `Ok(true)` when the caller should retry creating the lock (the
 /// stale file was removed, or had already vanished) and `Ok(false)` when it
@@ -242,8 +395,6 @@ impl ReaperMutex {
     const WAIT: Duration = Duration::from_millis(200);
 
     fn try_acquire(lock_path: &Path) -> Option<Self> {
-        let mut name = lock_path.file_name()?.to_os_string();
-        name.push(".reap");
         let mut options = OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
         #[cfg(unix)]
@@ -251,7 +402,7 @@ impl ReaperMutex {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let path = lock_path.with_file_name(name);
+        let path = sibling(lock_path, ".reap");
         // An advisory lock needs no write access, so a companion file this
         // user cannot write (e.g. left by a one-off `sudo oak`) is opened
         // read-only rather than disabling reaping.
@@ -328,27 +479,13 @@ fn file_identity(_meta: &fs::Metadata) -> Option<FileIdentity> {
 /// snapshot), its owner is provably dead, or it is malformed and old enough
 /// to be a crashed partial acquisition.
 fn stale_lock_snapshot(lock_path: &Path) -> Result<Option<LockSnapshot>> {
-    let vanished = || LockSnapshot {
-        contents: String::new(),
-        len: 0,
-        modified: None,
-        identity: None,
-    };
-    let meta = match while_being_deleted(|| fs::metadata(lock_path)) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Some(vanished())),
-        Err(e) => return Err(OakError::Io(e)),
-    };
-    let contents = match while_being_deleted(|| fs::read_to_string(lock_path)) {
-        Ok(contents) => contents,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Some(vanished())),
-        Err(e) => return Err(OakError::Io(e)),
-    };
-    let snapshot = LockSnapshot {
-        len: meta.len(),
-        modified: meta.modified().ok(),
-        identity: file_identity(&meta),
-        contents,
+    let Some(snapshot) = lock_snapshot(lock_path)? else {
+        return Ok(Some(LockSnapshot {
+            contents: String::new(),
+            len: 0,
+            modified: None,
+            identity: None,
+        }));
     };
     let Ok(pid) = snapshot.contents.trim().parse::<u32>() else {
         // Another process may have atomically created the lockfile but not
@@ -362,9 +499,39 @@ fn stale_lock_snapshot(lock_path: &Path) -> Result<Option<LockSnapshot>> {
     Ok(matches!(process_liveness(pid), ProcessLiveness::Dead).then_some(snapshot))
 }
 
+/// The lock file as it is now, `None` when there is none.
+fn lock_snapshot(lock_path: &Path) -> Result<Option<LockSnapshot>> {
+    let meta = match while_being_deleted(|| fs::metadata(lock_path)) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(OakError::Io(e)),
+    };
+    let contents = match while_being_deleted(|| fs::read_to_string(lock_path)) {
+        Ok(contents) => contents,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(OakError::Io(e)),
+    };
+    Ok(Some(LockSnapshot {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        identity: file_identity(&meta),
+        contents,
+    }))
+}
+
 /// The live process holding the working-directory lock in `oak_dir`, if any.
 pub(crate) fn live_holder(oak_dir: &Path) -> Option<u32> {
-    let pid = fs::read_to_string(oak_dir.join("wdlock"))
+    let lock_path = oak_dir.join("wdlock");
+    // Looked for first: trying the OS lock can get in the way of a command
+    // that is about to take it.
+    let snapshot = lock_snapshot(&lock_path).ok()??;
+    if let Ok(Some(mut free)) = HeldLock::try_acquire(&lock_path) {
+        // Left by a killed holder, whatever its pid names now.
+        if free.noted(&snapshot) {
+            return None;
+        }
+    }
+    let pid = fs::read_to_string(&lock_path)
         .ok()?
         .trim()
         .parse::<u32>()
@@ -626,10 +793,7 @@ mod tests {
                             acquired.fetch_add(1, Ordering::SeqCst);
                             thread::sleep(Duration::from_millis(3));
                             holders.fetch_sub(1, Ordering::SeqCst);
-                            // Every thread shares this pid, so Drop could
-                            // remove another thread's lock; the next round
-                            // resets the file instead.
-                            std::mem::forget(lock);
+                            drop(lock);
                         }
                     })
                 })
@@ -743,6 +907,164 @@ mod tests {
         fs::write(oak_dir.join("wdlock"), pid.to_string()).unwrap();
 
         let lock = WorkdirLock::acquire(&oak_dir).unwrap();
+        drop(lock);
+        assert!(!oak_dir.join("wdlock").exists());
+    }
+
+    /// Take the lock in another process and return once that process, still
+    /// holding it, has been killed.
+    fn kill_a_holder(oak_dir: &Path) -> u32 {
+        let mut child = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "workdir_lock::tests::a_killed_holder_lets_go_at_once",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .env(LOCK_DIR_ENV, oak_dir)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while fs::read_to_string(oak_dir.join("wdlock")).ok() != Some(pid.to_string()) {
+            assert!(Instant::now() < deadline, "the child never took the lock");
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(matches!(
+            WorkdirLock::acquire(oak_dir),
+            Err(OakError::RepoLocked)
+        ));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        pid
+    }
+
+    #[test]
+    fn a_killed_holder_lets_go_at_once() {
+        if env::var_os(CHILD_ENV).is_some() {
+            let oak_dir = PathBuf::from(env::var_os(LOCK_DIR_ENV).unwrap());
+            let _lock = WorkdirLock::acquire(&oak_dir).unwrap();
+            thread::sleep(Duration::from_secs(60));
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let oak_dir = temp.path().join(".oak");
+        kill_a_holder(&oak_dir);
+        assert!(oak_dir.join("wdlock").exists());
+        drop(WorkdirLock::acquire(&oak_dir).unwrap());
+        assert!(!oak_dir.join("wdlock").exists());
+        assert!(!oak_dir.join("wdlock.new").exists());
+    }
+
+    /// The pid a killed holder recorded may name something else by now. Its
+    /// lock file is told by the note, not by the pid.
+    #[test]
+    fn a_lock_left_by_a_killed_holder_is_taken_over_even_when_its_pid_is_alive() {
+        let temp = tempfile::tempdir().unwrap();
+        let oak_dir = temp.path().join(".oak");
+        let lock_path = oak_dir.join("wdlock");
+        // What a killed holder with a pid now in use (this process's) leaves:
+        // its lock file, its note, and no OS lock.
+        let leave_behind = || {
+            let mut lock = WorkdirLock::acquire(&oak_dir).unwrap();
+            lock.lock_path = temp.path().join("not removed");
+        };
+        leave_behind();
+        assert_eq!(
+            fs::read_to_string(&lock_path).unwrap(),
+            std::process::id().to_string()
+        );
+        assert_eq!(live_holder(&oak_dir), None);
+        drop(WorkdirLock::acquire(&oak_dir).unwrap());
+        assert!(!lock_path.exists());
+
+        // The same, but the file there is one an older client made since.
+        leave_behind();
+        fs::remove_file(&lock_path).unwrap();
+        thread::sleep(Duration::from_millis(20));
+        fs::write(&lock_path, std::process::id().to_string()).unwrap();
+        assert!(matches!(
+            WorkdirLock::acquire(&oak_dir),
+            Err(OakError::RepoLocked)
+        ));
+        assert_eq!(live_holder(&oak_dir), Some(std::process::id()));
+        assert!(lock_path.exists());
+    }
+
+    /// The protocol of clients up to 0.139: create `wdlock` exclusively, then
+    /// write the pid.
+    fn older_client_acquires(lock_path: &Path) -> std::io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(lock_path)?;
+        write!(file, "{}", std::process::id())
+    }
+
+    #[test]
+    fn older_and_newer_clients_exclude_each_other() {
+        let temp = tempfile::tempdir().unwrap();
+        let oak_dir = temp.path().join(".oak");
+        let lock_path = oak_dir.join("wdlock");
+
+        // Held by a newer client: the older one finds the file, its owner's
+        // bare pid in it from the start, and that owner alive.
+        let newer = WorkdirLock::acquire(&oak_dir).unwrap();
+        assert_eq!(
+            older_client_acquires(&lock_path).unwrap_err().kind(),
+            ErrorKind::AlreadyExists
+        );
+        let pid: u32 = fs::read_to_string(&lock_path)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(process_liveness(pid), ProcessLiveness::Alive);
+        drop(newer);
+
+        // Held by an older client: the newer one is refused, also in the
+        // moment before the pid is written, and leaves the file alone.
+        fs::write(&lock_path, "").unwrap();
+        assert!(matches!(
+            WorkdirLock::acquire(&oak_dir),
+            Err(OakError::RepoLocked)
+        ));
+        fs::remove_file(&lock_path).unwrap();
+        older_client_acquires(&lock_path).unwrap();
+        for _ in 0..2 {
+            assert!(matches!(
+                WorkdirLock::acquire(&oak_dir),
+                Err(OakError::RepoLocked)
+            ));
+        }
+        assert!(lock_path.exists());
+        fs::remove_file(&lock_path).unwrap();
+        drop(WorkdirLock::acquire(&oak_dir).unwrap());
+
+        // A newer client that was killed: the older one goes by the pid.
+        kill_a_holder(&oak_dir);
+        assert!(reap_if_owner_dead(&lock_path).unwrap());
+        older_client_acquires(&lock_path).unwrap();
+    }
+
+    /// Where hard links don't work the lock file is written in place, as
+    /// before.
+    #[test]
+    fn locks_without_hard_links() {
+        let temp = tempfile::tempdir().unwrap();
+        let oak_dir = temp.path().join(".oak");
+        // Nothing can be staged under this name.
+        fs::create_dir_all(oak_dir.join("wdlock.new/in the way")).unwrap();
+        let lock = WorkdirLock::acquire(&oak_dir).unwrap();
+        assert_eq!(
+            fs::read_to_string(oak_dir.join("wdlock")).unwrap(),
+            std::process::id().to_string()
+        );
+        assert!(matches!(
+            WorkdirLock::acquire(&oak_dir),
+            Err(OakError::RepoLocked)
+        ));
         drop(lock);
         assert!(!oak_dir.join("wdlock").exists());
     }
