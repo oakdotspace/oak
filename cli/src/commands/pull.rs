@@ -3363,18 +3363,24 @@ pub(crate) async fn pull_async_with_stats(
     // pull that reaches the materialize step (`new_head.is_some()`) touches
     // the tree, so the guard keys off that, not just on the current branch
     // advancing. `merge`/`switch` refuse a dirty tree the same way; the
-    // 409-divergence path has its own clean probe. `--force` opts into the
-    // overwrite (and parked any local-only commits just above): it rewrites
-    // every file, so uncommitted edits anywhere are replaced.
-    if new_head.is_some() && !force && worktree_mode == PullWorktreeMode::Apply {
-        let clean = super::commit::worktree_is_clean_without_storing_blobs(repo, work_tree)?;
-        if !clean {
-            return Err(OakError::DirtyWorkingTree(
-                "working tree has uncommitted changes. Run `oak commit` to keep them \
-                 (or `oak reset` to discard them) before pulling, or `oak pull --force` \
-                 to overwrite them"
-                    .to_string(),
-            ));
+    // 409-divergence path has its own clean probe. `--force` refuses too: it
+    // parks replaced commits where they can be recovered, but an uncommitted
+    // edit it rewrote would be gone.
+    if new_head.is_some() && worktree_mode == PullWorktreeMode::Apply {
+        match super::commit::worktree_is_clean_without_storing_blobs(repo, work_tree) {
+            Ok(true) => {}
+            Ok(false) => return Err(OakError::DirtyWorkingTree(dirty_pull_message(force))),
+            // The snapshot the files came from isn't stored, even with what
+            // this pull fetched, so nothing says which files hold edits.
+            Err(OakError::ManifestNotFound(_)) if force => {
+                return Err(OakError::DirtyWorkingTree(
+                    "can't tell which files have uncommitted changes, because this checkout's \
+                     history is incomplete, so nothing was overwritten. Clone the repository into \
+                     a new folder and copy the files you changed into it"
+                        .to_string(),
+                ))
+            }
+            Err(error) => return Err(error),
         }
     }
 
@@ -3449,6 +3455,21 @@ pub(crate) async fn pull_async_with_stats(
     Ok(acquisition)
 }
 
+/// Why a pull refused a working tree with uncommitted changes, and how to go
+/// on without losing them.
+fn dirty_pull_message(force: bool) -> String {
+    if force {
+        "working tree has uncommitted changes, which `oak pull --force` would overwrite. Run \
+         `oak commit` first (the forced pull then keeps that commit on a `<branch>.orphaned-...` \
+         branch), or `oak reset` to discard them, then run `oak pull --force` again"
+            .to_string()
+    } else {
+        "working tree has uncommitted changes. Run `oak commit` to keep them \
+         (or `oak reset` to discard them), then run `oak pull` again"
+            .to_string()
+    }
+}
+
 /// Client-side divergence check for a successful (200) pull response. When
 /// adopting `new_head` would strand the local tip, report it and converge
 /// through [`reparent_after_divergence`] — the same path a hosted 409 takes —
@@ -3511,9 +3532,17 @@ async fn reparent_after_divergence(
     work_tree: &Path,
     api_key: Option<&str>,
 ) -> Result<LocalCommitsOutcome> {
-    let (Some(branch), Some(_old_tip)) = (branch_name, local_head) else {
-        return Err(OakError::LocalCommitsNotInRemoteHistory);
+    let Some(branch) = branch_name else {
+        return Err(OakError::DetachedHeadCommit(
+            "HEAD is detached (no current branch), so there is no branch to pull into; nothing \
+             was changed. Create a branch here with `oak switch -c <name>` (it keeps your \
+             uncommitted edits), or go back to one with `oak switch <branch>`."
+                .to_string(),
+        ));
     };
+    if local_head.is_none() {
+        return Err(OakError::LocalCommitsNotInRemoteHistory);
+    }
     // Only re-parent the checked-out branch: every mutation below (heads,
     // conflict write-out, worktree reset) assumes it.
     if repo.get_current_branch_name()?.as_deref() != Some(branch) {
@@ -3550,12 +3579,7 @@ async fn reparent_after_divergence(
         }
         super::sync::ReparentCheck::RemoteContainsTip { seed } => {
             if !worktree_clean {
-                return Err(OakError::DirtyWorkingTree(
-                    "working tree has uncommitted changes. Run `oak commit` to keep them \
-                     (or `oak reset` to discard them) before pulling, or `oak pull --force` \
-                     to overwrite them"
-                        .to_string(),
-                ));
+                return Err(OakError::DirtyWorkingTree(dirty_pull_message(false)));
             }
             let old_tip = repo.get_branch_head(branch)?;
             // Tree first, refs last (same crash-safety order as a normal pull).
@@ -3758,8 +3782,8 @@ pub(crate) enum PullRewrite {
     /// this pull brought in: its marker keeps the absent file from reading as
     /// a deletion, and [`update_working_dir`] writes it once the bytes land.
     Changed,
-    /// Write every file of the new head: `--force` overwrites uncommitted
-    /// edits wherever they are. O(files).
+    /// Write every file of the new head, whatever the old one held: what
+    /// `--force` does once the clean guard passed. O(files).
     Everything,
 }
 

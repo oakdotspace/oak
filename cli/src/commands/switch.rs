@@ -603,8 +603,9 @@ pub enum BranchBase {
     /// either: the branch starts empty.
     Main(RemoteHeadObservation),
     /// `main` has no commits yet (verified or not, per `main`), so the
-    /// branch was seeded at the current branch's local head instead. It
-    /// still parents onto `main`.
+    /// branch was seeded at the current branch's local head instead. Or HEAD
+    /// was detached (`branch` is `None`) with edits main also changed, and
+    /// the branch stays at that commit. Either way it parents onto `main`.
     CurrentBranch {
         branch: Option<String>,
         head: Hash,
@@ -722,6 +723,16 @@ fn create_from_main_inner(
         Some(oak_core::DEFAULT_BRANCH.to_string()),
     );
 
+    // A detached HEAD whose uncommitted edits overlap what main changed: the
+    // branch can start at the detached commit instead, with no file moved, so
+    // the edits get a branch to be committed on and `oak pull` then merges
+    // main as usual. Refusing would leave them nowhere to go, since a commit
+    // needs a branch.
+    let detached_head = head_before_refresh
+        .clone()
+        .filter(|_| current_branch_name.is_none());
+    let mut kept_at = None;
+
     let materialize = discard || (!seeded_from_current && seed_head.is_some());
     let journal = if materialize {
         let seed_root = root_for_head(repo.as_ref(), seed_head.as_ref())?;
@@ -746,19 +757,29 @@ fn create_from_main_inner(
         }
         // `begin` refuses (local work in the way, missing content) before it
         // writes anything; once it returns, the move is under way.
-        let journal = journal::Journal::begin(
+        match journal::Journal::begin(
             &ctx,
             repo.as_ref(),
             &plan,
             &branch_name,
             seed_head.clone(),
             Some(branch.clone()),
-        )?;
-        match plan.apply(&lock, &root, repo.as_ref()) {
-            Ok(update) => update.finish(),
-            Err(error) => return Err(journal.stopped(&ctx, &lock, repo.as_ref(), error)),
+        ) {
+            Ok(journal) => {
+                match plan.apply(&lock, &root, repo.as_ref()) {
+                    Ok(update) => update.finish(),
+                    Err(error) => return Err(journal.stopped(&ctx, &lock, repo.as_ref(), error)),
+                }
+                Some(journal)
+            }
+            Err(OakError::LocalChangesWouldBeOverwritten {
+                in_the_way: false, ..
+            }) if detached_head.is_some() => {
+                kept_at = detached_head;
+                None
+            }
+            Err(error) => return Err(error),
         }
-        Some(journal)
     } else {
         None
     };
@@ -766,7 +787,8 @@ fn create_from_main_inner(
     if let Some(journal) = journal {
         journal.finish(&ctx, repo.as_ref())?;
     } else {
-        repo.move_checkout(Some(&branch), &branch_name, seed_head.as_ref())?;
+        let head = kept_at.as_ref().or(seed_head.as_ref());
+        repo.move_checkout(Some(&branch), &branch_name, head)?;
     }
 
     if std::io::stdout().is_terminal() {
@@ -775,6 +797,20 @@ fn create_from_main_inner(
         // `oak switch -c` always parents onto main, so "from 'main'" carries
         // no information for a piped reader — drop it.
         output::print_line(&format!("Created branch '{branch_name}'"));
+    }
+    if let Some(head) = kept_at {
+        output::warning(&format!(
+            "main has other changes to files you edited, so '{branch_name}' starts at {} and your \
+             edits are untouched. Run `oak commit`, then `oak pull` to merge main",
+            head.short()
+        ));
+        return Ok(BranchCreated {
+            base: BranchBase::CurrentBranch {
+                branch: None,
+                head,
+                main: base,
+            },
+        });
     }
 
     Ok(BranchCreated {

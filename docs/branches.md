@@ -29,7 +29,7 @@ oak switch                          # pick from a list
 oak switch -d 3f9fab02              # detach HEAD at a commit (full hash or unique prefix)
 ```
 
-Uncommitted edits come with you when you create a branch, as with `git checkout -b`; `--clean` starts fresh instead. `oak switch main` is an error.
+Uncommitted edits come with you when you create a branch, as with `git checkout -b`; `--clean` starts fresh instead. From a detached HEAD, if `main` has other changes to files you edited, the branch starts at the detached commit; commit, then `oak pull` merges `main`. `oak switch main` is an error.
 
 ## Descriptions
 

@@ -2566,7 +2566,7 @@ mod tests {
             // Planned transitions: every one of these is classified first.
             ("commands/merge_tree.rs", "apply_manifest(", 1, "WorktreeDiff::apply_with, after begin() classified the plan"),
             ("commands/merge_tree.rs", "worktree_update::begin(", 2, "WorktreeDiff::apply_with and begin_reset_after_refs: both pass a Plan"),
-            ("commands/merge_tree.rs", "OnOverlap::Overwrite", 2, "pull --force (rewrite_everything); reset with no known old snapshot, whose callers proved the tree clean"),
+            ("commands/merge_tree.rs", "OnOverlap::Overwrite", 2, "pull --force (rewrite_everything, after its clean guard); reset with no known old snapshot, whose callers proved the tree clean"),
             ("commands/merge_tree.rs", "reset_to_manifest(", 1, "ResetAfterRefs::write when the old snapshot is unknown (callers proved the tree clean)"),
             ("commands/sparse.rs", "worktree_update::begin(", 1, "cone change: passes a Plan, refuses on overlap"),
             ("commands/sparse.rs", "apply_manifest(", 1, "writes the entering files classified by the Plan above"),

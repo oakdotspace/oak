@@ -96,11 +96,11 @@ oak reset -f                    # discard all uncommitted changes
 oak reset path/ -f              # discard under one path
 oak restore file.rs -f          # restore to HEAD
 oak restore -s <commit> file.rs # restore from a commit
-oak pull -f                     # discard local commits not on remote
+oak pull -f                     # match remote; local commits move to <branch>.orphaned-*; refuses uncommitted changes
 oak push -f                     # overwrite diverged remote with local history
 ```
 
-`reset`/`restore` prompt without `-f`. They discard only what was there when they started: a file saved while they run is kept and named (exit `4`, `dirty_worktree`); run them again to discard it too. Force `pull`/`push` discard real history; confirm which side wins before using them.
+`reset`/`restore` prompt without `-f`. They discard only what was there when they started: a file saved while they run is kept and named (exit `4`, `dirty_worktree`); run them again to discard it too. Force `push` discards remote history; confirm which side wins before using it.
 
 ## Inspecting old states
 

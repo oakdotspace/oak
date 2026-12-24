@@ -912,12 +912,10 @@ async fn pull_fast_forward_refuses_to_clobber_uncommitted_edits() {
     );
 }
 
-/// Counterpart to the guard test: `oak pull --force` deliberately overwrites a
-/// dirty tree (after parking any local-only commits). The empty-manifest
-/// fast-forward deletes the tracked `ours.txt`, proving force bypasses the
-/// dirty-tree guard rather than erroring.
+/// `oak pull --force` parks replaced commits, but an uncommitted edit has
+/// nowhere to go: it refuses like a plain pull, and nothing moves.
 #[tokio::test(flavor = "current_thread")]
-async fn pull_force_overwrites_dirty_tree() {
+async fn pull_force_refuses_to_clobber_uncommitted_edits() {
     let temp = TempDir::new().unwrap();
     let server = MockServer::start().await;
     let (repo, old_tip) = seed_diverged_workdir(&temp, &server.uri());
@@ -967,7 +965,7 @@ async fn pull_force_overwrites_dirty_tree() {
 
     let lock = oak_cli::workdir_lock::WorkdirLock::acquire(&temp.path().join(".oak")).unwrap();
     output::begin_capture();
-    oak_cli::commands::pull::pull_async(
+    let err = oak_cli::commands::pull::pull_async(
         &lock,
         &repo,
         &server.uri(),
@@ -979,14 +977,24 @@ async fn pull_force_overwrites_dirty_tree() {
         None,
     )
     .await
-    .expect("forced pull must overwrite the dirty tree, not error");
+    .expect_err("a forced pull over a dirty tree must refuse");
     let _ = output::end_capture();
 
-    // The empty target manifest removed the tracked file: force took effect.
     assert!(
-        !temp.path().join("ours.txt").exists(),
-        "force pull should have applied the upstream deletion"
+        matches!(err, OakError::DirtyWorkingTree(_)),
+        "expected DirtyWorkingTree, got: {err:?}"
     );
+    assert!(err.to_string().contains("oak commit"), "{err}");
+    assert_eq!(
+        std::fs::read(temp.path().join("ours.txt")).unwrap(),
+        b"MY UNCOMMITTED WORK\n"
+    );
+    assert_eq!(repo.get_branch_head("tester").unwrap(), Some(old_tip));
+    assert!(!repo
+        .list_branches()
+        .unwrap()
+        .iter()
+        .any(|b| b.name.contains(".orphaned-")));
 }
 
 /// A server that answers 200 (not 409) with a head that does NOT descend

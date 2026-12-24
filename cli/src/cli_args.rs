@@ -795,7 +795,8 @@ pub(super) struct PullArgs {
     )]
     pub(super) remote: Option<String>,
 
-    /// Force pull: discard local commits not on remote and sync with remote HEAD
+    /// Match the remote branch: local commits not on the remote move to a
+    /// `<branch>.orphaned-<timestamp>` branch. Refuses uncommitted changes
     #[arg(short, long)]
     pub(super) force: bool,
 

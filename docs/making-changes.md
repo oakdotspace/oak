@@ -66,7 +66,7 @@ oak pull
 | `oak pull` | Fetch your branch, then merge `main` into it. |
 | `oak pull --branch-only` | Fetch your branch only; skip merging `main`. |
 | `oak fetch` | Refresh your local copy of `main` without touching your branch or working tree. |
-| `oak pull --force` | Throw away local commits the server doesn't have and match the remote branch. |
+| `oak pull --force` | Match the remote branch. Local commits the server doesn't have move to a `<branch>.orphaned-…` branch; uncommitted changes make it refuse. |
 
 ## Undo things
 

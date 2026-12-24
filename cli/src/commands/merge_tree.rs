@@ -395,8 +395,9 @@ impl WorktreeDiff {
     /// not only the ones that differ, still removing only the dropped paths.
     /// For a working tree not known to hold the old snapshot: O(files).
     ///
-    /// This is the one diff that overwrites uncommitted work
-    /// ([`OnOverlap::Overwrite`]): `oak pull --force` asks for exactly that.
+    /// This is the one diff that doesn't look for uncommitted work in the way
+    /// ([`OnOverlap::Overwrite`]): `oak pull --force`, the one caller, refuses
+    /// a tree that has any first.
     pub(crate) fn rewrite_everything(mut self, entries: Vec<ManifestEntry>) -> Self {
         self.target.entries = entries;
         self.on_overlap = OnOverlap::Overwrite;

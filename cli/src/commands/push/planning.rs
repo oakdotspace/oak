@@ -227,6 +227,8 @@ pub(super) async fn prove_external_edges(
     validate_external_edge_proofs(hashes, response.commits)
 }
 
+const UNPROVEN_EDGES: &str = "could not prove older remote commit edge(s)";
+
 pub(super) fn validate_external_edge_proofs(
     requested: &std::collections::HashSet<Hash>,
     commits: Vec<CommitData>,
@@ -259,7 +261,7 @@ pub(super) fn validate_external_edge_proofs(
         .collect();
     if !missing.is_empty() {
         return Err(OakError::InvalidArgument(format!(
-            "push admission phase could not prove older remote commit edge(s) {}; pull full history before retrying; no remote state was mutated",
+            "push admission phase {UNPROVEN_EDGES} {}; pull full history before retrying; no remote state was mutated",
             missing.into_iter().cloned().collect::<Vec<_>>().join(", ")
         )));
     }
@@ -458,6 +460,30 @@ pub(super) async fn plan_ordinary_branch_commits(
     .await
 }
 
+/// The local branch whose tip the server was asked for and doesn't have: the
+/// pushed branch was started on it, and it has to be pushed first.
+fn unpushed_base(
+    repo: &SqliteRepository,
+    external: &std::collections::HashSet<Hash>,
+    error: &OakError,
+) -> Result<Option<String>> {
+    let message = error.to_string();
+    if !message.contains(UNPROVEN_EDGES) {
+        return Ok(None);
+    }
+    for hash in external {
+        if !message.contains(hash.as_str()) {
+            continue;
+        }
+        if let Some(commit) = repo.get_commit(hash)? {
+            if commit.branch_name != oak_core::DEFAULT_BRANCH {
+                return Ok(Some(commit.branch_name));
+            }
+        }
+    }
+    Ok(None)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn plan_target_with_remote_proofs(
     repo: &SqliteRepository,
@@ -472,7 +498,18 @@ pub(super) async fn plan_target_with_remote_proofs(
 ) -> Result<Vec<oak_core::Commit>> {
     let external =
         collect_unproven_external_edges(repo, branch_name, tip, boundary, &allowed_external)?;
-    prove_external_edges(repo, client, remote, endpoint_path, api_key, &external).await?;
+    if let Err(error) =
+        prove_external_edges(repo, client, remote, endpoint_path, api_key, &external).await
+    {
+        return Err(match unpushed_base(repo, &external, &error)? {
+            Some(base) => OakError::InvalidArgument(format!(
+                "branch '{branch_name}' builds on commits of '{base}' that aren't on the server. \
+                 Run `oak switch {base}` and `oak push`, then `oak switch {branch_name}` and push \
+                 again; no remote state was mutated"
+            )),
+            None => error,
+        });
+    }
     allowed_external.extend(external.into_iter().map(|hash| hash.to_string()));
     plan_outgoing_commits(repo, branch_name, tip, boundary, &allowed_external)
 }

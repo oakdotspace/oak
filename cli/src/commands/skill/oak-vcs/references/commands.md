@@ -96,7 +96,7 @@ Start a task in a new sibling worktree (`../<checkout>-<branch>` or `--dir`; lea
 
 ### oak switch [NAME]
 - `NAME` — switch branch (fetches if remote-only), or `-d/--detach HASH` (≥4-hex prefix).
-- `-c, --create [NAME]` — create off online-verified `main` (warns and uses local `main` if offline); carries non-colliding dirty files, exits `4` (`local_changes_would_be_overwritten`) on collision. `--clean` discards dirty files.
+- `-c, --create [NAME]` — create off online-verified `main` (warns and uses local `main` if offline); carries non-colliding dirty files, exits `4` (`local_changes_would_be_overwritten`) on collision (from a detached HEAD, the branch starts at that commit instead: `oak commit`, then `oak pull`). `--clean` discards dirty files.
 - `--json` — requires `NAME` or `-c` (`kind: switch`, `branch`, `head`, `previous_branch`, `previous_head`). Bare `oak switch` is interactive.
 - **Interrupted switch recovery:** switch journals intent to `.oak/switch-journal.json`. If killed mid-write, status/writes report the exact `oak switch TARGET` to re-run (do not commit or delete the journal). Recovery stops if an affected path was edited post-crash (move it aside and retry); unrelated new files are preserved; a prior `--clean` deletes only originally recorded untracked files.
 

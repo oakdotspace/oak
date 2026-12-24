@@ -252,11 +252,11 @@ async fn fast_forward_reads_only_what_changed() {
     assert_eq!(cache["d1/f0.txt"].blob_hash, edited);
 }
 
-/// `--force` overwrites uncommitted work, so it still rewrites every file of
-/// the new head — including one the pull didn't change — while leaving
-/// untracked files alone.
+/// `--force` replaces commits, not uncommitted work: an edit to a file the
+/// pull doesn't change refuses it like an ordinary pull. Once the edit is
+/// gone it goes through.
 #[tokio::test(flavor = "current_thread")]
-async fn force_rewrites_files_the_pull_did_not_change() {
+async fn force_refuses_an_edit_to_a_file_the_pull_does_not_change() {
     let temp = TempDir::new().unwrap();
     init_repo(temp.path());
     write_file(temp.path(), "a.txt", "a\n");
@@ -273,20 +273,21 @@ async fn force_rewrites_files_the_pull_did_not_change() {
     drop(repo);
 
     write_file(temp.path(), "b/c.txt", "uncommitted edit\n");
-    write_file(temp.path(), "notes.txt", "untracked\n");
 
-    let refused = serve(&up, Vec::new(), Vec::new()).await;
-    let err = pull(temp.path(), &refused, &old_head, false)
-        .await
-        .expect_err("a dirty tree refuses an ordinary pull");
-    assert!(matches!(err, OakError::DirtyWorkingTree(_)), "got {err:?}");
-    assert_eq!(read(temp.path(), "b/c.txt"), "uncommitted edit\n");
+    for force in [false, true] {
+        let refused = serve(&up, Vec::new(), Vec::new()).await;
+        let err = pull(temp.path(), &refused, &old_head, force)
+            .await
+            .expect_err("a dirty tree refuses the pull");
+        assert!(matches!(err, OakError::DirtyWorkingTree(_)), "got {err:?}");
+        assert_eq!(read(temp.path(), "b/c.txt"), "uncommitted edit\n");
+    }
 
+    write_file(temp.path(), "b/c.txt", "c\n");
     let forced = serve(&up, Vec::new(), Vec::new()).await;
     pull(temp.path(), &forced, &old_head, true).await.unwrap();
     assert_eq!(read(temp.path(), "a.txt"), "upstream a\n");
     assert_eq!(read(temp.path(), "b/c.txt"), "c\n");
-    assert_eq!(read(temp.path(), "notes.txt"), "untracked\n");
     assert_eq!(
         open_repo(temp.path()).get_branch_head(BRANCH).unwrap(),
         Some(up.head)

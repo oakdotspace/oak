@@ -211,6 +211,14 @@ pub fn status_next_commands(
     {
         commands = vec![START_COMMAND.to_string()];
     }
+    // A detached HEAD has nothing to commit onto, so the branch comes first.
+    if branch_name.is_none() {
+        for command in &mut commands {
+            if command == "oak commit" {
+                *command = "oak switch -c".to_string();
+            }
+        }
+    }
     // Whenever there is local work to review, name the exact diff command.
     commands.extend(diff_evidence_commands(
         progress.in_progress,
