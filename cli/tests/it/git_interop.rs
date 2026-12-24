@@ -306,7 +306,6 @@ fn import_leaves_the_working_tree_and_uncommitted_work_alone() {
 }
 
 /// Paths `oak status --json` reports changed, with their status.
-#[cfg(unix)]
 fn status_changes(sb: &Sandbox, dir: &Path) -> Vec<(String, String)> {
     let status = sb.oak_json(dir, &["status", "--json"]);
     status["working_changes"]["changes"]
