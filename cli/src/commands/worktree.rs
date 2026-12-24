@@ -47,6 +47,72 @@ const REGISTRY_LOCK: &str = "worktrees.lock";
 struct Registry {
     #[serde(default)]
     checkouts: Vec<Entry>,
+    /// Kept apart from `checkouts`, so nothing takes one for a checkout that
+    /// can be used or counted on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unfinished: Vec<Unfinished>,
+    /// What a newer oak wrote, kept for it. So in each record.
+    #[serde(flatten)]
+    other: serde_json::Map<String, serde_json::Value>,
+    /// The file this was recovered from, when it was damaged. Kept under
+    /// another name before it is replaced.
+    #[serde(skip)]
+    damaged: Option<Vec<u8>>,
+}
+
+/// A worktree some command is making, or was when it was killed. Recorded
+/// before its folder is created: the record is what keeps two commands from
+/// picking the same folder or branch, and what finds the folder later.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Unfinished {
+    path: PathBuf,
+    repo: String,
+    branch: String,
+    #[serde(flatten)]
+    other: serde_json::Map<String, serde_json::Value>,
+}
+
+/// In an unfinished worktree's `.oak`: locked by the command making it for as
+/// long as that runs, so the operating system lets go of it if the command is
+/// killed.
+const MAKING_FILE: &str = "making";
+
+impl Unfinished {
+    /// Its folder is there: neither about to be made nor deleted since.
+    fn exists(&self) -> bool {
+        self.path.join(".oak").is_dir()
+    }
+
+    /// The command making it is still running.
+    fn being_made(&self) -> bool {
+        // Shared, so two commands looking at once don't see each other.
+        fs::File::open(self.path.join(".oak").join(MAKING_FILE))
+            .is_ok_and(|file| matches!(file.try_lock_shared(), Err(fs::TryLockError::WouldBlock)))
+    }
+
+    fn remove_command(&self) -> String {
+        format!(
+            "oak worktree remove --force {}",
+            output::shell_quote(&self.path.display().to_string())
+        )
+    }
+
+    /// Why its folder and branch can't be had.
+    fn in_the_way(&self) -> OakError {
+        let path = self.path.display();
+        OakError::InvalidArgument(if self.being_made() {
+            format!(
+                "another oak command is making a worktree at {path} for branch '{}'",
+                self.branch
+            )
+        } else {
+            format!(
+                "{path} is an unfinished worktree for branch '{}': the command making it was interrupted. Delete it with `{}`",
+                self.branch,
+                self.remove_command()
+            )
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,6 +128,8 @@ struct Entry {
     /// and `oak finish` sends the agent back to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     home: Option<PathBuf>,
+    #[serde(flatten)]
+    other: serde_json::Map<String, serde_json::Value>,
 }
 
 pub(crate) struct RegistryLock {
@@ -85,16 +153,104 @@ pub(crate) fn lock_registry() -> Result<RegistryLock> {
     Ok(RegistryLock { _file: file })
 }
 
-fn load_registry() -> Registry {
-    registry_path()
-        .and_then(|path| fs::read(path).ok())
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+/// The registry, or an error when it is there but can't be read. Whoever is
+/// going to save it starts here: saving what couldn't be read as empty would
+/// forget every worktree, and with that the one-branch rule and how to remove
+/// them.
+fn read_registry() -> Result<Registry> {
+    let Some(path) = registry_path() else {
+        return Ok(Registry::default());
+    };
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Registry::default())
+        }
+        Err(error) => {
+            return Err(OakError::Io(std::io::Error::new(
+                error.kind(),
+                format!(
+                    "can't read the list of worktrees, {}: {error}",
+                    path.display()
+                ),
+            )))
+        }
+    };
+    if let Ok(registry) = serde_json::from_slice(&bytes) {
+        return Ok(registry);
+    }
+    let registry = recover_registry(bytes);
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| {
+        output::warning(&format!(
+            "the list of worktrees, {}, is damaged. Checkouts still readable in it: {}. Delete a worktree that `oak worktree list` no longer shows by hand",
+            path.display(),
+            registry.checkouts.len(),
+        ))
+    });
+    Ok(registry)
 }
 
-fn save_registry(_lock: &RegistryLock, registry: &Registry) -> Result<()> {
+/// The registry for a check that must not stop anyone from working: one that
+/// can't be read counts as empty, with a warning. Never save this one.
+fn load_registry() -> Registry {
+    read_registry().unwrap_or_else(|error| {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            output::warning(&format!(
+                "{error}. Branches checked out in other worktrees are not checked"
+            ))
+        });
+        Registry::default()
+    })
+}
+
+/// Every whole record in a damaged registry, such as one cut short.
+fn recover_registry(bytes: Vec<u8>) -> Registry {
+    let mut registry = Registry::default();
+    let text = String::from_utf8_lossy(&bytes);
+    let mut rest = &text[..];
+    while let Some(start) = rest.find('{') {
+        rest = &rest[start..];
+        let mut values = serde_json::Deserializer::from_str(rest).into_iter::<serde_json::Value>();
+        let value = values.next().and_then(|value| value.ok());
+        let end = values.byte_offset();
+        // Every version writes `worktree` for a checkout.
+        let found = match value {
+            Some(value) if value.get("worktree").is_some() => serde_json::from_value(value)
+                .map(|entry: Entry| {
+                    if !registry.checkouts.iter().any(|e| e.path == entry.path) {
+                        registry.checkouts.push(entry);
+                    }
+                })
+                .is_ok(),
+            Some(value) => serde_json::from_value(value)
+                .map(|entry| registry.unfinished.push(entry))
+                .is_ok(),
+            None => false,
+        };
+        rest = &rest[if found { end } else { 1 }..];
+    }
+    drop(text);
+    registry.damaged = Some(bytes);
+    registry
+}
+
+fn save_registry(_lock: &RegistryLock, registry: &mut Registry) -> Result<()> {
     let path = registry_path()
         .ok_or_else(|| OakError::Io(std::io::Error::other("no config directory")))?;
+    if let Some(damaged) = &registry.damaged {
+        let aside = (1u32..)
+            .map(|n| path.with_file_name(format!("worktrees.damaged-{n}.json")))
+            .find(|aside| aside.symlink_metadata().is_err())
+            .expect("a free name");
+        crate::atomic_file::write_atomic_private(&aside, damaged)?;
+        registry.damaged = None;
+        output::warning(&format!(
+            "kept the damaged list of worktrees as {}",
+            aside.display()
+        ));
+    }
     let bytes =
         serde_json::to_vec_pretty(registry).map_err(|e| OakError::Io(std::io::Error::other(e)))?;
     crate::atomic_file::write_atomic_private(&path, bytes)
@@ -146,7 +302,7 @@ pub(crate) fn link_other_checkouts(repo: &dyn Repository, root: &Path) {
 fn try_link_other_checkouts(repo: &dyn Repository, root: &Path) -> Result<()> {
     let root = canonical(root);
     let lock = lock_registry()?;
-    let mut registry = load_registry();
+    let mut registry = read_registry()?;
     let Some(before) = registry
         .checkouts
         .iter()
@@ -172,7 +328,7 @@ fn try_link_other_checkouts(repo: &dyn Repository, root: &Path) -> Result<()> {
         }
         entry.repo = linked.clone();
     }
-    save_registry(&lock, &registry)
+    save_registry(&lock, &mut registry)
 }
 
 /// Copy `from`'s link to the checkout at `path`. False when it has a link of
@@ -242,11 +398,27 @@ pub(crate) fn checked_out_elsewhere(
     branch: &str,
 ) -> Option<PathBuf> {
     let registry = load_registry();
-    if registry.checkouts.is_empty() {
+    if registry.checkouts.is_empty() && registry.unfinished.is_empty() {
         return None;
     }
     let here = canonical(here);
     let identity = identity_for(&registry, repo, &here);
+    holder_of(&registry, &identity, &here, branch)
+}
+
+/// The checkout of `identity` (other than `here`) that has `branch`, or is
+/// being made for it.
+fn holder_of(registry: &Registry, identity: &str, here: &Path, branch: &str) -> Option<PathBuf> {
+    let unfinished = registry
+        .unfinished
+        .iter()
+        .find(|entry| {
+            entry.repo == identity && entry.path != here && entry.branch == branch && entry.exists()
+        })
+        .map(|entry| entry.path.clone());
+    if unfinished.is_some() {
+        return unfinished;
+    }
     registry
         .checkouts
         .iter()
@@ -266,7 +438,14 @@ pub(crate) fn ensure_branch_free(repo: &dyn Repository, here: &Path, branch: &st
     }
 }
 
-fn branch_in_use(branch: &str, path: &Path) -> OakError {
+pub(crate) fn branch_in_use(branch: &str, path: &Path) -> OakError {
+    if let Some(entry) = load_registry()
+        .unfinished
+        .iter()
+        .find(|entry| entry.path == path)
+    {
+        return entry.in_the_way();
+    }
     OakError::InvalidArgument(format!(
         "branch '{branch}' is checked out in {}. One branch, one checkout: work there, or pick another branch",
         path.display()
@@ -275,18 +454,22 @@ fn branch_in_use(branch: &str, path: &Path) -> OakError {
 
 fn register(source: &Path, worktree: &Path, identity: &str) -> Result<()> {
     let lock = lock_registry()?;
-    let mut registry = load_registry();
+    let mut registry = read_registry()?;
     let source = canonical(source);
     let worktree = canonical(worktree);
     registry
         .checkouts
         .retain(|entry| entry.path != worktree && entry.path.join(".oak").is_dir());
+    registry
+        .unfinished
+        .retain(|entry| entry.path != worktree && entry.exists());
     if !registry.checkouts.iter().any(|entry| entry.path == source) {
         registry.checkouts.push(Entry {
             path: source.clone(),
             repo: identity.to_string(),
             worktree: false,
             home: None,
+            other: Default::default(),
         });
     }
     let home = home_in(&registry, &source).unwrap_or(source);
@@ -295,8 +478,9 @@ fn register(source: &Path, worktree: &Path, identity: &str) -> Result<()> {
         repo: identity.to_string(),
         worktree: true,
         home: Some(home),
+        other: Default::default(),
     });
-    save_registry(&lock, &registry)
+    save_registry(&lock, &mut registry)
 }
 
 /// The ordinary checkout the worktree at `root` was made from, when `root`
@@ -354,15 +538,29 @@ pub(crate) struct Prepared {
     pub copy: &'static str,
     pub identity: String,
     pub source: PathBuf,
-    /// What to delete if the checkout is abandoned: the folder, or only its
-    /// `.oak` when the folder was there (empty) already.
-    cleanup: Option<PathBuf>,
+    /// Set until [`Prepared::keep`]: what an abandoned checkout undoes.
+    claim: Option<Claim>,
     source_oak: PathBuf,
     /// The source's stat cache when its database was copied: which of its
     /// files match which blobs.
     source_rows: HashMap<String, StatCacheEntry>,
     /// Files were cloned in from the source (perhaps only some of them).
     seeded: bool,
+}
+
+/// This command's hold on a new worktree's folder and branch.
+struct Claim {
+    /// The folder was made here, rather than there (empty) already.
+    created_dir: bool,
+    /// Locked for as long as this is held; see [`MAKING_FILE`].
+    _making: fs::File,
+}
+
+/// What [`prepare`] got.
+pub(crate) enum Prepare {
+    Ready(Box<Prepared>),
+    /// Another checkout, at this path, has the branch or is being made for it.
+    BranchTaken(PathBuf),
 }
 
 impl Prepared {
@@ -419,39 +617,58 @@ impl Prepared {
         copy_hooks(&self.source_oak, &oak_dir)
     }
 
-    /// Delete everything in the folder, which held nothing before.
+    /// Delete everything in the folder, which held nothing before, but the
+    /// sign that it is being made.
     fn remove_files(&mut self) {
-        self.seeded = false;
-        for entry in fs::read_dir(&self.root).into_iter().flatten().flatten() {
-            let path = entry.path();
-            let _ = match entry.file_type() {
-                Ok(kind) if kind.is_dir() => fs::remove_dir_all(path),
-                _ => fs::remove_file(path),
-            };
+        fn empty(dir: &Path, keep: &str) {
+            for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+                if entry.file_name() == keep {
+                    continue;
+                }
+                let path = entry.path();
+                let _ = match entry.file_type() {
+                    Ok(kind) if kind.is_dir() => fs::remove_dir_all(path),
+                    _ => fs::remove_file(path),
+                };
+            }
         }
+        self.seeded = false;
+        empty(&self.root, ".oak");
+        empty(&self.root.join(".oak"), MAKING_FILE);
     }
 
     pub(crate) fn keep(mut self) -> Result<PathBuf> {
+        crate::worktree_update::CrashPoint::from_env().reached("worktree:filled");
         register(&self.source, &self.root, &self.identity)?;
-        self.cleanup = None;
+        self.claim = None;
+        let _ = fs::remove_file(self.root.join(".oak").join(MAKING_FILE));
         Ok(self.root.clone())
     }
 }
 
 impl Drop for Prepared {
     fn drop(&mut self) {
-        if let Some(path) = self.cleanup.take() {
-            if self.seeded {
-                self.remove_files();
-            }
-            let _ = fs::remove_dir_all(path);
+        let Some(claim) = self.claim.take() else {
+            return;
+        };
+        // The folder was empty when it was claimed, so what is in it came
+        // from here. `.oak` goes last: until then it can still be found. With
+        // the registry locked, as the folder is free for another command the
+        // moment `.oak` is gone.
+        self.remove_files();
+        let lock = lock_registry();
+        let _ = fs::remove_dir_all(self.root.join(".oak"));
+        if claim.created_dir {
+            let _ = fs::remove_dir(&self.root);
+        }
+        if let Ok(lock) = lock {
+            let _ = forget(&lock, &self.root);
         }
     }
 }
 
 /// Where a new checkout goes: `dir` relative to the current directory. It
-/// must not exist (an empty folder is fine) and must not sit inside the
-/// source checkout.
+/// must not sit inside the source checkout.
 fn target_dir(cwd: &Path, dir: &Path, source_root: &Path) -> Result<PathBuf> {
     let target = if dir.is_absolute() {
         dir.to_path_buf()
@@ -478,16 +695,85 @@ fn target_dir(cwd: &Path, dir: &Path, source_root: &Path) -> Result<PathBuf> {
             target.file_name().unwrap_or_default().to_string_lossy()
         )));
     }
-    if target.exists() {
-        let empty = target.is_dir() && fs::read_dir(&target)?.next().is_none();
-        if !empty {
-            return Err(OakError::InvalidArgument(format!(
-                "{} already exists",
-                target.display()
-            )));
+    Ok(target)
+}
+
+/// Take `target` and `branch` for a new worktree of `identity` made from
+/// `source`: exactly one of any number of commands gets them. The folder must
+/// not exist (an empty one is fine). The error is the checkout that has the
+/// branch.
+fn claim(
+    target: &Path,
+    identity: &str,
+    source: &Path,
+    branch: &str,
+) -> Result<std::result::Result<Claim, PathBuf>> {
+    let lock = lock_registry()?;
+    let mut registry = read_registry()?;
+    if let Some(path) = holder_of(&registry, identity, source, branch) {
+        return Ok(Err(path));
+    }
+    let already_exists =
+        || OakError::InvalidArgument(format!("{} already exists", target.display()));
+    let created_dir = match fs::symlink_metadata(target) {
+        Ok(_) => {
+            if let Some(entry) = registry
+                .unfinished
+                .iter()
+                .find(|entry| entry.path == target && entry.exists())
+            {
+                return Err(entry.in_the_way());
+            }
+            if !target.is_dir() || fs::read_dir(target)?.next().is_some() {
+                return Err(already_exists());
+            }
+            false
+        }
+        Err(_) => true,
+    };
+    registry.unfinished.retain(|entry| entry.path != target);
+    registry.unfinished.push(Unfinished {
+        path: target.to_path_buf(),
+        repo: identity.to_string(),
+        branch: branch.to_string(),
+        other: Default::default(),
+    });
+    save_registry(&lock, &mut registry)?;
+
+    // An older oak doesn't look at the record. Creating each folder, rather
+    // than accepting one that is there, still tells who was first.
+    let oak_dir = target.join(".oak");
+    let mut created: Vec<&Path> = Vec::new();
+    let made = (|| -> std::io::Result<fs::File> {
+        if created_dir {
+            fs::create_dir(target)?;
+            created.push(target);
+        }
+        fs::create_dir(&oak_dir)?;
+        created.push(&oak_dir);
+        let making = fs::File::create(oak_dir.join(MAKING_FILE))?;
+        // Where locks don't work it reads as interrupted, which `--force` is
+        // still needed for.
+        let _ = making.try_lock();
+        Ok(making)
+    })();
+    match made {
+        Ok(making) => Ok(Ok(Claim {
+            created_dir,
+            _making: making,
+        })),
+        Err(error) => {
+            for dir in created.iter().rev() {
+                let _ = fs::remove_dir(dir);
+            }
+            registry.unfinished.retain(|entry| entry.path != target);
+            save_registry(&lock, &mut registry)?;
+            Err(match error.kind() {
+                std::io::ErrorKind::AlreadyExists => already_exists(),
+                _ => OakError::Io(error),
+            })
         }
     }
-    Ok(target)
 }
 
 pub(crate) fn default_dir(source_root: &Path, branch: &str) -> PathBuf {
@@ -501,26 +787,26 @@ pub(crate) fn default_dir(source_root: &Path, branch: &str) -> PathBuf {
         .join(format!("{base}-{branch}"))
 }
 
-/// Copy the source's database into a new checkout at `dir`.
-pub(crate) fn prepare(ctx: &RepoContext, cwd: &Path, dir: &Path) -> Result<Prepared> {
+/// Copy the source's database into a new checkout at `dir`, for `branch`.
+pub(crate) fn prepare(ctx: &RepoContext, cwd: &Path, dir: &Path, branch: &str) -> Result<Prepare> {
     crate::removed_worktrees::sweep_in_background();
     let target = target_dir(cwd, dir, &ctx.work_tree)?;
     let identity = {
         let repo = ctx.open()?;
-        identity_for(&load_registry(), repo.as_ref(), &ctx.work_tree)
+        identity_for(&read_registry()?, repo.as_ref(), &ctx.work_tree)
     };
-    let created_dir = !target.exists();
-    fs::create_dir_all(target.join(".oak"))?;
+    let source = canonical(&ctx.work_tree);
+    let claim = match claim(&target, &identity, &source, branch)? {
+        Ok(claim) => claim,
+        Err(path) => return Ok(Prepare::BranchTaken(path)),
+    };
+    crate::worktree_update::CrashPoint::from_env().reached("worktree:claimed");
     let mut prepared = Prepared {
         root: target.clone(),
         copy: "full",
         identity,
-        source: canonical(&ctx.work_tree),
-        cleanup: Some(if created_dir {
-            target.clone()
-        } else {
-            target.join(".oak")
-        }),
+        source,
+        claim: Some(claim),
         source_oak: ctx.oak_dir.clone(),
         source_rows: HashMap::new(),
         seeded: false,
@@ -528,16 +814,20 @@ pub(crate) fn prepare(ctx: &RepoContext, cwd: &Path, dir: &Path) -> Result<Prepa
     prepared.copy = copy_database(&ctx.oak_dir, &target.join(".oak"))?;
     prepared.source_rows = clear_checkout_state(&target.join(".oak"))?;
     copy_hooks(&ctx.oak_dir, &target.join(".oak"))?;
-    Ok(prepared)
+    Ok(Prepare::Ready(Box::new(prepared)))
 }
+
+const SOURCE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Copy `oak.db` (and its WAL) while nothing can write it: the source's
 /// working-directory lock keeps cooperating CLI writers out, and a SQLite
 /// write transaction keeps out everything else. Returns how it was copied.
+/// Waits its turn: several worktrees made from one checkout at once, or a
+/// commit there, is ordinary.
 fn copy_database(source_oak: &Path, target_oak: &Path) -> Result<&'static str> {
     // Only the source's database is read, so a paused pull there is no
     // reason to refuse a new checkout.
-    let _lock = WorkdirLock::acquire_during_paused_pull(source_oak)?;
+    let _lock = WorkdirLock::acquire_during_paused_pull_wait(source_oak, SOURCE_LOCK_WAIT)?;
     let db = source_oak.join("oak.db");
     let conn = rusqlite::Connection::open(&db).map_err(|e| OakError::Database(e.to_string()))?;
     conn.busy_timeout(std::time::Duration::from_secs(5))
@@ -838,7 +1128,7 @@ pub async fn add(
     }
     let ctx = crate::resolve::resolve(cwd)?;
     let repo = ctx.open()?;
-    let (name, existing) = match branch {
+    let (name, existing, prepared) = match branch {
         Some(name) => {
             super::branch::validate_branch_name(name)?;
             let local = repo.get_branch(name)?.is_some();
@@ -847,7 +1137,10 @@ pub async fn add(
             }
             ensure_branch_free(repo.as_ref(), &ctx.work_tree, name)?;
             let existing = local || super::start::remote_branch_exists(repo.as_ref(), name).await;
-            (name.to_string(), existing)
+            match prepare(&ctx, cwd, dir, name)? {
+                Prepare::Ready(prepared) => (name.to_string(), existing, prepared),
+                Prepare::BranchTaken(path) => return Err(branch_in_use(name, &path)),
+            }
         }
         None => {
             let folder = dir
@@ -861,15 +1154,16 @@ pub async fn add(
                 )));
             }
             super::branch::validate_branch_name(&slug)?;
-            (
-                super::start::dedupe(repo.as_ref(), &ctx.work_tree, &slug).await?,
-                false,
-            )
+            let (name, prepared) =
+                super::start::prepare_named(&ctx, repo.as_ref(), &slug, |name| {
+                    prepare(&ctx, cwd, dir, name)
+                })
+                .await?;
+            (name, false, prepared)
         }
     };
     drop(repo);
 
-    let prepared = prepare(&ctx, cwd, dir)?;
     let (prepared, base) = {
         let name = name.clone();
         prepared
@@ -955,6 +1249,13 @@ struct CheckoutJson {
     worktree: bool,
     /// The folder is gone; `oak worktree prune` forgets it.
     missing: bool,
+    /// A command is still making it, or was interrupted while it did. Left
+    /// out when false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    unfinished: bool,
+    /// For an unfinished one, that no command is making it any more.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    interrupted: bool,
 }
 
 /// `oak worktree list`.
@@ -963,7 +1264,7 @@ pub fn list(cwd: &Path, json: bool) -> Result<()> {
     let ctx = crate::resolve::resolve(cwd)?;
     let repo = ctx.open()?;
     let here = canonical(&ctx.work_tree);
-    let registry = load_registry();
+    let registry = read_registry()?;
     let identity = identity_for(&registry, repo.as_ref(), &here);
     let mut checkouts: Vec<CheckoutJson> = registry
         .checkouts
@@ -981,8 +1282,25 @@ pub fn list(cwd: &Path, json: bool) -> Result<()> {
                 current: entry.path == here,
                 worktree: entry.worktree,
                 missing,
+                unfinished: false,
+                interrupted: false,
             }
         })
+        .chain(
+            registry
+                .unfinished
+                .iter()
+                .filter(|entry| entry.repo == identity && entry.exists())
+                .map(|entry| CheckoutJson {
+                    path: entry.path.display().to_string(),
+                    branch: Some(entry.branch.clone()),
+                    current: entry.path == here,
+                    worktree: true,
+                    missing: false,
+                    unfinished: true,
+                    interrupted: !entry.being_made(),
+                }),
+        )
         .collect();
     if !checkouts.iter().any(|checkout| checkout.current) {
         checkouts.insert(
@@ -993,6 +1311,8 @@ pub fn list(cwd: &Path, json: bool) -> Result<()> {
                 current: true,
                 worktree: false,
                 missing: false,
+                unfinished: false,
+                interrupted: false,
             },
         );
     }
@@ -1013,10 +1333,15 @@ pub fn list(cwd: &Path, json: bool) -> Result<()> {
         let state = if checkout.missing {
             "(missing)".to_string()
         } else {
-            checkout
+            let branch = checkout
                 .branch
                 .clone()
-                .unwrap_or_else(|| "(no branch)".to_string())
+                .unwrap_or_else(|| "(no branch)".to_string());
+            match (checkout.unfinished, checkout.interrupted) {
+                (true, true) => format!("{branch} (unfinished; its command was interrupted)"),
+                (true, false) => format!("{branch} (being made)"),
+                _ => branch,
+            }
         };
         output::print_line(&format!("{marker} {}  {state}", checkout.path));
     }
@@ -1041,7 +1366,18 @@ pub async fn remove(cwd: &Path, dir: &Path, force: bool, json: bool) -> Result<(
     } else {
         cwd.join(dir)
     });
-    let registry = load_registry();
+    let registry = read_registry()?;
+    if let Some(entry) = registry
+        .unfinished
+        .iter()
+        .find(|entry| entry.path == target && entry.exists())
+    {
+        if !force || entry.being_made() {
+            return Err(entry.in_the_way());
+        }
+        delete_unfinished(entry)?;
+        return report_removed(&target, json);
+    }
     let Some(entry) = registry
         .checkouts
         .iter()
@@ -1066,7 +1402,10 @@ pub async fn remove(cwd: &Path, dir: &Path, force: bool, json: bool) -> Result<(
         )));
     }
     delete_worktree(&target, force).await?;
+    report_removed(&target, json)
+}
 
+fn report_removed(target: &Path, json: bool) -> Result<()> {
     let removed = vec![target.display().to_string()];
     if json {
         return output::print_json(&RemoveJson {
@@ -1121,10 +1460,28 @@ async fn delete_worktree(target: &Path, force: bool) -> Result<()> {
     forget(&lock_registry()?, target)
 }
 
+/// Delete a worktree whose command was interrupted. Its lock and the update
+/// it left half-done are that command's, so neither is waited for or
+/// recovered.
+fn delete_unfinished(entry: &Unfinished) -> Result<()> {
+    let registry = lock_registry()?;
+    if entry.being_made() {
+        return Err(entry.in_the_way());
+    }
+    if crate::removed_worktrees::set_aside(&entry.path).is_none() {
+        fs::remove_dir_all(&entry.path)?;
+    }
+    forget(&registry, &entry.path)?;
+    drop(registry);
+    crate::removed_worktrees::sweep_or_spawn();
+    Ok(())
+}
+
 fn forget(lock: &RegistryLock, target: &Path) -> Result<()> {
-    let mut registry = load_registry();
+    let mut registry = read_registry()?;
     registry.checkouts.retain(|entry| entry.path != target);
-    save_registry(lock, &registry)
+    registry.unfinished.retain(|entry| entry.path != target);
+    save_registry(lock, &mut registry)
 }
 
 /// What `oak finish` did with the worktree it ran in.
@@ -1293,13 +1650,19 @@ pub fn prune(json: bool) -> Result<()> {
         ));
     }
     let lock = lock_registry()?;
-    let mut registry = load_registry();
+    let mut registry = read_registry()?;
     let (gone, kept): (Vec<Entry>, Vec<Entry>) = registry
         .checkouts
         .drain(..)
         .partition(|entry| !entry.path.join(".oak").is_dir());
     registry.checkouts = kept;
-    save_registry(&lock, &registry)?;
+    registry.unfinished.retain(Unfinished::exists);
+    save_registry(&lock, &mut registry)?;
+    for entry in &registry.unfinished {
+        if !entry.being_made() {
+            output::warning(&entry.in_the_way().to_string());
+        }
+    }
     let removed: Vec<String> = gone
         .iter()
         .map(|entry| entry.path.display().to_string())

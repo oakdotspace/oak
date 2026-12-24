@@ -1781,7 +1781,9 @@ fn remove_temp_files(oak_dir: &Path, root: &Path, journal: &Journal) -> usize {
 /// touched), `materialize:<n>` (after the n-th file write),
 /// `materialize:after` (every file written, refs not yet published),
 /// `write:staged` (a file's bytes written, not yet renamed into place),
-/// `seed:cloned` (a new worktree's files cloned, the rest not yet written).
+/// `seed:cloned` (a new worktree's files cloned, the rest not yet written),
+/// `worktree:claimed` (a new worktree's folder and branch taken, nothing in
+/// it yet), `worktree:filled` (complete, not yet recorded as a checkout).
 pub(crate) struct CrashPoint(Option<String>);
 
 impl CrashPoint {

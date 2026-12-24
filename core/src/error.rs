@@ -366,9 +366,7 @@ pub enum OakError {
     #[error("{0}")]
     CommitPhaseFailed(Box<CommitPhaseError>),
 
-    #[error(
-        "Repository is locked by another process. If no other oak process is running, remove the lock file (.oak/wdlock)"
-    )]
+    #[error("Another oak command is using this checkout. Wait for it to finish, then try again")]
     RepoLocked,
 
     #[error("Operation '{op}' is not supported by the {backend} backend")]

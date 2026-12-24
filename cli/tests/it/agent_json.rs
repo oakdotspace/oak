@@ -4657,7 +4657,7 @@ fn held_workdir_lock_exits_with_retryable_lock_code() {
 
     assert_eq!(out.status.code(), Some(3));
     assert!(
-        stderr(&out).contains("Repository is locked by another process"),
+        stderr(&out).contains("Another oak command is using this checkout"),
         "stderr: {}",
         stderr(&out)
     );

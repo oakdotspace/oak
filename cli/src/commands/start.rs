@@ -25,6 +25,7 @@ use crate::output;
 use crate::remote_head::RemoteHeadSource;
 
 use super::switch::BranchBase;
+use super::worktree::{Prepare, Prepared};
 
 /// Longest generated branch name (before any `-N` dedupe suffix).
 const MAX_SLUG_LEN: usize = 48;
@@ -164,6 +165,23 @@ pub(crate) async fn dedupe(repo: &dyn Repository, here: &Path, base: &str) -> Re
     Ok(format!("{base}-{}", chrono::Utc::now().timestamp()))
 }
 
+/// Prepare a worktree for the first free name `base` gives. Another command
+/// can take a name between its being found free and the worktree being
+/// claimed for it; the next one is tried then.
+pub(crate) async fn prepare_named(
+    ctx: &crate::resolve::RepoContext,
+    repo: &dyn Repository,
+    base: &str,
+    prepare: impl Fn(&str) -> Result<Prepare>,
+) -> Result<(String, Box<Prepared>)> {
+    loop {
+        let name = dedupe(repo, &ctx.work_tree, base).await?;
+        if let Prepare::Ready(prepared) = prepare(&name)? {
+            return Ok((name, prepared));
+        }
+    }
+}
+
 fn linked(repo: &dyn Repository) -> bool {
     [
         MetadataKey::RemoteUrl,
@@ -236,38 +254,46 @@ pub async fn run(
     // The new branch starts from the remote's `main`, checked below; ask now,
     // while the name is looked up and the worktree is made.
     super::sync::ask_remote_head_ahead(repo.as_ref(), None);
-    let branch = match name {
+    // Everything below runs in a new checkout made from this one. It starts
+    // with no files, so there is nothing to carry. Run inside a worktree,
+    // the new one still goes beside the ordinary checkout.
+    let home = super::worktree::home_checkout(&ctx.work_tree);
+    let prepare = |branch: &str| {
+        let dir = options
+            .dir
+            .clone()
+            .unwrap_or_else(|| super::worktree::default_dir(&home, branch));
+        super::worktree::prepare(&ctx, path, &dir, branch)
+    };
+    let (branch, prepared) = match name {
         Some(name) => {
             super::branch::validate_branch_name(name)?;
             if repo.get_branch(name)?.is_some() {
                 return Err(OakError::BranchAlreadyExists(name.to_string()));
             }
             super::worktree::ensure_branch_free(repo.as_ref(), &ctx.work_tree, name)?;
-            name.to_string()
-        }
-        // Named after the work, the branch would say what the note hides.
-        None if options.private.is_some() => {
-            super::merge::next_open_personal_branch_name(repo.as_ref())?
+            match prepare(name)? {
+                Prepare::Ready(prepared) => (name.to_string(), prepared),
+                Prepare::BranchTaken(at) => return Err(super::worktree::branch_in_use(name, &at)),
+            }
         }
         None => {
             let slug = slugify(summary);
-            if slug.is_empty() || slug == oak_core::DEFAULT_BRANCH {
-                super::merge::next_open_personal_branch_name(repo.as_ref())?
-            } else {
-                super::branch::validate_branch_name(&slug)?;
-                dedupe(repo.as_ref(), &ctx.work_tree, &slug).await?
-            }
+            // Named after the work, the branch would say what a private note
+            // hides.
+            let base =
+                if options.private.is_some() || slug.is_empty() || slug == oak_core::DEFAULT_BRANCH
+                {
+                    super::init::default_local_branch_name()
+                } else {
+                    super::branch::validate_branch_name(&slug)?;
+                    slug
+                };
+            prepare_named(&ctx, repo.as_ref(), &base, &prepare).await?
         }
     };
     drop(repo);
 
-    // Everything below runs in a new checkout made from this one. It starts
-    // with no files, so there is nothing to carry. Run inside a worktree,
-    // the new one still goes beside the ordinary checkout.
-    let dir = options.dir.clone().unwrap_or_else(|| {
-        super::worktree::default_dir(&super::worktree::home_checkout(&ctx.work_tree), &branch)
-    });
-    let prepared = super::worktree::prepare(&ctx, path, &dir)?;
     let worktree_root = prepared.root.clone();
     let source_root = ctx.work_tree.clone();
     let path: &Path = &worktree_root;

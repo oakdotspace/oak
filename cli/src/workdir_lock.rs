@@ -143,17 +143,34 @@ impl WorkdirLock {
     /// wait never exceeds `timeout`; on expiry the typed
     /// [`OakError::RepoLocked`] is returned.
     pub fn acquire_wait(oak_dir: &Path, timeout: Duration) -> Result<Self> {
+        Self::wait_for(Self::acquire, oak_dir, timeout)
+    }
+
+    /// [`Self::acquire_during_paused_pull`], waiting like
+    /// [`Self::acquire_wait`].
+    pub(crate) fn acquire_during_paused_pull_wait(
+        oak_dir: &Path,
+        timeout: Duration,
+    ) -> Result<Self> {
+        Self::wait_for(Self::acquire_during_paused_pull, oak_dir, timeout)
+    }
+
+    fn wait_for(
+        acquire: impl Fn(&Path) -> Result<Self>,
+        oak_dir: &Path,
+        timeout: Duration,
+    ) -> Result<Self> {
         let timeout = crate::test_waits::scaled_in_child(timeout);
         let deadline = Instant::now() + timeout;
         let mut backoff = LockBackoff::new();
         loop {
-            match Self::acquire(oak_dir) {
+            match acquire(oak_dir) {
                 Ok(lock) => return Ok(lock),
                 Err(OakError::RepoLocked) => {
                     if !backoff.sleep_before(deadline) {
                         let lock_path = oak_dir.join("wdlock");
                         eprintln!(
-                            "oak: gave up after {:.1}s waiting for lock {} ({}); if no other oak process is using it, remove that file",
+                            "oak: gave up after {:.1}s waiting for lock {} ({})",
                             timeout.as_secs_f64(),
                             lock_path.display(),
                             describe_lock_owner(&lock_path)

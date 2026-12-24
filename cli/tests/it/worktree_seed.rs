@@ -427,9 +427,14 @@ fn a_killed_seed_is_refused_not_committed() {
     let wt = fx.root.join("wt");
     let commit = fx.oak(&wt, &["commit"]);
     assert!(!commit.status.success(), "{commit:?}");
-    // Never registered, and no branch was made.
-    let listed = fx.ok(&fx.src, &["worktree", "list"]);
-    assert!(!String::from_utf8_lossy(&listed.stdout).contains("/wt"));
+    // Listed only as unfinished, which `--force` deletes.
+    let listed = fx.ok(&fx.src, &["worktree", "list", "--json"]);
+    let listed: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    let row = &listed["checkouts"][1];
+    assert_eq!(row["path"], wt.display().to_string(), "{listed}");
+    assert_eq!(row["interrupted"], true, "{listed}");
+    fx.ok(&fx.src, &["worktree", "remove", "--force", "../wt"]);
+    assert!(!wt.exists());
     // The source is unaffected, and another worktree can be made.
     fx.assert_clean(&fx.src);
     fx.assert_clean(&fx.add("wt2"));
