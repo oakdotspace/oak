@@ -1834,6 +1834,51 @@ async fn recover_interrupted(path: &Path) -> Result<Option<crate::worktree_updat
     crate::worktree_update::recover_at(path)
 }
 
+/// Download what is missing here of the checked-out branch's last commit, so
+/// that `oak pull --abort` can put its files back. Asks the server nothing
+/// when it is all here.
+async fn fetch_branch_snapshot(path: &Path) -> Result<()> {
+    let ctx = crate::resolve::resolve(path)?;
+    if !ctx.oak_dir.join("SYNC_HEAD").exists() {
+        return Ok(());
+    }
+    let repo = SqliteRepository::open(&ctx.db_path()?)?;
+    let Some(source) = super::hydrate::FetchSource::linked(&repo)? else {
+        return Ok(());
+    };
+    let Some(branch) = repo.get_current_branch_name()? else {
+        return Ok(());
+    };
+    let Some(head) = repo.get_branch_head(&branch)? else {
+        return Ok(());
+    };
+    super::blob_fetch::ensure_commits_local(
+        &repo,
+        &source.remote,
+        &source.owner,
+        &source.name,
+        source.api_key.as_deref(),
+        std::slice::from_ref(&head),
+    )
+    .await?;
+    let Some(commit) = repo.get_commit(&head)? else {
+        return Ok(());
+    };
+    let Some(manifest) = repo.get_manifest(&commit.manifest_hash)? else {
+        return Ok(());
+    };
+    let cone = oak_core::SparseCone::from_metadata(
+        repo.get_metadata(oak_core::MetadataKey::SparsePaths)?
+            .as_deref(),
+    );
+    let in_cone = |path: &str| cone.as_ref().is_none_or(|cone| cone.covers(path));
+    let missing = super::hydrate::unhydrated_blobs(&repo, &manifest, &in_cone)?;
+    if !missing.is_empty() {
+        super::hydrate::fetch_blobs(&repo, &source, &missing).await?;
+    }
+    Ok(())
+}
+
 /// What `oak pull --abort` did.
 struct Aborted {
     recovered: Option<crate::worktree_update::Recovered>,
@@ -1842,15 +1887,22 @@ struct Aborted {
 
 /// `oak pull --abort`: recover an interrupted working-tree update if one is
 /// recorded — and stop there, since a paused sync is a separate decision —
-/// otherwise abort the paused sync.
+/// otherwise abort the paused sync. When the interrupted update was itself an
+/// `oak pull --abort`, both: that is the decision being finished.
 async fn abort_interrupted_or_sync(path: &Path) -> Result<Aborted> {
-    if let Some(recovered) = recover_interrupted(path).await? {
+    let resumed = crate::resolve::resolve(path)
+        .and_then(|ctx| crate::paused_pull::aborting(&ctx.oak_dir))
+        .unwrap_or(false);
+    let recovered = recover_interrupted(path).await?;
+    if let Some(recovered) = recovered.filter(|_| !resumed) {
         output::success(&recovered.message());
         return Ok(Aborted {
             recovered: Some(recovered),
             sync_aborted: false,
         });
     }
+    // Offline, or a repo without a remote: the abort says what is missing.
+    let _ = fetch_branch_snapshot(path).await;
     super::sync::sync_abort(path)?;
     Ok(Aborted {
         recovered: None,

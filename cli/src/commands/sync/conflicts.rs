@@ -120,6 +120,7 @@ pub(crate) fn write_sync_conflict_state(
         serde_json::to_string_pretty(&state).map_err(|e| OakError::Io(std::io::Error::other(e)))?;
     atomic_file::write_atomic(&root.join(".oak/SYNC_STATE"), state_json)?;
 
+    crate::paused_pull::forget_abort(&root.join(".oak"))?;
     let sync_head_path = root.join(".oak/SYNC_HEAD");
     let sync_msg_path = root.join(".oak/SYNC_MSG");
     let parent_head_line = parent_head.map(|h| h.0.as_str()).unwrap_or_default();
@@ -547,7 +548,6 @@ pub fn sync_abort(path: &Path) -> Result<()> {
     let repo = SqliteRepository::open(&db_path)?;
 
     let sync_head_path = root.join(".oak/SYNC_HEAD");
-    let sync_msg_path = root.join(".oak/SYNC_MSG");
 
     if !sync_head_path.exists() {
         return Err(OakError::NoSyncInProgress);
@@ -574,20 +574,24 @@ pub fn sync_abort(path: &Path) -> Result<()> {
         .collect();
 
     let sync_state_path = root.join(".oak/SYNC_STATE");
-    let restore_status = merge::abort_recorded_merge_state(
-        &lock,
-        root,
-        &repo,
-        &sync_head_path,
-        &sync_msg_path,
-        &sync_state_path,
-    );
+    let restore_status =
+        merge::abort_recorded_merge_state(&lock, root, &repo, &sync_head_path, &sync_state_path)?;
 
     if restore_status != merge::AbortRestoreStatus::LeftUnchanged {
         for (path, entry) in taken {
-            crate::unmarked_conflicts::write_side(&lock, root, &repo, &path, entry)?;
+            crate::unmarked_conflicts::write_side(&lock, root, &repo, &path, entry).map_err(
+                |err| {
+                    crate::paused_pull::abort_again(format!(
+                        "`oak pull --abort` could not put back '{path}': {err}. The pull is still \
+                         paused. Fix that, then run `oak pull --abort` again"
+                    ))
+                },
+            )?;
         }
     }
+
+    // Last: until every file is back, the record is what lets this run again.
+    crate::paused_pull::clear(&ctx.oak_dir)?;
 
     if restore_status == merge::AbortRestoreStatus::Restored {
         output::success("Sync aborted, working directory restored");

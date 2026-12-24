@@ -782,7 +782,7 @@ fn new_files_below(
 /// A file's mode from its lstat, as `file_permissions::current_file_mode`
 /// reads it: a symlink is a symlink, otherwise the execute bits decide.
 #[cfg(unix)]
-fn mode_of(md: &fs::Metadata) -> Option<oak_core::FileMode> {
+pub(crate) fn mode_of(md: &fs::Metadata) -> Option<oak_core::FileMode> {
     use std::os::unix::fs::PermissionsExt;
     Some(if md.file_type().is_symlink() {
         oak_core::FileMode::Symlink
@@ -796,7 +796,7 @@ fn mode_of(md: &fs::Metadata) -> Option<oak_core::FileMode> {
 /// Mode isn't represented in non-Unix working trees (see
 /// `file_permissions::current_file_mode`).
 #[cfg(not(unix))]
-fn mode_of(_md: &fs::Metadata) -> Option<oak_core::FileMode> {
+pub(crate) fn mode_of(_md: &fs::Metadata) -> Option<oak_core::FileMode> {
     None
 }
 

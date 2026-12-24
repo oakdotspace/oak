@@ -1035,6 +1035,9 @@ impl Pending {
                          writing, so it writes the remaining files. Content the update did not \
                          know (edits made since) is left in place and listed."
                     ),
+                    Recovery::Clear if crate::paused_pull::aborting(oak_dir).unwrap_or(false) => {
+                        "It finishes going back to before the paused pull.".to_string()
+                    }
                     Recovery::Clear => format!(
                         "It only clears this state: files `oak {operation}` had already \
                          rewritten stay rewritten, the rest keep your uncommitted changes. Rerun \
@@ -1116,6 +1119,9 @@ pub struct Recovered {
     /// The refs had moved (or a paused merge/sync was recorded) since the
     /// update began, so nothing was replayed.
     pub superseded: bool,
+    /// A pull is paused on conflicts, and stays so.
+    #[serde(skip)]
+    pub pull_paused: bool,
     /// Paths written: their pre-update content (`rolled_back`) or the
     /// update's (`completed`).
     pub written: Vec<String>,
@@ -1130,6 +1136,11 @@ pub struct Recovered {
 impl Recovered {
     pub fn message(&self) -> String {
         let what = match (self.action, self.superseded) {
+            ("cleared", true) if self.pull_paused => {
+                "no file was changed and its record was cleared. The pull is still paused on \
+                 conflicts: run `oak pull --continue` or `oak pull --abort`"
+                    .to_string()
+            }
             (_, true) => {
                 "the branch had moved on since, so no file was changed and only its record \
                  was cleared"
@@ -1253,6 +1264,7 @@ fn recover(
             None => "cleared",
         },
         superseded,
+        pull_paused: paused,
         written: Vec::new(),
         removed: Vec::new(),
         preserved: Vec::new(),

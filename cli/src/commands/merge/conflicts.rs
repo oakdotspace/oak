@@ -348,10 +348,16 @@ pub(crate) fn respell_dropped_paths<'a>(
     (respelled, cache_upserts)
 }
 
+/// How far `oak pull --abort` could go back. An error instead means that
+/// running it again can still get further, so its record must stay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AbortRestoreStatus {
     Restored,
+    /// The branch's files are back, but nothing says any more which files the
+    /// pull added.
     PartiallyRestored,
+    /// The record names no branch, or the branch has no commit: there is
+    /// nothing to go back to.
     LeftUnchanged,
 }
 
@@ -360,118 +366,54 @@ pub(crate) fn abort_recorded_merge_state(
     root: &Path,
     repo: &dyn Repository,
     head_path: &Path,
-    msg_path: &Path,
     state_path: &Path,
-) -> AbortRestoreStatus {
-    let head_content = match fs::read_to_string(head_path) {
-        Ok(content) => content,
-        Err(err) => {
-            output::warning(&format!(
-                "Could not read in-progress state '{}': {err}; state files will be cleared and the working tree left unchanged.",
-                head_path.display()
-            ));
-            clear_in_progress_state(head_path, msg_path, state_path);
-            return AbortRestoreStatus::LeftUnchanged;
-        }
-    };
+) -> Result<AbortRestoreStatus> {
+    let head_content = fs::read_to_string(head_path)?;
     let mut lines = head_content.lines();
     let parent_name = lines.next().unwrap_or("_abort").to_string();
     let Some(branch_name) = lines.next().map(str::to_string) else {
         output::warning(
             "In-progress state is corrupt; state files will be cleared and the working tree left unchanged.",
         );
-        clear_in_progress_state(head_path, msg_path, state_path);
-        return AbortRestoreStatus::LeftUnchanged;
+        return Ok(AbortRestoreStatus::LeftUnchanged);
     };
-
     let recorded_manifest = abort_recorded_manifest(repo, state_path);
-    let restore_status = restore_abort_worktree(
+    restore_abort_worktree(
         lock,
         root,
         repo,
         &branch_name,
         &parent_name,
         recorded_manifest,
-    );
-    clear_in_progress_state(head_path, msg_path, state_path);
-    restore_status
+    )
 }
 
-pub(super) fn restore_abort_worktree(
+fn restore_abort_worktree(
     lock: &WorkdirLock,
     root: &Path,
     repo: &dyn Repository,
     branch_name: &str,
     parent_name: &str,
     recorded_manifest: Option<Manifest>,
-) -> AbortRestoreStatus {
-    let head_hash = match repo.get_branch_head(branch_name) {
-        Ok(head) => head,
-        Err(err) => {
-            output::warning(&format!(
-                "Could not read current branch HEAD; state was cleared, but the working tree was left unchanged: {err}"
-            ));
-            return AbortRestoreStatus::LeftUnchanged;
-        }
-    };
-    let Some(head_hash) = head_hash else {
+) -> Result<AbortRestoreStatus> {
+    let Some(head_hash) = repo.get_branch_head(branch_name)? else {
         output::warning(
             "Current branch has no HEAD; state was cleared, but the working tree was left unchanged.",
         );
-        return AbortRestoreStatus::LeftUnchanged;
+        return Ok(AbortRestoreStatus::LeftUnchanged);
     };
-    let commit = match repo.get_commit(&head_hash) {
-        Ok(Some(commit)) => commit,
-        Ok(None) => {
-            output::warning(&format!(
-                "Current branch HEAD commit {} is missing locally; state was cleared, but the working tree was left unchanged.",
-                head_hash.short()
-            ));
-            output::warning("Run `oak fetch` to repair local history before committing.");
-            return AbortRestoreStatus::LeftUnchanged;
-        }
-        Err(err) => {
-            output::warning(&format!(
-                "Could not load current branch HEAD commit; state was cleared, but the working tree was left unchanged: {err}"
-            ));
-            return AbortRestoreStatus::LeftUnchanged;
-        }
-    };
-    let cone = match active_cone(repo) {
-        Ok(cone) => cone,
-        Err(err) => {
-            output::warning(&format!(
-                "Could not read the sparse cone; state was cleared, but the working tree was left unchanged: {err}"
-            ));
-            return AbortRestoreStatus::LeftUnchanged;
-        }
-    };
-    let manifest = match manifest_for_commit_or_unavailable_in_cone(
+    let commit = repo
+        .get_commit(&head_hash)?
+        .ok_or_else(|| missing(branch_name))?;
+    let cone = active_cone(repo)?;
+    let manifest = manifest_for_commit_or_unavailable_in_cone(
         repo,
         &commit,
         branch_name,
         parent_name,
         cone.as_ref(),
-    ) {
-        Ok(manifest) => manifest,
-        Err(
-            err @ (OakError::IncompleteManifestData { .. }
-            | OakError::IncompleteCommitData { .. }
-            | OakError::IncompleteBlobData { .. }),
-        ) => {
-            output::warning(&format!(
-                "Current branch snapshot is incomplete locally; state was cleared, but the working tree was left unchanged: {err}"
-            ));
-            output::warning("Run `oak fetch` to repair local history before committing.");
-            return AbortRestoreStatus::LeftUnchanged;
-        }
-        Err(err) => {
-            output::warning(&format!(
-                "Could not load current branch snapshot; state was cleared, but the working tree was left unchanged: {err}"
-            ));
-            return AbortRestoreStatus::LeftUnchanged;
-        }
-    };
+    )
+    .map_err(|_| missing(branch_name))?;
     // The conflict write-out changed exactly the paths on which the recorded
     // merge result and the branch snapshot disagree, so undoing it rewrites
     // exactly those: every other file — the user's unrelated uncommitted
@@ -494,26 +436,19 @@ pub(super) fn restore_abort_worktree(
         )
         .ok()
     });
-    let (target, delete) = match &undo {
-        Some(undo) => (
-            undo.target(),
-            DeleteScope::TrackedRemoved {
-                old: undo.dropped(),
-            },
-        ),
-        None => (
-            &manifest,
-            recorded_manifest
-                .as_ref()
-                .map(|old| DeleteScope::TrackedRemoved { old })
-                .unwrap_or(DeleteScope::Nothing),
-        ),
+    let (target, dropped) = match &undo {
+        Some(undo) => (undo.target(), Some(undo.dropped())),
+        None => (&manifest, recorded_manifest.as_ref()),
     };
+    let delete = dropped
+        .map(|old| DeleteScope::TrackedRemoved { old })
+        .unwrap_or(DeleteScope::Nothing);
     // Every non-withheld in-cone blob was proved local above; withheld
     // (restricted, declared lost) files are the only ones that may skip.
     let withheld = !restricted::restricted_paths_in_manifest(repo, &manifest).is_empty()
         || !known_loss::known_lost_paths_in_manifest(repo, &manifest).is_empty();
-    match apply_manifest(
+    crate::paused_pull::begin_abort(lock.oak_dir())?;
+    apply_manifest(
         lock,
         root,
         repo,
@@ -527,27 +462,85 @@ pub(super) fn restore_abort_worktree(
             },
             ..ApplyOpts::default()
         },
-    ) {
-        Ok(_) if recorded_manifest.is_some() => AbortRestoreStatus::Restored,
-        Ok(_) => {
-            output::warning(
-                "Recorded merge result was unavailable; merge-added paths may remain in the working tree.",
-            );
-            AbortRestoreStatus::PartiallyRestored
-        }
-        Err(err) => {
-            output::warning(&format!(
-                "Could not restore the working tree while aborting; state was cleared, but files may still contain conflict content: {err}"
-            ));
-            AbortRestoreStatus::PartiallyRestored
-        }
+    )
+    .map_err(|err| abort_incomplete(root, repo, target, dropped, &err))?;
+    if recorded_manifest.is_some() {
+        return Ok(AbortRestoreStatus::Restored);
     }
+    output::warning(
+        "Recorded merge result was unavailable; merge-added paths may remain in the working tree.",
+    );
+    Ok(AbortRestoreStatus::PartiallyRestored)
 }
 
-fn clear_in_progress_state(head_path: &Path, msg_path: &Path, state_path: &Path) {
-    fs::remove_file(head_path).ok();
-    fs::remove_file(msg_path).ok();
-    fs::remove_file(state_path).ok();
+/// `oak pull --abort` has already tried to download what is not here.
+fn missing(branch: &str) -> OakError {
+    crate::paused_pull::abort_again(format!(
+        "`oak pull --abort` changed nothing: part of the last commit of '{branch}' is not stored \
+         here and could not be downloaded. The pull is still paused. Run `oak pull --abort` again \
+         when the remote can be reached"
+    ))
+}
+
+/// The restore stopped at `err`: name the files that are not back yet.
+/// `dropped` holds the files the pull had added; `target` wins over it.
+fn abort_incomplete(
+    root: &Path,
+    repo: &dyn Repository,
+    target: &Manifest,
+    dropped: Option<&Manifest>,
+    err: &OakError,
+) -> OakError {
+    let is_back = |entry: &ManifestEntry| {
+        let path = root.join(&entry.path);
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            return false;
+        };
+        let on_disk = if metadata.is_symlink() {
+            fs::read_link(&path)
+                .ok()
+                .map(|link| link.to_string_lossy().into_owned().into_bytes())
+        } else {
+            fs::read(&path).ok()
+        };
+        let mode = crate::commands::restore::mode_of(&metadata);
+        on_disk.is_some()
+            && mode.is_none_or(|mode| mode == entry.mode)
+            && repo
+                .worktree_content(&entry.path, &entry.blob_hash)
+                .is_ok_and(|content| content == on_disk)
+    };
+    let mut left: Vec<&str> = target
+        .entries
+        .iter()
+        .filter(|entry| !is_back(entry))
+        .map(|entry| entry.path.as_str())
+        .collect();
+    let added = dropped.map_or(&[][..], |dropped| &dropped.entries);
+    left.extend(
+        added
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .filter(|path| {
+                target.get(path).is_none() && fs::symlink_metadata(root.join(path)).is_ok()
+            }),
+    );
+    left.sort_unstable();
+    let shown = 20;
+    let mut message = format!(
+        "`oak pull --abort` stopped part-way: {err}. The pull is still paused. Fix that, then run \
+         `oak pull --abort` again"
+    );
+    if !left.is_empty() {
+        message.push_str(". Not restored yet:");
+        for path in left.iter().take(shown) {
+            message.push_str(&format!("\n  {path}"));
+        }
+        if left.len() > shown {
+            message.push_str(&format!("\n  and {} more", left.len() - shown));
+        }
+    }
+    crate::paused_pull::abort_again(message)
 }
 
 fn abort_recorded_manifest(repo: &dyn Repository, state_path: &Path) -> Option<Manifest> {

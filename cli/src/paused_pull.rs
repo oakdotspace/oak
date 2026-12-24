@@ -20,7 +20,12 @@ use oak_core::{Hash, OakError, Repository, Result, SqliteRepository};
 
 use crate::output::shell_quote;
 
-const STATE_FILES: [&str; 3] = ["SYNC_HEAD", "SYNC_MSG", "SYNC_STATE"];
+/// Written by `oak pull --abort` before it changes a file: a copy of the
+/// `SYNC_HEAD` it is undoing. From then on the files are part merge, part
+/// branch, and only finishing the abort makes sense of them.
+const ABORTING: &str = "SYNC_ABORT";
+
+const STATE_FILES: [&str; 4] = ["SYNC_HEAD", "SYNC_MSG", "SYNC_STATE", ABORTING];
 
 /// The branch a paused pull belongs to and where it started from.
 struct PausedPull {
@@ -30,6 +35,7 @@ struct PausedPull {
     /// a version that did not note it.
     started_from: Option<Hash>,
     paused_at: Option<DateTime<Utc>>,
+    aborting: bool,
 }
 
 /// Where the checkout stands relative to a paused pull.
@@ -83,6 +89,7 @@ fn read(oak_dir: &Path) -> Result<Option<PausedPull>> {
             .and_then(|md| md.modified())
             .ok()
             .map(DateTime::from),
+        aborting: fs::read_to_string(oak_dir.join(ABORTING)).is_ok_and(|copy| copy == raw),
     }))
 }
 
@@ -128,6 +135,13 @@ impl PausedPull {
         let branch = self.branch.as_deref().unwrap_or("this branch");
         let commands = |list: &[&str]| list.iter().map(ToString::to_string).collect();
         match standing {
+            Standing::Here if self.aborting => Advice {
+                message: format!(
+                    "`oak pull --abort` in '{branch}' did not finish, so some files are still the \
+                     pull's. Run it again"
+                ),
+                next_commands: commands(&["oak pull --abort"]),
+            },
             Standing::Here => Advice {
                 message: format!(
                     "`oak pull` is paused on conflicts in '{branch}'. Resolve them and run \
@@ -234,8 +248,37 @@ pub(crate) fn ensure_can_continue(
     repo: &dyn Repository,
 ) -> Result<()> {
     match pending(oak_dir, root, repo)? {
-        Some((Standing::Here, _)) | None => Ok(()),
+        Some((Standing::Here, _)) if !aborting(oak_dir)? => Ok(()),
+        None => Ok(()),
         Some((_, advice)) => Err(advice.into_error()),
+    }
+}
+
+/// Whether an `oak pull --abort` began putting files back and did not finish.
+pub(crate) fn aborting(oak_dir: &Path) -> Result<bool> {
+    Ok(read(oak_dir)?.is_some_and(|paused| paused.aborting))
+}
+
+/// Note that `oak pull --abort` is about to change files. [`clear`] forgets it.
+pub(crate) fn begin_abort(oak_dir: &Path) -> Result<()> {
+    let head = fs::read(oak_dir.join("SYNC_HEAD"))?;
+    crate::atomic_file::write_atomic(&oak_dir.join(ABORTING), head)?;
+    Ok(())
+}
+
+/// A new pull is pausing: an old note is not about it.
+pub(crate) fn forget_abort(oak_dir: &Path) -> Result<()> {
+    match fs::remove_file(oak_dir.join(ABORTING)) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
+/// `oak pull --abort` has to be run again; `message` says why.
+pub(crate) fn abort_again(message: String) -> OakError {
+    OakError::PullPaused {
+        message,
+        next_commands: vec!["oak pull --abort".to_string()],
     }
 }
 

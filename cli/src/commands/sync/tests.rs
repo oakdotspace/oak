@@ -947,7 +947,7 @@ fn sync_abort_preserves_untracked_files_and_removes_recorded_merge_additions() {
 }
 
 #[test]
-fn sync_abort_clears_state_when_head_manifest_is_missing() {
+fn sync_abort_keeps_state_when_head_manifest_is_missing() {
     let temp = tempfile::TempDir::new().unwrap();
     std::fs::create_dir_all(temp.path().join(".oak")).unwrap();
     let repo = oak_core::SqliteRepository::open(&temp.path().join(".oak/oak.db")).unwrap();
@@ -991,25 +991,23 @@ fn sync_abort_clears_state_when_head_manifest_is_missing() {
     )
     .unwrap();
 
-    output::begin_capture();
-    sync_abort(temp.path()).expect("abort should clear sync state even if HEAD is incomplete");
-    let captured = output::end_capture();
-
-    assert!(
-        captured.contains("working directory left unchanged"),
-        "expected explicit partial abort message, got {captured:?}"
-    );
+    // Running it again, once the commit can be downloaded, can still go back;
+    // without the record, the merge would be left as ordinary edits.
+    let error = sync_abort(temp.path()).unwrap_err();
+    assert!(matches!(&error, OakError::PullPaused { next_commands, .. }
+        if next_commands == &["oak pull --abort"]));
+    assert!(error.to_string().contains("changed nothing"), "{error}");
     assert_eq!(
         std::fs::read_to_string(temp.path().join("tracked.txt")).unwrap(),
         "conflict markers stay\n"
     );
-    assert!(!temp.path().join(".oak/SYNC_HEAD").exists());
-    assert!(!temp.path().join(".oak/SYNC_MSG").exists());
-    assert!(!temp.path().join(".oak/SYNC_STATE").exists());
+    assert!(temp.path().join(".oak/SYNC_HEAD").exists());
+    assert!(temp.path().join(".oak/SYNC_MSG").exists());
+    assert!(temp.path().join(".oak/SYNC_STATE").exists());
 }
 
 #[test]
-fn sync_abort_clears_state_when_head_commit_row_is_missing() {
+fn sync_abort_keeps_state_when_head_commit_row_is_missing() {
     let temp = tempfile::TempDir::new().unwrap();
     std::fs::create_dir_all(temp.path().join(".oak")).unwrap();
     let repo = oak_core::SqliteRepository::open(&temp.path().join(".oak/oak.db")).unwrap();
@@ -1030,24 +1028,22 @@ fn sync_abort_clears_state_when_head_commit_row_is_missing() {
     std::fs::write(temp.path().join(".oak/SYNC_HEAD"), "main\nfeature\n").unwrap();
     std::fs::write(temp.path().join(".oak/SYNC_MSG"), "sync\n").unwrap();
 
-    output::begin_capture();
-    sync_abort(temp.path()).expect("abort should clear sync state even if HEAD row is missing");
-    let captured = output::end_capture();
-
-    assert!(
-        captured.contains("working directory left unchanged"),
-        "expected honest unchanged-worktree message, got {captured:?}"
-    );
+    // Running it again, once the commit can be downloaded, can still go back;
+    // without the record, the merge would be left as ordinary edits.
+    let error = sync_abort(temp.path()).unwrap_err();
+    assert!(matches!(&error, OakError::PullPaused { next_commands, .. }
+        if next_commands == &["oak pull --abort"]));
+    assert!(error.to_string().contains("changed nothing"), "{error}");
     assert_eq!(
         std::fs::read_to_string(temp.path().join("tracked.txt")).unwrap(),
         "conflict markers stay\n"
     );
-    assert!(!temp.path().join(".oak/SYNC_HEAD").exists());
-    assert!(!temp.path().join(".oak/SYNC_MSG").exists());
+    assert!(temp.path().join(".oak/SYNC_HEAD").exists());
+    assert!(temp.path().join(".oak/SYNC_MSG").exists());
 }
 
 #[test]
-fn sync_abort_clears_state_when_head_blob_is_missing() {
+fn sync_abort_keeps_state_when_head_blob_is_missing() {
     let temp = tempfile::TempDir::new().unwrap();
     std::fs::create_dir_all(temp.path().join(".oak")).unwrap();
     let repo = oak_core::SqliteRepository::open(&temp.path().join(".oak/oak.db")).unwrap();
@@ -1087,20 +1083,18 @@ fn sync_abort_clears_state_when_head_blob_is_missing() {
     std::fs::write(temp.path().join(".oak/SYNC_HEAD"), "main\nfeature\n").unwrap();
     std::fs::write(temp.path().join(".oak/SYNC_MSG"), "sync\n").unwrap();
 
-    output::begin_capture();
-    sync_abort(temp.path()).expect("abort should clear sync state even if HEAD blob is missing");
-    let captured = output::end_capture();
-
-    assert!(
-        captured.contains("working directory left unchanged"),
-        "expected honest unchanged-worktree message, got {captured:?}"
-    );
+    // Running it again, once the commit can be downloaded, can still go back;
+    // without the record, the merge would be left as ordinary edits.
+    let error = sync_abort(temp.path()).unwrap_err();
+    assert!(matches!(&error, OakError::PullPaused { next_commands, .. }
+        if next_commands == &["oak pull --abort"]));
+    assert!(error.to_string().contains("changed nothing"), "{error}");
     assert_eq!(
         std::fs::read_to_string(temp.path().join("tracked.txt")).unwrap(),
         "conflict markers stay\n"
     );
-    assert!(!temp.path().join(".oak/SYNC_HEAD").exists());
-    assert!(!temp.path().join(".oak/SYNC_MSG").exists());
+    assert!(temp.path().join(".oak/SYNC_HEAD").exists());
+    assert!(temp.path().join(".oak/SYNC_MSG").exists());
 }
 
 #[test]

@@ -31,7 +31,7 @@ oak switch -c work --clean  # DISCARDS the edit and starts from fresh main
 - Committing then re-running `oak switch -c` leaves the commit on the old branch (does not carry it).
 - Path collisions a commit cannot resolve (ignored file, untracked dir/file type clash, case-only collision on case-insensitive FS) recommend only `oak status --json`: move the path aside and retry. Oak never deletes such files implicitly.
 - `oak switch NAME` and branch fast-forwards require a clean tree (`dirty_worktree`, exit `4`).
-- `oak pull --abort` after a conflicted pull reverts only files that pull wrote; unrelated dirty edits stay.
+- `oak pull --abort` after a conflicted pull reverts only files that pull wrote; unrelated dirty edits stay. Exit `5` `pull_paused` from `--abort` itself: not every file is back (the message names them); fix the cause and rerun `oak pull --abort`. Never commit or `--continue` in between.
 
 ## Interrupted worktree update (process killed mid-write)
 

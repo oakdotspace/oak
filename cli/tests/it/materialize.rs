@@ -1192,6 +1192,60 @@ async fn sync_continue_scopes_commit_to_merge_and_resolutions() {
     assert_eq!(changed.len(), 2, "nothing else is dirty: {changed:?}");
 }
 
+/// An abort that can't put every file back fails, names what is left, and can
+/// be run again. Until it has finished, the half-restored files can't be
+/// committed.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn sync_abort_that_cannot_restore_everything_keeps_its_record() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = setup_conflicted_sync().await;
+    let oak = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_oak"))
+            .args(args)
+            .current_dir(temp.path())
+            .env("OAK_NO_UPDATE_CHECK", "1")
+            .env("OAK_REMOTE", "http://127.0.0.1:9")
+            .env("USER", "tester")
+            .output()
+            .unwrap()
+    };
+    let writable = |mode| {
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(mode)).unwrap();
+    };
+    writable(0o555);
+    let stopped = oak(&["pull", "--abort", "--json"]);
+    writable(0o755);
+    assert_eq!(stopped.status.code(), Some(5), "{stopped:?}");
+    let body: serde_json::Value = serde_json::from_slice(&stopped.stdout).unwrap();
+    assert_eq!(body["error"]["code"], "pull_paused", "{body}");
+    assert_eq!(
+        body["error"]["recommended_next_commands"],
+        serde_json::json!(["oak pull --abort"])
+    );
+    let message = body["error"]["message"].as_str().unwrap();
+    for path in ["clean.txt", "conflict.txt", "gone.txt"] {
+        assert!(message.contains(path), "{path}: {message}");
+    }
+    assert!(!message.contains("mine.txt"), "{message}");
+
+    write_file(temp.path(), "conflict.txt", "resolved\n");
+    for args in [&["pull", "--continue"][..], &["commit"]] {
+        let refused = oak(args);
+        assert_eq!(refused.status.code(), Some(5), "{args:?}: {refused:?}");
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("--abort"));
+    }
+    let aborted = oak(&["pull", "--abort"]);
+    assert!(aborted.status.success(), "{aborted:?}");
+    let read = |path: &str| fs::read_to_string(temp.path().join(path)).unwrap();
+    assert_eq!(read("conflict.txt"), "feature\n");
+    assert_eq!(read("clean.txt"), "old\n");
+    assert_eq!(read("gone.txt"), "bye\n");
+    let repo = open_repo(temp.path());
+    let (changes, _, _) = oak_cli::commands::commit::compute_changes(&repo, temp.path()).unwrap();
+    assert!(changes.is_empty(), "{changes:?}");
+}
+
 /// A sync paused by an older binary has no SYNC_STATE; `--continue` falls
 /// back to the legacy whole-tree snapshot rather than failing.
 #[tokio::test(flavor = "current_thread")]

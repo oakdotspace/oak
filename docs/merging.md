@@ -61,6 +61,7 @@ oak pull --abort                 # …or back out; the branch is left as it was
 - `--ours` keeps your branch's side; `--theirs` keeps `main`'s (or the remote's).
 - Every `oak conflict` command takes `--json`. `oak diff --check` finds markers you forgot to remove.
 - While a conflict is in progress, commands that would commit, replace, or leave the merged files (`oak commit`, `oak switch`, `oak reset`, `oak merge`, another `oak pull`) refuse and exit with code `5`. `oak start`, `oak push`, and `oak fetch` still work, and so does `oak restore PATH` on a conflicted file.
+- If `oak pull --abort` can't put every file back (a folder is read-only, the remote is needed and can't be reached), it exits with code `5`, names the files that are left, and the pull stays paused. Fix the cause and run it again.
 - `oak pull --continue` refuses while a conflicted file still has a marker line. If the file really contains such text, use `oak pull --continue --allow-markers`.
 
 ### When a pushed branch conflicts
