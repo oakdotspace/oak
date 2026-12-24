@@ -1442,6 +1442,71 @@ async fn fetching_main_asks_for_many_changed_files_in_one_batch() {
     }
 }
 
+/// Names that mean something in a URL are still names.
+#[tokio::test(flavor = "current_thread")]
+async fn fetching_main_reads_files_whatever_their_names() {
+    let temp = TempDir::new().unwrap();
+    let server = MockServer::start().await;
+    let repo = open_linked_repo(&temp, &server.uri());
+    let upstream = SqliteRepository::open(&temp.path().join("upstream.db")).unwrap();
+    let paths = [
+        "a-{closure#0}.mir",
+        "d#1/what?.txt",
+        "d#1/100%25.txt",
+        "sp ace/é+&=.txt",
+        "plain/a.txt",
+    ];
+    let root = upstream
+        .put_manifest(
+            paths
+                .iter()
+                .map(|path| ManifestEntry {
+                    path: path.to_string(),
+                    blob_hash: upstream.put_blob(path.as_bytes().to_vec()).unwrap(),
+                    mode: FileMode::Regular,
+                })
+                .collect(),
+        )
+        .unwrap();
+    let mut trees = Vec::new();
+    let mut next = vec![root.clone()];
+    while let Some(hash) = next.pop() {
+        let tree = upstream.get_tree(&hash).unwrap().unwrap();
+        next.extend(
+            tree.entries
+                .iter()
+                .filter(|entry| entry.kind == oak_core::TreeEntryKind::Tree)
+                .map(|entry| entry.hash.clone()),
+        );
+        trees.push(serde_json::to_value(oak_core::protocol::tree_to_wire(&tree)).unwrap());
+    }
+    let head = main_commit_with_manifest(root, None, "new main");
+    mount_main_head_with_commits(&server, &head, vec![&head], trees).await;
+    // Answers with the path it was asked for, which is each file's content.
+    let prefix = format!("/api/oak/oak/raw/{}/", head.hash);
+    Mock::given(method("GET"))
+        .and(wiremock::matchers::path_regex("/raw/"))
+        .respond_with(move |request: &wiremock::Request| {
+            let path = request.url.path().strip_prefix(prefix.as_str()).unwrap();
+            let path = oak_core::urlencoding::decode(path).unwrap().into_owned();
+            ResponseTemplate::new(200).set_body_bytes(path.into_bytes())
+        })
+        .mount(&server)
+        .await;
+
+    fetch_parent_from_server(&repo, "main", AncestryNeed::Complete)
+        .await
+        .unwrap();
+
+    for path in paths {
+        assert!(
+            repo.has_blob(&oak_core::hash_bytes(path.as_bytes()))
+                .unwrap(),
+            "{path}"
+        );
+    }
+}
+
 /// Fetching main names the last head verified local, and takes an answer
 /// that leaves out what is the same in it. An answer that leaves out
 /// anything else is asked for again, whole.

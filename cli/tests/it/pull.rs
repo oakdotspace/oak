@@ -1566,3 +1566,39 @@ async fn qa_diverged_pull_access_denied_blobs_info_404_fails_loudly_without_ref_
         );
     }
 }
+
+/// A branch name can hold characters that mean something in a query.
+#[tokio::test(flavor = "current_thread")]
+async fn pull_asks_for_the_whole_branch_name() {
+    let temp = TempDir::new().unwrap();
+    let oak_dir = temp.path().join(".oak");
+    std::fs::create_dir_all(&oak_dir).unwrap();
+    let repo = SqliteRepository::open(&oak_dir.join("oak.db")).unwrap();
+    let lock = oak_cli::workdir_lock::WorkdirLock::acquire(&oak_dir).unwrap();
+    let server = MockServer::start().await;
+    for name in ["tester", "fix#12", "a&force=true", "50%25+é"] {
+        server.reset().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(409))
+            .mount(&server)
+            .await;
+        oak_cli::commands::pull::pull_async(
+            &lock,
+            &repo,
+            &server.uri(),
+            "oak/oak/pull",
+            Some(name),
+            None,
+            false,
+            temp.path(),
+            None,
+        )
+        .await
+        .expect_err("the server refused");
+        let requests = server.received_requests().await.unwrap();
+        let query: std::collections::HashMap<_, _> = requests[0].url.query_pairs().collect();
+        assert_eq!(query["branch_name"], name);
+        assert!(!query.contains_key("force"), "{name}");
+        assert!(query.contains_key("retention_protocol"), "{name}");
+    }
+}

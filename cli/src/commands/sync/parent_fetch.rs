@@ -521,7 +521,14 @@ async fn fetch_raw_files(
     use futures_util::stream::{StreamExt, TryStreamExt};
 
     futures_util::stream::iter(entries.iter().map(|entry| {
-        let request = with_auth(client.get(format!("{raw_url}/{}", entry.path)), api_key);
+        // Encoded: a `#`, `?` or `%` in a name isn't part of the URL's syntax.
+        let path: Vec<_> = entry
+            .path
+            .split('/')
+            .map(oak_core::urlencoding::encode)
+            .collect();
+        let url = format!("{raw_url}/{}", path.join("/"));
+        let request = with_auth(client.get(url), api_key);
         async move {
             let resp = request
                 .send()

@@ -2951,7 +2951,10 @@ pub(crate) async fn pull_async_with_stats(
         params.push("force=true".to_string());
     }
     if let Some(name) = branch_name {
-        params.push(format!("branch_name={name}"));
+        params.push(format!(
+            "branch_name={}",
+            oak_core::urlencoding::encode(name)
+        ));
     }
     params.push(format!(
         "known_loss_protocol={}",
