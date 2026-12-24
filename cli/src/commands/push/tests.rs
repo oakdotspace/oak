@@ -466,6 +466,57 @@ fn planned_blob(index: u32, size: u64, chunk_refs: usize) -> super::PlannedBlob 
     }
 }
 
+/// A tree goes with its files only when one request has them all. Any other
+/// is left for the commits, in the order it had.
+#[test]
+fn a_tree_goes_with_its_files_only_when_they_are_together() {
+    let (_dir, repo) = temp_repo();
+    let tree = |files: &[&Hash], folder: Option<&Hash>| {
+        let mut entries: Vec<_> = files
+            .iter()
+            .enumerate()
+            .map(|(index, hash)| oak_core::TreeEntry {
+                name: format!("f{index}"),
+                kind: oak_core::TreeEntryKind::Blob,
+                hash: (*hash).clone(),
+                mode: FileMode::Regular,
+                size: None,
+            })
+            .collect();
+        if let Some(folder) = folder {
+            entries.push(oak_core::TreeEntry {
+                name: "folder".to_string(),
+                kind: oak_core::TreeEntryKind::Tree,
+                hash: folder.clone(),
+                mode: FileMode::Regular,
+                size: None,
+            });
+        }
+        let tree = oak_core::Tree::new(entries).unwrap();
+        repo.store_tree(&tree).unwrap();
+        tree.hash
+    };
+    let files: Vec<_> = (0..4).map(|index| planned_blob(index, 1, 0)).collect();
+    let file = |index: usize| &files[index].hash;
+    let together = tree(&[file(0), file(1)], None);
+    let with_folder = tree(&[file(2), file(3)], Some(&together));
+    let apart = tree(&[file(1), file(2)], None);
+    let stored_before = oak_core::hash_bytes(b"not in this push");
+    let partly_stored = tree(&[file(0), &stored_before], None);
+    let only_folders = tree(&[], Some(&apart));
+    let mut trees = vec![
+        together.clone(),
+        apart.clone(),
+        partly_stored.clone(),
+        with_folder.clone(),
+        only_folders.clone(),
+    ];
+    let batches = vec![files[..2].to_vec(), files[2..].to_vec()];
+    let with_files = super::preload::trees_with_their_files(&repo, &batches, &mut trees).unwrap();
+    assert_eq!(with_files, vec![vec![together], vec![with_folder]]);
+    assert_eq!(trees, vec![apart, partly_stored, only_folders]);
+}
+
 #[test]
 fn ordinary_preload_batches_stay_inside_the_ordinary_envelope() {
     let sizes = |batches: &[Vec<super::PlannedBlob>]| -> Vec<usize> {

@@ -1373,21 +1373,42 @@ const COMPRESS_PUSH_BODY_MIN_BYTES: usize = 64 * 1024;
 /// upload that is bound by the uplink sends about a twelfth of the bytes.
 /// `OAK_PUSH_COMPRESSION=off` turns it off.
 pub(crate) fn compress_push_body(remote: &str, body: &[u8]) -> Option<Vec<u8>> {
-    if body.len() < COMPRESS_PUSH_BODY_MIN_BYTES
-        || std::env::var("OAK_PUSH_COMPRESSION").is_ok_and(|value| {
+    if !may_compress_push_body(remote, body) {
+        return None;
+    }
+    zstd::bulk::compress(body, 3).ok()
+}
+
+fn may_compress_push_body(remote: &str, body: &[u8]) -> bool {
+    body.len() >= COMPRESS_PUSH_BODY_MIN_BYTES
+        && !std::env::var("OAK_PUSH_COMPRESSION").is_ok_and(|value| {
             matches!(
                 value.to_ascii_lowercase().as_str(),
                 "off" | "0" | "false" | "no"
             )
         })
-        || PLAIN_PUSH_BODY_REMOTES
+        && !PLAIN_PUSH_BODY_REMOTES
             .lock()
             .expect("push body compression set poisoned")
             .contains(remote)
-    {
-        return None;
-    }
-    zstd::bulk::compress(body, 3).ok()
+}
+
+/// How far back [`compress_hashes`] finds a repeat. The server holds this much
+/// more while it decodes a body at least this long.
+const HASHES_WINDOW_LOG: u32 = 24;
+/// Places [`compress_hashes`] remembers: enough for every hash in that window.
+const HASHES_TABLE_LOG: u32 = 22;
+
+/// Compress a body that is mostly hashes in hex. A hash can't be compressed,
+/// but most of them are there twice: a new file's in its commit and in its
+/// folder's tree, megabytes apart. The ordinary levels look too near, or
+/// remember too few places, to find the second one.
+fn compress_hashes(body: &[u8]) -> std::io::Result<Vec<u8>> {
+    use zstd::zstd_safe::CParameter;
+    let mut compressor = zstd::bulk::Compressor::new(1)?;
+    compressor.set_parameter(CParameter::WindowLog(HASHES_WINDOW_LOG))?;
+    compressor.set_parameter(CParameter::HashLog(HASHES_TABLE_LOG))?;
+    compressor.compress(body)
 }
 
 /// Remotes that answered a compressed push body with a push receipt.
@@ -1404,7 +1425,9 @@ pub(crate) fn confirm_push_body_compression(remote: &str) {
 }
 
 /// The zstd form of a publication body (a push that moves a head or stores
-/// trees), only for a server already known to read compressed push bodies.
+/// trees) or of a framed one, whose files are compressed already but whose
+/// JSON isn't. `None` when that isn't smaller, and unless the server is
+/// already known to read compressed push bodies.
 /// A publication is never resent automatically, so it can't use the
 /// refuse-then-resend fallback that blob preloads use; it waits until a
 /// preload has shown the server reads them.
@@ -1416,7 +1439,12 @@ pub(crate) fn compress_publication_body(remote: &str, body: &[u8]) -> Option<Vec
     {
         return None;
     }
-    compress_push_body(remote, body)
+    if !may_compress_push_body(remote, body) {
+        return None;
+    }
+    compress_hashes(body)
+        .ok()
+        .filter(|compressed| compressed.len() < body.len())
 }
 
 /// Remember that `remote` reads only uncompressed push bodies.
@@ -1482,6 +1510,51 @@ mod push_body_compression_tests {
         assert_eq!(zstd::decode_all(&compressed[..]).unwrap(), body);
         disable_push_body_compression(remote);
         assert!(compress_push_body(remote, &body).is_none());
+    }
+
+    /// Hex that doesn't repeat.
+    fn hashes(count: usize) -> Vec<String> {
+        (0..count)
+            .map(|n| oak_core::hash_bytes(&n.to_le_bytes()).to_string())
+            .collect()
+    }
+
+    #[test]
+    fn a_hash_named_twice_far_apart_costs_little_the_second_time() {
+        let remote = "https://hashes.example";
+        confirm_push_body_compression(remote);
+        // 6.7 MB of hashes, then the same ones in another order: nearly twice
+        // the size at the ordinary level.
+        let once = hashes(100_000);
+        let mut twice = once.clone();
+        twice.extend(once.iter().rev().cloned());
+        let once = serde_json::to_vec(&once).unwrap();
+        let twice = serde_json::to_vec(&twice).unwrap();
+        let sent_once = compress_publication_body(remote, &once).expect("compressed");
+        let sent_twice = compress_publication_body(remote, &twice).expect("compressed");
+        assert!(
+            sent_twice.len() < sent_once.len() * 3 / 2,
+            "{} bytes once, {} twice",
+            sent_once.len(),
+            sent_twice.len()
+        );
+        // Decoded as the server does: streaming, with the default window limit.
+        assert_eq!(zstd::decode_all(&sent_twice[..]).unwrap(), twice);
+    }
+
+    #[test]
+    fn a_publication_that_does_not_shrink_or_has_no_known_reader_stays_plain() {
+        let remote = "https://publication.example";
+        let noise: Vec<u8> = (0..8_192u32)
+            .flat_map(|n| *blake3::hash(&n.to_le_bytes()).as_bytes())
+            .collect();
+        let body = serde_json::to_vec(&hashes(4_096)).unwrap();
+        assert!(compress_publication_body(remote, &body).is_none());
+        confirm_push_body_compression(remote);
+        assert!(compress_publication_body(remote, &body).is_some());
+        assert!(compress_publication_body(remote, &noise).is_none());
+        disable_push_body_compression(remote);
+        assert!(compress_publication_body(remote, &body).is_none());
     }
 
     #[test]

@@ -49,7 +49,7 @@ pub(super) async fn publish_phase_one_ordinary_bootstrap(
         ));
     }
     let PlannedObjects {
-        tree_hashes,
+        mut tree_hashes,
         blobs,
         missing_blobs,
         ..
@@ -121,6 +121,13 @@ pub(super) async fn publish_phase_one_ordinary_bootstrap(
         let batches = split_ordinary_preload_batches(rest, framed).map_err(|reason| {
             OakError::InvalidArgument(format!("this push can't upload its files: {reason}"))
         })?;
+        // Only for a repository this push created: nothing is hidden from
+        // its creator, and an earlier attempt left no files behind.
+        let batch_trees = if framed && repo_needs_creation {
+            trees_with_their_files(repo, &batches, &mut tree_hashes)?
+        } else {
+            Vec::new()
+        };
         preload_blobs_headless(
             &client,
             repo,
@@ -129,6 +136,7 @@ pub(super) async fn publish_phase_one_ordinary_bootstrap(
             api_key,
             None,
             batches,
+            batch_trees,
             false,
             true,
             transfer,
@@ -189,6 +197,45 @@ pub(super) async fn publish_phase_one_ordinary_bootstrap(
         progress.inc(commit_count as u64);
     }
     Ok(())
+}
+
+/// The trees each of `batches` can carry: those whose files are all in it, so
+/// the server learns every size it stores with a tree from the same request.
+/// Takes them out of `tree_hashes`; the rest go with the commits. They upload
+/// while other files do, and compress to almost nothing next to their files'
+/// hashes.
+pub(super) fn trees_with_their_files(
+    repo: &SqliteRepository,
+    batches: &[Vec<PlannedBlob>],
+    tree_hashes: &mut Vec<Hash>,
+) -> Result<Vec<Vec<Hash>>> {
+    let batch_of: std::collections::HashMap<&Hash, usize> = batches
+        .iter()
+        .enumerate()
+        .flat_map(|(index, batch)| batch.iter().map(move |blob| (&blob.hash, index)))
+        .collect();
+    let mut batch_trees = vec![Vec::new(); batches.len()];
+    let mut rest = Vec::new();
+    for hash in std::mem::take(tree_hashes) {
+        let tree = repo.get_tree(&hash)?.ok_or_else(|| {
+            OakError::InvalidArgument(format!(
+                "this push lost its local tree {hash}; no commit was published"
+            ))
+        })?;
+        let mut files = tree
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == oak_core::TreeEntryKind::Blob)
+            .map(|entry| batch_of.get(&entry.hash));
+        match files.next().flatten() {
+            Some(first) if files.all(|batch| batch == Some(first)) => {
+                batch_trees[*first].push(hash)
+            }
+            _ => rest.push(hash),
+        }
+    }
+    *tree_hashes = rest;
+    Ok(batch_trees)
 }
 
 /// Refuse a bootstrap of `main_commits` imported commits that one push
@@ -388,6 +435,7 @@ pub(crate) async fn upload_import_blobs(
                 api_key,
                 expected_head.clone(),
                 batches,
+                Vec::new(),
                 false,
                 false,
                 transfer,
@@ -403,6 +451,7 @@ pub(crate) async fn upload_import_blobs(
                 api_key,
                 expected_head.clone(),
                 split_pack_batches(packed),
+                Vec::new(),
                 true,
                 false,
                 transfer,
@@ -600,6 +649,8 @@ pub(super) async fn preload_blobs_headless(
     api_key: Option<&str>,
     repo_head: Option<Hash>,
     batches: Vec<Vec<PlannedBlob>>,
+    // The trees that go with each batch, or none at all.
+    mut batch_trees: Vec<Vec<Hash>>,
     pack_blobs: bool,
     // The server has already accepted a request of this kind from this push.
     admitted: bool,
@@ -637,11 +688,12 @@ pub(super) async fn preload_blobs_headless(
     };
     // The first request runs alone as the admission probe (below), so send
     // the cheapest batch first: the fewest blobs, then the fewest bytes.
-    let mut batches = batches;
+    batch_trees.resize(batches.len(), Vec::new());
+    let mut batches: Vec<_> = batches.into_iter().zip(batch_trees).collect();
     let probe = batches
         .iter()
         .enumerate()
-        .min_by_key(|(_, batch)| {
+        .min_by_key(|(_, (batch, _))| {
             (
                 batch.len(),
                 batch
@@ -671,7 +723,7 @@ pub(super) async fn preload_blobs_headless(
             concurrency
         };
         while failure.is_none() && in_flight.len() < limit {
-            let Some((index, batch)) = queue.next() else {
+            let Some((index, (batch, trees))) = queue.next() else {
                 break;
             };
             let ordinal = index + 1;
@@ -681,7 +733,7 @@ pub(super) async fn preload_blobs_headless(
                 (
                     ordinal,
                     batch_blobs,
-                    preload_one_batch(request, ordinal, batch).await,
+                    preload_one_batch(request, ordinal, batch, trees).await,
                 )
             });
         }
@@ -729,11 +781,13 @@ pub(super) async fn preload_blobs_headless(
 }
 
 /// One headless preload request: upload the batch's chunks through the one
-/// uploader, then store its blobs with a blob-only ordinary `/push`.
+/// uploader, then store its blobs, and any trees that go with them, with an
+/// ordinary `/push` that has no commit.
 pub(super) async fn preload_one_batch(
     context: &PreloadRequestContext<'_>,
     ordinal: usize,
     batch: Vec<PlannedBlob>,
+    trees: Vec<Hash>,
 ) -> Result<()> {
     const PRELOAD_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
     const PRELOAD_HEAD_RETRIES: usize = 3;
@@ -771,6 +825,12 @@ pub(super) async fn preload_one_batch(
     )
     .await?;
     let mut blobs = objects.blobs;
+    let mut pending_trees = std::collections::VecDeque::from(trees);
+    let mut trees = Vec::new();
+    while let Some(objects) = materialize_next_staged_tree_batch(repo, &mut pending_trees)? {
+        trees.extend(objects.trees);
+    }
+    let batch_trees = trees.len();
     let inline_blobs = blobs.iter().filter(|blob| !blob.content.is_empty()).count() as u64;
     let inline_bytes: u64 = blobs.iter().map(|blob| blob.content.len() as u64).sum();
     let wire_hash_format = match repo.hash_format()? {
@@ -792,7 +852,7 @@ pub(super) async fn preload_one_batch(
             branch: None,
             commits: Vec::new(),
             blobs,
-            trees: Vec::new(),
+            trees,
             hash_format: wire_hash_format.clone(),
         };
         let mut request = request;
@@ -803,16 +863,19 @@ pub(super) async fn preload_one_batch(
             OakError::InvalidArgument("could not encode the blob preload request".to_string())
         })?;
         blobs = request.blobs;
+        trees = request.trees;
         let json_bytes = body.len();
-        let compressed = (content_type == JSON_CONTENT_TYPE)
-            .then(|| crate::http::compress_push_body(remote, &body))
-            .flatten();
+        let compressed = if content_type == JSON_CONTENT_TYPE {
+            crate::http::compress_push_body(remote, &body)
+        } else {
+            crate::http::compress_publication_body(remote, &body)
+        };
         let (body, encoding) = match compressed {
             Some(compressed) => (compressed, Some("zstd")),
             None => (body, None),
         };
         output::vlog(&format!(
-            "push: POST {request_path} (headless blob preload {ordinal}/{total_requests}: 0 commit(s), {batch_blobs} blob(s), 0 tree(s), {} body bytes{})",
+            "push: POST {request_path} (headless blob preload {ordinal}/{total_requests}: 0 commit(s), {batch_blobs} blob(s), {batch_trees} tree(s), {} body bytes{})",
             body.len(),
             if encoding.is_some() { format!(" zstd from {json_bytes}") } else { String::new() }
         ));

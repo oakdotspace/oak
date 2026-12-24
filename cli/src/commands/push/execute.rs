@@ -927,6 +927,7 @@ pub(super) async fn push_async_with_endpoint_outcome(
                     api_key,
                     repo_head.clone(),
                     decision.preload_batches,
+                    Vec::new(),
                     false,
                     false,
                     &transfer_session,

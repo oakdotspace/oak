@@ -392,6 +392,17 @@ pub(super) struct WireBody {
     pub(super) content_type: &'static str,
 }
 
+/// A file as a framed body carries it and the server keeps it: like
+/// [`oak_core::chunk_encode`], at a higher level. Small files take little of
+/// either, and what this saves is saved again on every download.
+fn encode_file(content: &[u8]) -> Vec<u8> {
+    const LEVEL: i32 = 6;
+    match zstd::bulk::compress(content, LEVEL) {
+        Ok(stored) if stored.len() < content.len() => stored,
+        _ => content.to_vec(),
+    }
+}
+
 /// Encode `request`: framed, with its inline files' bytes after the JSON, when
 /// the server reads that and there are files to carry; JSON otherwise. The
 /// request is left as it was. `pack` sets `pack_blobs` in the JSON form; the
@@ -413,7 +424,7 @@ pub(super) fn push_wire_body(
     let stored: Vec<(usize, Vec<u8>)> = if framed {
         inline
             .par_iter()
-            .map(|&index| (index, oak_core::chunk_encode(&request.blobs[index].content)))
+            .map(|&index| (index, encode_file(&request.blobs[index].content)))
             .collect()
     } else {
         Vec::new()
