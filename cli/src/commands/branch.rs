@@ -142,11 +142,14 @@ pub(crate) fn validate_branch_name(name: &str) -> Result<()> {
 }
 
 /// List all branches in the repository
-pub fn list_branches(path: &Path) -> Result<()> {
+pub fn list_branches(path: &Path, status: Option<&str>) -> Result<()> {
     let ctx = crate::resolve::resolve(path)?;
     let repo = ctx.open()?;
 
-    let branches = repo.list_branches()?;
+    let mut branches = repo.list_branches()?;
+    if let Some(status) = status.filter(|status| *status != "all") {
+        branches.retain(|branch| branch.status.to_string() == status);
+    }
     let current = repo.get_current_branch_name()?;
 
     if branches.is_empty() {
@@ -327,6 +330,7 @@ async fn close_branch_inner(
     close_reason: Option<CloseReason>,
     json: bool,
 ) -> Result<()> {
+    super::branch_close::refuse_closing_main(name)?;
     let ctx = crate::resolve::resolve(path)?;
     let repo = ctx.open()?;
 
@@ -374,6 +378,7 @@ pub async fn close_remote_branch_json(
     name: &str,
     close_reason: Option<CloseReason>,
 ) -> Result<()> {
+    super::branch_close::refuse_closing_main(name)?;
     let workspace = RemoteWorkspace::open(path)?;
     let repo = workspace.repo;
     let remote = workspace.remote;
@@ -672,7 +677,12 @@ impl RemoteIdentity {
     pub(crate) fn from_repo(repo: &dyn Repository) -> Result<Self> {
         let remote_url = repo
             .get_metadata(MetadataKey::RemoteUrl)?
-            .ok_or_else(|| OakError::Server("Repository has no remote configured.".to_string()))?;
+            .ok_or_else(|| {
+                OakError::Refused(
+                    "This repository isn't on a server yet. Run `oak push --repo ORG/REPO` to put it there."
+                        .to_string(),
+                )
+            })?;
         let owner = repo.get_metadata(MetadataKey::RepoOwner)?.ok_or_else(|| {
             OakError::Server("Repository metadata is missing remote owner.".to_string())
         })?;

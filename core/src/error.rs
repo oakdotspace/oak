@@ -96,7 +96,9 @@ pub enum OakError {
     #[error("Manifest not found: {0}")]
     ManifestNotFound(String),
 
-    #[error("Working directory has uncommitted changes")]
+    #[error(
+        "working tree has uncommitted changes. Run `oak commit` to keep them (or `oak reset` to discard them) first"
+    )]
     UncommittedChanges,
 
     #[error("Working tree changed while it was being read: {detail}. Retry the command.")]
@@ -250,7 +252,7 @@ pub enum OakError {
     },
 
     /// `oak pull --continue` / `--abort` with no paused parent sync.
-    #[error("Merge failed: No sync in progress.")]
+    #[error("No sync in progress.")]
     NoSyncInProgress,
 
     /// The named branch is the trunk, which exists only on the server and is
@@ -266,7 +268,7 @@ pub enum OakError {
 
     /// The checkout is not linked to a remote repository yet; linking it
     /// (`oak push --repo ORG/REPO`) is the fix.
-    #[error("Configuration error: {0}")]
+    #[error("{0}")]
     RepoNotLinked(String),
 
     /// An `oak feedback` request failed. Feedback keeps its own exit code
@@ -288,6 +290,12 @@ pub enum OakError {
 
     #[error("Server error: {0}")]
     Server(String),
+
+    /// A request that can't be done as asked, said in a full sentence: the
+    /// server's own refusal of a mistyped name, say. The same class as
+    /// [`OakError::Server`], without its prefix, which would blame the server.
+    #[error("{0}")]
+    Refused(String),
 
     #[error(
         "{operation} outcome is unconfirmed: {reason}. No automatic mutation retry was attempted; inspect remote state read-only before deciding whether to retry."
@@ -720,6 +728,7 @@ closed_vocabulary! {
         LocalCommitsNotInRemoteHistory => "LocalCommitsNotInRemoteHistory",
         RemoteCommitsNotInLocalHistory => "RemoteCommitsNotInLocalHistory",
         RemoteNotConfigured => "RemoteNotConfigured",
+        Refused => "Refused",
         RemoteMoved => "RemoteMoved",
         RemoteRepoNotFound => "RemoteRepoNotFound",
         RemoteRepoAlreadyExists => "RemoteRepoAlreadyExists",
@@ -835,6 +844,7 @@ impl OakError {
             OakError::Serialization(_) => OakErrorKind::Serialization,
             OakError::Http(_) => OakErrorKind::Http,
             OakError::Server(_) => OakErrorKind::Server,
+            OakError::Refused(_) => OakErrorKind::Refused,
             OakError::PublicationUnconfirmed { .. } => OakErrorKind::PublicationUnconfirmed,
             OakError::AuthRequired { .. } => OakErrorKind::AuthRequired,
             OakError::R2(_) => OakErrorKind::R2,

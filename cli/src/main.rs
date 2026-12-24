@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use clap::Parser;
 
 mod cli_args;
+mod git_habits;
 mod help;
 mod run;
 
@@ -162,16 +163,13 @@ fn exit_with_error(
                 " (not found locally; it may exist only on the remote: `{command}`)"
             ));
         }
-        if let Err(print_err) = output::print_json_error_envelope(&envelope) {
-            output::error(&print_err.to_string());
-        }
         // The envelope IS the error report, and it goes to *stdout*. If
         // stdout was genuinely unwritable the caller received nothing at
         // all, so leave through the checked exit: it reports the loss on
         // stderr (where a JSON consumer can still see it) and keeps the
         // error's own nonzero code. A vanished pipe reader records nothing
         // and is unaffected.
-        output::exit_process(code);
+        exit_with_json_envelope(&envelope, code);
     }
     // The non-JSON error report itself is stderr-only, so it cannot be lost
     // here. What makes skipping the stdout-health check safe is the exit
@@ -187,7 +185,7 @@ fn exit_with_error(
         Some(command) => output::error(&format!(
             "{e} (not found locally; it may exist only on the remote). Try: {command}"
         )),
-        None => output::error(&output::bounded_error_message(e)),
+        None => output::error(&output::plain_error_message(e)),
     }
     if matches!(e, oak_core::OakError::RepoNotFound) {
         if let Some(root) = cwd.and_then(oak_cli::resolve::git_checkout_root) {
@@ -218,9 +216,6 @@ fn removed_command_message(args: &[String]) -> Option<String> {
             "`oak {command}` was removed with Oak CI. Marks replaced it: see `oak mark --help` and https://oak.space/oak/oak/docs/marks"
         ),
         "root" => "`oak root` was removed with roots".to_string(),
-        "checkout" => {
-            "`oak checkout` was removed. Use `oak switch --detach <commit>`".to_string()
-        }
         "rev-parse" => "`oak rev-parse` was removed. Use `oak hash`".to_string(),
         "info" | "agent" => format!("`oak {command}` was removed. Use `oak status --json`"),
         "archive" => {
@@ -259,7 +254,11 @@ fn removed_command_message(args: &[String]) -> Option<String> {
 /// A clap usage error, through the same epilogue as every other failure.
 /// JSON mode: one `invalid_argument` document on stdout, exit 2. Otherwise
 /// clap's own rendering on stderr, exit 2.
-fn exit_with_usage_error(err: clap::Error, json_mode: bool) -> ! {
+fn exit_with_usage_error(mut err: clap::Error, args: &[String], json_mode: bool) -> ! {
+    git_habits::drop_misleading_tips(args, &mut err);
+    if let Some(habit) = git_habits::argument(args, &err) {
+        exit_with_git_habit(habit, json_mode);
+    }
     if !json_mode {
         let _ = err.print();
         std::process::exit(oak_core::ExitCode::Usage.code());
@@ -275,6 +274,27 @@ fn exit_with_usage_error(err: clap::Error, json_mode: bool) -> ! {
     )
 }
 
+/// A git command or flag Oak doesn't have: what to do instead, in one line,
+/// exit 2. JSON mode also recommends the exact command, when there is one.
+fn exit_with_git_habit(habit: git_habits::Habit, json_mode: bool) -> ! {
+    let error = oak_core::OakError::Usage(habit.message);
+    if !json_mode {
+        exit_with_error(&error, false, None, None);
+    }
+    let context = oak_cli::contract::AdviceContext::for_process(None);
+    let mut envelope = output::JsonErrorEnvelope::from_error_in(&error, &context, None);
+    envelope.error.recommended_next_commands = habit.next.into_iter().collect();
+    exit_with_json_envelope(&envelope, oak_core::ExitCode::Usage.code())
+}
+
+/// Print `envelope` as the command's one JSON document and exit with `code`.
+fn exit_with_json_envelope(envelope: &output::JsonErrorEnvelope, code: i32) -> ! {
+    if let Err(print_err) = output::print_json_error_envelope(envelope) {
+        output::error(&print_err.to_string());
+    }
+    output::exit_process(code)
+}
+
 /// Whether `line` is an `oak ...` command line the real argument parser
 /// accepts. Installed as the debug-build check on every recommended command
 /// a JSON document carries (`output::install_command_validator`), and used
@@ -287,9 +307,16 @@ fn recommended_command_parses(line: &str) -> Result<(), String> {
     }
     match Cli::try_parse_from(&words) {
         Ok(_) => Ok(()),
-        // `oak <command> --help` is a valid invocation that clap reports as
-        // an "error" carrying the help text.
-        Err(err) if err.kind() == clap::error::ErrorKind::DisplayHelp => Ok(()),
+        // `oak <command> --help` and `oak --version` are valid invocations
+        // that clap reports as an "error" carrying the text to print.
+        Err(err)
+            if matches!(
+                err.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) =>
+        {
+            Ok(())
+        }
         Err(err) => Err(format!("`{line}` does not parse: {}", err.render())),
     }
 }
@@ -426,6 +453,16 @@ fn checkout_has_configured_remote(cwd: &std::path::Path) -> bool {
         .is_some_and(|url| !url.trim().is_empty())
 }
 
+/// `oak --help commit` asks for commit's help: move the flag behind the
+/// command, where clap reads it that way.
+fn help_flag_last(mut args: Vec<String>) -> Vec<String> {
+    if args.len() > 2 && matches!(args[1].as_str(), "--help" | "-h") {
+        let flag = args.remove(1);
+        args.push(flag);
+    }
+    args
+}
+
 fn main() {
     // A shell asking for completions (`COMPLETE=zsh oak -- oak clone za`):
     // answer and exit before anything else runs, so Tab stays fast.
@@ -434,7 +471,7 @@ fn main() {
         .shells(run::account::completion_shells())
         .complete();
 
-    let args: Vec<String> = std::env::args().collect();
+    let args = help_flag_last(std::env::args().collect());
     // Internal: the background half of removing a worktree.
     if oak_cli::removed_worktrees::sweep_requested(&args) {
         return;
@@ -442,7 +479,10 @@ fn main() {
     // Bare `oak`, `oak --help`/`-h`, and `oak help` all show the curated
     // overview below; `oak help <command>` falls through to clap's
     // per-command help.
-    if args.len() <= 1 || (args.len() == 2 && matches!(args[1].as_str(), "--help" | "-h" | "help"))
+    if args.len() <= 1
+        || args[1..]
+            .iter()
+            .all(|arg| matches!(arg.as_str(), "--help" | "-h" | "help"))
     {
         print_help();
         // Help exits without reaching the result epilogue below, so it must
@@ -451,9 +491,13 @@ fn main() {
         output::exit_process(0);
     }
 
-    // Removed and moved commands (`oak ci`, `oak checkout`, `oak refs
-    // inspect`, ...) are not in the command tree; any invocation of them
-    // says where they went in one line and exits 2.
+    // Debug builds (what the test suites run) check every recommended
+    // command of every JSON document against this parser.
+    output::install_command_validator(recommended_command_parses);
+
+    // Removed and moved commands (`oak ci`, `oak refs inspect`, ...) and
+    // git's verbs are not in the command tree; any invocation of them says
+    // what to use instead in one line and exits 2.
     if let Some(message) = removed_command_message(&args) {
         exit_with_error(
             &oak_core::OakError::InvalidArgument(message),
@@ -461,6 +505,9 @@ fn main() {
             None,
             None,
         );
+    }
+    if let Some(habit) = git_habits::verb(&args) {
+        exit_with_git_habit(habit, argv_requests_json(&args));
     }
 
     // Intercept clap's own stdout rendering (subcommand `--help`/`help`,
@@ -474,7 +521,7 @@ fn main() {
     // `--json`, become one `invalid_argument` document on stdout).
     // Usage errors leave through the failure epilogue like any other error.
     use clap::{CommandFactory, FromArgMatches};
-    let matches = match Cli::command().try_get_matches() {
+    let matches = match Cli::command().try_get_matches_from(&args) {
         Ok(matches) => matches,
         Err(err) => match err.kind() {
             clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion => {
@@ -484,17 +531,14 @@ fn main() {
                 ));
                 output::exit_process(0);
             }
-            _ => exit_with_usage_error(err, argv_requests_json(&args)),
+            _ => exit_with_usage_error(err, &args, argv_requests_json(&args)),
         },
     };
-    // Debug builds (what the test suites run) check every recommended
-    // command of every JSON document against this parser.
-    output::install_command_validator(recommended_command_parses);
     // JSON mode is a property of the invocation, decided here, once.
     let json_mode = invocation_requests_json(&matches);
     let mut cli = match Cli::from_arg_matches(&matches) {
         Ok(cli) => cli,
-        Err(err) => exit_with_usage_error(err.format(&mut Cli::command()), json_mode),
+        Err(err) => exit_with_usage_error(err.format(&mut Cli::command()), &args, json_mode),
     };
     let json_mode = imply_json(&mut cli.command) || json_mode;
 
@@ -520,21 +564,9 @@ fn main() {
     // problem, not a bug, so report it plainly instead of panicking.
     let cwd = match std::env::current_dir() {
         Ok(cwd) => cwd,
-        Err(e) => {
-            let detail = if e.kind() == std::io::ErrorKind::NotFound {
-                "the current directory no longer exists (it may have been deleted or replaced). \
-                 Run `cd` to a valid directory and try again."
-                    .to_string()
-            } else {
-                format!("cannot read the current directory: {e}")
-            };
-            exit_with_error(
-                &oak_core::OakError::Io(std::io::Error::new(e.kind(), detail)),
-                json_mode,
-                None,
-                None,
-            );
-        }
+        // The root folder is in no repository.
+        Err(_) if runs_without_a_folder(&cli.command) => PathBuf::from("/"),
+        Err(e) => exit_without_a_folder(&e, json_mode),
     };
 
     // One tokio runtime for all async commands, started (a thread per core)
@@ -671,6 +703,60 @@ fn main() {
     if !skip_version_notice {
         commands::version_check::maybe_notify(&rt);
     }
+}
+
+/// Commands that ask nothing of the folder they run in, so they still work
+/// from a folder that was deleted (a worktree `oak finish` removed, say).
+fn runs_without_a_folder(command: &Commands) -> bool {
+    matches!(
+        command,
+        Commands::Login(_)
+            | Commands::Logout(_)
+            | Commands::Whoami(_)
+            | Commands::Auth(_)
+            | Commands::Environment(_)
+            | Commands::Completions(_)
+            | Commands::Upgrade(_)
+            | Commands::Docs(_)
+            | Commands::Repo(RepoArgs {
+                action: RepoCommands::List { .. }
+            })
+            | Commands::Skill(SkillArgs {
+                action: SkillCommands::Show { .. }
+            })
+    )
+}
+
+/// The folder the command was run in can't be read, usually because it is
+/// gone. Names the nearest folder above it that still exists.
+fn exit_without_a_folder(error: &std::io::Error, json_mode: bool) -> ! {
+    let gone = error.kind() == std::io::ErrorKind::NotFound;
+    let go_to = std::env::var_os("PWD").map(PathBuf::from).and_then(|pwd| {
+        pwd.ancestors()
+            .skip(1)
+            .find(|folder| folder.is_absolute() && folder.is_dir())
+            .map(|folder| format!("cd {}", output::shell_quote(&folder.display().to_string())))
+    });
+    let detail = match &go_to {
+        _ if !gone => format!("cannot read the current directory: {error}"),
+        Some(cd) => format!(
+            "the current directory no longer exists (it may have been deleted or replaced). \
+             Run `{cd}`, or go to a checkout, and try again."
+        ),
+        None => "the current directory no longer exists (it may have been deleted or replaced). \
+                 Run `cd` to a valid directory and try again."
+            .to_string(),
+    };
+    let error = oak_core::OakError::Io(std::io::Error::new(error.kind(), detail));
+    if !json_mode {
+        exit_with_error(&error, false, None, None);
+    }
+    let context = oak_cli::contract::AdviceContext::for_process(None);
+    let mut envelope = output::JsonErrorEnvelope::from_error_in(&error, &context, None);
+    if gone {
+        envelope.error.recommended_next_commands.extend(go_to);
+    }
+    exit_with_json_envelope(&envelope, oak_core::ExitCode::Failure.code())
 }
 
 fn remote_arg_or_env(remote: Option<&str>) -> oak_core::Result<Option<String>> {

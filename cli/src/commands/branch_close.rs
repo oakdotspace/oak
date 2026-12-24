@@ -567,6 +567,16 @@ pub async fn close_many_remote_json(
     Ok(code)
 }
 
+/// `main` is never closed, so it can't be reopened either.
+pub(crate) fn refuse_closing_main(name: &str) -> Result<()> {
+    if name == oak_core::DEFAULT_BRANCH {
+        return Err(OakError::InvalidArgument(
+            "the main branch is never closed".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// `oak branch reopen NAME`: open a closed branch again on the server, and
 /// in this checkout when it has the branch.
 pub async fn reopen(
@@ -576,11 +586,7 @@ pub async fn reopen(
     in_checkout: bool,
     json: bool,
 ) -> Result<()> {
-    if name == oak_core::DEFAULT_BRANCH {
-        return Err(OakError::InvalidArgument(
-            "the main branch is never closed".to_string(),
-        ));
-    }
+    refuse_closing_main(name)?;
     let api = target.api();
     api.send(
         api.request(

@@ -31,6 +31,7 @@ mod diff_evidence;
 mod diff_patch_fidelity;
 mod discard_and_status_cache;
 mod file_inspect;
+mod git_habits;
 mod git_interop;
 mod help_surface;
 mod hooks;

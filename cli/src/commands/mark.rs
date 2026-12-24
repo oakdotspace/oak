@@ -119,15 +119,22 @@ fn error_for(target: &RepoTarget, status: reqwest::StatusCode, body: &[u8]) -> O
     }
     let message = serde_json::from_slice::<Value>(body)
         .ok()
-        .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_string))
-        .unwrap_or_else(|| {
-            if status == reqwest::StatusCode::NOT_FOUND {
-                format!("not found on {} (HTTP 404)", target.slug())
-            } else {
-                format!("HTTP {status}")
-            }
-        });
-    OakError::Server(message)
+        .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_string));
+    match message {
+        // A bare "Not found" doesn't say where.
+        Some(message)
+            if status == reqwest::StatusCode::NOT_FOUND
+                && message.eq_ignore_ascii_case("not found") =>
+        {
+            OakError::Refused(format!("not found on {}", target.slug()))
+        }
+        Some(message) if status.is_client_error() => OakError::Refused(message),
+        Some(message) => OakError::Server(message),
+        None if status == reqwest::StatusCode::NOT_FOUND => {
+            OakError::Server(format!("not found on {} (HTTP 404)", target.slug()))
+        }
+        None => OakError::Server(format!("HTTP {status}")),
+    }
 }
 
 pub(crate) async fn send(target: &RepoTarget, req: reqwest::RequestBuilder) -> Result<Value> {

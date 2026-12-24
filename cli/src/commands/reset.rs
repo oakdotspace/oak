@@ -78,6 +78,18 @@ pub fn run_reporting(
 
     let scope = super::restore::RestoreScope::new(repo.as_ref(), &manifest)?;
     scope.refuse_outside_cone(target_relative.as_slice(), "reset")?;
+    if let (Some(typed), Some(target)) = (target_path, &target_relative) {
+        if !super::restore::names_a_path(root, &manifest, target) {
+            let typed = typed.to_string_lossy();
+            return Err(OakError::InvalidArgument(
+                if super::switch::resolve_commit_ref(repo.as_ref(), &typed).is_ok() {
+                    format!("`oak reset` takes a path, not a commit: it discards uncommitted changes and never moves the branch. To get files from a commit: `oak restore -s {typed} PATH`")
+                } else {
+                    format!("no file or folder '{typed}' here or in HEAD")
+                },
+            ));
+        }
+    }
     // Only paths the materializer will actually write: in the sparse cone.
     let in_scope = |file_path: &str| matches_target(file_path) && scope.in_cone(file_path);
     let mut withheld_skipped: Vec<String> = Vec::new();

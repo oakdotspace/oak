@@ -1,7 +1,8 @@
 //! Tests of argument parsing and dispatch.
 
 use super::run::setup::{
-    split_oak_repo_url, validate_clone_integrity_override_target, validate_expected_clone_head,
+    oak_url_from_git_form, split_oak_repo_url, validate_clone_integrity_override_target,
+    validate_expected_clone_head,
 };
 use super::*;
 
@@ -704,6 +705,66 @@ fn switch_clean_flag_parses_for_create_and_existing_branch() {
 }
 
 #[test]
+fn an_oak_address_in_git_form_is_an_oak_url() {
+    let url = |address: &str| oak_url_from_git_form(address, "http://localhost:8080");
+    for (address, expected) in [
+        ("git@oak.space:acme/demo.git", "https://oak.space/acme/demo"),
+        ("git@oak.space:acme/demo", "https://oak.space/acme/demo"),
+        (
+            "ssh://git@oak.space/acme/demo.git",
+            "https://oak.space/acme/demo",
+        ),
+        (
+            "https://oak.space/acme/demo.git",
+            "https://oak.space/acme/demo",
+        ),
+        (
+            "git@localhost:acme/demo.git",
+            "http://localhost:8080/acme/demo",
+        ),
+        (
+            "ssh://git@localhost:22/acme/demo",
+            "http://localhost:8080/acme/demo",
+        ),
+        (
+            "http://localhost:8080/acme/demo.git/",
+            "http://localhost:8080/acme/demo",
+        ),
+    ] {
+        assert_eq!(url(address).as_deref(), Some(expected), "{address}");
+        assert!(split_oak_repo_url(expected).unwrap().is_some());
+    }
+    for other in [
+        "acme/demo",
+        "demo",
+        "https://oak.space/acme/demo",
+        "https://github.com/acme/demo.git",
+        "git@github.com:acme/demo.git",
+        "git@notoak.space:acme/demo.git",
+        "https://oak.space.example.com/acme/demo.git",
+        "http://localhost:9999/acme/demo.git",
+        "git://oak.space/acme/demo.git",
+        "/srv/git/demo.git",
+    ] {
+        assert_eq!(url(other), None, "{other}");
+    }
+}
+
+/// The git verbs table never shadows an Oak command, and every command it
+/// recommends parses.
+#[test]
+fn git_verbs_are_not_oak_commands() {
+    use clap::CommandFactory;
+    for (verb, message, next) in git_habits::VERBS {
+        assert!(Cli::command().find_subcommand(verb).is_none(), "{verb}");
+        assert!(!message.contains('\n'), "{verb}: {message}");
+        if let Some(next) = next {
+            recommended_command_parses(next).unwrap();
+        }
+    }
+}
+
+#[test]
 fn removed_commands_name_their_replacement() {
     let message = |args: &[&str]| {
         let args: Vec<String> = std::iter::once("oak")
@@ -713,8 +774,7 @@ fn removed_commands_name_their_replacement() {
         removed_command_message(&args)
     };
     for (args, replacement) in [
-        (&["checkout", "abcd"][..], "oak switch --detach"),
-        (&["rev-parse", "HEAD"], "oak hash"),
+        (&["rev-parse", "HEAD"][..], "oak hash"),
         (&["info", "--json"], "oak status --json"),
         (&["archive"], "oak export"),
         (&["change", "capture", "--json"], "oak commit"),

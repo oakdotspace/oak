@@ -87,9 +87,15 @@ impl Api {
         }
         let message = serde_json::from_slice::<Value>(body)
             .ok()
-            .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_string))
-            .unwrap_or_else(|| format!("HTTP {status}"));
-        OakError::Server(format!("{what}: {message}"))
+            .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_string));
+        match message {
+            // The server read the request and says what is wrong with it.
+            Some(message) if status.is_client_error() => {
+                OakError::Refused(format!("{what}: {message}"))
+            }
+            Some(message) => OakError::Server(format!("{what}: {message}")),
+            None => OakError::Server(format!("{what}: HTTP {status}")),
+        }
     }
 }
 

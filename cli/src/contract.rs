@@ -481,7 +481,9 @@ pub fn classify_in(err: &OakError, context: &AdviceContext) -> ErrorContract {
         OakError::Git(_) => contract(Code::GitError, Exit::Failure),
 
         // ---- working tree --------------------------------------------------
-        OakError::UncommittedChanges | OakError::DirtyWorkingTree(_) => {
+        OakError::UncommittedChanges => contract(Code::DirtyWorktree, Exit::WorktreeBlocked)
+            .next([Next::StatusJson, Next::Commit]),
+        OakError::DirtyWorkingTree(_) => {
             contract(Code::DirtyWorktree, Exit::WorktreeBlocked).next([Next::StatusJson])
         }
         OakError::InterruptedWorktreeUpdate { next_commands, .. } => {
@@ -580,7 +582,7 @@ pub fn classify_in(err: &OakError, context: &AdviceContext) -> ErrorContract {
         // Unclassified transport/server failure. F2 splits this arm by
         // classified cause; `oak status --json` is only offered where a
         // checkout exists to run it in.
-        OakError::Http(_) | OakError::Server(_) | OakError::R2(_) => {
+        OakError::Http(_) | OakError::Server(_) | OakError::Refused(_) | OakError::R2(_) => {
             contract(Code::RemoteError, Exit::Remote).next(in_checkout(vec![Next::StatusJson]))
         }
         OakError::RemoteRepoNotFound(_) => {
@@ -853,6 +855,7 @@ pub fn sample_errors() -> Vec<OakError> {
         OakError::Serialization(serde_json::from_str::<serde_json::Value>("{").unwrap_err()),
         OakError::Http(s("connection refused")),
         OakError::Server(s("HTTP 500")),
+        OakError::Refused(s("no repository 'acme/app' that you can see")),
         OakError::PublicationUnconfirmed {
             operation: s("push"),
             reason: s("timeout"),
@@ -995,6 +998,7 @@ mod tests {
                         // remote failures too (F2 classifies them).
                         OakErrorKind::Http
                             | OakErrorKind::Server
+                            | OakErrorKind::Refused
                             | OakErrorKind::R2
                             | OakErrorKind::FeedbackFailed
                     ),
@@ -1028,6 +1032,7 @@ mod tests {
         expect(OakError::RemoteNotConfigured, "configuration_error", 1);
         expect(OakError::Http(s("x")), "remote_error", 6);
         expect(OakError::Server(s("x")), "remote_error", 6);
+        expect(OakError::Refused(s("x")), "remote_error", 6);
         expect(OakError::R2(s("x")), "remote_error", 6);
         expect(
             OakError::IntegrityAdmissionBusy(s("x")),

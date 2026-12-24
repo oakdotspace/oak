@@ -256,7 +256,7 @@ fn test_branch_workflow() {
     assert_eq!(current, DEFAULT_BRANCH);
 
     // List branches
-    oak_cli::commands::branch::list_branches(temp.path()).unwrap();
+    oak_cli::commands::branch::list_branches(temp.path(), None).unwrap();
 
     // Show branch
     oak_cli::commands::branch::show_branch(temp.path(), "feature").unwrap();

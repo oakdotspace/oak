@@ -13,15 +13,18 @@ Oak has repositories, branches, push, pull and diff, but some of git's defaults 
 
 ## Command mapping
 
+Type a git command Oak doesn't have, such as `add` or `push origin main`, after `oak`, and it answers with the one to use.
+
 | Git | Oak | Notes |
 |---|---|---|
 | `git init` | `oak init` | `--import-git` brings over an existing `.git` history. |
-| `git clone <url>` | `oak clone <org>/<repo>` | A git URL works too; it's imported. |
+| `git clone <url>` | `oak clone <org>/<repo>` | The repository's URL works too, with or without `.git`. Another host's git URL is imported. |
 | `git clone --depth 1` | `oak clone --shallow` | |
 | `git sparse-checkout` | `oak clone --path <dir>`, `oak sparse` | See [sparse-clones](sparse-clones.md). |
 | `git worktree add` | `oak worktree add <dir>` | A second checkout on a new branch off `main`. `oak start "…"` starts a task in one. |
 | `git status` | `oak status` | `--short` and `--porcelain` print one line per path. |
 | `git diff` | `oak diff` | A full-screen viewer on a terminal; `--print` for plain output. |
+| `git diff --staged` | none | There is no staging area; `oak diff` shows every uncommitted change. |
 | `git diff main...feature` | `oak diff feature` | What the branch changed. `oak diff --branch` for the current branch. |
 | `git add -A && git commit -m …` | `oak commit` | `-m` is refused. Describe the branch with `oak desc`. |
 | `git commit --amend -m …` | `oak desc "…"` | Change what the branch says it does. |
@@ -36,8 +39,12 @@ Oak has repositories, branches, push, pull and diff, but some of git's defaults 
 | `git branch -d <b>` | `oak close <b>` | A closed branch can be reopened from its page. |
 | `git merge` / "Squash and merge" | `oak merge` | Server-side squash onto `main`. |
 | `git rebase -i` | none | Branch commits aren't rewritten; they're squashed on merge. To keep pieces of work apart, do each in its own worktree. To split a branch afterwards, see [Branches](branches.md). |
-| `git restore <path>` | `oak restore <path>` | `-s <commit>` to restore from elsewhere. |
-| `git reset --hard` | `oak reset` | Discards uncommitted changes. |
+| `git restore <path>` / `git checkout -- <path>` | `oak restore <path>` | `-s <commit>` to restore from elsewhere. `HEAD` and `HEAD~2` work where a commit does. |
+| `git reset --hard` / `git clean -fd` | `oak reset` | Discards uncommitted changes, new files included. |
+| `git stash` | `oak commit` | Or `oak switch -c`, which carries uncommitted changes to a new branch. |
+| `git cherry-pick <sha>` | none | `oak restore -s <commit> <path>` takes files from another commit. |
+| `git rm`, `git mv` | your shell's `rm`, `mv` | `oak commit` records it. |
+| `git branch -m <old> <new>` | `oak branch rename <old> <new>` | |
 | `git log` | `oak log` | `-S` / `-G` pickaxe search work as in Git. |
 | `git blame` | `oak blame` | `-L` works as in Git, for line numbers. |
 | `git rev-parse HEAD` | `oak hash` | |

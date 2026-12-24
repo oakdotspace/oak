@@ -253,7 +253,7 @@ fn ci_and_workflow_say_they_were_removed() {
 fn removed_and_moved_commands_name_their_replacement() {
     let temp = tempfile::TempDir::new().unwrap();
     for (args, replacement) in [
-        (&["checkout", "abcd1234"][..], "oak switch --detach"),
+        (&["checkout", "abcd1234"][..], "`-d` for a commit"),
         (&["rev-parse", "--short", "HEAD"], "oak hash"),
         (&["info"], "oak status --json"),
         (&["archive", "-o", "x.zip"], "oak export"),

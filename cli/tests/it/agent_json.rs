@@ -5614,15 +5614,19 @@ fn log_with_hash_like_argument_hints_that_log_takes_paths() {
     // fb-246: `oak log <hash>` silently filtered by a nonexistent path.
     let temp = fixture_repo();
     let out = oak(temp.path(), &["log", "deadbeef1234"]);
-    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
     let err = stderr(&out);
     assert!(err.contains("takes path filters, not revisions"), "{err}");
     assert!(err.contains("oak diff deadbeef1234"), "{err}");
 
     let out = oak(temp.path(), &["log", "--json", "deadbeef1234"]);
-    assert!(out.status.success());
-    assert_eq!(json_stdout(&out)["commits"], serde_json::json!([]));
-    assert!(stderr(&out).contains("takes path filters, not revisions"));
+    assert_eq!(out.status.code(), Some(2));
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["error"]["code"], "invalid_argument");
+    assert!(doc["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("takes path filters, not revisions"));
 
     // A real path that matches nothing is not second-guessed.
     let out = oak(temp.path(), &["log", "tracked.txt"]);

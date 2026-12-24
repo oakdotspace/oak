@@ -864,7 +864,7 @@ fn resolve_revision(repo: &dyn Repository, arg: &str) -> Result<Option<Endpoint>
         return Ok(Some(Endpoint::Branch(arg.to_string())));
     }
     let hex_like = arg.len() >= 4 && arg.chars().all(|c| c.is_ascii_hexdigit());
-    if hex_like {
+    if hex_like || super::switch::steps_before_head(arg).is_some() {
         if let Ok(hash) = super::switch::resolve_commit_ref(repo, arg) {
             return Ok(Some(Endpoint::Commit(hash)));
         }

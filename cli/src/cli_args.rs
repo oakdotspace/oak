@@ -219,7 +219,9 @@ pub(super) enum Commands {
 
     /// Clone a repository
     ///
-    /// With no repository, pick one interactively.
+    /// Puts you on a new branch of your own, from the latest main. A git URL
+    /// is imported into a new Oak repository instead. With no repository,
+    /// pick one interactively.
     // Args in their own struct, like `Diff` (debug stack frame).
     Clone(CloneArgs),
 
@@ -395,6 +397,9 @@ pub(super) enum Commands {
     Upgrade(UpgradeArgs),
 
     /// Log in to an Oak server
+    ///
+    /// Opens your browser to approve this device; you can sign up there too.
+    /// Without a browser, set OAK_API_KEY to an API key instead.
     Login(LoginArgs),
 
     /// Log out of an Oak server
@@ -692,7 +697,8 @@ pub(super) struct RestoreArgs {
     /// Paths to restore (restores everything if omitted)
     pub(super) paths: Vec<PathBuf>,
 
-    /// Source commit hash or HEAD to restore from (defaults to HEAD)
+    /// Commit to restore from: a hash, a unique prefix, HEAD or HEAD~N
+    /// (defaults to HEAD)
     #[arg(short, long)]
     pub(super) source: Option<String>,
 
@@ -1186,7 +1192,8 @@ pub(super) struct OrgArgs {
     #[command(subcommand)]
     pub(super) action: OrgCommands,
 
-    /// The org (default: this checkout's).
+    /// The org to act on (default: this checkout's). `list` and `create`
+    /// don't use it.
     #[arg(long, global = true, value_name = "ORG")]
     pub(super) org: Option<String>,
 
@@ -1395,7 +1402,7 @@ pub(super) enum WebhookCommands {
 
 #[derive(Args)]
 pub(super) struct RevertArgs {
-    /// The commit: a full hash, or in a checkout a unique prefix.
+    /// The commit: a full hash, or in a checkout a unique prefix, HEAD or HEAD~N.
     pub(super) commit: String,
 
     /// The repository as OWNER/NAME, instead of this checkout's.
@@ -2186,7 +2193,7 @@ pub(super) enum AuthKeyCommands {
     Create {
         /// A name to tell it apart.
         name: String,
-        /// Read-only.
+        /// The key can read but not push or change anything.
         #[arg(long)]
         read_only: bool,
         /// Confine it to one repository (OWNER/NAME).
@@ -2388,9 +2395,9 @@ pub(super) struct CloneArgs {
     )]
     pub(super) remote: Option<String>,
 
-    /// Repository spec in `org/repo` form (e.g. `oak/oak`). A bare
-    /// `repo` is allowed when logged in and uses your personal
-    /// organization (your username as org). Omit to search and pick.
+    /// Repository spec in `org/repo` form (e.g. `oak/oak`), its URL, or a
+    /// git URL. A bare `repo` is allowed when logged in and uses your
+    /// personal organization (your username as org). Omit to search and pick.
     #[arg(value_name = "ORG/REPO")]
     pub(super) name: Option<String>,
 
@@ -2768,6 +2775,7 @@ pub(super) enum SiteCommands {
 
     /// Show a site's settings and live deployment
     Show {
+        /// The site
         name: String,
 
         #[command(flatten)]
@@ -2776,6 +2784,7 @@ pub(super) enum SiteCommands {
 
     /// Rename a site (its URL changes to https://NEW.oak.page/)
     Rename {
+        /// The site
         name: String,
 
         /// The new site name
@@ -2787,6 +2796,7 @@ pub(super) enum SiteCommands {
 
     /// Change a site's folder, SPA fallback, or password
     Set {
+        /// The site
         name: String,
 
         /// Repo-relative folder to serve
@@ -2830,6 +2840,7 @@ pub(super) enum SiteCommands {
     /// Delete a site; its organization keeps the name for 30 days
     #[command(alias = "delete")]
     Rm {
+        /// The site
         name: String,
 
         /// Confirm the deletion
@@ -2842,6 +2853,7 @@ pub(super) enum SiteCommands {
 
     /// List a site's deployments (newest first)
     Deploys {
+        /// The site
         name: String,
 
         #[command(flatten)]
@@ -2850,6 +2862,7 @@ pub(super) enum SiteCommands {
 
     /// Deploy the current main again (exit 1 if the deploy fails)
     Redeploy {
+        /// The site
         name: String,
 
         #[command(flatten)]
@@ -2860,6 +2873,7 @@ pub(super) enum SiteCommands {
     ///
     /// Make an earlier deployment live again (default: the previous one)
     Rollback {
+        /// The site
         name: String,
 
         /// Deployment ID to roll back to
@@ -2872,6 +2886,7 @@ pub(super) enum SiteCommands {
 
     /// Check whether a site name is available (exit 1 if it is not)
     Check {
+        /// The name to check
         name: String,
 
         #[command(flatten)]

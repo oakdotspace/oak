@@ -338,18 +338,79 @@ pub(crate) fn stall_bounds(builder: reqwest::ClientBuilder) -> reqwest::ClientBu
         .tcp_keepalive(std::time::Duration::from_secs(30))
 }
 
+const NO_CONNECTION: &str = "could not connect";
+
 /// Coarse, secret-free description of a transport failure. reqwest's own
 /// messages can embed URLs, so only the failure class is reported.
 pub fn transport_failure_reason(error: &reqwest::Error, timeout: std::time::Duration) -> String {
     if error.is_timeout() {
         format!("timed out after {timeout:?}")
     } else if error.is_connect() {
-        "could not connect".to_string()
+        NO_CONNECTION.to_string()
     } else if error.is_body() || error.is_decode() {
         "the response body could not be read".to_string()
     } else {
         "request failed".to_string()
     }
+}
+
+/// A request that got no answer, found in the HTTP client's own message for
+/// it (`error sending request for url (URL)`), which names the full URL.
+pub(crate) struct UnansweredRequest {
+    /// The server's origin, or what to call it when it is file storage.
+    pub server: String,
+    /// The request went to Oak's API, not to file storage.
+    pub is_api: bool,
+    /// Where the client's message sits in the text.
+    span: std::ops::Range<usize>,
+}
+
+/// The first [`UnansweredRequest`] in `text`.
+pub(crate) fn unanswered_request(text: &str) -> Option<UnansweredRequest> {
+    const MESSAGE: &str = "error sending request for url (";
+    let start = text.find(MESSAGE)?;
+    let url_start = start + MESSAGE.len();
+    // A bounded message can have lost the closing parenthesis.
+    let url_end = text[url_start..]
+        .find([')', '…'])
+        .map_or(text.len(), |len| url_start + len);
+    let url = reqwest::Url::parse(&text[url_start..url_end]).ok()?;
+    let is_api = url.path().contains("/api/");
+    Some(UnansweredRequest {
+        server: if is_api {
+            url.origin().ascii_serialization()
+        } else {
+            "the server's file storage".to_string()
+        },
+        is_api,
+        span: start..(url_end + 1).min(text.len()),
+    })
+}
+
+/// The server in a message that ends `URL: could not connect`
+/// ([`transport_failure_reason`]'s words after the server asked).
+pub(crate) fn refused_connection(text: &str) -> Option<&str> {
+    let url = text
+        .strip_suffix(NO_CONNECTION)?
+        .strip_suffix(": ")?
+        .rsplit(' ')
+        .next()?;
+    url.contains("://").then_some(url)
+}
+
+/// `text` with the client's message for an [`UnansweredRequest`] replaced by
+/// `can't reach SERVER`, for errors carried inside another sentence.
+pub(crate) fn name_unreachable_server(text: &str) -> String {
+    let Some(failed) = unanswered_request(text) else {
+        return text.to_string();
+    };
+    let before = &text[..failed.span.start];
+    format!(
+        "{}can't reach {}{}",
+        before.strip_suffix("HTTP error: ").unwrap_or(before),
+        failed.server,
+        text.get(failed.span.end..).unwrap_or_default()
+    )
 }
 
 /// A URL safe to print: any `user:password@` userinfo is removed. A URL

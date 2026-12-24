@@ -1045,6 +1045,30 @@ pub fn bounded_error_message(err: &oak_core::OakError) -> String {
     )
 }
 
+/// An error as people read it on stderr: [`bounded_error_message`], with a
+/// request that got no answer said in one plain line. The `--json` envelope
+/// keeps the detail.
+pub fn plain_error_message(err: &oak_core::OakError) -> String {
+    let message = bounded_error_message(err);
+    if matches!(err, oak_core::OakError::Http(_)) {
+        let failed = crate::http::unanswered_request(&message)
+            .map(|failed| (failed.server, failed.is_api))
+            .or_else(|| {
+                crate::http::refused_connection(&message).map(|server| (server.to_string(), true))
+            });
+        if let Some((server, is_api)) = failed {
+            tracing::debug!("{message}");
+            let address = if is_api {
+                " and the server's address (`oak auth status`)"
+            } else {
+                ""
+            };
+            return format!("Can't reach {server}. Check your connection{address}.");
+        }
+    }
+    crate::http::name_unreachable_server(&message)
+}
+
 /// The `--shallow` form of this process's own `oak clone …` invocation,
 /// shell-quoted: every argument the caller passed (repository, destination,
 /// flags) is kept verbatim and `--shallow` is added right after `clone`, so
@@ -1608,6 +1632,7 @@ pub fn info(msg: &str) {
 
 /// Print a warning message (to stderr — diagnostics stay off the data channel)
 pub fn warning(msg: &str) {
+    let msg = crate::http::name_unreachable_server(msg);
     emit_stderr_line(&format!(
         "{}{}warning:{} {}",
         colors::YELLOW.for_stderr(),
@@ -2290,7 +2315,7 @@ mod tests {
         assert!(envelope
             .error
             .message
-            .starts_with("Configuration error: This repository is not linked"));
+            .starts_with("This repository is not linked"));
         assert_eq!(
             envelope.error.recommended_next_commands,
             vec![
@@ -2420,6 +2445,33 @@ mod tests {
         assert_eq!(bounded_error_message(&short), short.to_string());
         let server = oak_core::OakError::Server("x".repeat(5_000));
         assert_eq!(bounded_error_message(&server), server.to_string());
+    }
+
+    #[test]
+    fn an_unanswered_request_is_said_without_its_url() {
+        let sent = |url: &str| format!("error sending request for url ({url})");
+        let api = sent("https://oak.example:8443/api/o/r/pull?known=1");
+        let error = oak_core::OakError::Http(format!("docs of o/r: {api}"));
+        assert_eq!(
+            plain_error_message(&error),
+            "Can't reach https://oak.example:8443. Check your connection and the server's address (`oak auth status`)."
+        );
+        // The JSON envelope keeps the detail.
+        assert!(bounded_error_message(&error).contains("/api/o/r/pull"));
+        let storage = oak_core::OakError::Http(sent("https://bucket.example/abc?sig=1"));
+        assert_eq!(
+            plain_error_message(&storage),
+            "Can't reach the server's file storage. Check your connection."
+        );
+        // Inside another sentence only the client's words are replaced.
+        let wrapped =
+            oak_core::OakError::Server(format!("commit abc isn't local: HTTP error: {api}. Retry"));
+        assert_eq!(
+            plain_error_message(&wrapped),
+            "Server error: commit abc isn't local: can't reach https://oak.example:8443. Retry"
+        );
+        let other = oak_core::OakError::Http("connection reset".to_string());
+        assert_eq!(plain_error_message(&other), other.to_string());
     }
 
     #[test]

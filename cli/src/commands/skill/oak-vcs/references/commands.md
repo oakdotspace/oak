@@ -26,7 +26,7 @@
 Initialize a repo in the current (or given) directory. In a git checkout, `--import-git` imports history (working files stay untouched; diffs vs last git commit appear in `oak status`), `--no-import-git` starts empty beside it. Prompts on a TTY; exits `2` unattended until chosen, also in a subfolder of a git repo. The checked-out git branch becomes `main`: unless it is the default branch, unattended import exits `2` (`git switch` to it first). `.git` is never deleted. `--json` never prompts (`kind: init`, `path`, `branch`, `imported_commit_count`, `git_import: {skipped_paths, skipped_submodules, octopus_merge_count, shallow_git_history, git_branch, git_commit, not_imported: {branches, tag_count, stash_count}, lfs_pointers}`). Oak does not open plain `.git` repos directly; run `oak init --import-git`.
 
 ### oak clone [ORG/REPO] [DEST]
-Clone from the server (bare `repo` defaults to personal org; omitting repo opens an interactive picker, so always pass it unattended). A git URL, or a path to a local git repo (`./dir`), imports git history into Oak; the flags below are refused with one.
+Clone from the server (bare `repo` defaults to personal org; omitting repo opens an interactive picker, so always pass it unattended). An Oak repo's URL works, with or without `.git`; another git URL, or a path to a local git repo (`./dir`), imports git history into Oak; the flags below are refused with one.
 - `--branch NAME` — select open remote branch (bound directly on capable servers; legacy servers clone then fetch).
 - `--expected-head FULL` — with `--branch` or `--detached` (pins `main`), server must prove exact open head before creating DEST; never falls back/retries at another head. Combine with `--shallow` independently.
 - `--shallow` — newest commit only on selected branch; complete working tree, narrower local history/proof/recovery scope.
@@ -63,10 +63,10 @@ Local checkpoint of the whole tree or given paths (never pushes by itself; no `-
 - Literal backslashes in Unix paths are rejected with `InvalidPath` (exit `2`); ignored paths are not scanned.
 
 ### oak restore [PATHS] [-s COMMIT] [-f] [--json]
-Restore files to HEAD (or `-s` commit). `-f` skips prompt (required with `--json`; emits `kind: restore`, `changed`, `reverted`, `deleted`).
+Restore files to HEAD (or `-s` commit: hash, unique prefix, `HEAD~N`). An unknown path exits `2`. `-f` skips prompt (required with `--json`; emits `kind: restore`, `changed`, `reverted`, `deleted`).
 
 ### oak reset [PATH] [-f] [--json]
-Discard uncommitted changes (whole tree or path). `-f` skips prompt (required with `--json`; emits `kind: reset`, `changed`, `reverted`, `deleted`).
+Discard uncommitted changes (whole tree or path; takes no commit, an unknown path exits `2`). `-f` skips prompt (required with `--json`; emits `kind: reset`, `changed`, `reverted`, `deleted`).
 
 ### oak conflict status|show|take
 Inspect/resolve `oak pull` conflicts: `status [--json]`, `show --json`, `take PATH --ours|--theirs [--json]`. See [conflicts-and-recovery.md](conflicts-and-recovery.md).
@@ -125,6 +125,7 @@ Server-side squash-merge into `main` (nothing runs on the server; test locally f
 ## History & inspection
 
 ### oak log [PATHS]
+Arguments are paths, not revisions: a revision, a range, or a path not in the history exits `2`.
 - `-n N`, `--oneline`, `-v` (changed files), `--json` (`--oneline` conflicts with `-v`/`--json`).
 - `-S TERM` (literal count change), `-G PATTERN` (regex match on changed lines; mutually exclusive with `-S`).
 - `--remote --json [--branch NAME] [--from FULL_HASH] [-n N]` — hash-verified first-parent remote history (default `main`, `-n 20`, max `200`, `merge_source_branch`). Always JSON; no paths, `-v`, `--oneline`, `-S`/`-G`.

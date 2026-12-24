@@ -70,7 +70,16 @@ pub fn run_reporting(
 
     // Resolve the source commit
     let (commit_hash, commit) = if let Some(src) = source {
-        let hash = Hash::from_hex(src).map_err(|_| OakError::CommitNotFound(src.to_string()))?;
+        // A full hash may be a commit only the server has so far.
+        let hash = match Hash::from_hex(src) {
+            Ok(hash) => hash,
+            Err(_) => {
+                super::switch::resolve_commit_ref(repo.as_ref(), src).map_err(|e| match e {
+                    OakError::InvalidHash(why) => OakError::CommitNotFound(why),
+                    e => e,
+                })?
+            }
+        };
         let have_tree = match repo.get_commit_links(&hash)? {
             Some(c) => repo.has_tree(&c.manifest_hash)?,
             None => false,
@@ -137,6 +146,23 @@ pub fn run_reporting(
 
     let scope = RestoreScope::new(repo.as_ref(), &manifest)?;
     scope.refuse_outside_cone(&target_relatives, "restore")?;
+    for (typed, target) in paths.iter().zip(&target_relatives) {
+        if !names_a_path(root, &manifest, target) {
+            let typed = typed.to_string_lossy();
+            return Err(OakError::InvalidArgument(
+                if super::switch::resolve_commit_ref(repo.as_ref(), &typed).is_ok() {
+                    format!("`oak restore` takes paths; name the commit with -s: `oak restore -s {typed} PATH`")
+                } else if source.is_some() {
+                    format!(
+                        "no file or folder '{typed}' here or in commit {}",
+                        commit_hash.short()
+                    )
+                } else {
+                    format!("no file or folder '{typed}' here or in HEAD")
+                },
+            ));
+        }
+    }
     // Only paths the materializer will actually write: in the sparse cone.
     let in_scope = |file_path: &str| matches_target(file_path) && scope.in_cone(file_path);
 
@@ -660,6 +686,17 @@ fn fetch_source_commit(ctx: &crate::resolve::RepoContext, hash: &Hash) -> Result
             hash.short()
         )),
     })
+}
+
+/// Whether `target`, relative to the repository root, is on disk or in
+/// `manifest`. A tracked file deleted from disk still counts.
+pub(super) fn names_a_path(root: &Path, manifest: &Manifest, target: &str) -> bool {
+    let target = [target.to_string()];
+    root.join(&target[0]).symlink_metadata().is_ok()
+        || manifest
+            .entries
+            .iter()
+            .any(|entry| super::diff::path_matches(&entry.path, &target))
 }
 
 pub(super) fn find_new_files(

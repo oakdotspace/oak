@@ -87,7 +87,7 @@ pub(crate) fn branch(cwd: &Path, rt: &Runtime, args: BranchArgs) -> oak_core::Re
                 if json {
                     commands::branch::list_branches_json(cwd, None)
                 } else {
-                    commands::branch::list_branches(cwd)
+                    commands::branch::list_branches(cwd, None)
                 }
             }
             Some(BranchCommands::List {
@@ -117,7 +117,7 @@ pub(crate) fn branch(cwd: &Path, rt: &Runtime, args: BranchArgs) -> oak_core::Re
                 } else if json || list_json {
                     commands::branch::list_branches_json(cwd, status.as_deref())
                 } else {
-                    commands::branch::list_branches(cwd)
+                    commands::branch::list_branches(cwd, status.as_deref())
                 }
             }
             Some(BranchCommands::Show {
@@ -503,7 +503,12 @@ pub(crate) fn read_desc_input(
         }
         (None, Some(file)) => std::fs::read_to_string(file).map_err(oak_core::OakError::Io),
         (None, None) => Err(oak_core::OakError::InvalidArgument(format!(
-            "{command} requires a description or description file"
+            "{command} needs a description: `{command} {}\"What this branch does\"`",
+            if command == "oak finish" {
+                "--desc "
+            } else {
+                ""
+            },
         ))),
         (Some(_), Some(_)) => Err(oak_core::OakError::InvalidArgument(format!(
             "{command} accepts either a description or description file, not both"

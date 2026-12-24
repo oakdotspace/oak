@@ -465,7 +465,17 @@ impl Api {
             });
         }
         if !status.is_success() {
-            return Err(crate::http::server_error(resp).await);
+            let error = crate::http::server_error(resp).await;
+            return Err(match error {
+                // The server says what is wrong with the request.
+                OakError::Server(message) if status.is_client_error() => OakError::Refused(
+                    message
+                        .strip_prefix(&format!("HTTP {status}: "))
+                        .unwrap_or(&message)
+                        .to_string(),
+                ),
+                error => error,
+            });
         }
         let bytes = resp
             .bytes()
@@ -702,7 +712,7 @@ pub async fn run(
             {
                 Ok(v) => v,
                 // The record isn't there yet: say what was found, exit 1.
-                Err(OakError::Server(msg)) if !json => {
+                Err(OakError::Server(msg) | OakError::Refused(msg)) if !json => {
                     output::error(&msg);
                     return Ok(1);
                 }

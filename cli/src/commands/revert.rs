@@ -19,9 +19,9 @@ pub const SCHEMA_VERSION: u32 = 1;
 /// The full hash `commit` names: a unique prefix resolves in the checkout;
 /// with `--repo` it must be the full 64-character hash.
 fn full_hash(cwd: &Path, commit: &str, in_checkout: bool) -> Result<String> {
-    let commit = commit.trim().to_ascii_lowercase();
+    let commit = commit.trim();
     if commit.len() == 64 && commit.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Ok(commit);
+        return Ok(commit.to_ascii_lowercase());
     }
     if !in_checkout {
         return Err(OakError::InvalidArgument(format!(
@@ -30,7 +30,7 @@ fn full_hash(cwd: &Path, commit: &str, in_checkout: bool) -> Result<String> {
     }
     let ctx = crate::resolve::resolve(cwd)?;
     let repo = ctx.open()?;
-    let hash: Hash = super::switch::resolve_commit_ref(repo.as_ref(), &commit)?;
+    let hash: Hash = super::switch::resolve_commit_ref(repo.as_ref(), commit)?;
     Ok(hash.to_string())
 }
 

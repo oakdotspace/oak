@@ -131,7 +131,10 @@ async fn server_errors_surface_the_message_with_the_network_exit_code() {
 
     let out = oak(home.path(), &web, &["page", "show", "docs"]).await;
     assert_eq!(out.status.code(), Some(6));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("site not found"));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr).trim(),
+        "error: site not found"
+    );
 }
 
 #[tokio::test]

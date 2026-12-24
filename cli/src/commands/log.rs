@@ -144,7 +144,15 @@ pub fn run(
     }
 
     if commits.is_empty() {
-        warn_revision_like_path_filters(&work_path, paths);
+        if limit != Some(0) {
+            refuse_unknown_path_filters(
+                &work_path,
+                &ctx.work_tree,
+                repo.as_ref(),
+                paths,
+                searching,
+            )?;
+        }
         if filtering {
             output::info("No matching commits");
         } else {
@@ -306,8 +314,8 @@ pub fn run_json(
     if let Some(caveat) = pickaxe.as_ref().and_then(Pickaxe::hydration_caveat) {
         output::warning(&caveat);
     }
-    if commits.is_empty() {
-        warn_revision_like_path_filters(path, paths);
+    if commits.is_empty() && limit != Some(0) {
+        refuse_unknown_path_filters(path, &ctx.work_tree, repo.as_ref(), paths, searching)?;
     }
 
     let json: Vec<output::LogCommitJson> = commits
@@ -456,19 +464,65 @@ fn entry_at(repo: &dyn Repository, root: &Hash, path: &str) -> Option<FilterEntr
     Some(None)
 }
 
-/// `oak log` positionals are path filters, not revisions (fb-246). When a
-/// filter that matched nothing looks like a commit hash and names no file,
-/// say so on stderr and point at the commands that do take revisions.
-fn warn_revision_like_path_filters(cwd: &Path, paths: &[String]) {
+/// `oak log` positionals are path filters, not revisions (fb-246). When
+/// nothing matched, refuse one that names no file here, in HEAD, or (as
+/// nothing matched) in the history before it: a mistyped path, a range or a
+/// revision must not look like an empty answer.
+fn refuse_unknown_path_filters(
+    cwd: &Path,
+    work_tree: &Path,
+    repo: &dyn Repository,
+    paths: &[String],
+    searching: bool,
+) -> Result<()> {
+    let Some(head) = super::hash::head(repo)? else {
+        return Ok(());
+    };
+    let Some(manifest) = repo
+        .get_commit_links(&head)?
+        .map(|commit| repo.get_manifest(&commit.manifest_hash))
+        .transpose()?
+        .flatten()
+    else {
+        return Ok(());
+    };
     for arg in paths {
-        if looks_like_commit_hash(arg) && !cwd.join(arg).exists() {
-            output::warning(&format!(
-                "`oak log` takes path filters, not revisions: no file named `{arg}` exists, so it was treated as a path. \
+        let target = crate::pathutil::repo_relative_str(cwd, work_tree, arg)?;
+        if super::restore::names_a_path(work_tree, &manifest, &target) {
+            continue;
+        }
+        let problem = if looks_like_commit_hash(arg) {
+            format!(
+                "`oak log` takes path filters, not revisions: there is no file named `{arg}`. \
                  To find that commit use `oak log --oneline` or `oak log -v` (files per commit); \
                  to see its content use `oak diff {arg}` (vs working tree) or `oak diff OLD {arg}` (between commits)."
-            ));
-        }
+            )
+        } else if looks_like_revision(repo, arg)? {
+            format!(
+                "`oak log` takes path filters, not revisions: there is no file named `{arg}`. \
+                 It shows the current branch; for another one use `oak log --remote --branch NAME`, \
+                 and to compare two use `oak diff OLD NEW`."
+            )
+        } else if searching {
+            // The search may be what matched nothing.
+            continue;
+        } else {
+            format!("no file or folder '{arg}' here or in the history stored here")
+        };
+        return Err(oak_core::OakError::InvalidArgument(problem));
     }
+    Ok(())
+}
+
+/// `HEAD`, `HEAD~2`, a range such as `main..feature`, or a branch name.
+fn looks_like_revision(repo: &dyn Repository, arg: &str) -> Result<bool> {
+    let range = arg
+        .split('/')
+        .any(|part| part.contains("..") && part != "..");
+    Ok(range
+        || switch::steps_before_head(arg).is_some()
+        || arg == oak_core::DEFAULT_BRANCH
+        || repo.get_branch(arg)?.is_some())
 }
 
 fn looks_like_commit_hash(arg: &str) -> bool {

@@ -51,6 +51,17 @@ pub fn run_with_policy(
     let root = &ctx.work_tree;
     let repo = ctx.open_for_switch()?;
 
+    if name == Some("-") {
+        return Err(OakError::InvalidArgument(
+            "`oak switch -` can't go back to the last branch. Name it: `oak switch NAME` (`oak branch list` shows them).".to_string(),
+        ));
+    }
+    if let Some(name) = name.filter(|name| !detach && steps_before_head(name).is_some()) {
+        return Err(OakError::InvalidArgument(format!(
+            "{name} is a commit, not a branch. To check it out: `oak switch -d {name}`."
+        )));
+    }
+
     if name.is_none() && detach {
         return Err(OakError::InvalidArgument(
             "--detach requires a commit hash".to_string(),
@@ -1128,9 +1139,44 @@ pub(crate) fn apply_skipping_withheld(
     Ok(())
 }
 
-/// Resolve a hash-or-prefix to a full commit hash. Errors if no commit
-/// matches or if the prefix is ambiguous.
+/// How many commits before HEAD `reference` names: `HEAD` is 0, `HEAD~` and
+/// `HEAD^` are 1, `HEAD~3` is 3. `None` when it isn't written that way.
+pub(crate) fn steps_before_head(reference: &str) -> Option<usize> {
+    match reference.strip_prefix("HEAD")? {
+        "" => Some(0),
+        "~" => Some(1),
+        carets if carets.bytes().all(|b| b == b'^') => Some(carets.len()),
+        steps => steps
+            .strip_prefix('~')
+            .filter(|n| n.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|n| n.parse().ok()),
+    }
+}
+
+/// Resolve a commit hash, a unique prefix of one, `HEAD` or `HEAD~N` to a
+/// full commit hash. Errors if no commit matches or if the prefix is
+/// ambiguous.
 pub fn resolve_commit_ref(repo: &dyn Repository, reference: &str) -> Result<Hash> {
+    if let Some(steps) = steps_before_head(reference) {
+        let mut hash = super::hash::head(repo)?.ok_or(OakError::NoCommits)?;
+        for _ in 0..steps {
+            hash = repo
+                .get_commit_links(&hash)?
+                .and_then(|commit| commit.parent_hash)
+                .ok_or_else(|| {
+                    OakError::CommitNotFound(format!(
+                        "{reference} is further back than the history stored here"
+                    ))
+                })?;
+        }
+        if !repo.has_commit(&hash)? {
+            return Err(OakError::CommitNotFound(format!(
+                "{reference} is further back than the history stored here"
+            )));
+        }
+        return Ok(hash);
+    }
+
     if reference.is_empty() {
         return Err(OakError::InvalidHash(reference.to_string()));
     }

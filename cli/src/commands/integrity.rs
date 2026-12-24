@@ -1161,15 +1161,19 @@ async fn probe_clone_preflight_capability(
         return Ok(ClonePreflightCapability::LegacyAccessible);
     }
     if repo_info.status().as_u16() == 404 {
-        return Err(OakError::Server(format!(
-            "repository '{repo}' {CLONE_REPO_NOT_FOUND}; verify the remote and run `oak login --server {remote}` before retrying"
-        )));
+        // The server gives the same answer for a repo that isn't there and
+        // one this credential can't see, so this doesn't say which.
+        return Err(OakError::Refused(match auth_token {
+            Some(_) => format!(
+                "There is no repository '{repo}' that you can see on {remote}. `oak repo list` shows the ones you can, and `oak auth status` checks your login."
+            ),
+            None => format!(
+                "There is no public repository '{repo}' on {remote}. If it's private, run `oak login --server {remote}` first."
+            ),
+        }));
     }
     Err(crate::http::server_error(repo_info).await)
 }
-
-/// What a clone preflight says when the server has no such repo (or hides it).
-const CLONE_REPO_NOT_FOUND: &str = "was not found or the presented credential was rejected";
 
 #[allow(clippy::too_many_arguments)]
 async fn preflight_clone_with_policy_and_verification(
@@ -1705,7 +1709,7 @@ mod tests {
             .expect_err("a hidden repo must not be treated as an old server");
         assert!(error
             .to_string()
-            .contains("not found or the presented credential was rejected"));
+            .contains("no public repository 'oak/private'"));
         assert!(error
             .to_string()
             .contains(&format!("oak login --server {}", server.uri())));

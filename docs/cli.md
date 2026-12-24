@@ -46,7 +46,7 @@ Create a repository in `PATH` (default: the current directory) and put you on a 
 oak clone [ORG/REPO | GIT-URL] [DEST]
 ```
 
-Clone a repository and put you on a personal branch. A clone takes `main`'s history and the branch it checks out; other branches are fetched when you switch to them. With no argument, pick from a list. A bare `REPO` means your personal organization. A git URL, or a path to a local git repository, is imported instead; see [git](git.md).
+Clone a repository and put you on a personal branch. A clone takes `main`'s history and the branch it checks out; other branches are fetched when you switch to them. With no argument, pick from a list. A bare `REPO` means your personal organization. The repository's own URL works too, also written as git writes it (`git@oak.space:ORG/REPO.git`). Any other git URL, or a path to a local git repository, is imported instead; see [git](git.md).
 
 | Flag | Effect |
 |---|---|
@@ -143,7 +143,7 @@ Show modified, added, and deleted files. `--short` / `--porcelain` print Git-com
 oak diff [REV [REV]] [PATHS...] [options]
 ```
 
-Show changes. With no revision: the working tree against your last checkpoint. One branch name: what that branch contributes, no checkout needed. One commit: that commit against the working tree. Two revisions: between them. On a terminal, opens the full-screen viewer.
+Show changes. With no revision: the working tree against your last checkpoint. One branch name: what that branch contributes, no checkout needed. One commit: that commit against the working tree. Two revisions: between them. A commit is a hash, a unique prefix, `HEAD`, or `HEAD~N` for the Nth one before it. On a terminal, opens the full-screen viewer.
 
 | Flag | Effect |
 |---|---|
@@ -176,7 +176,7 @@ Save a local checkpoint of every change (or only those under `PATHS`). Takes no 
 oak restore [PATHS...] [-s COMMIT] [-f]
 ```
 
-Restore files (or everything) to the last checkpoint, or to `COMMIT`. Asks first unless `-f` (or `-y`, `--yes`).
+Restore files (or everything) to the last checkpoint, or to `COMMIT` (a hash, a unique prefix or `HEAD~N`). A path that is neither here nor in that commit is an error. Asks first unless `-f` (or `-y`, `--yes`).
 
 ### oak reset
 
@@ -184,7 +184,7 @@ Restore files (or everything) to the last checkpoint, or to `COMMIT`. Asks first
 oak reset [PATH] [-f]
 ```
 
-Discard uncommitted changes: everything, or under `PATH`. Asks first unless `-f` (or `-y`, `--yes`).
+Discard uncommitted changes: everything, or under `PATH`. It takes no commit, and never moves the branch. Asks first unless `-f` (or `-y`, `--yes`).
 
 ## Branches
 
@@ -363,7 +363,7 @@ oak log [PATHS...] [-n N] [--oneline] [--verbose] [-S TERM | -G REGEX] [--json]
 oak log --remote --json [--branch NAME] [--from HASH] [-n N]
 ```
 
-Show history, full-screen on a terminal. `-S` finds commits that add or remove a string, `-G` commits with a changed line matching a regex. `--remote` reads a branch's history from the server without fetching it.
+Show history, full-screen on a terminal. `-S` finds commits that add or remove a string, `-G` commits with a changed line matching a regex. Arguments are paths, not revisions; one that names no file here or in the history is an error. `--remote` reads a branch's history from the server without fetching it.
 
 ### oak blame
 
@@ -387,7 +387,7 @@ Print the full hash of the current commit, bare, for scripts. Repository, branch
 oak revert COMMIT [--repo OWNER/NAME] [--json]
 ```
 
-Undo a commit on the server: it writes a commit that reverses COMMIT and lands it on COMMIT's own branch, usually `main`. It refuses when files the commit touched have changed since. In a checkout, COMMIT can be a unique prefix; with `--repo`, pass the full hash. Run `oak pull` afterwards to bring it here. Landing on `main` takes the `merge` scope on a scoped key.
+Undo a commit on the server: it writes a commit that reverses COMMIT and lands it on COMMIT's own branch, usually `main`. It refuses when files the commit touched have changed since. In a checkout, COMMIT can be a unique prefix, `HEAD` or `HEAD~N`; with `--repo`, pass the full hash. Run `oak pull` afterwards to bring it here. Landing on `main` takes the `merge` scope on a scoped key.
 
 ### oak open
 

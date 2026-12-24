@@ -638,8 +638,9 @@ fn log_filters_history_by_path() {
         "cwd-relative file filters should resolve to repo-relative paths"
     );
 
-    // No matches is said in one short line.
-    let text = stdout(&oak(dir, &["log", "no/such/path"]));
+    // A path that is here but in no commit: said in one short line.
+    std::fs::write(dir.join("new.txt"), "new").unwrap();
+    let text = stdout(&oak(dir, &["log", "new.txt"]));
     assert_eq!(text, "No matching commits\n");
 }
 
@@ -760,7 +761,8 @@ fn log_filters_imported_commits_by_path() {
     assert_eq!(count(&["dir/b.txt"]), 3);
     assert_eq!(count(&["dir"]), 4);
     assert_eq!(count(&["dir/a.txt", "other.txt"]), 4);
-    assert_eq!(count(&["nothing"]), 0);
+    let unknown = oak(temp.path(), &["log", "--json", "nothing"]);
+    assert_eq!(unknown.status.code(), Some(2));
     assert_eq!(count(&[]), 6);
 }
 

@@ -120,6 +120,10 @@ pub(crate) fn clone(cwd: &Path, rt: &Runtime, args: CloneArgs) -> oak_core::Resu
         full: _,
     } = args;
 
+    // `oak clone git@oak.space:acme/demo.git`: an Oak address written the
+    // way git writes them.
+    let configured = remote_arg_or_env_or_default(remote.as_deref())?;
+    let name = name.map(|name| oak_url_from_git_form(&name, &configured).unwrap_or(name));
     // A git repository goes to the git converter instead of being treated as
     // an Oak `owner/repo` spec.
     let git_source = name
@@ -151,17 +155,14 @@ pub(crate) fn clone(cwd: &Path, rt: &Runtime, args: CloneArgs) -> oak_core::Resu
     // server and the spec. An explicit `--server` must agree with it.
     let (remote, name) = match name.as_deref().map(split_oak_repo_url).transpose()? {
         Some(Some((url_remote, spec))) => {
-            if remote.is_some() {
-                let explicit = remote_arg_or_env_or_default(remote.as_deref())?;
-                if explicit != url_remote {
-                    return Err(oak_core::OakError::InvalidArgument(format!(
-                                "--server {explicit} conflicts with the server in the repo URL ({url_remote})"
-                            )));
-                }
+            if remote.is_some() && configured != url_remote {
+                return Err(oak_core::OakError::InvalidArgument(format!(
+                    "--server {configured} conflicts with the server in the repo URL ({url_remote})"
+                )));
             }
             (url_remote, Some(spec))
         }
-        _ => (remote_arg_or_env_or_default(remote.as_deref())?, name),
+        _ => (configured, name),
     };
     // A `--path a,b --path c` flatten: split each value on commas so
     // both repeatable and comma-separated forms work.
@@ -481,6 +482,44 @@ pub(crate) fn split_oak_repo_url(name: &str) -> oak_core::Result<Option<(String,
     let base = commands::push::normalize_remote_url(url.as_str())
         .ok_or_else(|| invalid("not an http(s) server URL"))?;
     Ok(Some((base, spec)))
+}
+
+/// The URL of an Oak repository written as git writes addresses
+/// (`git@oak.space:o/r.git`, `ssh://git@oak.space/o/r`,
+/// `https://oak.space/o/r.git`), when the host is oak.space or `configured`,
+/// the server this command would use. `None` for anything else.
+pub(crate) fn oak_url_from_git_form(address: &str, configured: &str) -> Option<String> {
+    let address = address.trim().trim_end_matches('/');
+    let host_of = |url: &reqwest::Url| url.host_str().map(str::to_ascii_lowercase);
+    let servers = [configured, commands::push::DEFAULT_REMOTE]
+        .into_iter()
+        .filter_map(|server| Some((server, reqwest::Url::parse(server).ok()?)));
+    if address.starts_with("http://") || address.starts_with("https://") {
+        let url = reqwest::Url::parse(address).ok()?;
+        let repo = address.strip_suffix(".git")?;
+        return servers
+            .into_iter()
+            .any(|(_, server)| {
+                host_of(&server) == host_of(&url)
+                    && server.port_or_known_default() == url.port_or_known_default()
+            })
+            .then(|| repo.to_string());
+    }
+    // Oak serves no ssh, so only the host has to match.
+    let (host, path) = match address.strip_prefix("ssh://") {
+        Some(rest) => rest.split_once('/')?,
+        None => address
+            .split_once(':')
+            .filter(|(host, _)| host.contains('@'))?,
+    };
+    let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
+    let host = host.split(':').next()?.to_ascii_lowercase();
+    let path = path.trim_start_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    servers
+        .into_iter()
+        .find(|(_, server)| host_of(server).as_deref() == Some(host.as_str()))
+        .map(|(server, _)| format!("{}/{path}", server.trim_end_matches('/')))
 }
 
 pub(crate) fn validate_clone_integrity_override_target(

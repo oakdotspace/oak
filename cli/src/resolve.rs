@@ -67,7 +67,7 @@ pub fn resolve(path: &Path) -> Result<RepoContext> {
                 return Err(OakError::RepoNotFound);
             }
             if oak_dir.join("CLONE_IN_PROGRESS").exists() {
-                return Err(OakError::Server(format!(
+                return Err(OakError::Refused(format!(
                     "Oak clone at {} was interrupted before it finished publishing a usable repository. \
                      Remove this directory and re-run `oak clone`.",
                     current.display()
@@ -82,7 +82,7 @@ pub fn resolve(path: &Path) -> Result<RepoContext> {
                 return Err(OakError::RepoNotFound);
             }
             if oak_db_tracked_by_git(current) {
-                return Err(OakError::Server(format!(
+                return Err(OakError::Refused(format!(
                     "{} is tracked by git in {}, so it came from the repository, not from \
                      `oak clone` or `oak init`. Oak won't open it: it names the server that \
                      commands send your credentials to. Remove it from the repository \
