@@ -17,11 +17,35 @@ use std::path::Path;
 /// config, which sends it to git.
 const HASH_LEN: usize = 20;
 
-/// Whether the index of the git repository at `<dir>/.git` lists `path` or
-/// anything under it, as `git -C dir ls-files -- path` would (compared without
-/// regard to ASCII case, which is stricter than git). `None` when the index
+/// Whether the git repository at `<dir>/.git` tracks what `path` (inside
+/// `.oak/`) opens, by any spelling (see [`covers`]). Read from the index file
+/// in the plain cases, otherwise asked of git. `None` when neither can tell.
+pub(crate) fn tracked(dir: &Path, path: &str) -> Option<bool> {
+    if let Some(tracked) = tracks(dir, path) {
+        return Some(tracked);
+    }
+    // Every spelling of `.oak` starts with a dot, or is its short name. git
+    // compares what it's asked for exactly, so the names are compared here.
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["ls-files", "-z", "--", ":(glob).*", ":(glob).*/**"])
+        .args([":(glob,icase)oak~*", ":(glob,icase)oak~*/**"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    out.status.success().then(|| {
+        out.stdout
+            .split(|byte| *byte == 0)
+            .any(|name| !name.is_empty() && covers(path.as_bytes(), name))
+    })
+}
+
+/// Whether the index of the git repository at `<dir>/.git` lists `path`, or
+/// anything that can stand in for it (see [`covers`]). `None` when the index
 /// alone can't tell: ask git.
-pub(crate) fn tracks(dir: &Path, path: &str) -> Option<bool> {
+fn tracks(dir: &Path, path: &str) -> Option<bool> {
     // These point git somewhere other than `<dir>/.git`.
     for var in [
         "GIT_DIR",
@@ -62,7 +86,7 @@ pub(crate) fn tracks(dir: &Path, path: &str) -> Option<bool> {
     }
 }
 
-/// Whether the index file `index` lists `path` or anything under it. `None`
+/// Whether the index file `index` lists `path` (see [`covers`]). `None`
 /// for a format this doesn't read, and for anything that doesn't parse to
 /// exactly the end of the file.
 fn index_lists(index: &[u8], path: &[u8]) -> Option<bool> {
@@ -133,11 +157,19 @@ fn index_lists(index: &[u8], path: &[u8]) -> Option<bool> {
     (at == body.len()).then_some(found)
 }
 
-/// `name` is `path` or below it, ignoring ASCII case.
+/// Whether git's entry `name` can put something at `path`: it is `path`, is
+/// below it, or is a folder above it (git lists no folders, so that is a
+/// symlink or a submodule, and what `path` opens is inside it). Compared as
+/// file systems that fold names do, so `.OAK` is `.oak`.
 fn covers(path: &[u8], name: &[u8]) -> bool {
-    name.len() >= path.len()
-        && name[..path.len()].eq_ignore_ascii_case(path)
-        && (name.len() == path.len() || name[path.len()] == b'/')
+    let (path, name) = (String::from_utf8_lossy(path), String::from_utf8_lossy(name));
+    path.split('/').zip(name.split('/')).all(|(ours, theirs)| {
+        oak_core::is_metadata_dir_component(theirs, ours)
+            // The short name Windows gives `.oak`.
+            || (ours == ".oak"
+                && theirs.len() > 4
+                && theirs.as_bytes()[..4].eq_ignore_ascii_case(b"oak~"))
+    })
 }
 
 fn memchr(bytes: &[u8]) -> Option<usize> {
@@ -297,6 +329,36 @@ mod tests {
             ],
         );
         assert_eq!(tracks(&dir, ".oak/oak.db"), Some(true));
+    }
+
+    /// A git repository can bring its own `.oak` under a name that only opens
+    /// as `.oak`, or as a symlink to another folder it tracks.
+    #[test]
+    fn no_other_spelling_or_symlink_hides_it() {
+        let blob = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+        for (mode, name, tracked) in [
+            ("100755", ".OAK/hooks/pre-commit", true),
+            ("100755", ".oa\u{212a}/hoo\u{212a}s/pre-commit", true),
+            ("100755", "OAK~1/HOOKS/Pre-Commit", true),
+            ("120000", ".oak", true),
+            ("120000", ".oak/hooks", true),
+            ("160000", ".Oak", true),
+            ("100755", ".oak/hooks/pre-commit.sample", false),
+            ("100755", ".oak/attributes", false),
+            ("100755", "sub/.oak/hooks/pre-commit", false),
+            ("120000", ".oakish", false),
+        ] {
+            let (_temp, dir) = repo_with(&[]);
+            let info = format!("{mode},{blob},{name}");
+            git(&dir, &["update-index", "--add", "--cacheinfo", &info]);
+            let path = ".oak/hooks/pre-commit";
+            assert_eq!(tracks(&dir, path), Some(tracked), "index, {name}");
+            // What git itself is asked in a linked worktree.
+            std::fs::rename(dir.join(".git"), dir.join("moved.git")).unwrap();
+            std::fs::write(dir.join(".git"), "gitdir: moved.git\n").unwrap();
+            assert_eq!(tracks(&dir, path), None);
+            assert_eq!(super::tracked(&dir, path), Some(tracked), "git, {name}");
+        }
     }
 
     #[test]

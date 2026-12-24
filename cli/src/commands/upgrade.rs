@@ -220,7 +220,12 @@ const MAX_RELEASE_BINARY_BYTES: u64 = 512 * 1024 * 1024;
 /// failure). The bytes must already be signature-verified.
 fn install_in_place(binary_data: &[u8]) -> Result<()> {
     let current_exe = env::current_exe().map_err(OakError::Io)?;
-    let backup_path = backup_path(&current_exe);
+    install_over(&current_exe, binary_data, cfg!(windows))
+}
+
+/// [`install_in_place`] for the binary at `current_exe`.
+fn install_over(current_exe: &std::path::Path, binary_data: &[u8], windows: bool) -> Result<()> {
+    let backup_path = backup_path(current_exe, windows);
     let temp_path = current_exe.with_extension("new");
 
     output::info("Installing new version...");
@@ -236,14 +241,14 @@ fn install_in_place(binary_data: &[u8]) -> Result<()> {
 
     // Backup current binary
     if current_exe.exists() {
-        fs::rename(&current_exe, &backup_path)?;
+        fs::rename(current_exe, &backup_path)?;
     }
 
     // Move new binary into place
-    if let Err(e) = fs::rename(&temp_path, &current_exe) {
+    if let Err(e) = fs::rename(&temp_path, current_exe) {
         // Try to restore backup
         if backup_path.exists() {
-            let _ = fs::rename(&backup_path, &current_exe);
+            let _ = fs::rename(&backup_path, current_exe);
         }
         return Err(OakError::Io(e));
     }
@@ -256,9 +261,9 @@ fn install_in_place(binary_data: &[u8]) -> Result<()> {
 /// Where the running binary is moved. Windows can't delete a program while it
 /// runs, so there the last upgrade left its backup behind: that one goes now,
 /// or, if something still runs it, this upgrade's gets another name.
-fn backup_path(current_exe: &std::path::Path) -> std::path::PathBuf {
+fn backup_path(current_exe: &std::path::Path, windows: bool) -> std::path::PathBuf {
     let usual = current_exe.with_extension("old");
-    if cfg!(windows) && usual.exists() && fs::remove_file(&usual).is_err() {
+    if windows && usual.exists() && fs::remove_file(&usual).is_err() {
         return current_exe.with_extension(format!("{}.old", std::process::id()));
     }
     usual
@@ -333,6 +338,48 @@ pub async fn run(force: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn names(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn an_upgrade_leaves_only_the_new_binary() {
+        for windows in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let exe = temp.path().join("oak.exe");
+            fs::write(&exe, "old").unwrap();
+            // What an upgrade on Windows leaves until the next one.
+            fs::write(temp.path().join("oak.old"), "older").unwrap();
+            install_over(&exe, b"new", windows).unwrap();
+            assert_eq!(fs::read(&exe).unwrap(), b"new");
+            assert_eq!(names(temp.path()), ["oak.exe"]);
+            #[cfg(unix)]
+            assert_eq!(
+                fs::metadata(&exe).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+        }
+    }
+
+    /// Another `oak` can still run the binary the last upgrade moved aside. A
+    /// folder of that name stands in for a file that can't be deleted.
+    #[test]
+    fn an_upgrade_on_windows_works_while_the_last_backup_is_in_use() {
+        let temp = tempfile::tempdir().unwrap();
+        let exe = temp.path().join("oak.exe");
+        fs::write(&exe, "old").unwrap();
+        fs::create_dir(temp.path().join("oak.old")).unwrap();
+        fs::write(temp.path().join("oak.old/in-use"), "").unwrap();
+        install_over(&exe, b"new", true).unwrap();
+        assert_eq!(fs::read(&exe).unwrap(), b"new");
+        assert!(temp.path().join("oak.old/in-use").exists());
+    }
 
     // A manifest signed with `ssh-keygen -Y sign -n oak-cli-release` by a
     // throwaway (non-hardware) Ed25519 key; `binary` is the payload it lists

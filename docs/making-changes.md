@@ -91,6 +91,8 @@ Windows has no executable bit, and Oak checks a symlink out there as a file hold
 
 A tree with a name Windows can't hold, such as `aux.c` or `what?.txt`, isn't checked out there.
 
+macOS and Windows usually can't hold two names that differ only by case, such as `README` and `readme`, in one folder. There, a checkout has one of the two, and `oak commit` refuses rather than record the other as deleted. Name what you changed instead: `oak commit PATHS`.
+
 Oak finds changed files by their size and modified time. On Windows it misses an edit that keeps both, such as one made by a tool that puts the old time back.
 
 ## Hooks

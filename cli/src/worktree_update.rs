@@ -924,7 +924,7 @@ fn entry_mode(md: &fs::Metadata) -> Option<FileMode> {
 
 fn read_entry(full: &Path, mode: FileMode) -> Result<Vec<u8>> {
     Ok(if mode == FileMode::Symlink {
-        fs::read_link(full)?.as_os_str().as_encoded_bytes().to_vec()
+        crate::commands::commit::symlink_target_bytes(full)?
     } else {
         fs::read(full)?
     })

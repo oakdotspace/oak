@@ -140,9 +140,8 @@ fn observe(root: &Path, path: &str, repo: &dyn Repository) -> Result<(State, Opt
         return Ok((State::Directory, None));
     }
     let (bytes, mode) = if md.file_type().is_symlink() {
-        let target = fs::read_link(&full)?;
         (
-            target.as_os_str().as_encoded_bytes().to_vec(),
+            crate::commands::commit::symlink_target_bytes(&full)?,
             FileMode::Symlink,
         )
     } else if md.is_file() {

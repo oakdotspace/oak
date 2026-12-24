@@ -131,27 +131,15 @@ pub fn git_checkout_root(path: &Path) -> Option<PathBuf> {
 /// push` would send the user's key to the repository author's server. Only
 /// asks git when `.git` sits beside `.oak/`, which is rare (`oak init` inside
 /// a git checkout). The index file answers in the plain cases
-/// ([`crate::git_index`]); otherwise git is asked. When git can't answer, the
+/// ([`crate::git_index`]); otherwise git is asked. A `.oak` that git tracks as
+/// a symlink, or under another spelling (`.OAK`), counts too. When git can't answer, the
 /// database is treated as not tracked, so a missing git never locks anyone
 /// out of a real Oak repo.
 fn oak_db_tracked_by_git(dir: &Path) -> bool {
     if !dir.join(".git").exists() {
         return false;
     }
-    if let Some(tracked) = crate::git_index::tracks(dir, ".oak/oak.db") {
-        return tracked;
-    }
-    match std::process::Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["ls-files", "--", ".oak/oak.db"])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-    {
-        Ok(out) if out.status.success() => !out.stdout.is_empty(),
-        _ => false,
-    }
+    crate::git_index::tracked(dir, ".oak/oak.db").unwrap_or(false)
 }
 
 /// The nearest ancestor of `path` (inclusive) whose `.oak/` exists but has

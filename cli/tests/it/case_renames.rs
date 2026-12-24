@@ -647,3 +647,68 @@ fn edited_kept_spellings_still_refuse_whole_tree_commits() {
         "{receipt}"
     );
 }
+
+/// Files, and folders, of a repository written on Linux whose names are one on
+/// a folding volume. Only one of each pair can be on disk there, and nobody
+/// deleted the other.
+#[test]
+fn names_that_fold_together_are_never_committed_as_deleted() {
+    for twins in [
+        [
+            ("README", "upper\n"),
+            ("plain.txt", "p\n"),
+            ("readme", "lower\n"),
+        ],
+        [("Docs/a", "a\n"), ("docs/b", "b\n"), ("plain.txt", "p\n")],
+    ] {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path();
+        let folds = {
+            fs::write(dir.join("probe"), "").unwrap();
+            let folds = dir.join("PROBE").exists();
+            fs::remove_file(dir.join("probe")).unwrap();
+            folds
+        };
+        let repo = init_repo(dir);
+        let base = commit(&repo, "dev", None, &[("plain.txt", "p\n")]);
+        commit(&repo, "dev", Some(&base), &twins);
+        commit(&repo, "feature", Some(&base), &[("plain.txt", "p\n")]);
+        check_out_feature(dir, &repo);
+        drop(repo);
+        let (code, receipt, _) = oak_json(dir, &["switch", "dev", "--json"]);
+        assert_eq!(code, 0, "{receipt}");
+        fs::write(dir.join("plain.txt"), "edited\n").unwrap();
+
+        let (code, receipt, _) = oak_json(dir, &["commit", "--json"]);
+        if folds {
+            assert_ne!(code, 0, "{receipt}");
+            assert_eq!(receipt["error"]["code"], "dirty_worktree", "{receipt}");
+            // The way out it names: committing the work itself.
+            let (code, receipt, _) = oak_json(dir, &["commit", "plain.txt", "--json"]);
+            assert_eq!(code, 0, "{receipt}");
+        } else {
+            assert_eq!(code, 0, "{receipt}");
+        }
+
+        let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
+        let head = repo.get_branch_head("dev").unwrap().unwrap();
+        let tree = repo.get_commit(&head).unwrap().unwrap().manifest_hash;
+        let committed: Vec<_> = repo
+            .get_manifest(&tree)
+            .unwrap()
+            .unwrap()
+            .entries
+            .into_iter()
+            .map(|entry| (entry.path, entry.blob_hash))
+            .collect();
+        let want: Vec<_> = twins
+            .iter()
+            .map(|(path, content)| {
+                let edited = *path == "plain.txt";
+                let content = if edited { "edited\n" } else { content };
+                (path.to_string(), oak_core::hash_bytes(content.as_bytes()))
+            })
+            .collect();
+        assert_eq!(committed, want);
+    }
+}

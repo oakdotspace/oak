@@ -441,12 +441,18 @@ pub fn windows_name_problem(component: &str) -> Option<&'static str> {
 /// - On Windows, no component may be a name Windows reads as something else
 ///   (see [`windows_name_problem`]).
 pub fn worktree_path_problem(path: &str) -> Option<String> {
+    worktree_path_problem_on(path, cfg!(windows))
+}
+
+/// [`worktree_path_problem`] for a working tree on Windows, or on anything
+/// else, so either answer can be tested anywhere.
+fn worktree_path_problem_on(path: &str, windows: bool) -> Option<String> {
     let components: Vec<&str> = path.split('/').collect();
     for (index, component) in components.iter().enumerate() {
         if let Some(problem) = entry_name_problem(component) {
             return Some(problem.to_string());
         }
-        if cfg!(windows) {
+        if windows {
             if let Some(problem) = windows_name_problem(component) {
                 return Some(problem.to_string());
             }
@@ -2062,6 +2068,49 @@ mod tests {
             "a b.c",
         ] {
             assert_eq!(windows_name_problem(good), None, "should accept {good:?}");
+        }
+    }
+
+    /// Every folder of a path counts, not only the file, and the same names are
+    /// fine on a system where they mean themselves.
+    #[test]
+    fn a_windows_checkout_refuses_names_anywhere_in_a_path() {
+        for bad in [
+            "C:/Windows/x",
+            "C:x",
+            "src/aux/mod.rs",
+            "src/aux.c",
+            "nul/a",
+            "docs /a",
+            "docs./a",
+            "a/b\\..\\..\\c",
+            "\\\\server\\share/x",
+            "OAK~1/hooks/pre-commit.cmd",
+            "vendor/GIT~1/config",
+            "a/com\u{b9}.txt",
+            "a/CONOUT$",
+            ".oak/workflows/nul.yml",
+        ] {
+            assert!(
+                worktree_path_problem_on(bad, true).is_some(),
+                "Windows should refuse {bad:?}"
+            );
+            assert_eq!(worktree_path_problem_on(bad, false), None, "{bad:?}");
+        }
+        // What is refused everywhere, Windows refuses too.
+        for bad in [
+            "../x",
+            "/etc/x",
+            "//server/share/x",
+            ".oak/hooks/pre-commit",
+            "x/.GIT/config",
+        ] {
+            for windows in [true, false] {
+                assert!(worktree_path_problem_on(bad, windows).is_some(), "{bad:?}");
+            }
+        }
+        for good in ["src/main.rs", ".oak/attributes", "a b/auxiliary/con-text"] {
+            assert_eq!(worktree_path_problem_on(good, true), None, "{good:?}");
         }
     }
 

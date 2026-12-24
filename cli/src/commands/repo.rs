@@ -2397,6 +2397,22 @@ fn write_working_directory(
         oak_core::validate_worktree_path(&entry.path)?;
     }
 
+    // A symlink, and a name this filesystem could take for another one (by
+    // case or Unicode form), are written after the rest and one at a time.
+    // Written at the same time as a folder it folds onto, a symlink could
+    // replace the folder just before a file lands in it, which would then be
+    // written wherever the link points.
+    let mut spellings = crate::materialize::Spellings::default();
+    let alone: std::collections::HashSet<&str> = manifest
+        .entries
+        .iter()
+        .filter(|entry| !spellings.tells_apart(&entry.path) || entry.mode == FileMode::Symlink)
+        .map(|entry| entry.path.as_str())
+        .collect();
+    let (entries_alone, entries_to_write): (Vec<_>, Vec<_>) = entries_to_write
+        .into_iter()
+        .partition(|entry| alone.contains(entry.path.as_str()));
+
     // Directories first, once each and serially: `create_parent_dirs` may
     // replace a symlink in the way, which must not race.
     let mut made_dirs: std::collections::HashSet<&str> = std::collections::HashSet::new();
@@ -2412,14 +2428,19 @@ fn write_working_directory(
     // threads, since checkout is dominated by per-file open/rename syscalls.
     const WRITE_BATCH_FILES: usize = 1024;
     const WRITE_BATCH_BYTES: u64 = 64 * 1024 * 1024;
-    let mut pending = entries_to_write.iter().peekable();
+    let mut pending = entries_to_write.iter().chain(&entries_alone).peekable();
     while pending.peek().is_some() {
         let mut batch: Vec<(&ManifestEntry, Vec<u8>)> = Vec::new();
         let mut batch_bytes = 0u64;
         while batch.len() < WRITE_BATCH_FILES && batch_bytes < WRITE_BATCH_BYTES {
-            let Some(entry) = pending.next() else {
+            let Some(next) = pending.peek() else {
                 break;
             };
+            let is_alone = alone.contains(next.path.as_str());
+            if is_alone && !batch.is_empty() {
+                break;
+            }
+            let entry = pending.next().expect("just peeked");
             // Fail loudly when a manifest entry's blob isn't locally available:
             // a silent skip leaves the working tree with missing files and
             // makes `oak status` show the gap as "modified," which is the
@@ -2462,6 +2483,12 @@ fn write_working_directory(
             };
             batch_bytes = batch_bytes.saturating_add(content.len() as u64);
             batch.push((entry, content));
+            if is_alone {
+                // Its folders are looked at now: an entry before it may have
+                // put a symlink there.
+                crate::materialize::create_parent_dirs(repo_dir, &entry.path)?;
+                break;
+            }
         }
         use rayon::prelude::*;
         let written: Vec<Option<(String, oak_core::StatCacheEntry)>> = batch
@@ -2524,8 +2551,108 @@ fn write_working_directory(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use super::write_working_directory;
     use super::{resolve_clone_spec, validate_pull_missing_content};
     use oak_core::protocol::MissingContentData;
+    #[cfg(unix)]
+    use oak_core::{FileMode, ManifestEntry, Repository, SqliteRepository};
+
+    /// A repository in `root` with one commit of `files`, not checked out.
+    #[cfg(unix)]
+    fn unwritten_clone(
+        root: &std::path::Path,
+        files: &[(&str, &str, FileMode)],
+    ) -> (SqliteRepository, oak_core::Hash) {
+        std::fs::create_dir_all(root.join(".oak")).unwrap();
+        let repo = SqliteRepository::open(&root.join(".oak/oak.db")).unwrap();
+        let entries = files
+            .iter()
+            .map(|(path, content, mode)| ManifestEntry {
+                path: path.to_string(),
+                blob_hash: repo.put_blob(content.as_bytes().to_vec()).unwrap(),
+                mode: *mode,
+            })
+            .collect();
+        let tree = repo.put_manifest(entries).unwrap();
+        let head = repo
+            .put_commit(
+                "main".into(),
+                None,
+                None,
+                tree,
+                "tester".into(),
+                None,
+                chrono::Utc::now(),
+                vec![],
+            )
+            .unwrap();
+        (repo, head)
+    }
+
+    /// Where names fold, `Link` and `link/` are one name, and the folder's
+    /// files must not land where the symlink points. The files around them
+    /// make the checkout use several threads.
+    #[cfg(unix)]
+    #[test]
+    fn a_clone_never_writes_through_a_symlink_that_folds_onto_a_folder() {
+        let padding: Vec<String> = (0..64).map(|i| format!("pad/{i}")).collect();
+        for (link, file) in [
+            ("Link", "link/planted"),
+            ("link", "LINK/planted"),
+            ("caf\u{e9}", "cafe\u{301}/planted"),
+            ("a/Link", "a/link/deep/planted"),
+        ] {
+            for _ in 0..3 {
+                let temp = tempfile::TempDir::new().unwrap();
+                let outside = temp.path().join("outside");
+                std::fs::create_dir(&outside).unwrap();
+                let root = temp.path().join("work");
+                let mut files = vec![
+                    (link, outside.to_str().unwrap(), FileMode::Symlink),
+                    (file, "planted", FileMode::Executable),
+                ];
+                files.extend(padding.iter().map(|p| (p.as_str(), "x", FileMode::Regular)));
+                let (repo, head) = unwritten_clone(&root, &files);
+                // Refusing the checkout is fine, and so is replacing the link.
+                let result = write_working_directory(&repo, &head, &root, None);
+                assert_eq!(
+                    std::fs::read_dir(&outside).unwrap().count(),
+                    0,
+                    "{file} was written through {link}: {result:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_clone_writes_symlinks_and_odd_names_like_any_other_file() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().join("work");
+        let (repo, head) = unwritten_clone(
+            &root,
+            &[
+                ("a/one", "1", FileMode::Regular),
+                ("a/caf\u{e9}/two", "2", FileMode::Executable),
+                ("links/to-one", "../a/one", FileMode::Symlink),
+                ("only-links/to-a", "../a", FileMode::Symlink),
+                ("z", "26", FileMode::Regular),
+            ],
+        );
+        let stats = write_working_directory(&repo, &head, &root, None).unwrap();
+        assert_eq!(stats.written_paths, 5);
+        for (path, content) in [
+            ("a/one", "1"),
+            ("a/caf\u{e9}/two", "2"),
+            ("links/to-one", "1"),
+            ("only-links/to-a/one", "1"),
+            ("z", "26"),
+        ] {
+            let read = std::fs::read_to_string(root.join(path));
+            assert_eq!(read.unwrap(), content, "{path}");
+        }
+    }
 
     #[test]
     fn resolve_clone_spec_accepts_owner_repo() {

@@ -217,3 +217,40 @@ fn failing_pre_commit_json_emits_only_the_error_envelope() {
         "{message}"
     );
 }
+
+/// A git repository can track `.oak`, or the hooks folder in it, as a symlink
+/// to a folder of its own. The hooks in there came with the repository, so
+/// nobody here chose to run them.
+#[test]
+fn a_hook_behind_a_symlink_that_git_tracks_never_runs() {
+    for (link, target, hooks, says) in [
+        (".oak", "tools", "tools/hooks", "is tracked by git"),
+        (".oak/hooks", "../tools", "tools", "git tracks it"),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::create_dir_all(dir.join(hooks)).unwrap();
+        std::fs::create_dir_all(dir.join(link).parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(target, dir.join(link)).unwrap();
+        install_hook(dir, "pre-commit", "#!/bin/sh\ntouch ran\n", true);
+        git(&["add", "-f", "--", "."]);
+
+        let out = oak(dir, &["init", "--no-import-git", "."]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        std::fs::write(dir.join("new.txt"), "new\n").unwrap();
+        let out = oak(dir, &["commit"]);
+        assert!(!dir.join("ran").exists(), "{link}: {}", stderr(&out));
+        assert!(stderr(&out).contains(says), "{link}: {}", stderr(&out));
+    }
+}

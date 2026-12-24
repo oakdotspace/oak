@@ -914,7 +914,7 @@ impl<'a> ReplaceablePaths<'a> {
         };
         if md.file_type().is_symlink() {
             return Ok(entry.mode == FileMode::Symlink
-                && fs::read_link(&path)?.as_os_str().as_encoded_bytes() == expected);
+                && crate::commands::commit::symlink_target_bytes(&path)? == expected);
         }
         // Off unix a symlink is checked out as a file holding its target.
         if !md.is_file() || (entry.mode == FileMode::Symlink && cfg!(unix)) {

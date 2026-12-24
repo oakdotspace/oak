@@ -865,10 +865,15 @@ pub(crate) fn symlink_target_bytes(path: &std::path::Path) -> Result<Vec<u8>> {
 
 #[cfg(not(unix))]
 pub(crate) fn symlink_target_bytes(path: &std::path::Path) -> Result<Vec<u8>> {
-    Ok(fs::read_link(path)?
-        .to_string_lossy()
-        .into_owned()
-        .into_bytes())
+    Ok(slashed_link_target(&fs::read_link(path)?.to_string_lossy()).into_bytes())
+}
+
+/// A Windows symlink's target as every other system reads it: with `/`, which
+/// Windows follows as well. Stored with `\`, the link would point nowhere on
+/// macOS and Linux, where that is a character of the name.
+#[cfg(any(not(unix), test))]
+fn slashed_link_target(target: &str) -> String {
+    target.replace('\\', "/")
 }
 
 /// Extract the stat-cache triple `(size, mtime_ns, ctime_ns)` from a file's
@@ -1243,6 +1248,25 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
                     .map(|path| format!("'{path}'"))
                     .collect::<Vec<_>>()
                     .join(", ")
+            )));
+        }
+    }
+
+    // Two tracked names that are one file here can't both be on disk, so the
+    // scan reads one as deleted and the other as edited. Nobody made those
+    // changes, and committing them would lose a file for everyone.
+    if opts.paths.is_empty() {
+        let folded = folded_twins(&work_tree, &old_manifest, &changes);
+        if let Some((missing, twin)) = folded.first() {
+            return Err(OakError::DirtyWorkingTree(format!(
+                "Nothing committed: '{missing}' and '{twin}' are both tracked, but this filesystem \
+                 can't tell the two names apart and holds only one of them{}. Committing would \
+                 record the other as deleted. Commit your work with `oak commit <paths>`, or \
+                 rename one of them where both can exist",
+                match folded.len() {
+                    1 => String::new(),
+                    more => format!(" ({} such paths)", more),
+                }
             )));
         }
     }
@@ -2039,6 +2063,75 @@ pub(crate) fn kept_spellings(
         .collect();
     kept.sort();
     kept
+}
+
+/// Tracked paths `changes` takes for gone though something is there on disk:
+/// another tracked file or folder whose name this filesystem folds with
+/// theirs (`README` and `readme`, on macOS and Windows). Each comes with that
+/// other name. A rename the user made isn't one: its new name isn't tracked.
+fn folded_twins(
+    work_tree: &Path,
+    tracked: &Manifest,
+    changes: &[FileChange],
+) -> Vec<(String, String)> {
+    let vanished: Vec<&str> = changes
+        .iter()
+        .filter_map(|change| match change.change_type {
+            ChangeType::Deleted => Some(change.path.as_str()),
+            ChangeType::Renamed => change.old_path.as_deref(),
+            _ => None,
+        })
+        .filter(|path| fs::symlink_metadata(work_tree.join(path)).is_ok())
+        .collect();
+    if vanished.is_empty() {
+        return Vec::new();
+    }
+    let split = |path: &'_ str| path.rfind('/').map_or(0, |slash| slash + 1);
+    // The names in each tracked folder.
+    let mut folders: HashMap<&str, HashSet<&str>> = HashMap::new();
+    for entry in &tracked.entries {
+        let mut path = entry.path.as_str();
+        loop {
+            let (folder, name) = path.split_at(split(path));
+            if !folders.entry(folder).or_default().insert(name) || folder.is_empty() {
+                break;
+            }
+            path = folder.trim_end_matches('/');
+        }
+    }
+    let twin_of = |path: &str| -> Option<String> {
+        let (folder, name) = path.split_at(split(path));
+        let mut twins: Vec<String> = folders
+            .get(folder)?
+            .iter()
+            .filter(|other| {
+                **other != name
+                    && (!other.is_ascii() || !name.is_ascii() || other.eq_ignore_ascii_case(name))
+            })
+            .map(|other| format!("{folder}{other}"))
+            .filter(|other| {
+                crate::entry_identity::same_entry(&work_tree.join(path), &work_tree.join(other))
+            })
+            .collect();
+        twins.sort();
+        twins.into_iter().next()
+    };
+    let mut known: HashMap<&str, Option<String>> = HashMap::new();
+    let mut found = Vec::new();
+    for path in vanished {
+        let ends = path.match_indices('/').map(|(at, _)| at);
+        let twin = ends.chain([path.len()]).find_map(|end| {
+            known
+                .entry(&path[..end])
+                .or_insert_with_key(|prefix| twin_of(prefix))
+                .clone()
+        });
+        if let Some(twin) = twin {
+            found.push((path.to_string(), twin));
+        }
+    }
+    found.sort();
+    found
 }
 
 /// The shortest prefixes of `on_disk` and `tracked` that differ: the
@@ -3445,6 +3538,12 @@ mod tests {
                 FileMode::Regular
             ]
         );
+    }
+
+    #[test]
+    fn a_link_made_on_windows_is_stored_with_slashes() {
+        assert_eq!(slashed_link_target(r"..\lib\x.so"), "../lib/x.so");
+        assert_eq!(slashed_link_target("../lib/x.so"), "../lib/x.so");
     }
 
     /// Diffing only the entries two trees disagree on finds what diffing the

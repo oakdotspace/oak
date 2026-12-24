@@ -94,8 +94,10 @@ fn git_for_windows_sh() -> Option<PathBuf> {
 /// git. A native Oak repo can sit beside a `.git` (`oak init` in a git repo),
 /// and a hostile git repository can commit a whole `.oak/` — database and
 /// hooks — that a plain `git clone` checks out, so a hook git tracks came
-/// from the repository. When git can't answer, the hook is treated as tracked
-/// (not run). Paths outside the work tree are never tracked.
+/// from the repository, whether git names it as is, spells it another way
+/// (`.OAK/hooks`) or tracks `.oak` as a symlink. When git can't answer, the
+/// hook is treated as tracked (not run). Paths outside the work tree are never
+/// tracked.
 fn tracked_by_git(work_tree: &Path, path: &Path) -> bool {
     let Ok(relative) = path.strip_prefix(work_tree) else {
         return false;
@@ -103,18 +105,8 @@ fn tracked_by_git(work_tree: &Path, path: &Path) -> bool {
     if !work_tree.join(".git").exists() {
         return false;
     }
-    match Command::new("git")
-        .arg("-C")
-        .arg(work_tree)
-        .args(["ls-files", "--"])
-        .arg(relative)
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-    {
-        Ok(out) if out.status.success() => !out.stdout.is_empty(),
-        _ => true,
-    }
+    crate::git_index::tracked(work_tree, &crate::pathutil::tree_path_lossy(relative))
+        .unwrap_or(true)
 }
 
 #[cfg(unix)]
@@ -218,6 +210,12 @@ mod tests {
         let untracked = work_tree.join(".oak/hooks/post-commit");
         write_hook(&untracked);
         git(&["add", "-f", "--", ".oak/hooks/pre-commit"]);
+        assert!(tracked_by_git(&work_tree, &tracked));
+        assert!(!tracked_by_git(&work_tree, &untracked));
+        // A linked worktree has no index of its own at `.git/index`, so git is
+        // asked, and answers the same.
+        std::fs::rename(work_tree.join(".git"), work_tree.join("moved.git")).unwrap();
+        std::fs::write(work_tree.join(".git"), "gitdir: moved.git\n").unwrap();
         assert!(tracked_by_git(&work_tree, &tracked));
         assert!(!tracked_by_git(&work_tree, &untracked));
         // Outside the work tree is never tracked.
