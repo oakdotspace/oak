@@ -67,7 +67,7 @@ export OAK_API_KEY=oak_...
 
 ### Other servers
 
-Every command that talks to a server takes `--server <URL>` (default `https://oak.space`). You can also set `OAK_REMOTE` for a whole shell. Both need the `http://` or `https://`. Once a checkout is linked to a server, it remembers which one.
+Every command that talks to a server takes `--server <URL>` (default `https://oak.space`). You can also set `OAK_REMOTE` for a whole shell. Both need the `http://` or `https://`. With `OAK_API_KEY` set, name the server one of these ways even when `oak clone` is given a full address, or the key isn't sent to it. Once a checkout is linked to a server, it remembers which one.
 
 ## Keep it up to date
 

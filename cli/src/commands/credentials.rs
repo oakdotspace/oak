@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 use oak_core::{MetadataKey, OakError, Repository, Result};
 
 /// Resolve the account-wide credential for `remote`: `OAK_API_KEY` (an
-/// explicit instruction from the caller), then the login stored for the
+/// explicit instruction from the caller, unless [`withhold_environment_key`]
+/// ruled that server out), then the login stored for the
 /// remote's origin. Blank/whitespace values are unset.
 ///
 /// This never consults a repository key. Commands that operate on a checkout
@@ -34,7 +35,7 @@ pub fn effective_token_with(
     repository: Option<&RepositoryCredential>,
 ) -> Option<String> {
     resolve_token(
-        environment_key(),
+        environment_key_for(remote),
         repository.and_then(|credential| credential.token_for(remote)),
         get_token_for_server(remote),
     )
@@ -46,6 +47,31 @@ pub fn environment_key() -> Option<String> {
         .ok()
         .map(|key| key.trim().to_string())
         .filter(|key| !key.is_empty())
+}
+
+/// The server `OAK_API_KEY` is kept from in this run.
+static WITHHELD_FROM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Keep `OAK_API_KEY` from `remote` for the rest of this run. For a server
+/// that only an address pasted to `oak clone` names: the key may belong to
+/// another one.
+pub fn withhold_environment_key(remote: &str) {
+    if let Some(origin) = remote_origin(remote) {
+        let _ = WITHHELD_FROM.set(origin);
+    }
+}
+
+/// Whether `OAK_API_KEY` is set but kept from `remote`.
+pub fn environment_key_withheld(remote: &str) -> bool {
+    environment_key().is_some()
+        && WITHHELD_FROM
+            .get()
+            .is_some_and(|origin| remote_origin(remote).as_ref() == Some(origin))
+}
+
+/// The key in `OAK_API_KEY`, if `remote` may have it.
+pub fn environment_key_for(remote: &str) -> Option<String> {
+    environment_key().filter(|_| !environment_key_withheld(remote))
 }
 
 /// Whether `token` has the shape of an `oak login` token, which is 64 letters

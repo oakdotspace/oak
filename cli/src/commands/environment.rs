@@ -48,7 +48,7 @@ pub(crate) const REGISTRY: &[EnvVar] = &[
         name: "OAK_API_KEY",
         category: "credential",
         policy: ValuePolicy::PresenceOnly,
-        description: "Explicit credential; wins over every stored credential and is sent to whatever server the command targets.",
+        description: "Explicit credential; wins over every stored credential. Sent to the server the command targets, except one that only an address given to `oak clone` names; set OAK_REMOTE to that server to send it there.",
     },
     EnvVar {
         read_by: "oak",

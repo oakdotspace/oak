@@ -75,3 +75,80 @@ async fn site_request_prefers_repo_token_when_environment_is_blank() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+/// `OAK_API_KEY` may belong to another server, so `oak clone` doesn't send it
+/// to one that only the address names. A login saved for that server is still
+/// used, and naming the server in `OAK_REMOTE` or `--server`, or cloning from
+/// a checkout of it, sends the key.
+#[tokio::test]
+async fn clone_keeps_the_environment_key_from_a_server_only_the_address_names() {
+    const KEY: &str = "oak_environment_key";
+    let server = MockServer::start().await;
+    let remote = server.uri();
+    let address = format!("{remote}/acme/demo");
+    let home = tempfile::tempdir().unwrap();
+    let outside = home.path().join("outside");
+    let checkout = home.path().join("checkout");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::create_dir_all(&checkout).unwrap();
+    let repo = fixture_repo(&checkout, &remote);
+    repo.set_metadata(MetadataKey::ApiKey, "").unwrap();
+
+    // Whatever the server answers, what it was sent is what counts.
+    let clone = |cwd: &Path, args: Vec<String>, oak_remote: Option<String>| {
+        let mut command = oak_command(home.path(), cwd);
+        command
+            .args(args)
+            .env("OAK_API_KEY", KEY)
+            .env_remove("OAK_REMOTE");
+        if let Some(oak_remote) = oak_remote {
+            command.env("OAK_REMOTE", oak_remote);
+        }
+        let server = &server;
+        async move {
+            server.reset().await;
+            let output = command.output().await.unwrap();
+            let sent: Vec<Option<String>> = server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .map(|request| {
+                    let value = request.headers.get("authorization")?;
+                    Some(value.to_str().unwrap().to_string())
+                })
+                .collect();
+            assert!(!sent.is_empty(), "nothing was requested: {output:?}");
+            (sent, String::from_utf8_lossy(&output.stderr).into_owned())
+        }
+    };
+    let by_address = || vec!["clone".to_string(), address.clone(), "copy".to_string()];
+    let with_key = Some(format!("Bearer {KEY}"));
+
+    let (sent, stderr) = clone(&outside, by_address(), None).await;
+    assert!(sent.iter().all(Option::is_none), "{sent:?}");
+    assert!(
+        stderr.contains(&format!("set OAK_REMOTE={remote}")),
+        "{stderr}"
+    );
+    // Another server in OAK_REMOTE is no reason to send it here.
+    let (sent, _) = clone(&outside, by_address(), Some("http://127.0.0.1:9".into())).await;
+    assert!(sent.iter().all(Option::is_none), "{sent:?}");
+
+    let mut named = by_address();
+    named.extend(["--server".to_string(), remote.clone()]);
+    for (cwd, args, oak_remote) in [
+        (&outside, by_address(), Some(remote.clone())),
+        (&outside, named, None),
+        (&checkout, by_address(), None),
+    ] {
+        let (sent, stderr) = clone(cwd, args.clone(), oak_remote).await;
+        assert!(sent.contains(&with_key), "{args:?}: {sent:?}");
+        assert!(!stderr.contains("isn't sent"), "{stderr}");
+    }
+
+    write_account_credential(home.path(), &remote);
+    let (sent, _) = clone(&outside, by_address(), None).await;
+    assert!(sent.contains(&Some(format!("Bearer {ACCOUNT_TOKEN}"))));
+    assert!(!sent.contains(&with_key), "{sent:?}");
+}

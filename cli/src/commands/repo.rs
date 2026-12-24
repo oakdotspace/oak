@@ -1356,7 +1356,7 @@ async fn get_single_repo(
         // Only a key somebody passed is the checkout's own. A login stays in
         // the credentials file, so logging out, or in as someone else,
         // reaches every checkout.
-        if let Some(token) = super::credentials::environment_key() {
+        if let Some(token) = super::credentials::environment_key_for(remote) {
             super::credentials::store_repository_key(&repo, remote, &token)?;
         }
     } else if auth_token.is_some() {

@@ -117,7 +117,7 @@ oak auth status       # confirms which credential is in use and who it resolves 
 
 The CLI picks its credential in this order:
 
-1. `OAK_API_KEY`, if set.
+1. `OAK_API_KEY`, if set. `oak clone https://HOST/ORG/REPO` sends it only if HOST is oak.space, the server in `OAK_REMOTE` or `--server`, or the server of the checkout you're in.
 2. An API key stored in the checkout itself: `oak clone` keeps the `OAK_API_KEY` it ran with, for the server it came from only.
 3. Your `oak login` session for that server, from `~/.config/oak/credentials`.
 

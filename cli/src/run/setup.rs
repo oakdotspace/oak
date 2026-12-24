@@ -194,6 +194,14 @@ pub(crate) fn clone(cwd: &Path, rt: &Runtime, args: CloneArgs) -> oak_core::Resu
                     "--server {configured} conflicts with the server in the repo URL ({url_remote})"
                 )));
             }
+            if !server_is_chosen(&url_remote, &configured, cwd) {
+                commands::credentials::withhold_environment_key(&url_remote);
+                if commands::credentials::environment_key_withheld(&url_remote) {
+                    output::warning(&format!(
+                        "OAK_API_KEY isn't sent to {url_remote}, which only this address names. If the key is for that server, set OAK_REMOTE={url_remote} too."
+                    ));
+                }
+            }
             (url_remote, Some(spec))
         }
         _ => (configured, name),
@@ -527,6 +535,20 @@ pub(crate) fn split_oak_repo_url(name: &str) -> oak_core::Result<Option<(String,
     let base = commands::push::normalize_remote_url(url.as_str())
         .ok_or_else(|| invalid("not an http(s) server URL"))?;
     Ok(Some((base, spec)))
+}
+
+/// Whether `server`, taken from an address given to `oak clone`, is one the
+/// person uses anyway: oak.space, `configured` (`--server` or `OAK_REMOTE`),
+/// or the server of the checkout around `cwd`.
+fn server_is_chosen(server: &str, configured: &str, cwd: &Path) -> bool {
+    use commands::credentials::same_remote_origin;
+    let of_checkout = || -> Option<String> {
+        let repo = oak_cli::resolve::resolve(cwd).ok()?.open().ok()?;
+        repo.get_metadata(oak_core::MetadataKey::RemoteUrl).ok()?
+    };
+    same_remote_origin(server, commands::push::DEFAULT_REMOTE)
+        || same_remote_origin(server, configured)
+        || of_checkout().is_some_and(|own| same_remote_origin(server, &own))
 }
 
 /// The URL of an Oak repository written as git writes addresses

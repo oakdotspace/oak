@@ -1245,6 +1245,9 @@ async fn probe_clone_preflight_capability(
             Some(_) => format!(
                 "There is no repository '{repo}' that you can see on {remote}. `oak repo list` shows the ones you can, and `oak auth status` checks your login."
             ),
+            None if super::credentials::environment_key_withheld(remote) => format!(
+                "There is no public repository '{repo}' on {remote}. If it's private and OAK_API_KEY is a key for that server, set OAK_REMOTE={remote} too, or run `oak login --server {remote}`."
+            ),
             None => format!(
                 "There is no public repository '{repo}' on {remote}. If it's private, run `oak login --server {remote}` first."
             ),

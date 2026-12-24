@@ -91,7 +91,7 @@ Branch, bounded changes, progress state, and `recommended_next_commands` (first 
 Prefer `oak environment --json` for the live binary registry (secrets as presence only).
 
 - `OAK_REMOTE` — override remote URL (`-r`). Stored repo keys are only sent to their issuing origin; redirects are never followed. Unbound legacy keys are pinned unbound on retarget (recover with `oak login --server <remote>` or re-clone).
-- `OAK_API_KEY` — explicit credential; overrides stored credentials and is sent to **whichever server is targeted** (including `-r`/`OAK_REMOTE`).
+- `OAK_API_KEY` — explicit credential; overrides stored credentials and is sent to **whichever server is targeted** (including `-r`/`OAK_REMOTE`). The exception is `oak clone http://HOST/ORG/REPO`: the key isn't sent to a HOST that only the address names, so set `OAK_REMOTE` to it as well.
 - `OAK_REPO` — `ORG/REPO` for non-interactive first push.
 - `OAK_DIFF_TOOL` — blocking external diff tool over two temp trees (e.g. `"code --wait --diff"`).
 - `OAK_BROWSER` — `$OAK_BROWSER <url>` for `oak login`; failure (e.g. `false`) falls back to manual `username:token` paste.
