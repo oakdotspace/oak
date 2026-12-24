@@ -889,7 +889,7 @@ pub(crate) fn revert(cwd: &Path, rt: &Runtime, args: RevertArgs) -> oak_core::Re
 }
 
 /// `--server`, then OAK_REMOTE, then this checkout's server, then oak.space.
-fn remote_here_or_default(cwd: &Path, remote: Option<&str>) -> oak_core::Result<String> {
+pub(crate) fn remote_here_or_default(cwd: &Path, remote: Option<&str>) -> oak_core::Result<String> {
     if let Some(remote) = remote_arg_or_env(remote)? {
         return Ok(remote);
     }

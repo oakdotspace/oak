@@ -880,9 +880,10 @@ pub(super) struct DoctorArgs {
     )]
     pub(super) remote: Option<String>,
 
-    /// Verification strength. Metadata checks graph/mapping structure;
-    /// physical existence/bytes require authentication, and byte proof
-    /// also requires explicit depth plus a chunk or byte budget.
+    /// How much to check. Metadata checks history and folders. Existence also
+    /// looks for every file in storage, and bytes reads and hashes them; both
+    /// need you to be signed in, and bytes needs --depth plus --max-chunks or
+    /// --max-bytes.
     #[arg(long, value_enum, default_value = "metadata")]
     pub(super) verify: commands::integrity::Verification,
 
@@ -890,11 +891,11 @@ pub(super) struct DoctorArgs {
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
     pub(super) depth: Option<u32>,
 
-    /// Maximum chunk objects to verify in this request.
+    /// Stop after checking this many stored objects (existence and bytes).
     #[arg(long, value_name = "N")]
     pub(super) max_chunks: Option<usize>,
 
-    /// Maximum object bytes to download in this request.
+    /// Stop once this many bytes have been read (bytes).
     #[arg(long, value_name = "BYTES")]
     pub(super) max_bytes: Option<u64>,
 

@@ -119,7 +119,7 @@ pub(crate) fn doctor(cwd: &Path, rt: &Runtime, args: DoctorArgs) -> oak_core::Re
             max_bytes,
             json,
         } => (|| {
-            let remote = remote_arg_or_env_or_default(remote.as_deref())?;
+            let remote = hosting::remote_here_or_default(cwd, remote.as_deref())?;
             // clap requires --repo when no subcommand is given.
             let repo = repo.unwrap_or_default();
             rt.block_on(commands::integrity::doctor(
@@ -154,7 +154,7 @@ pub(crate) fn run_doctor_subcommand(
             branch,
             json,
         } => {
-            let remote = remote_arg_or_env_or_default(remote.as_deref())?;
+            let remote = hosting::remote_here_or_default(cwd, remote.as_deref())?;
             return rt.block_on(commands::integrity::blob_info_scoped(
                 &remote,
                 &repo,

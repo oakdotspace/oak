@@ -382,6 +382,25 @@ async fn blob_success_cannot_contradict_explicit_negative_target_evidence() {
     }
 }
 
+/// Asked to look at stored files, an older server answers without looking.
+/// That is not a verified repository.
+#[tokio::test]
+async fn a_server_that_did_not_look_at_stored_files_verifies_nothing() {
+    let mut report = healthy_report();
+    report["verification"] = json!("existence");
+    report["scope"]["blob_count"] = json!(3);
+    let output = diagnostic(report.clone(), &["doctor", "--verify", "existence"]).await;
+    assert_eq!(output.status.code(), Some(8), "{output:?}");
+    let body: Value = serde_json::from_slice(&output.stdout).expect("one JSON result");
+    assert_eq!(body["outcome"], json!("inconclusive"));
+
+    report["scope"]["verified_chunk_count"] = json!(3);
+    let output = diagnostic(report, &["doctor", "--verify", "existence"]).await;
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let body: Value = serde_json::from_slice(&output.stdout).expect("one JSON result");
+    assert_eq!(body["outcome"], json!("verified"));
+}
+
 #[tokio::test]
 async fn repository_identity_uses_the_normalized_request_subject() {
     let output = diagnostic_for_repo(

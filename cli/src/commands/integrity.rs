@@ -298,10 +298,21 @@ fn proves_inconclusive(report: &IntegrityReport) -> bool {
         && report.findings.iter().all(is_inconclusive_finding)
 }
 
+/// A clean report for `--verify existence` or `bytes` from a server that never
+/// looked at a stored file: older ones only check the history and the folders.
+fn skipped_stored_files(report: &IntegrityReport) -> bool {
+    proves_complete_health(report)
+        && report.verification != Verification::Metadata
+        && report.scope.blob_count > 0
+        && report.scope.verified_chunk_count == 0
+}
+
 /// Doctor's three-way outcome: `verified`, `inconclusive` (the proof ran out
-/// of budget), or `failed` (the proof found a content/structure problem).
+/// of budget, or the server didn't do what was asked), or `failed` (the proof found a content/structure problem).
 fn diagnostic_outcome(report: &IntegrityReport) -> &'static str {
-    if proves_complete_health(report) {
+    if skipped_stored_files(report) {
+        "inconclusive"
+    } else if proves_complete_health(report) {
         "verified"
     } else if proves_inconclusive(report) {
         "inconclusive"
@@ -698,14 +709,26 @@ fn print_report(report: &IntegrityReport, json: bool) -> Result<()> {
         output::mark_json_payload_emitted();
         return Ok(());
     }
-    if proves_complete_health(report) {
-        output::success(&format!(
-            "Content integrity verified for {} ({} commits, {} blobs, {} chunks)",
-            report.repo,
-            report.scope.commit_count,
-            report.scope.blob_count,
-            report.scope.chunk_count
-        ));
+    if skipped_stored_files(report) {
+        // The error that follows says so.
+    } else if proves_complete_health(report) {
+        let checked = format!(
+            "{} ({} commits, {} files",
+            report.repo, report.scope.commit_count, report.scope.blob_count
+        );
+        output::success(&match report.verification {
+            Verification::Metadata => format!(
+                "History and folders verified for {checked}). Stored files were not looked for; use --verify existence or bytes"
+            ),
+            Verification::Existence => format!(
+                "Every file is stored for {checked} in {} objects)",
+                report.scope.verified_chunk_count
+            ),
+            Verification::Bytes => format!(
+                "Every file's bytes verified for {checked} in {} objects, {} bytes)",
+                report.scope.verified_chunk_count, report.scope.verified_byte_count
+            ),
+        });
         for advisory in &report.advisories {
             output::warning(&format!("{}: {}", advisory.code, advisory.detail));
         }
@@ -739,7 +762,15 @@ fn print_report(report: &IntegrityReport, json: bool) -> Result<()> {
 
 fn finish_diagnostic(report: IntegrityReport, json: bool) -> Result<()> {
     print_report(&report, json)?;
-    if proves_complete_health(&report) {
+    if skipped_stored_files(&report) {
+        Err(OakError::IntegrityInconclusive {
+            detail: format!(
+                "the server checked the history and folders of {}, but it runs an older Oak that doesn't look for stored files",
+                report.repo
+            ),
+            recommended_next_commands: Vec::new(),
+        })
+    } else if proves_complete_health(&report) {
         Ok(())
     } else if proves_inconclusive(&report) {
         let codes = report

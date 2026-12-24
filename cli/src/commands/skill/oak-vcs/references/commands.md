@@ -338,7 +338,7 @@ oak retention run                          # apply the rules now, not on the ser
 
 ## Repo health
 
-- `oak doctor --repo ORG/REPO [-r URL] --verify metadata|existence|bytes [--depth N] [--max-chunks N|--max-bytes N] [--json]` — remote integrity check (`existence`/`bytes` require login; `bytes` requires `--depth` + cap). `outcome`: `verified` (`0`), `failed` (`6`), `inconclusive` (`8`, narrow `--depth`). May include non-fatal `advisories`.
+- `oak doctor --repo ORG/REPO [-r URL] --verify metadata|existence|bytes [--depth N] [--max-chunks N|--max-bytes N] [--json]` — remote integrity check. `metadata` (default): history and folders only; `existence`: every file is stored; `bytes`: stored files hash correctly (last two require login; `bytes` requires `--depth` + cap). Stops at 10,000 objects / 64 MiB unless capped otherwise. `outcome`: `verified` (`0`), `failed` (`6`), `inconclusive` (`8`, narrow `--depth` or raise `--max-chunks`). May include non-fatal `advisories`.
 - `oak doctor blob HASH --repo ORG/REPO [-r URL] [--depth N [--branch NAME]] [--json]` — platform-admin target byte evidence (bounded at 100k chunks / 256 MiB; up to 100k reachable commits on modern servers).
 - `oak doctor compact` — compact/upgrade local SQLite database.
 

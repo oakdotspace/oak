@@ -676,7 +676,13 @@ oak doctor file <PATH> --at <HEAD|HASH> [--remote] [--output FILE] [--max-bytes 
 oak doctor compact
 ```
 
-With `--repo`, check a remote repository's content end to end, from commits down to stored bytes. `--max-chunks` and `--max-bytes` bound how many chunk objects and object bytes one request verifies. Exit `0` verified, `6` a problem was found, `8` inconclusive.
+With `--repo`, check a repository on the server: `--server`, else this checkout's server. `--verify` picks how far to go:
+
+- `metadata` (the default) checks the history and the folders. It doesn't look for the files.
+- `existence` also checks that every file is in storage. It needs you to be signed in.
+- `bytes` also reads the files and checks them against their hashes. It needs you to be signed in, `--depth`, and `--max-chunks` or `--max-bytes`.
+
+`--max-chunks` and `--max-bytes` are how many stored objects and bytes one request checks before it stops, 10,000 objects and 64 MiB unless you say otherwise. A check that stopped early is inconclusive. Exit `0` verified, `6` a problem was found, `8` inconclusive.
 
 The subcommands check one thing each, without changing anything except `compact`:
 
