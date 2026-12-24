@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use dialoguer::Confirm;
@@ -9,7 +10,7 @@ use oak_core::{
     BlobSource, BranchStatus, ChangeType, CommitPhaseError, FileChange, FileMode, Hash,
     IgnorePatterns, Manifest, ManifestEntry, MetadataKey, OakError, RenameConfig, Result,
 };
-use oak_core::{Repository, StatCacheEntry};
+use oak_core::{Repository, StatCacheEntry, StatCacheRow, StatCacheRows};
 use rayon::prelude::*;
 use serde::Serialize;
 
@@ -167,8 +168,28 @@ impl ScanPolicy {
     }
 }
 
-/// The stat cache by path.
-type StatCache = HashMap<String, StatCacheEntry, crate::path_hash::BuildPathHasher>;
+/// Where in a list the entry of each path is.
+type PathIndex<'a> = HashMap<&'a str, usize, crate::path_hash::BuildPathHasher>;
+
+fn index_paths<'a>(paths: impl ExactSizeIterator<Item = &'a str>) -> PathIndex<'a> {
+    let mut index = PathIndex::with_capacity_and_hasher(paths.len(), Default::default());
+    index.extend(paths.enumerate().map(|(number, path)| (path, number)));
+    index
+}
+
+fn index_manifest(manifest: &Manifest) -> PathIndex<'_> {
+    index_paths(manifest.entries.iter().map(|entry| entry.path.as_str()))
+}
+
+/// Free a list of a tree's entries without waiting for it. On a large tree
+/// that is a noticeable part of a status, which has its answer by then and is
+/// about to exit.
+pub(crate) fn free_entries(entries: Vec<ManifestEntry>) {
+    if entries.len() > 10_000 {
+        // If no thread can be started, the entries are dropped right here.
+        let _ = std::thread::Builder::new().spawn(move || drop(entries));
+    }
+}
 
 struct WorkingDirScan {
     entries: Vec<ManifestEntry>,
@@ -246,8 +267,10 @@ fn scan_working_dir_inner(
     // in task-completion order, which is fine — every consumer of the file
     // list is order-insensitive (`Manifest::new` sorts by path, and the diff
     // sorts its changes before printing).
+    // `dir` is `root` joined with `rel_dir`.
     fn walk_dir(
         dir: &Path,
+        rel_dir: &Path,
         root: &Path,
         ignore: &IgnorePatterns,
         strict_paths: bool,
@@ -352,7 +375,8 @@ fn scan_working_dir_inner(
         files.reserve(entries.len());
         for entry in entries {
             let path = dir.join(&entry.name);
-            let relative_path = path.strip_prefix(root).unwrap();
+            let relative_path = rel_dir.join(&entry.name);
+            let relative_path = relative_path.as_path();
 
             // Entries are classified without following symlinks: a symlink is
             // a symlink even when it points at a directory. `is_real_dir` is
@@ -360,7 +384,7 @@ fn scan_working_dir_inner(
             // in their own right.
             let is_real_dir = entry.kind == EntryKind::Directory;
 
-            if is_real_dir && relative_path == Path::new(".oak") {
+            if is_real_dir && entry.name == ".oak" && rel_dir.as_os_str().is_empty() {
                 // Individually tracked files directly under `.oak/`
                 // (`.oak/attributes`, `.oak/PERMISSIONS`).
                 for tracked in oak_core::TRACKED_OAK_FILES {
@@ -391,7 +415,7 @@ fn scan_working_dir_inner(
                 continue;
             }
 
-            if is_real_dir && relative_path.file_name().is_some_and(|name| name == ".oak") {
+            if is_real_dir && entry.name == ".oak" {
                 // A nested `.oak/` is metadata too, and never walked.
                 continue;
             }
@@ -411,14 +435,14 @@ fn scan_working_dir_inner(
             oak_core::validate_tree_path(&rel_path)?;
 
             if is_real_dir {
-                subdirs.push(path);
+                subdirs.push((path, relative_path.to_path_buf()));
             } else if let Some(file) = walked_file(&path, rel_path, entry.kind, entry.stat)? {
                 files.push(file);
             }
         }
         let nested: Vec<Vec<WalkedFile>> = subdirs
             .par_iter()
-            .map(|d| walk_dir(d, root, ignore, strict_paths))
+            .map(|(dir, rel_dir)| walk_dir(dir, rel_dir, root, ignore, strict_paths))
             .collect::<Result<_>>()?;
         files.reserve(nested.iter().map(Vec::len).sum());
         files.extend(nested.into_iter().flatten());
@@ -427,16 +451,19 @@ fn scan_working_dir_inner(
 
     // The walk only touches the filesystem and the stat cache only the
     // store, so load the cache meanwhile.
-    let load_cache = || -> Result<StatCache> {
-        let mut cache = StatCache::default();
-        if policy.use_cache || policy.update_cache {
-            cache.extend(repo.stat_cache_rows()?);
-        }
-        Ok(cache)
+    let cache_rows = OnceLock::new();
+    let load_cache = || -> Result<PathIndex<'_>> {
+        let rows = if policy.use_cache || policy.update_cache {
+            repo.stat_cache_rows()?
+        } else {
+            StatCacheRows::default()
+        };
+        let rows = cache_rows.get_or_init(|| rows);
+        Ok(index_paths(rows.iter().map(|row| row.path)))
     };
     let (inventory, cache) = std::thread::scope(|scope| {
         let cache = scope.spawn(load_cache);
-        let inventory = walk_dir(root, root, ignore, policy.verify_stable);
+        let inventory = walk_dir(root, Path::new(""), root, ignore, policy.verify_stable);
         (inventory, cache.join())
     });
     let inventory = inventory?;
@@ -457,6 +484,10 @@ fn scan_working_dir_inner(
     // size) (see `StatCacheEntry`).
     activity.set_message("Checking stat cache...");
     let mut cache = cache.unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+    let cached_row = |cache: &PathIndex<'_>, path: &str| {
+        let index = *cache.get(path)?;
+        cache_rows.get().and_then(|rows| rows.get(index))
+    };
 
     // Phase 2: resolve each file to a manifest entry. Cache hits are pure
     // lookups; misses read + hash + store the blob, all through one
@@ -465,7 +496,7 @@ fn scan_working_dir_inner(
     // transaction — instead of one autocommit (WAL append + sync) per changed
     // file — while bounding in-flight content by the size hints. Each miss
     // also emits a fresh cache row to persist.
-    let cached_hash = |f: &WalkedFile| -> Option<Hash> {
+    let cached_hash = |f: &WalkedFile, row: Option<StatCacheRow<'_>>| -> Option<Hash> {
         // Trust a cached hash only in cache mode, and only when mtime,
         // ctime, AND size all match. ctime is the forgery guard: an edit
         // that reuses an old mtime at the same size still bumps ctime, so
@@ -476,9 +507,9 @@ fn scan_working_dir_inner(
             return None;
         }
         let mtime_ns = f.mtime_ns?;
-        let row = cache.get(f.rel_path.as_str())?;
+        let row = row?;
         (row.mtime_ns == mtime_ns && row.ctime_ns == f.ctime_ns && row.size == f.size)
-            .then(|| row.blob_hash.clone())
+            .then(|| Hash(row.blob_hash.to_string()))
     };
     // Every row a file still has. When that is all of them, no cached path can
     // have vanished, which lets a steady-state `oak status` skip looking for
@@ -486,7 +517,10 @@ fn scan_working_dir_inner(
     let (hashes, rows_found): (Vec<Option<Hash>>, Vec<bool>) = files
         .par_iter()
         .with_min_len(1024)
-        .map(|f| (cached_hash(f), cache.contains_key(f.rel_path.as_str())))
+        .map(|f| {
+            let row = cached_row(&cache, &f.rel_path);
+            (cached_hash(f, row), row.is_some())
+        })
         .unzip();
     let may_have_removed_paths = rows_found.iter().filter(|found| **found).count() != cache.len();
     let mut entries: Vec<ManifestEntry> = Vec::with_capacity(files.len());
@@ -603,9 +637,8 @@ fn scan_working_dir_inner(
         // those the file's old row named. They are what a copied or touched
         // file holds, which every status would otherwise read again.
         let stored = policy.store_misses
-            || cache
-                .get(f.rel_path.as_str())
-                .is_some_and(|row| row.blob_hash == blob_hash);
+            || cached_row(&cache, &f.rel_path)
+                .is_some_and(|row| row.blob_hash == blob_hash.as_str());
         if let (Some(mtime_ns), true) = (f.mtime_ns, stored && policy.update_cache) {
             upserts.push((
                 f.rel_path.clone(),
@@ -633,7 +666,7 @@ fn scan_working_dir_inner(
             for entry in &entries {
                 cache.remove(entry.path.as_str());
             }
-            cache.into_keys().collect()
+            cache.into_keys().map(str::to_string).collect()
         } else {
             Vec::new()
         };
@@ -646,10 +679,9 @@ fn scan_working_dir_inner(
     }
 
     if let Some(mut before) = before_capture {
-        let mut after = walk_dir(root, root, ignore, policy.verify_stable).map_err(|error| {
-            OakError::WorktreeCaptureRaced {
-                detail: format!("the working-tree inventory changed: {error}"),
-            }
+        let after = walk_dir(root, Path::new(""), root, ignore, policy.verify_stable);
+        let mut after = after.map_err(|error| OakError::WorktreeCaptureRaced {
+            detail: format!("the working-tree inventory changed: {error}"),
         })?;
         before.sort_by(|a, b| a.rel_path.as_bytes().cmp(b.rel_path.as_bytes()));
         after.sort_by(|a, b| a.rel_path.as_bytes().cmp(b.rel_path.as_bytes()));
@@ -2232,7 +2264,7 @@ pub fn worktree_is_clean_without_storing_blobs(
     );
     let scan = scan?;
     if let Ok(Some(head)) = head_entries {
-        let (old, new) = differing_entries(&head, &scan.entries);
+        let (old, new) = differing_entries(&head, &index_manifest(&head), &scan.entries);
         if old.entries.is_empty() && new.is_empty() {
             return Ok(true);
         }
@@ -2245,7 +2277,10 @@ pub fn worktree_is_clean_without_storing_blobs(
         head.as_ref(),
         branch_name.as_deref().unwrap_or("HEAD"),
     )?;
-    Ok(changes_vs_manifest(repo, scan, &old_manifest)?.0.is_empty())
+    let index = index_manifest(&old_manifest);
+    Ok(changes_vs_manifest(repo, scan, &old_manifest, &index)?
+        .0
+        .is_empty())
 }
 
 /// Working-tree paths that differ from HEAD anywhere `in_scope` covers,
@@ -2568,7 +2603,9 @@ fn compute_changes_inner(
     } else {
         ScanPolicy::status()
     };
-    let (old_manifest, scan) = load_and_scan(
+    let (head_manifest, (changes, ephemeral_blobs)) = scan_changes_vs_base(
+        repo,
+        work_tree,
         || {
             manifest_for_head_or_empty(
                 repo,
@@ -2576,12 +2613,8 @@ fn compute_changes_inner(
                 branch_name.as_deref().unwrap_or("HEAD"),
             )
         },
-        repo,
-        work_tree,
         policy,
-    );
-    let head_manifest = old_manifest?;
-    let (changes, ephemeral_blobs) = changes_vs_manifest(repo, scan?, &head_manifest)?;
+    )?;
     Ok(StatusScan {
         changes,
         head,
@@ -2615,9 +2648,33 @@ pub(crate) fn compute_worktree_changes_vs_base(
     work_tree: &Path,
     load_base: impl FnOnce() -> Result<Manifest> + Send,
 ) -> Result<(Manifest, ChangesWithEphemeralBlobs)> {
-    let (base, scan) = load_and_scan(load_base, repo, work_tree, ScanPolicy::status());
-    let base = base?;
-    let changes = changes_vs_manifest(repo, scan?, &base)?;
+    scan_changes_vs_base(repo, work_tree, load_base, ScanPolicy::status())
+}
+
+/// Scan the working tree while `load_base` reads what to compare it with and
+/// its paths are indexed, then compare the two.
+fn scan_changes_vs_base(
+    repo: &dyn Repository,
+    work_tree: &Path,
+    load_base: impl FnOnce() -> Result<Manifest> + Send,
+    policy: ScanPolicy,
+) -> Result<(Manifest, ChangesWithEphemeralBlobs)> {
+    let base = OnceLock::new();
+    let (index, scan) = load_and_scan(
+        || {
+            let manifest = load_base()?;
+            Ok(index_manifest(base.get_or_init(|| manifest)))
+        },
+        repo,
+        work_tree,
+        policy,
+    );
+    let index = index?;
+    let scan = scan?;
+    let manifest = base.get().expect("the index is of this manifest");
+    let changes = changes_vs_manifest(repo, scan, manifest, &index)?;
+    drop(index);
+    let base = base.into_inner().expect("the base was loaded");
     Ok((base, changes))
 }
 
@@ -2649,18 +2706,17 @@ fn scan_changes_vs_manifest_with_policy(
     let ignore = IgnorePatterns::new(work_tree)?;
 
     let scan = scan_working_dir_inner(work_tree, work_tree, repo, &ignore, policy, None, None)?;
-    changes_vs_manifest(repo, scan, old_manifest)
+    changes_vs_manifest(repo, scan, old_manifest, &index_manifest(old_manifest))
 }
 
 /// Only the entries two large trees disagree on: what a diff of the whole
 /// trees lists, and all its rename detection looks at. Found in parallel,
-/// which the diff itself isn't.
-fn differing_entries(old: &Manifest, new: &[ManifestEntry]) -> (Manifest, Vec<ManifestEntry>) {
-    let mut old_index: HashMap<&str, usize, crate::path_hash::BuildPathHasher> =
-        HashMap::with_capacity_and_hasher(old.entries.len(), Default::default());
-    for (index, entry) in old.entries.iter().enumerate() {
-        old_index.insert(entry.path.as_str(), index);
-    }
+/// which the diff itself isn't. `old_index` is [`index_manifest`] of `old`.
+fn differing_entries(
+    old: &Manifest,
+    old_index: &PathIndex<'_>,
+    new: &[ManifestEntry],
+) -> (Manifest, Vec<ManifestEntry>) {
     let same: Vec<std::sync::atomic::AtomicBool> =
         old.entries.iter().map(|_| false.into()).collect();
     let new: Vec<ManifestEntry> = new
@@ -2694,11 +2750,12 @@ fn differing_entries(old: &Manifest, new: &[ManifestEntry]) -> (Manifest, Vec<Ma
 }
 
 /// The status change set of a finished working-tree scan against
-/// `old_manifest`.
+/// `old_manifest`, whose [`index_manifest`] is `old_index`.
 fn changes_vs_manifest(
     repo: &dyn Repository,
-    scan: WorkingDirScan,
+    mut scan: WorkingDirScan,
     old_manifest: &Manifest,
+    old_index: &PathIndex<'_>,
 ) -> Result<ChangesWithEphemeralBlobs> {
     // Compute file changes. Same two-pass logic as commit: exact-hash
     // renames, then content-similarity to catch rename-with-edit.
@@ -2710,9 +2767,10 @@ fn changes_vs_manifest(
     // reads entries (any order), so don't copy, sort and re-hash either tree
     // into a fresh `Manifest` just to compare it.
     let comparison_old;
+    let comparison_index;
     let comparison_scan: Vec<ManifestEntry>;
-    let (old_side, new_side): (&Manifest, &[ManifestEntry]) = match cone.as_ref() {
-        None => (old_manifest, &scan.entries),
+    let (old_side, old_index, new_side) = match cone.as_ref() {
+        None => (old_manifest, old_index, &scan.entries),
         Some(cone) => {
             comparison_old = manifest_in_cone(old_manifest, Some(cone));
             comparison_scan = scan
@@ -2721,10 +2779,12 @@ fn changes_vs_manifest(
                 .filter(|entry| cone.covers(&entry.path))
                 .cloned()
                 .collect();
-            (&comparison_old, &comparison_scan)
+            comparison_index = index_manifest(&comparison_old);
+            (&comparison_old, &comparison_index, &comparison_scan)
         }
     };
-    let (old_side, new_side) = differing_entries(old_side, new_side);
+    let (old_side, new_side) = differing_entries(old_side, old_index, new_side);
+    free_entries(std::mem::take(&mut scan.entries));
     let mut changes = old_side.diff_entries_with_content_renames(
         &new_side,
         |h| {
@@ -3309,6 +3369,50 @@ mod tests {
             .contains_key(&oak_core::hash_bytes(b"same")));
     }
 
+    /// Large enough that the lists of entries are freed in the background.
+    #[test]
+    fn a_large_tree_shows_every_kind_of_change() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().join("work");
+        for dir in 0..11 {
+            let dir = root.join(format!("d{dir}"));
+            fs::create_dir_all(&dir).unwrap();
+            for file in 0..1000 {
+                fs::write(dir.join(format!("f{file}")), "x").unwrap();
+            }
+        }
+        fs::write(root.join("moving"), "a file that moves").unwrap();
+        let repo = oak_core::SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        let ignore = IgnorePatterns::empty(&root);
+        let base = Manifest::new(scan_working_dir(&root, &root, &repo, &ignore).unwrap());
+        let changes = || {
+            let load = || Ok(base.clone());
+            let (loaded, (changes, _)) =
+                compute_worktree_changes_vs_base(&repo, &root, load).unwrap();
+            assert_eq!(loaded.entries.len(), 11_001);
+            let mut changes: Vec<_> = changes
+                .into_iter()
+                .map(|change| (change.path, change.change_type))
+                .collect();
+            changes.sort_by(|a, b| a.0.cmp(&b.0));
+            changes
+        };
+        assert_eq!(changes(), []);
+
+        fs::write(root.join("d3/f500"), "y").unwrap();
+        fs::remove_file(root.join("d4/f1")).unwrap();
+        fs::write(root.join("d5/new"), "something new").unwrap();
+        fs::rename(root.join("moving"), root.join("d6/moved")).unwrap();
+        let expected = [
+            ("d3/f500".to_string(), ChangeType::Modified),
+            ("d4/f1".to_string(), ChangeType::Deleted),
+            ("d5/new".to_string(), ChangeType::Added),
+            ("d6/moved".to_string(), ChangeType::Renamed),
+        ];
+        assert_eq!(changes(), expected);
+        assert_eq!(changes(), expected);
+    }
+
     /// Off unix the disk can't say that a file is a script or a link.
     #[test]
     fn carried_modes_come_from_the_tracked_file() {
@@ -3371,12 +3475,12 @@ mod tests {
             .collect();
         let old = Manifest::new(old);
         let expected = old.diff_entries_with_renames(&new);
-        let (fewer_old, fewer_new) = differing_entries(&old, &new);
+        let (fewer_old, fewer_new) = differing_entries(&old, &index_manifest(&old), &new);
         assert!(fewer_old.entries.len() < old.entries.len() / 2);
         let changes = fewer_old.diff_entries_with_renames(&fewer_new);
         assert!(changes.iter().any(|c| c.change_type == ChangeType::Renamed));
         assert_eq!(format!("{changes:?}"), format!("{expected:?}"));
-        let (old_same, new_same) = differing_entries(&old, &old.entries);
+        let (old_same, new_same) = differing_entries(&old, &index_manifest(&old), &old.entries);
         assert!(old_same.entries.is_empty() && new_same.is_empty());
     }
 

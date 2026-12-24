@@ -33,6 +33,91 @@ pub struct StatCacheEntry {
     pub blob_hash: Hash,
 }
 
+/// Every row of the stat cache, in no particular order. All the text is in one
+/// buffer: a large tree has a row per file, and two strings for each cost more
+/// to allocate and free than the rows take to read.
+#[derive(Debug, Clone, Default)]
+pub struct StatCacheRows {
+    text: String,
+    rows: Vec<PackedStatCacheRow>,
+}
+
+#[derive(Debug, Clone)]
+struct PackedStatCacheRow {
+    /// Where the path and, right behind it, the blob hash are in the text.
+    path_start: usize,
+    path_end: usize,
+    hash_end: usize,
+    mtime_ns: i64,
+    ctime_ns: i64,
+    size: i64,
+}
+
+/// One of [`StatCacheRows`]: a path and the fields of its [`StatCacheEntry`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatCacheRow<'a> {
+    pub path: &'a str,
+    pub mtime_ns: i64,
+    pub ctime_ns: i64,
+    pub size: i64,
+    pub blob_hash: &'a str,
+}
+
+impl StatCacheRow<'_> {
+    pub fn to_entry(&self) -> StatCacheEntry {
+        StatCacheEntry {
+            mtime_ns: self.mtime_ns,
+            ctime_ns: self.ctime_ns,
+            size: self.size,
+            blob_hash: Hash(self.blob_hash.to_string()),
+        }
+    }
+}
+
+impl StatCacheRows {
+    pub fn push(&mut self, row: StatCacheRow<'_>) {
+        let path_start = self.text.len();
+        self.text.push_str(row.path);
+        let path_end = self.text.len();
+        self.text.push_str(row.blob_hash);
+        self.rows.push(PackedStatCacheRow {
+            path_start,
+            path_end,
+            hash_end: self.text.len(),
+            mtime_ns: row.mtime_ns,
+            ctime_ns: row.ctime_ns,
+            size: row.size,
+        });
+    }
+
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    /// The row at `index`, counted as [`Self::iter`] yields them.
+    pub fn get(&self, index: usize) -> Option<StatCacheRow<'_>> {
+        self.rows.get(index).map(|row| self.unpack(row))
+    }
+
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = StatCacheRow<'_>> {
+        self.rows.iter().map(|row| self.unpack(row))
+    }
+
+    fn unpack(&self, row: &PackedStatCacheRow) -> StatCacheRow<'_> {
+        StatCacheRow {
+            path: &self.text[row.path_start..row.path_end],
+            mtime_ns: row.mtime_ns,
+            ctime_ns: row.ctime_ns,
+            size: row.size,
+            blob_hash: &self.text[row.path_end..row.hash_end],
+        }
+    }
+}
+
 /// What a commit points at: everything walking history or finding a snapshot
 /// needs, without the commit's list of changed files. See
 /// [`Repository::get_commit_links`].
@@ -709,10 +794,19 @@ pub trait Repository: Send + Sync {
         Ok(HashMap::new())
     }
 
-    /// [`Self::load_stat_cache`] without the map: every row once, in no
-    /// particular order.
-    fn stat_cache_rows(&self) -> Result<Vec<(String, StatCacheEntry)>> {
-        Ok(self.load_stat_cache()?.into_iter().collect())
+    /// [`Self::load_stat_cache`] without the map: every row once.
+    fn stat_cache_rows(&self) -> Result<StatCacheRows> {
+        let mut rows = StatCacheRows::default();
+        for (path, entry) in &self.load_stat_cache()? {
+            rows.push(StatCacheRow {
+                path,
+                mtime_ns: entry.mtime_ns,
+                ctime_ns: entry.ctime_ns,
+                size: entry.size,
+                blob_hash: entry.blob_hash.as_str(),
+            });
+        }
+        Ok(rows)
     }
 
     /// Apply a batch of stat-cache changes: upsert `upserts` (path + entry) and
@@ -930,5 +1024,38 @@ pub trait Repository: Send + Sync {
 
     fn set_current_branch(&self, name: &str) -> Result<()> {
         self.set_metadata(MetadataKey::CurrentBranch, name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stat_cache_rows_keep_every_row_apart() {
+        let row = |path, blob_hash, size: i64| StatCacheRow {
+            path,
+            mtime_ns: size + 1,
+            ctime_ns: -size,
+            size,
+            blob_hash,
+        };
+        let expected = [
+            row("a", "1111", 1),
+            row("dir/snowman \u{2603}", "\u{e9}", 2),
+            row("no hash", "", 3),
+            row("", "no path", i64::MAX - 1),
+            row("a", "2222", 4),
+        ];
+        let mut rows = StatCacheRows::default();
+        assert!(rows.is_empty() && rows.get(0).is_none());
+        for row in expected {
+            rows.push(row);
+        }
+        assert_eq!(rows.iter().collect::<Vec<_>>(), expected);
+        assert_eq!(rows.len(), expected.len());
+        assert_eq!(rows.get(3), Some(expected[3]));
+        assert_eq!(rows.get(5), None);
+        assert_eq!(expected[1].to_entry().blob_hash, Hash("\u{e9}".into()));
     }
 }

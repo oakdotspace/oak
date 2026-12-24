@@ -13,7 +13,9 @@ use crate::{
     Hash, Manifest, ManifestEntry, MetadataKey, OakError, Result, Tree, TreeEntry, TreeEntryKind,
 };
 
-use crate::traits::{BlobSource, CommitLinks, Repository, StatCacheEntry};
+use crate::traits::{
+    BlobSource, CommitLinks, Repository, StatCacheEntry, StatCacheRow, StatCacheRows,
+};
 
 /// Decode one stored `branches` row. A column that cannot be decoded yields
 /// an [`crate::UnreadableBranch`] naming the branch and column (fb-118);
@@ -847,25 +849,25 @@ fn write_stat_cache(
     Ok(())
 }
 
-fn read_stat_cache(conn: &Connection) -> Result<Vec<(String, StatCacheEntry)>> {
+fn read_stat_cache(conn: &Connection) -> Result<StatCacheRows> {
     let mut stmt = conn
         .prepare("SELECT path, mtime_ns, ctime_ns, size, blob_hash FROM stat_cache")
         .map_err(|e| OakError::Database(e.to_string()))?;
-    let rows = stmt
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                StatCacheEntry {
-                    mtime_ns: row.get(1)?,
-                    ctime_ns: row.get(2)?,
-                    size: row.get(3)?,
-                    blob_hash: Hash(row.get::<_, String>(4)?),
-                },
-            ))
-        })
-        .map_err(|e| OakError::Database(e.to_string()))?
-        .collect::<rusqlite::Result<_>>()
-        .map_err(|e| OakError::Database(e.to_string()))?;
+    let mut rows = StatCacheRows::default();
+    let mut read = || -> rusqlite::Result<()> {
+        let mut stored = stmt.query([])?;
+        while let Some(row) = stored.next()? {
+            rows.push(StatCacheRow {
+                path: row.get_ref(0)?.as_str()?,
+                mtime_ns: row.get(1)?,
+                ctime_ns: row.get(2)?,
+                size: row.get(3)?,
+                blob_hash: row.get_ref(4)?.as_str()?,
+            });
+        }
+        Ok(())
+    };
+    read().map_err(|e| OakError::Database(e.to_string()))?;
     Ok(rows)
 }
 
@@ -3674,10 +3676,14 @@ impl Repository for SqliteRepository {
     // --- Working-tree stat cache ---
 
     fn load_stat_cache(&self) -> Result<HashMap<String, StatCacheEntry>> {
-        Ok(self.stat_cache_rows()?.into_iter().collect())
+        Ok(self
+            .stat_cache_rows()?
+            .iter()
+            .map(|row| (row.path.to_string(), row.to_entry()))
+            .collect())
     }
 
-    fn stat_cache_rows(&self) -> Result<Vec<(String, StatCacheEntry)>> {
+    fn stat_cache_rows(&self) -> Result<StatCacheRows> {
         // On a connection of its own where it can be, so that loading a large
         // cache doesn't hold up (or wait for) other reads of this repository.
         // Inside a transaction only this connection sees its changes.
@@ -3689,10 +3695,17 @@ impl Repository for SqliteRepository {
                 .map(PathBuf::from)
         }
         .and_then(|path| {
-            let conn =
-                Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-                    .ok()?;
+            // Only this thread has it, so SQLite needn't lock it for every
+            // column it hands out.
+            let conn = Connection::open_with_flags(
+                path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .ok()?;
             conn.busy_timeout(std::time::Duration::from_secs(5)).ok()?;
+            // As on the main connection; without it this reads page by page.
+            conn.execute_batch("PRAGMA mmap_size=268435456;").ok()?;
             Some(conn)
         });
         match own.and_then(|conn| read_stat_cache(&conn).ok()) {
@@ -4118,17 +4131,17 @@ mod tests {
         };
         repo.update_stat_cache(&[("a".to_string(), entry.clone())], &[])
             .unwrap();
-        assert_eq!(
-            repo.stat_cache_rows().unwrap(),
-            [("a".to_string(), entry.clone())]
-        );
+        let rows = repo.stat_cache_rows().unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = rows.get(0).unwrap();
+        assert_eq!((row.path, row.to_entry()), ("a", entry.clone()));
         repo.write_txn_begin().unwrap();
         repo.conn
             .lock()
             .unwrap()
             .execute("DELETE FROM stat_cache", [])
             .unwrap();
-        assert_eq!(repo.stat_cache_rows().unwrap(), []);
+        assert!(repo.stat_cache_rows().unwrap().is_empty());
         repo.write_txn_rollback();
         assert_eq!(repo.load_stat_cache().unwrap()["a"], entry);
     }

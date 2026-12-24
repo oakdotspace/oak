@@ -304,10 +304,18 @@ fn is_global_state_home(dir: &Path) -> bool {
 /// Whether `dir` has what every macOS account home has. Anything but a clear
 /// "not there" counts as yes.
 fn may_be_macos_account_home(dir: &Path) -> bool {
-    !matches!(
-        fs::symlink_metadata(dir.join("Library")),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound
-    )
+    let library = dir.join("Library");
+    match fs::symlink_metadata(&library) {
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+        // Most macOS volumes ignore case, so a project's own `library` answers
+        // to this name too. The canonical path has the name as it is stored.
+        Ok(_) => !crate::pathutil::canonicalize(&library).is_ok_and(|found| {
+            found.parent() == Some(dir)
+                && found
+                    .file_name()
+                    .is_some_and(|name| name != "Library" && name.eq_ignore_ascii_case("Library"))
+        }),
+    }
 }
 
 /// Whether `path` is the real or effective user's home directory from the OS
@@ -574,6 +582,10 @@ mod tests {
         let temp = tempfile::TempDir::new().unwrap();
         let root = crate::pathutil::canonicalize(temp.path()).unwrap();
         assert!(!is_global_state_home(&root));
+        // A project's `library` isn't the system's, whatever the volume says.
+        std::fs::create_dir(root.join("library")).unwrap();
+        assert!(!super::may_be_macos_account_home(&root));
+        std::fs::remove_dir(root.join("library")).unwrap();
         // Having a `Library` only means the account database is asked.
         std::fs::create_dir(root.join("Library")).unwrap();
         assert!(super::may_be_macos_account_home(&root));

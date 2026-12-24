@@ -332,6 +332,11 @@ pub fn validate_entry_name(name: &str) -> Result<()> {
 /// that can't be tree entry names — including `..`, which would otherwise
 /// escape the root when the path is materialized.
 pub fn validate_tree_path(path: &str) -> Result<()> {
+    // Nearly every path is plain, and a scan checks each file of a tree.
+    let plain = |byte: u8| matches!(byte, b' '..=b'~') && byte != b'\\';
+    if path.bytes().all(plain) && path.split('/').all(|c| !matches!(c, "" | "." | "..")) {
+        return Ok(());
+    }
     let normalized = normalize_path(path);
     if normalized.is_empty() {
         return Err(OakError::InvalidPath(format!(
@@ -1936,6 +1941,21 @@ mod tests {
         // Normalization quirks that were always accepted stay accepted.
         assert!(build_tree(&[entry("/leading/slash.txt", "x")]).is_ok());
         assert!(build_tree(&[entry("double//slash.txt", "x")]).is_ok());
+    }
+
+    #[test]
+    fn validate_tree_path_accepts_and_rejects_the_same_paths_plain_or_not() {
+        for good in [
+            "a", "a/b.txt", "a b/~c", "...", "a/.b", "\u{e9}/x", "/a", "a//b", "a\\b",
+        ] {
+            assert!(validate_tree_path(good).is_ok(), "{good:?}");
+        }
+        for bad in [
+            "", "/", "//", ".", "..", "a/..", "../a", "a/./b", "a\\..\\b", "a\tb", "a/\n", "a\0",
+            "a\u{7f}", "a\u{85}",
+        ] {
+            assert!(validate_tree_path(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

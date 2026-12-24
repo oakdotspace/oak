@@ -154,7 +154,7 @@ fn print_status_json(
     // scan already loaded.
     let restricted =
         crate::commands::restricted::restricted_paths_in_manifest(repo, &head_manifest);
-    drop(head_manifest);
+    crate::commands::commit::free_entries(head_manifest.entries);
     let unmerged_commit_count = match branch_name.as_deref() {
         Some(name) => crate::commands::commit::unmerged_commit_count(repo, name)?,
         None => 0,

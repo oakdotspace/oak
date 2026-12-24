@@ -1167,11 +1167,17 @@ fn head_entries_for_changes(
         .flat_map(|change| std::iter::once(&change.path).chain(change.old_path.as_ref()))
         .map(String::as_str)
         .collect();
-    let mut manifest = head_manifest;
-    manifest
+    let entries = head_manifest
         .entries
-        .retain(|entry| changed.contains(entry.path.as_str()));
-    manifest
+        .iter()
+        .filter(|entry| changed.contains(entry.path.as_str()))
+        .cloned()
+        .collect();
+    super::commit::free_entries(head_manifest.entries);
+    oak_core::Manifest {
+        hash: head_manifest.hash,
+        entries,
+    }
 }
 
 /// Compute something for every change, in parallel, and hand the results over
