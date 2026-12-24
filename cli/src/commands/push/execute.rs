@@ -23,8 +23,9 @@ use super::preload::{
 use super::publication::{
     annotate_publication_error, create_remote_repo, fetch_remote_branch_head, publication_reason,
     publication_reconciliation_context, push_info, push_success, quiet_stdout,
-    record_publication_receipt, refuse_missing_linked_repo, self_heal_diverged_push,
-    validate_successful_publication_ack, EndpointPushOutcome, PushMergeIntent, RelayedMerge,
+    record_publication_receipt, refuse_missing_linked_repo, refuse_renamed_branch,
+    self_heal_diverged_push, validate_successful_publication_ack, EndpointPushOutcome,
+    PushMergeIntent, RelayedMerge,
 };
 use super::transport::{
     outgoing_boundary_parents, outgoing_operation_is_self_contained, publication_max_blobs,
@@ -466,6 +467,11 @@ pub(super) async fn push_async_with_endpoint_outcome(
     } = fetch_push_boundaries(&client, remote, endpoint_path, branch_name, api_key).await?;
     if repo_needs_creation {
         refuse_missing_linked_repo(repo, remote, endpoint_path, api_key)?;
+    }
+    if remote_head.is_none() && !repo_needs_creation {
+        if let Some(name) = branch_name.filter(|name| *name != oak_core::DEFAULT_BRANCH) {
+            refuse_renamed_branch(repo, &client, remote, endpoint_path, name, api_key).await?;
+        }
     }
     if let Some(target) =
         crate::commands::access::RepoTarget::for_endpoint(remote, endpoint_path, api_key)

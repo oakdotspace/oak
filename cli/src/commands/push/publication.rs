@@ -436,6 +436,99 @@ pub(super) fn is_interactive() -> bool {
     std::io::stdin().is_terminal()
 }
 
+/// The name the server now has for `branch`, which it no longer knows, when
+/// someone renamed it since this checkout last pulled.
+pub(crate) async fn renamed_on_server(
+    repo: &SqliteRepository,
+    client: &reqwest::Client,
+    remote: &str,
+    endpoint_path: &str,
+    branch: &str,
+    api_key: Option<&str>,
+) -> Result<Option<String>> {
+    #[derive(Deserialize)]
+    struct Renames {
+        #[serde(default)]
+        renames: Vec<oak_core::protocol::BranchRenameData>,
+    }
+    let applied = repo
+        .get_metadata(MetadataKey::LastRenameId)?
+        .unwrap_or_else(|| "0".to_string());
+    // A pull of a branch the server doesn't have carries only the renames.
+    let response = with_auth(
+        client
+            .get(format!("{remote}/api/{endpoint_path}/pull"))
+            .query(&[("branch_name", branch), ("since_rename_id", &applied)]),
+        api_key,
+    )
+    .send()
+    .await
+    .map_err(|e| OakError::Http(e.to_string()))?;
+    if !response.status().is_success() {
+        return Err(crate::http::server_error(response).await);
+    }
+    let body: Renames = response
+        .json()
+        .await
+        .map_err(|e| OakError::Http(e.to_string()))?;
+    let mut name = branch;
+    for rename in &body.renames {
+        if rename.old_name == name {
+            name = &rename.new_name;
+        }
+    }
+    Ok((name != branch).then(|| name.to_string()))
+}
+
+/// Refuse to push a branch the server no longer has because it was renamed:
+/// the push would bring the old name back beside the new one, and the next
+/// pull would then rename this branch onto a head it doesn't extend.
+///
+/// Asked only of a branch with more than one commit of its own, so the first
+/// push of an ordinary new branch costs no extra request, and nor do the first
+/// pushes of a new repository. A failed lookup never blocks the push.
+pub(super) async fn refuse_renamed_branch(
+    repo: &SqliteRepository,
+    client: &reqwest::Client,
+    remote: &str,
+    endpoint_path: &str,
+    branch: &str,
+    api_key: Option<&str>,
+) -> Result<()> {
+    // A repository with nothing on main yet: its first pushes.
+    if repo.get_branch_head(oak_core::DEFAULT_BRANCH)?.is_none() {
+        return Ok(());
+    }
+    let Some(tip) = repo.get_branch_head(branch)? else {
+        return Ok(());
+    };
+    let Some(parent) = repo
+        .get_commit_links(&tip)?
+        .and_then(|commit| commit.parent_hash)
+    else {
+        return Ok(());
+    };
+    if repo
+        .get_commit(&parent)?
+        .is_some_and(|commit| commit.branch_name == oak_core::DEFAULT_BRANCH)
+    {
+        return Ok(());
+    }
+    match renamed_on_server(repo, client, remote, endpoint_path, branch, api_key).await {
+        Ok(Some(new_name)) if repo.get_branch(&new_name)?.is_none() => {
+            Err(OakError::BranchRenamedOnServer {
+                old_name: branch.to_string(),
+                new_name,
+            })
+        }
+        Ok(_) => Ok(()),
+        Err(error) => {
+            output::vlog(&format!("push: could not check for a rename: {error}"));
+            Ok(())
+        }
+    }
+}
+
 /// Invariant 3: the server's branch head isn't in local history. Fetch it;
 /// when it's just a moved seed (a `main` commit — the remote branch has no
 /// real work of its own), re-parent the branch onto it and let the push

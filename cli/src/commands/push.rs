@@ -42,7 +42,8 @@ pub(crate) use preload::{
 };
 pub(crate) use publication::{
     create_remote_repo, fetch_remote_branch_head, hidden_repo_error, preflight_remote_repo,
-    publication_branch_reconciliation_command, refuse_missing_linked_repo, RemoteRepoPreflight,
+    publication_branch_reconciliation_command, refuse_missing_linked_repo, renamed_on_server,
+    RemoteRepoPreflight,
 };
 use publication::{
     offer_land_on_main_after_first_push, parse_remote_identity, push_success,

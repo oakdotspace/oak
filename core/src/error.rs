@@ -120,6 +120,13 @@ pub enum OakError {
     )]
     RemoteCommitsNotInLocalHistory,
 
+    /// The branch being pushed was renamed on the server since this checkout
+    /// last pulled; pushing would bring the old name back beside the new one.
+    #[error(
+        "Branch '{old_name}' was renamed to '{new_name}' on the server, so nothing was pushed.\nRun 'oak pull': it renames the branch here too and keeps your local commits. Then run this command again."
+    )]
+    BranchRenamedOnServer { old_name: String, new_name: String },
+
     #[error("Remote repository not configured")]
     RemoteNotConfigured,
 
@@ -561,6 +568,7 @@ closed_vocabulary! {
         MergePredictionUncertified => "merge_prediction_uncertified",
         LocalCommitsNotInRemoteHistory => "local_commits_not_in_remote_history",
         RemoteCommitsNotInLocalHistory => "remote_commits_not_in_local_history",
+        BranchRenamedOnServer => "branch_renamed_on_server",
         IncompleteAncestry => "incomplete_ancestry",
         IncompleteManifestData => "incomplete_manifest_data",
         IncompleteCommitData => "incomplete_commit_data",
@@ -776,6 +784,7 @@ closed_vocabulary! {
         ConflictDetected => "ConflictDetected",
         LocalCommitsNotInRemoteHistory => "LocalCommitsNotInRemoteHistory",
         RemoteCommitsNotInLocalHistory => "RemoteCommitsNotInLocalHistory",
+        BranchRenamedOnServer => "BranchRenamedOnServer",
         RemoteNotConfigured => "RemoteNotConfigured",
         Refused => "Refused",
         RemoteMoved => "RemoteMoved",
@@ -870,6 +879,7 @@ impl OakError {
             OakError::RemoteCommitsNotInLocalHistory => {
                 OakErrorKind::RemoteCommitsNotInLocalHistory
             }
+            OakError::BranchRenamedOnServer { .. } => OakErrorKind::BranchRenamedOnServer,
             OakError::RemoteNotConfigured => OakErrorKind::RemoteNotConfigured,
             OakError::RemoteMoved { .. } => OakErrorKind::RemoteMoved,
             OakError::RemoteRepoNotFound(_) => OakErrorKind::RemoteRepoNotFound,

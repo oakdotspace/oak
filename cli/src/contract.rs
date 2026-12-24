@@ -595,6 +595,9 @@ pub fn classify_in(err: &OakError, context: &AdviceContext) -> ErrorContract {
         OakError::RemoteCommitsNotInLocalHistory => {
             contract(Code::RemoteCommitsNotInLocalHistory, Exit::Conflict).next([Next::Pull])
         }
+        OakError::BranchRenamedOnServer { .. } => {
+            contract(Code::BranchRenamedOnServer, Exit::Conflict).next([Next::Pull])
+        }
         OakError::IncompleteAncestry { .. } => {
             contract(Code::IncompleteAncestry, Exit::Conflict).next(repair_history())
         }
@@ -811,6 +814,10 @@ pub fn sample_errors() -> Vec<OakError> {
         OakError::ConflictDetected,
         OakError::LocalCommitsNotInRemoteHistory,
         OakError::RemoteCommitsNotInLocalHistory,
+        OakError::BranchRenamedOnServer {
+            old_name: s("work"),
+            new_name: s("work-new"),
+        },
         OakError::RemoteNotConfigured,
         OakError::RemoteMoved {
             origin: s("https://new.example/with space"),

@@ -3104,7 +3104,34 @@ pub(crate) async fn pull_async_with_stats(
     if resp.status().as_u16() == 409 {
         // The server doesn't know our `since` commit: this branch's local
         // history isn't anchored on the remote's. Converge by snapshot
-        // re-parenting instead of dead-ending (Invariant 2).
+        // re-parenting instead of dead-ending (Invariant 2). A branch renamed
+        // on the server is renamed here first, so the commits converge onto
+        // the branch they belong to rather than onto main.
+        if let Some(new_name) = follow_remote_rename(
+            repo,
+            &client,
+            remote,
+            endpoint_pull_path,
+            branch_name,
+            api_key,
+        )
+        .await?
+        {
+            return Box::pin(pull_async_with_stats(
+                lock,
+                repo,
+                remote,
+                endpoint_pull_path,
+                Some(&new_name),
+                local_head,
+                force,
+                work_tree,
+                api_key,
+                emit_human_output,
+                worktree_mode,
+            ))
+            .await;
+        }
         let outcome = reparent_after_divergence(
             lock,
             repo,
@@ -3453,6 +3480,53 @@ pub(crate) async fn pull_async_with_stats(
     }
 
     Ok(acquisition)
+}
+
+/// Rename the checked-out branch `branch_name` as the server did, when the
+/// server no longer has it under this name. The ordinary pull response
+/// carries renames too, but a pull with unpushed commits is answered 409
+/// without one. Returns the new name when the branch was renamed.
+async fn follow_remote_rename(
+    repo: &SqliteRepository,
+    client: &reqwest::Client,
+    remote: &str,
+    endpoint_pull_path: &str,
+    branch_name: Option<&str>,
+    api_key: Option<&str>,
+) -> Result<Option<String>> {
+    let (Some(branch), Some(endpoint)) = (branch_name, endpoint_pull_path.strip_suffix("/pull"))
+    else {
+        return Ok(None);
+    };
+    if repo.get_current_branch_name()?.as_deref() != Some(branch)
+        || super::push::fetch_remote_branch_head(client, remote, endpoint, branch, api_key)
+            .await?
+            .is_some()
+    {
+        return Ok(None);
+    }
+    let new_name =
+        match super::push::renamed_on_server(repo, client, remote, endpoint, branch, api_key).await
+        {
+            Ok(Some(new_name)) => new_name,
+            Ok(None) => return Ok(None),
+            Err(error) => {
+                output::vlog(&format!("pull: could not check for a rename: {error}"));
+                return Ok(None);
+            }
+        };
+    if repo.get_branch(&new_name)?.is_some() || repo.get_branch_head(&new_name)?.is_some() {
+        output::warning(&format!(
+            "'{branch}' was renamed to '{new_name}' on the server, but a local branch already has \
+             that name; keeping '{branch}'"
+        ));
+        return Ok(None);
+    }
+    repo.rename_branch(branch, &new_name)?;
+    output::info(&format!(
+        "'{branch}' was renamed to '{new_name}' on the server; renamed it here too"
+    ));
+    Ok(Some(new_name))
 }
 
 /// Why a pull refused a working tree with uncommitted changes, and how to go
