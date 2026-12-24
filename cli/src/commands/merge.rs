@@ -155,8 +155,14 @@ async fn run_once(path: &Path, branch: Option<&str>, json: bool) -> Result<()> {
                 json,
                 Some((reply, impact)),
             )
-            .await
+            .await?;
         }
-        None => merge_to_main_via_server(&lock, repo.as_ref(), root, &branch_name, json).await,
+        None => {
+            merge_to_main_via_server(&lock, repo.as_ref(), root, &branch_name, json).await?;
+        }
     }
+    if !json && branch_name == current_branch_name {
+        super::worktree::suggest_removal(root);
+    }
+    Ok(())
 }

@@ -205,6 +205,9 @@ pub(super) async fn publish_inherited_branch_head(
     let branch = repo
         .get_branch(name)?
         .ok_or_else(|| OakError::BranchNotFound(name.to_string()))?;
+    if branch.status == oak_core::BranchStatus::Closed {
+        return Err(OakError::BranchClosed(name.to_string()));
+    }
     let parent = branch.parent_branch.as_deref().ok_or_else(|| {
         OakError::InvalidArgument(
             "publishing an inherited head requires a parent branch; no head publication was sent"

@@ -346,13 +346,8 @@ fn branch_list_filters_text_output_too() {
 }
 
 #[test]
-fn finish_without_a_description_names_the_command() {
+fn desc_without_a_description_names_the_command() {
     let temp = repo();
-    let err = refusal(temp.path(), &["finish"]);
-    assert!(
-        err.contains("oak finish --desc \"What this branch does\""),
-        "{err}"
-    );
     let err = refusal(temp.path(), &["desc"]);
     assert!(err.contains("oak desc \"What this branch does\""), "{err}");
 }

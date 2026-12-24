@@ -44,7 +44,8 @@ pub struct FinishJson {
     pub recommended_next_commands: Vec<String>,
 }
 
-pub async fn run(path: &Path, description: &str, keep_worktree: bool) -> Result<()> {
+/// `description` is the new one; without it the branch keeps its own.
+pub async fn run(path: &Path, description: Option<&str>, keep_worktree: bool) -> Result<()> {
     let root = crate::resolve::resolve(path)?.work_tree;
     let mut finished = run_inner(path, description).await?;
     if let Some(check) = &finished.merge_check {
@@ -54,17 +55,45 @@ pub async fn run(path: &Path, description: &str, keep_worktree: bool) -> Result<
     if let Some(worktree) = &finished.worktree {
         if worktree.removed {
             output::item(&format!("Removed the worktree {}", worktree.path));
-            if let Some(home) = &worktree.home {
-                output::item(&format!("Next: cd {}", output::shell_quote(home)));
-            }
         } else if let Some(reason) = &worktree.kept_reason {
             output::item(&format!("Kept the worktree {} ({reason})", worktree.path));
         }
     }
+    if let Some(next) = next_step(&finished) {
+        output::item(&format!("Next: {next}"));
+    }
     Ok(())
 }
 
-pub async fn run_json(path: &Path, description: &str, keep_worktree: bool) -> Result<FinishJson> {
+/// What to run after a finish: back to the checkout the worktree was made
+/// from, when it is gone, and the merge, when the branch has work to land.
+/// Conflicts have their own advice, already printed.
+fn next_step(finished: &FinishJson) -> Option<String> {
+    let removed = finished.worktree.as_ref().filter(|w| w.removed);
+    let home = removed.and_then(|worktree| worktree.home.as_ref());
+    let conflicts = finished
+        .merge_check
+        .as_ref()
+        .is_some_and(|check| check.has_conflicts());
+    let to_merge = finished.head_after.is_some()
+        && (finished.committed || finished.unpushed_before > 0)
+        && !conflicts;
+    let merge = to_merge.then(|| match removed {
+        Some(_) => format!("oak merge {}", output::shell_quote(&finished.branch)),
+        None => "oak merge".to_string(),
+    });
+    let cd = home.map(|home| format!("cd {}", output::shell_quote(home)));
+    match (cd, merge) {
+        (Some(cd), Some(merge)) => Some(format!("{cd} && {merge}")),
+        (cd, merge) => cd.or(merge),
+    }
+}
+
+pub async fn run_json(
+    path: &Path,
+    description: Option<&str>,
+    keep_worktree: bool,
+) -> Result<FinishJson> {
     let root = crate::resolve::resolve(path)?.work_tree;
     output::begin_capture();
     let result = run_inner(path, description).await;
@@ -108,8 +137,8 @@ struct FinishRemotePreflight {
     persist_remote: bool,
 }
 
-async fn run_inner(path: &Path, description: &str) -> Result<FinishJson> {
-    if description.trim().is_empty() {
+async fn run_inner(path: &Path, new_description: Option<&str>) -> Result<FinishJson> {
+    if new_description.is_some_and(|description| description.trim().is_empty()) {
         return Err(finish_preflight_error(
             oak_core::FinishBlocker::InvalidDescription,
             "oak finish requires a non-empty --desc or --desc-file",
@@ -160,6 +189,8 @@ async fn run_inner(path: &Path, description: &str) -> Result<FinishJson> {
             &[],
         ));
     }
+    let kept_description = crate::crypt_state::readable(repo.as_ref(), branch.description.clone())
+        .filter(|text| !text.trim().is_empty());
     let mut remote_preflight = require_finish_remote_preconditions(&ctx.work_tree, repo.as_ref())?;
     let head_before = crate::commands::commit::resolve_effective_head(repo.as_ref(), &branch_name)?
         .map(|h| h.to_string());
@@ -167,6 +198,51 @@ async fn run_inner(path: &Path, description: &str) -> Result<FinishJson> {
     let was_dirty = !changes.is_empty();
     let unpushed_before =
         crate::commands::commit::unmerged_commit_count(repo.as_ref(), &branch_name)?;
+    if new_description.is_none() && !was_dirty && unpushed_before == 0 {
+        // The fresh branch a merge leaves behind, or a task never started:
+        // publishing it would only put an empty branch on the server.
+        output::info(&format!(
+            "Nothing to publish: branch '{branch_name}' has no commits"
+        ));
+        return Ok(FinishJson {
+            schema_version: crate::work_state::SCHEMA_VERSION,
+            context: "checkout".to_string(),
+            branch_url: branch_web_url(repo.as_ref(), &branch_name)?,
+            branch: branch_name,
+            branch_description: kept_description.unwrap_or_default(),
+            phase: "complete".to_string(),
+            completed_phases: vec!["preflight".to_string()],
+            pending_phases: Vec::new(),
+            retry_command: None,
+            manual_recovery_commands: Vec::new(),
+            head_after: head_before.clone(),
+            head_before,
+            committed: false,
+            pushed: false,
+            description_synced: false,
+            unpushed_before,
+            unpushed_after: 0,
+            ready: false,
+            ready_error: None,
+            impact: None,
+            merge_check: None,
+            worktree: None,
+            recommended_next_commands: Vec::new(),
+        });
+    }
+    let Some(description) = new_description
+        .map(str::to_string)
+        .or_else(|| kept_description.clone())
+    else {
+        return Err(finish_preflight_error(
+            oak_core::FinishBlocker::InvalidDescription,
+            format!(
+                "branch '{branch_name}' has no description. Give it one with `oak finish --desc \"...\"`"
+            ),
+            Some("oak finish --desc-file <file> --json".to_string()),
+            &["oak status --json"],
+        ));
+    };
     preflight_finish_remote_status(
         &ctx.work_tree,
         repo.as_ref(),
@@ -177,23 +253,25 @@ async fn run_inner(path: &Path, description: &str) -> Result<FinishJson> {
 
     let mut completed_phases = vec!["preflight".to_string()];
 
-    let stored = crate::crypt_state::seal_description(
-        repo.as_ref(),
-        &ctx.work_tree,
-        &branch_name,
-        description,
-    )?;
-    repo.edit_branch_description(&branch_name, &stored)
-        .map_err(|e| {
-            finish_phase_failed(
-                "description",
-                &completed_phases,
-                &["description", "commit", "push", "metadata_sync"],
-                format!("finish could not stage branch description: {e}"),
-                Some("oak finish --desc-file <file> --json".to_string()),
-                &["oak desc --file <file>"],
-            )
-        })?;
+    if let Some(new_description) = new_description {
+        let stored = crate::crypt_state::seal_description(
+            repo.as_ref(),
+            &ctx.work_tree,
+            &branch_name,
+            new_description,
+        )?;
+        repo.edit_branch_description(&branch_name, &stored)
+            .map_err(|e| {
+                finish_phase_failed(
+                    "description",
+                    &completed_phases,
+                    &["description", "commit", "push", "metadata_sync"],
+                    format!("finish could not stage branch description: {e}"),
+                    Some("oak finish --desc-file <file> --json".to_string()),
+                    &["oak desc --file <file>"],
+                )
+            })?;
+    }
     completed_phases.push("description".to_string());
 
     let mut committed = false;
@@ -387,7 +465,8 @@ async fn run_inner(path: &Path, description: &str) -> Result<FinishJson> {
     // retries.
     let mut recommended_next_commands = Vec::new();
     let (ready, ready_error) = match head_after.as_deref() {
-        Some(head) => {
+        // A branch with no commits has nothing to merge.
+        Some(head) if unpushed > 0 => {
             let remote = super::branch::RemoteIdentity {
                 remote_url: remote_preflight.remote.trim_end_matches('/').to_string(),
                 owner: remote_preflight.owner.clone(),
@@ -404,7 +483,7 @@ async fn run_inner(path: &Path, description: &str) -> Result<FinishJson> {
                 }
             }
         }
-        None => (false, None),
+        _ => (false, None),
     };
     let branch_url = branch_web_url(repo.as_ref(), &branch_name)?;
     let impact = match super::access::branch_changed_paths(repo.as_ref(), &ctx.work_tree) {
@@ -437,7 +516,7 @@ async fn run_inner(path: &Path, description: &str) -> Result<FinishJson> {
         schema_version: crate::work_state::SCHEMA_VERSION,
         context: "checkout".to_string(),
         branch: branch_name,
-        branch_description: description.to_string(),
+        branch_description: description,
         phase: "complete".to_string(),
         completed_phases,
         pending_phases: Vec::new(),

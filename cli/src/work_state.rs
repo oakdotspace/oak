@@ -1,6 +1,7 @@
 //! Shared work state for checkouts: progress, conflict paths, and the
 //! next commands `oak status --json` recommends.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use oak_core::{BranchStatus, Result};
@@ -25,6 +26,18 @@ struct CheckoutPushReceipt {
     branch: String,
     head: Option<String>,
     source: String,
+    /// The heads of the other branches pushed from here.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    earlier: BTreeMap<String, String>,
+}
+
+/// Whether a branch's head is on the server, as far as this checkout knows.
+#[derive(Debug, PartialEq)]
+pub(crate) enum BranchPublication {
+    Pushed,
+    NotPushed,
+    /// This checkout never pushed the branch; another one may have.
+    NotPushedFromHere,
 }
 
 /// Remember the exact branch/head accepted by a successful push. This is a
@@ -42,6 +55,12 @@ pub(crate) fn record_checkout_push_success(
             "cannot persist pushed-head receipt for an invalid remote URL".to_string(),
         )
     })?;
+    let mut earlier = BTreeMap::new();
+    if let Some(last) = read_checkout_push_receipt(oak_dir, &remote, owner, repo) {
+        earlier = last.earlier;
+        earlier.extend(last.head.map(|head| (last.branch, head)));
+        earlier.remove(branch);
+    }
     let bytes = serde_json::to_vec(&CheckoutPushReceipt {
         schema_version: 2,
         remote,
@@ -50,6 +69,7 @@ pub(crate) fn record_checkout_push_success(
         branch: branch.to_string(),
         head: Some(head.to_string()),
         source: "local_push_receipt".to_string(),
+        earlier,
     })
     .map_err(|error| oak_core::OakError::Database(error.to_string()))?;
     crate::atomic_file::write_atomic(&oak_dir.join(CHECKOUT_PUSH_RECEIPT_FILE), bytes)
@@ -64,6 +84,19 @@ fn load_checkout_pushed_head(
     repo: &str,
     branch: &str,
 ) -> Option<Option<String>> {
+    let mut receipt = read_checkout_push_receipt(oak_dir, remote, owner, repo)?;
+    if receipt.branch == branch {
+        return Some(receipt.head);
+    }
+    receipt.earlier.remove(branch).map(Some)
+}
+
+fn read_checkout_push_receipt(
+    oak_dir: &Path,
+    remote: &str,
+    owner: &str,
+    repo: &str,
+) -> Option<CheckoutPushReceipt> {
     let bytes = std::fs::read(oak_dir.join(CHECKOUT_PUSH_RECEIPT_FILE)).ok()?;
     let receipt: CheckoutPushReceipt = serde_json::from_slice(&bytes).ok()?;
     (receipt.schema_version == 2
@@ -73,9 +106,33 @@ fn load_checkout_pushed_head(
         )
         && receipt.remote == remote
         && receipt.owner == owner
-        && receipt.repo == repo
-        && receipt.branch == branch)
-        .then_some(receipt.head)
+        && receipt.repo == repo)
+        .then_some(receipt)
+}
+
+/// For the human `oak status`: whether `branch`, at `head`, is on the server.
+pub(crate) fn branch_publication(
+    repo: &dyn oak_core::Repository,
+    ctx: &crate::resolve::RepoContext,
+    branch: &str,
+    head: Option<&oak_core::Hash>,
+) -> Result<BranchPublication> {
+    let remote = repo
+        .get_metadata(oak_core::MetadataKey::RemoteUrl)?
+        .as_deref()
+        .and_then(commands::push::normalize_remote_url);
+    let (Some(remote), Ok((owner, name))) = (remote, commands::read_repo_identity(repo)) else {
+        return Ok(BranchPublication::NotPushed);
+    };
+    Ok(
+        match load_checkout_pushed_head(&ctx.oak_dir, &remote, &owner, &name, branch) {
+            Some(pushed) if pushed.as_deref() == head.map(oak_core::Hash::as_str) => {
+                BranchPublication::Pushed
+            }
+            Some(_) => BranchPublication::NotPushed,
+            None => BranchPublication::NotPushedFromHere,
+        },
+    )
 }
 
 /// What `oak status --json` recommends doing next, from local state only.
@@ -316,7 +373,53 @@ pub(crate) fn conflict_paths_for_path(path: &Path) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use oak_core::Repository;
+
     use super::*;
+
+    /// What `oak status` says about a branch's commits: a push of another
+    /// branch doesn't lose what this checkout knows about the first.
+    #[test]
+    fn a_branch_is_pushed_only_at_the_head_this_checkout_pushed() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let oak_dir = temp.path().join(".oak");
+        std::fs::create_dir_all(&oak_dir).unwrap();
+        let repo = oak_core::SqliteRepository::open(&oak_dir.join("oak.db")).unwrap();
+        let ctx = crate::resolve::RepoContext {
+            oak_dir: oak_dir.clone(),
+            work_tree: temp.path().to_path_buf(),
+        };
+        let old = oak_core::hash_bytes(b"old");
+        let new = oak_core::hash_bytes(b"new");
+        let state =
+            |branch: &str, head| branch_publication(&repo, &ctx, branch, Some(head)).unwrap();
+        assert_eq!(state("one", &old), BranchPublication::NotPushed);
+
+        for (key, value) in [
+            (oak_core::MetadataKey::RemoteUrl, "https://oak.example"),
+            (oak_core::MetadataKey::RepoOwner, "acme"),
+            (oak_core::MetadataKey::RepoName, "demo"),
+        ] {
+            repo.set_metadata(key, value).unwrap();
+        }
+        assert_eq!(state("one", &old), BranchPublication::NotPushedFromHere);
+
+        for branch in ["one", "two"] {
+            record_checkout_push_success(
+                &oak_dir,
+                "https://oak.example",
+                "acme",
+                "demo",
+                branch,
+                old.as_str(),
+            )
+            .unwrap();
+        }
+        assert_eq!(state("one", &old), BranchPublication::Pushed);
+        assert_eq!(state("two", &old), BranchPublication::Pushed);
+        assert_eq!(state("one", &new), BranchPublication::NotPushed);
+        assert_eq!(state("three", &old), BranchPublication::NotPushedFromHere);
+    }
 
     #[test]
     fn diff_evidence_recommends_both_diffs_for_dirty_tree_with_commits() {

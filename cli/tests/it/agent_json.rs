@@ -3137,6 +3137,59 @@ async fn close_local_branch_json_stays_single_document_after_sync_success() {
     assert_eq!(closed["branch"], branch);
     assert_eq!(closed["status"], "closed");
     assert_eq!(closed["close_reason"], "stale");
+    assert_eq!(closed["recommended_next_commands"][1], "oak switch -c");
+}
+
+/// Closing the current branch leaves you on it, so the close and the next
+/// commit both say how to go on.
+#[test]
+fn a_closed_current_branch_names_the_way_on() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    let closed = oak(dir, &["close"]);
+    let text = format!("{}{}", stdout(&closed), stderr(&closed));
+    assert!(text.contains("Next: oak switch -c"), "{text}");
+
+    std::fs::write(dir.join("tracked.txt"), "more\n").unwrap();
+    let refused = oak(dir, &["commit"]);
+    assert!(!refused.status.success());
+    let text = stderr(&refused);
+    assert!(
+        text.contains("is closed. Start a new one with `oak switch -c`"),
+        "{text}"
+    );
+    assert!(oak(dir, &["switch", "-c"]).status.success());
+    assert!(oak(dir, &["commit"]).status.success());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn plain_finish_needs_a_description_only_when_there_is_work() {
+    let temp = fixture_repo();
+    let dir = temp.path();
+    let server = MockServer::start().await;
+    link_remote(dir, &server);
+
+    let refused = oak(dir, &["finish"]);
+    assert_eq!(refused.status.code(), Some(2), "{}", stderr(&refused));
+    assert!(
+        stderr(&refused).contains("has no description. Give it one with `oak finish --desc"),
+        "{}",
+        stderr(&refused)
+    );
+
+    let empty = tempfile::TempDir::new().unwrap();
+    let dir = empty.path();
+    assert!(oak(dir, &["init", "."]).status.success());
+    link_remote(dir, &server);
+    let finished = json_stdout(&oak(dir, &["finish", "--json"]));
+    assert_eq!(finished["phase"], "complete");
+    assert_eq!(finished["pushed"], false);
+    assert!(server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .all(|request| request.method.as_str() == "GET"));
 }
 
 #[test]

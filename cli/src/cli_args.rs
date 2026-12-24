@@ -655,7 +655,8 @@ pub(super) struct WorktreeArgs {
 
 #[derive(Args)]
 pub(super) struct FinishArgs {
-    /// Branch description to save before finishing.
+    /// Branch description to save before finishing. Without this or
+    /// `--desc-file`, the branch keeps the one it has.
     #[arg(long, conflicts_with = "desc_file")]
     pub(super) desc: Option<String>,
 

@@ -29,13 +29,37 @@ or `oak init --import-git` inside a git checkout. See [git](git.md). For a large
 
 You're now on a branch of your own, such as `zdgeier-3f2a8b`, that starts from `main`. You never work on `main` directly.
 
+### Put a new repository on oak.space
+
+A repository from `oak init` or from git is only on your machine until its first push, so push it before starting a task. If you cloned it from Oak, skip to step 2.
+
+```bash
+oak commit          # save the files that are there
+oak push
+```
+
+An empty folder has nothing to commit: accept the `AGENTS.md` that `oak init` offers to write, or add a file of your own first.
+
+On a terminal, the first `oak push` asks which organization should own the repository and what to call it, and creates it. Then it offers to land your commit on `main`. Say yes, and describe it in one line, which becomes the first line of `main`'s history.
+
+In a script or an agent run nothing is asked, so name the repository, describe the branch and merge it yourself:
+
+```bash
+oak commit
+oak desc "Start the project"
+oak push --repo acme/my-app       # or OAK_REPO=acme/my-app
+oak merge
+```
+
+`acme` must be an organization you belong to; every account has a personal one named after its username. After this, plain `oak push` works. Agents should ask rather than guess the organization.
+
 ## 2. Start a task
 
 ```bash
 oak start "Add a dark-mode toggle to the settings page"
 ```
 
-This makes a worktree beside your checkout, on a new branch from the latest `main` named after the summary, sets the summary as the branch's [description](branches.md), and pushes the branch. It prints the worktree's path; `cd` there and work in it. In a repository made with `oak init`, the push waits until step 5 links it to the server.
+This makes a worktree beside your checkout, on a new branch from the latest `main` named after the summary, sets the summary as the branch's [description](branches.md), and pushes the branch. It prints the worktree's path; `cd` there and work in it.
 
 ## 3. Make a change and checkpoint it
 
@@ -61,14 +85,6 @@ The description becomes the message of the one commit that lands on `main`, so w
 oak push
 ```
 
-The first push of a repository made with `oak init` (or imported from git) also creates it on oak.space, so Oak needs to know which organization owns it. On a terminal, `oak push` asks. In a script or an agent run, name it:
-
-```bash
-oak push --repo acme/my-app       # or OAK_REPO=acme/my-app
-```
-
-`acme` must be an organization you can publish to; every account has a personal one named after its username. After this, plain `oak push` works. Agents should ask rather than guess the organization.
-
 The branch is now on the repository's Branches page. `oak open` opens it in a browser.
 
 ## 6. Merge it
@@ -79,7 +95,17 @@ oak merge
 
 If `main` has moved since you started, `oak pull` first. You can also press Merge on the branch's page. Either way, `main` gets one commit whose message is your description, and the branch is closed. If merging `main` in hits a conflict, see [merging](merging.md).
 
-`oak finish --desc-file desc.md` does steps 4 and 5 at once, and removes the worktree `oak start` made.
+The worktree has done its job. `oak merge` prints the command that takes you back to your first checkout and removes it. Run `oak pull` there to get the change.
+
+## Or finish in one step
+
+Instead of steps 4 to 6, run this in the worktree:
+
+```bash
+oak finish --desc "Add a dark-mode toggle to the settings page, stored per account"
+```
+
+It commits what's left, sets the description, pushes the branch, and removes the worktree. Without `--desc` the branch keeps the description it has. The branch still has to be merged: `oak finish` ends by printing the `oak merge` command to run from your first checkout.
 
 ## Next
 

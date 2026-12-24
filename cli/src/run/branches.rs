@@ -311,14 +311,17 @@ pub(crate) fn finish(cwd: &Path, rt: &Runtime, args: FinishArgs) -> oak_core::Re
         keep_worktree,
         json,
     } = args;
-    read_desc_input("oak finish", desc, desc_file).and_then(|description| {
-        if json {
-            rt.block_on(commands::finish::run_json(cwd, &description, keep_worktree))
-                .and_then(|result| output::print_json(&result))
-        } else {
-            rt.block_on(commands::finish::run(cwd, &description, keep_worktree))
-        }
-    })
+    let description = match (&desc, &desc_file) {
+        (None, None) => None,
+        _ => Some(read_desc_input("oak finish", desc, desc_file)?),
+    };
+    let description = description.as_deref();
+    if json {
+        rt.block_on(commands::finish::run_json(cwd, description, keep_worktree))
+            .and_then(|result| output::print_json(&result))
+    } else {
+        rt.block_on(commands::finish::run(cwd, description, keep_worktree))
+    }
 }
 
 pub(crate) fn merge(cwd: &Path, rt: &Runtime, args: MergeArgs) -> oak_core::Result<()> {

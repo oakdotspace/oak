@@ -103,7 +103,7 @@ Start a task in a new sibling worktree (`../<checkout>-<branch>` or `--dir`; lea
 Set branch description (`-` for stdin; becomes squash-merge message). `--append` appends after a blank line and refuses (`description_stale`) if local description is pending/stale vs remote. JSON: `branch`, `description`, `local_saved`, `remote_synced` (`true|false|"unknown"|"not_linked"`).
 
 ### oak finish [--desc TEXT | --desc-file FILE] [--keep-worktree] [--json]
-Preflight → save description → checkpoint dirty work → publish → mark ready (`ready`, `ready_error`; an older server leaves it false silently). JSON names completed phase (explicit rejections name a retry; unconfirmed publications give read-only reconciliation commands; retained branch-head ops block push/finish advice until retired). In a worktree from `oak start`/`worktree add`, removes the worktree on completion (`worktree: {path, removed, home, reopen_command}`, recommending `cd` to `home`; kept with `kept_reason` on `--keep-worktree`, conflicts, or risk of losing work).
+Without a flag, keeps the branch's description (refuses if none); with no flag and no commits, publishes nothing. Preflight → save description → checkpoint dirty work → publish → mark ready (`ready`, `ready_error`; an older server leaves it false silently). JSON names completed phase (explicit rejections name a retry; unconfirmed publications give read-only reconciliation commands; retained branch-head ops block push/finish advice until retired). In a worktree from `oak start`/`worktree add`, removes the worktree on completion (`worktree: {path, removed, home, reopen_command}`, recommending `cd` to `home`; kept with `kept_reason` on `--keep-worktree`, conflicts, or risk of losing work).
 
 ### oak close [NAME]
 Close a branch.
@@ -206,7 +206,7 @@ oak group set NAME [--parent P|""] [--description T]
 oak group delete NAME
 oak group add|remove GROUP USER [--maintainer]  # GROUP=members adds/removes org membership
 oak group invite GROUP USER                     # adds to org + group (owners/admins)
-oak group grant|revoke GROUP REPO [--role write] # grant/revoke public REPO toggles visibility
+oak group grant|revoke GROUP [ORG/]REPO [--role write] # grant/revoke public REPO toggles visibility
 oak group agent list --json
 oak group agent add|remove GROUP AGENT          # org agents reach only their groups (never built-ins)
 ```

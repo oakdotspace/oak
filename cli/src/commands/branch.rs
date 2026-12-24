@@ -350,6 +350,7 @@ async fn close_branch_inner(
     } else {
         output::success(&format!("Closed branch '{name}'"));
     }
+    let was_current = repo.get_current_branch_name()?.as_deref() == Some(name);
 
     let close_retry = format!(
         "Run `oak close --remote --json -- {}` to retry",
@@ -364,6 +365,9 @@ async fn close_branch_inner(
         !json,
     )
     .await;
+    if was_current && !json {
+        output::item("Next: oak switch -c");
+    }
 
     Ok(())
 }
@@ -619,11 +623,15 @@ fn close_branch_json_payload(
     remote: bool,
     current_branch: Option<String>,
 ) -> serde_json::Value {
-    let list_cmd = if remote {
+    let mut next = vec![if remote {
         "oak branch list --remote --status open --json"
     } else {
         "oak branch list --status closed --json"
-    };
+    }];
+    // Nothing can be committed on the closed branch.
+    if current_branch.as_deref() == Some(name) {
+        next.push("oak switch -c");
+    }
     serde_json::json!({
         "schema_version": crate::work_state::SCHEMA_VERSION,
         "branch": name,
@@ -631,7 +639,7 @@ fn close_branch_json_payload(
         "close_reason": close_reason.as_ref().map(|r| r.as_str()),
         "remote": remote,
         "current_branch": current_branch,
-        "recommended_next_commands": [list_cmd]
+        "recommended_next_commands": next
     })
 }
 

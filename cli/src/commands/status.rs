@@ -5,6 +5,7 @@ use dialoguer::Confirm;
 use oak_core::{BranchStatus, MetadataKey, OakError, Repository, Result};
 
 use crate::output;
+use crate::work_state::BranchPublication;
 
 /// Show the status of the working directory
 pub fn run(path: &Path, reconcile: bool) -> Result<()> {
@@ -55,6 +56,7 @@ pub fn run(path: &Path, reconcile: bool) -> Result<()> {
     let changes = scan.changes;
 
     print_status(
+        &ctx,
         repo.as_ref(),
         &changes,
         scan.head,
@@ -314,6 +316,7 @@ fn print_status_porcelain(changes: &[oak_core::FileChange]) {
 }
 
 fn print_status(
+    ctx: &crate::resolve::RepoContext,
     repo: &dyn oak_core::Repository,
     changes: &[oak_core::FileChange],
     head: Option<oak_core::Hash>,
@@ -412,8 +415,18 @@ fn print_status(
             if let Ok(n) = crate::commands::commit::unmerged_commit_count(repo, name) {
                 if n > 0 {
                     let target = branch.parent_branch.as_deref().unwrap_or("its parent");
+                    let publication = match crate::work_state::branch_publication(
+                        repo,
+                        ctx,
+                        name,
+                        head.as_ref(),
+                    )? {
+                        BranchPublication::Pushed => "",
+                        BranchPublication::NotPushed => ", not pushed",
+                        BranchPublication::NotPushedFromHere => ", not pushed from this checkout",
+                    };
                     unmerged_note = Some(format!(
-                        "{n} commit{} not yet merged into {target}",
+                        "{n} commit{} not yet merged into {target}{publication}",
                         if n == 1 { "" } else { "s" },
                     ));
                 }
@@ -761,6 +774,7 @@ mod tests {
             cost(&|| {
                 let scan = crate::commands::commit::scan_status(&repo, temp.path()).unwrap();
                 print_status(
+                    &ctx,
                     &repo,
                     &scan.changes,
                     scan.head,

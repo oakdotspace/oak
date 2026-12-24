@@ -1117,7 +1117,7 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
     // "branch not found".
     let branch_name = repo.get_current_branch_name()?.ok_or_else(|| {
         OakError::DetachedHeadCommit(format!(
-            "{DETACHED_HEAD_COMMIT_REFUSAL} Create a branch first: oak switch -c <name> (it starts from the latest main and keeps your uncommitted edits)"
+            "{DETACHED_HEAD_COMMIT_REFUSAL} Create a branch first: oak switch -c <name> (it starts from the latest main, not from this commit, and keeps your uncommitted edits)"
         ))
     })?;
 

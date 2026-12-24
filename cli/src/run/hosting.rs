@@ -533,6 +533,14 @@ pub(crate) fn group(cwd: &Path, rt: &Runtime, args: GroupArgs) -> oak_core::Resu
     } = args;
 
     use commands::group::GroupAction;
+    // `grant` and `revoke` take the org from ORG/REPO.
+    let org = org.or_else(|| match &action {
+        GroupCommands::Grant { repo, .. } | GroupCommands::Revoke { repo, .. } => repo
+            .split_once('/')
+            .map(|(org, _)| org.trim().to_string())
+            .filter(|org| !org.is_empty()),
+        _ => None,
+    });
     let (org, remote) = match org {
         Some(org) => (org, remote_here_or_default(cwd, remote.as_deref())?),
         None => {

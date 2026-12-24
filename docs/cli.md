@@ -260,7 +260,7 @@ List branches, print the current one, or show one branch's details. `--remote` r
 oak close [NAME...] [--remote] [--reason TEXT] [--json]
 ```
 
-Close a branch (default: the current one). `--remote --json` closes pushed branches without switching to them, several at once. `--reason` records why in the audit log.
+Close a branch (default: the current one). After closing the current one, `oak switch -c` starts a new branch. `--remote --json` closes pushed branches without switching to them, several at once. `--reason` records why in the audit log.
 
 To close a fleet of remote branches only if they haven't moved, pin each one to the head you reviewed:
 
@@ -282,10 +282,10 @@ Mark a branch (default: the current one) ready to merge, at the head this checko
 ### oak finish
 
 ```text
-oak finish (--desc TEXT | --desc-file FILE) [--keep-worktree] [--json]
+oak finish [--desc TEXT | --desc-file FILE] [--keep-worktree] [--json]
 ```
 
-Check that the branch can publish, then set the description, checkpoint, push, and mark the branch ready (see `oak ready`). If the check (the preflight) refuses, finish changes nothing. In a worktree made by `oak start`, finish then removes the worktree and says where to `cd` back to; it keeps it when the branch conflicts with `main`, or with `--keep-worktree`.
+Check that the branch can publish, then set the description, checkpoint, push, and mark the branch ready (see `oak ready`). Without `--desc` or `--desc-file` the branch keeps its description, and finish refuses if it has none. If the check (the preflight) refuses, finish changes nothing. In a worktree made by `oak start`, finish then removes the worktree and says where to `cd` back to; it keeps it when the branch conflicts with `main`, or with `--keep-worktree`. The branch still has to be merged, and finish prints the command. With no description given, a branch with no commits isn't published; finish only removes the worktree.
 
 The JSON names the phase that completed. A step that was clearly rejected may name a next command. A publication whose outcome is unconfirmed (the request may have landed but the reply was lost) names no retry command: it points at read-only checks instead. Run those, don't push again until you know. See [Working with agents](agents.md) and [Unconfirmed publications](agents.md).
 
@@ -478,7 +478,7 @@ oak group agent remove GROUP AGENT
 
 `oak groups` lists the groups you're in, across your organizations. `oak group` manages your organization's [groups](groups.md): sub-groups, members and maintainers. `invite` also adds the person to the organization when they aren't in it yet. `set` changes a group's description, or moves it under another group (`--parent ""` for the top level). `delete` removes a group; one that still owns a path rule can't be deleted. `grant` and `revoke` give a group access to a repo or take it away; `oak group grant public REPO` makes a repo public. `oak team` is the old name and still works.
 
-`oak group agent` puts an organization's agents on groups. An agent reaches what its groups reach, never its creator's access. `list` (organization owners and admins) shows each agent and its groups; `add` takes a maintainer of the group or an owner or admin, and the built-in groups (`public`, `members`) don't take agents; `remove` takes an agent off a group. Every `oak group` subcommand takes `--org ORG` (default: this checkout's), `--server URL` and `--json`. `oak group add members USER` adds someone to the organization itself, and `oak group remove members USER` removes them from it and every group.
+`oak group agent` puts an organization's agents on groups. An agent reaches what its groups reach, never its creator's access. `list` (organization owners and admins) shows each agent and its groups; `add` takes a maintainer of the group or an owner or admin, and the built-in groups (`public`, `members`) don't take agents; `remove` takes an agent off a group. Every `oak group` subcommand takes `--org ORG` (default: this checkout's; `grant` and `revoke` take it from `ORG/REPO`), `--server URL` and `--json`. `oak group add members USER` adds someone to the organization itself, and `oak group remove members USER` removes them from it and every group.
 
 ### oak org
 

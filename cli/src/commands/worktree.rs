@@ -131,6 +131,90 @@ fn identity_for(registry: &Registry, repo: &dyn Repository, root: &Path) -> Stri
         .unwrap_or_else(|| repo_identity(repo, &root))
 }
 
+/// After the unlinked checkout at `root` is linked by its first push, link the
+/// repository's other registered checkouts to the same place, so `oak pull`
+/// works in the checkout a worktree was made from (and in its other
+/// worktrees). One already linked anywhere is left as it is. Best-effort: the
+/// push has succeeded, and a checkout missed here is linked by its own push.
+pub(crate) fn link_other_checkouts(repo: &dyn Repository, root: &Path) {
+    if let Err(error) = try_link_other_checkouts(repo, root) {
+        tracing::debug!("couldn't link the other checkouts: {error}");
+    }
+}
+
+fn try_link_other_checkouts(repo: &dyn Repository, root: &Path) -> Result<()> {
+    let root = canonical(root);
+    let lock = lock_registry()?;
+    let mut registry = load_registry();
+    let Some(before) = registry
+        .checkouts
+        .iter()
+        .find(|entry| entry.path == root)
+        .map(|entry| entry.repo.clone())
+    else {
+        return Ok(());
+    };
+    let linked = repo_identity(repo, &root);
+    for entry in &mut registry.checkouts {
+        if entry.repo != before {
+            continue;
+        }
+        if entry.path != root {
+            match link_checkout(repo, &entry.path) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    tracing::debug!("couldn't link {}: {error}", entry.path.display());
+                    continue;
+                }
+            }
+        }
+        entry.repo = linked.clone();
+    }
+    save_registry(&lock, &registry)
+}
+
+/// Copy `from`'s link to the checkout at `path`. False when it has a link of
+/// its own, or when it is another repository that took over the path an
+/// earlier one was registered under: copies share their branches' creation
+/// times.
+fn link_checkout(from: &dyn Repository, path: &Path) -> Result<bool> {
+    let db = path.join(".oak").join("oak.db");
+    if !db.is_file() {
+        return Ok(false);
+    }
+    let to = oak_core::SqliteRepository::open(&db)?;
+    if to.get_metadata(MetadataKey::RepoOwner)?.is_some() {
+        return Ok(false);
+    }
+    let ours = from.list_branches()?;
+    let same_repository = to.list_branches()?.iter().any(|branch| {
+        ours.iter()
+            .any(|own| own.name == branch.name && own.created_at == branch.created_at)
+    });
+    if !same_repository {
+        return Ok(false);
+    }
+    let (Some(remote), Some(owner), Some(name)) = (
+        from.get_metadata(MetadataKey::RemoteUrl)?,
+        from.get_metadata(MetadataKey::RepoOwner)?,
+        from.get_metadata(MetadataKey::RepoName)?,
+    ) else {
+        return Ok(false);
+    };
+    // `oak pull` in an unlinked checkout saves the server it would have used.
+    if to
+        .get_metadata(MetadataKey::RemoteUrl)?
+        .is_some_and(|theirs| theirs != remote)
+    {
+        return Ok(false);
+    }
+    super::credentials::set_repository_remote(&to, &remote)?;
+    to.set_metadata(MetadataKey::RepoOwner, &owner)?;
+    to.set_metadata(MetadataKey::RepoName, &name)?;
+    Ok(true)
+}
+
 /// The branch checked out at `root`, read straight from its database so a
 /// later `oak switch` there is seen. `None` when it can't be read.
 fn checked_out_branch(root: &Path) -> Option<String> {
@@ -232,6 +316,22 @@ pub(crate) fn home_checkout(root: &Path) -> PathBuf {
     home_in(&load_registry(), &root)
         .filter(|home| home.join(".oak").is_dir())
         .unwrap_or(root)
+}
+
+/// Human output after the work in `root` has landed: how to delete the folder,
+/// when it is a worktree.
+pub(crate) fn suggest_removal(root: &Path) {
+    let root = canonical(root);
+    if !is_worktree(&root) {
+        return;
+    }
+    if let Some(home) = home_in(&load_registry(), &root).filter(|home| home.join(".oak").is_dir()) {
+        output::item(&format!(
+            "Done with this worktree? {} && oak worktree remove {}",
+            cd_command(&home),
+            output::shell_quote(&root.display().to_string())
+        ));
+    }
 }
 
 /// Whether `root` is a worktree made by `oak start` or `oak worktree add`.

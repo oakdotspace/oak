@@ -87,7 +87,7 @@ pub enum OakError {
     #[error("Branch '{0}' already exists")]
     BranchAlreadyExists(String),
 
-    #[error("Branch '{0}' is closed")]
+    #[error("Branch '{0}' is closed. Start a new one with `oak switch -c`")]
     BranchClosed(String),
 
     #[error("No commits in branch")]

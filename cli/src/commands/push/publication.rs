@@ -38,6 +38,14 @@ pub(crate) async fn create_remote_repo(
     .send()
     .await
     .map_err(|error| OakError::Http(error.to_string()))?;
+    if response.status() == reqwest::StatusCode::CONFLICT {
+        // Every caller has just been told the repository isn't there, so one
+        // that exists is one this account can't see.
+        return Err(OakError::Server(format!(
+            "{owner}/{repo_name} already exists, and you don't have access to it. Ask an owner \
+             of {owner} for access, or pick another name"
+        )));
+    }
     if !response.status().is_success() {
         return Err(crate::http::server_error(response).await);
     }
@@ -323,15 +331,18 @@ pub(super) async fn offer_land_on_main_after_first_push(
     work_tree: &Path,
     name: &str,
 ) -> Result<()> {
-    let parented_on_main = repo
+    let Some(branch) = repo
         .get_branch(name)
         .ok()
         .flatten()
-        .and_then(|b| b.parent_branch)
-        .is_some_and(|p| p == "main");
-    if !parented_on_main {
+        .filter(|branch| branch.parent_branch.as_deref() == Some("main"))
+    else {
         return Ok(());
-    }
+    };
+    // Without a description the merge is named after the branch, and the
+    // first line of the repository's history can't be changed later.
+    let described = crate::crypt_state::readable(repo, branch.description)
+        .is_some_and(|text| !text.trim().is_empty());
     // The merge resets the working tree, so it needs the workdir lock. If
     // another oak process already owns it — typically an `oak merge` that
     // initiated this very push — that process is about to merge itself, so
@@ -349,10 +360,24 @@ pub(super) async fn offer_land_on_main_after_first_push(
             .interact()
             .unwrap_or(false);
         if confirm {
+            if !described {
+                let text: String = Input::new()
+                    .with_prompt("Describe it (the first line of main's history)")
+                    .default("Initial commit".to_string())
+                    .interact_text()
+                    .map_err(|e| OakError::Io(std::io::Error::other(e)))?;
+                crate::commands::branch::edit_current_branch(work_tree, &text).await?;
+            }
             crate::commands::merge::merge_to_main_via_server(&lock, repo, work_tree, name, false)
                 .await?;
+            crate::commands::worktree::suggest_removal(work_tree);
         }
     } else if !is_interactive() {
+        if !described {
+            output::info(
+                "Describe this branch with `oak desc \"...\"`: that becomes its line in main's history.",
+            );
+        }
         output::info(
             "Run `oak merge` to land this on main, or the repo will look empty in the web UI.",
         );

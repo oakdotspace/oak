@@ -12,7 +12,7 @@ Storage is counted per organization, and content is stored once per organization
 |---|---|
 | **Owner** | Everything, including deleting the organization. |
 | **Admin** | Manage members, groups and what they can reach, the organization's agents, and settings. Full access to every repo. |
-| **Member** | Create repos in the organization, and read or write the repos they've been given access to. |
+| **Member** | Create repos in the organization, which they can then read and write, and read or write the repos they've been given access to. |
 
 The organization's people are its built-in `members` group, managed under People in Settings → Groups, where owners and admins add people, change roles and remove them, and anyone can leave. From the terminal, `oak group add members alice` and `oak group remove members alice`. Removing someone also takes away everything they were granted inside the organization. Owners and admins can always read and write every repository, and change any [path rule](path-permissions.md).
 
@@ -25,7 +25,7 @@ A repository can be read by:
 - someone added to that one repository on their own, for an outside collaborator, and
 - everyone, when the built-in `public` group has Read (a public repository).
 
-Being in the organization doesn't on its own give access to its private repositories; the built-in `members` group has to be given access first. Only people with Write can push branches or merge, unless the repository takes external contributions.
+Being in the organization doesn't on its own give access to its private repositories; the built-in `members` group has to be given access first. A member who creates a repository gets Write on it. Only people with Write can push branches or merge, unless the repository takes external contributions.
 
 All of this is in the repository's Settings → Access, with the switch between public and private and the [path rules](path-permissions.md) below it. From the terminal, `oak group grant web mono --role write` gives a group access and `oak group grant public mono` makes a repository public; `oak group revoke` undoes either. `PATCH /api/{owner}/{name}/visibility` also switches between public and private.
 

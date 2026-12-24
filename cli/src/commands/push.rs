@@ -428,6 +428,9 @@ async fn run_once(
     if !was_linked {
         repo.set_metadata(MetadataKey::RepoOwner, &owner)?;
         repo.set_metadata(MetadataKey::RepoName, &repo_name)?;
+        if persist_remote {
+            super::worktree::link_other_checkouts(&repo, &work_tree);
+        }
         push_success(&format!("Linked to {owner}/{repo_name} on {remote_url}"));
     }
     // Only now is the link saved, which the merge behind this offer reads.

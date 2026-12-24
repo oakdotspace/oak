@@ -77,7 +77,12 @@ oak reset                     # discard every uncommitted change (asks first; -f
 oak reset src/                # …or only under a path
 ```
 
-`oak switch -d <hash>` puts the working tree at an earlier checkpoint, and `oak switch -c` from there starts a new branch.
+`oak switch -d <hash>` puts the working tree at an earlier commit to look around or build it. A new branch always starts from the latest `main`, so to work from the old files, create one and bring them back:
+
+```bash
+oak switch -c try-the-old-parser
+oak restore -s 3f9fab02 . -f
+```
 
 ## Ignore files
 

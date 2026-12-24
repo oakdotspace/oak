@@ -499,7 +499,14 @@ pub async fn run(
     } else if let Some(error) = &receipt.push_error {
         output::warning(&format!("push not confirmed: {error}"));
     } else if let Some(reason) = &receipt.push_skipped_reason {
-        output::item(&format!("Not pushed ({reason})"));
+        output::item(&match reason.as_str() {
+            "not_linked" => {
+                "Not pushed: this repository isn't on a server yet. Run `oak push` here first"
+                    .to_string()
+            }
+            "no_local_head" => "Not pushed: there are no commits yet".to_string(),
+            reason => format!("Not pushed ({reason})"),
+        });
     }
     super::worktree::report_build_caches(&receipt.build_caches);
     output::item(&format!(
