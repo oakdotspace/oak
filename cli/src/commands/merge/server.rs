@@ -250,7 +250,8 @@ pub(crate) async fn merge_to_main_with_reply(
         None => {
             // The blast radius, read before the merge retires the branch.
             let impact = if json {
-                let paths = access::branch_changed_paths(repo, root).unwrap_or_default();
+                let paths =
+                    access::merge_changed_paths(repo, root, branch_name).unwrap_or_default();
                 access::impact_for(repo, &paths).await
             } else {
                 None
@@ -436,18 +437,34 @@ pub(crate) async fn merge_to_main_with_reply(
         }
     };
 
-    // The branch's work is now on main. Retire it and switch the user onto a
-    // fresh branch parented on main — seeded at main's new HEAD when auto-sync
-    // produced one, otherwise at the just-merged branch's tip (worktree left
-    // as-is). See `switch_to_fresh_main_branch`.
-    let new_branch_name = switch_to_fresh_main_branch_with_output(
-        lock,
-        repo,
-        root,
-        branch_name,
-        new_main_head,
-        !json,
-    )?;
+    // The branch's work is now on main, so retire it. Merging the branch
+    // checked out here moves the user onto a fresh branch parented on main —
+    // seeded at main's new HEAD when auto-sync produced one, otherwise at the
+    // just-merged branch's tip (worktree left as-is). See
+    // `switch_to_fresh_main_branch`.
+    //
+    // Merging any other branch leaves this checkout alone: its files belong to
+    // the branch it is on. Moving it to main without them would show the merge
+    // reversed as uncommitted edits, and the next commit would undo it on main.
+    let new_branch_name = if repo.get_current_branch_name()?.as_deref() == Some(branch_name) {
+        Some(switch_to_fresh_main_branch_with_output(
+            lock,
+            repo,
+            root,
+            branch_name,
+            new_main_head,
+            !json,
+        )?)
+    } else {
+        let removed = repo.delete_branch(branch_name).is_ok();
+        if !json {
+            output::item(&format!(
+                "branch '{branch_name}' {}; this checkout is unchanged",
+                if removed { "removed" } else { "closed" },
+            ));
+        }
+        None
+    };
 
     if json {
         output::print_json(&MergeSuccessJson {
@@ -456,7 +473,7 @@ pub(crate) async fn merge_to_main_with_reply(
             merged: true,
             parent: oak_core::DEFAULT_BRANCH,
             recovered_already_closed: false,
-            new_branch: Some(&new_branch_name),
+            new_branch: new_branch_name.as_deref(),
             message: &merged.message,
             commit_hash: &merged.commit_hash,
             manifest_hash: merged.manifest_hash.as_deref(),

@@ -23,7 +23,7 @@ What each step is for:
 - **`oak merge --dry-run`** predicts the merge without pushing or touching files. It checks `main`'s head on the server first, so the prediction is for the `main` the merge would land on; `--offline` skips that and says the prediction is uncertified.
 - **`oak merge`** asks the server to squash the branch onto `main` and close it.
 
-You can merge a branch you aren't on: `oak merge fix-login-redirect`. On oak.space, a branch's page has a Merge button, and the Branches list has Merge selected for landing several branches at once.
+Merging the branch you're on moves you to a fresh branch on the new `main`. You can also merge a branch you aren't on: `oak merge fix-login-redirect`. That leaves your checkout as it was: same branch, same files, same uncommitted edits. On oak.space, a branch's page has a Merge button, and the Branches list has Merge selected for landing several branches at once.
 
 ## What lands on main
 

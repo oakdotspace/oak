@@ -87,23 +87,25 @@ async fn run_once(path: &Path, branch: Option<&str>, json: bool) -> Result<()> {
 
     let repo = ctx.open()?;
 
-    // Refuse to merge over uncommitted work. Both merge paths rewrite the
-    // working tree — by tree diff to the merged root locally, by a reset to
-    // main's new head after a server squash-merge — which would silently
+    let current_branch_name = repo
+        .get_current_branch_name()?
+        .ok_or_else(|| OakError::BranchNotFound("no current branch set".to_string()))?;
+    let branch_name = branch.unwrap_or(&current_branch_name).to_string();
+
+    // Refuse to merge the current branch over uncommitted work: afterwards
+    // the working tree is reset to main's new head, which would silently
     // overwrite uncommitted edits. The clean check proves a clean tree by
-    // tree hash, without flattening HEAD.
-    if !super::commit::worktree_is_clean_without_storing_blobs(repo.as_ref(), root)? {
+    // tree hash, without flattening HEAD. Merging another branch leaves the
+    // working tree alone, so edits here don't matter to it.
+    if branch_name == current_branch_name
+        && !super::commit::worktree_is_clean_without_storing_blobs(repo.as_ref(), root)?
+    {
         return Err(OakError::DirtyWorkingTree(
             "working tree has uncommitted changes. Run `oak commit` to keep them \
              (or `oak reset` to discard them) before merging"
                 .to_string(),
         ));
     }
-
-    let current_branch_name = repo
-        .get_current_branch_name()?
-        .ok_or_else(|| OakError::BranchNotFound("no current branch set".to_string()))?;
-    let branch_name = branch.unwrap_or(&current_branch_name).to_string();
 
     // Get the branch and verify it has a parent
     let branch = repo
@@ -137,8 +139,8 @@ async fn run_once(path: &Path, branch: Option<&str>, json: bool) -> Result<()> {
     // The blast radius `--json` reports is read meanwhile.
     let impact = async {
         if json {
-            let paths =
-                super::access::branch_changed_paths(repo.as_ref(), root).unwrap_or_default();
+            let paths = super::access::merge_changed_paths(repo.as_ref(), root, &branch_name)
+                .unwrap_or_default();
             super::access::impact_for(repo.as_ref(), &paths).await
         } else {
             None

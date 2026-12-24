@@ -17,6 +17,8 @@ oak merge --dry-run --json   # certified merge prediction vs remote main (no pus
 oak merge --json             # machine-readable server merge result
 ```
 
+Merging the current branch needs a clean tree and moves you to a fresh branch on the new `main`. Merging any other branch leaves this checkout unchanged (`new_branch` is `null`).
+
 `--wait` is accepted as a no-op for legacy scripts.
 
 Follow the [merge decision](../SKILL.md#decide-whether-to-merge) for your own task. Publishing a checkpoint or marking a branch ready does not merge it.

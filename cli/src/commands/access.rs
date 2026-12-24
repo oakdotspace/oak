@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Duration;
 
-use oak_core::{OakError, Repository, Result, SqliteRepository};
+use oak_core::{Hash, OakError, Repository, Result, SqliteRepository};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -755,27 +755,58 @@ pub fn branch_changed_paths(repo: &dyn Repository, work_tree: &Path) -> Result<V
         crate::commands::commit::compute_changes_for_status(repo, work_tree)?;
     let mut paths: BTreeSet<String> = changes.into_iter().map(|c| c.path).collect();
     if let (Some(branch_name), Some(head)) = (branch_name.as_deref(), head.as_ref()) {
-        if let Some(branch) = repo.get_branch(branch_name)? {
-            let against = branch
-                .parent_branch
-                .as_deref()
-                .unwrap_or(oak_core::DEFAULT_BRANCH);
-            if branch_name != against {
-                let (_, base_root, _) =
-                    crate::commands::review::branch_fork_base_root(repo, branch_name, against)?;
-                let head_root = crate::commands::review::root_for_head(repo, Some(head))?;
-                for change in crate::commands::review::diff_roots_with_content_renames(
-                    repo, &base_root, &head_root,
-                )? {
-                    if let Some(old) = change.old_path {
-                        paths.insert(old);
-                    }
-                    paths.insert(change.path);
-                }
-            }
-        }
+        paths.extend(committed_branch_paths(repo, branch_name, head)?);
     }
     Ok(paths.into_iter().collect())
+}
+
+/// The paths merging `branch` would change. For the branch checked out here
+/// that is [`branch_changed_paths`]; for any other, what it committed, since
+/// this checkout's files have no part in that merge.
+pub fn merge_changed_paths(
+    repo: &dyn Repository,
+    work_tree: &Path,
+    branch: &str,
+) -> Result<Vec<String>> {
+    if repo.get_current_branch_name()?.as_deref() == Some(branch) {
+        return branch_changed_paths(repo, work_tree);
+    }
+    let Some(head) = repo.get_branch_head(branch)? else {
+        return Ok(Vec::new());
+    };
+    Ok(committed_branch_paths(repo, branch, &head)?
+        .into_iter()
+        .collect())
+}
+
+/// The paths `branch_name` changed between its fork point and `head`.
+fn committed_branch_paths(
+    repo: &dyn Repository,
+    branch_name: &str,
+    head: &Hash,
+) -> Result<BTreeSet<String>> {
+    let mut paths = BTreeSet::new();
+    let Some(branch) = repo.get_branch(branch_name)? else {
+        return Ok(paths);
+    };
+    let against = branch
+        .parent_branch
+        .as_deref()
+        .unwrap_or(oak_core::DEFAULT_BRANCH);
+    if branch_name != against {
+        let (_, base_root, _) =
+            crate::commands::review::branch_fork_base_root(repo, branch_name, against)?;
+        let head_root = crate::commands::review::root_for_head(repo, Some(head))?;
+        for change in
+            crate::commands::review::diff_roots_with_content_renames(repo, &base_root, &head_root)?
+        {
+            if let Some(old) = change.old_path {
+                paths.insert(old);
+            }
+            paths.insert(change.path);
+        }
+    }
+    Ok(paths)
 }
 
 /// `oak owners --branch`.

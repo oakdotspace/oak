@@ -81,7 +81,9 @@ pub(super) enum Commands {
     /// (default: the current one), then the server squash-merges it into
     /// main, advancing the remote main and closing the branch. The branch
     /// description becomes the commit message on main. There is no push
-    /// afterwards.
+    /// afterwards. Merging the current branch then switches to a fresh
+    /// branch on the new main; merging any other leaves this checkout as
+    /// it is.
     /// Nothing runs on the server before or after a merge; marks record what
     /// passed (`oak mark`). `--dry-run --json` predicts the result without
     /// changing anything.
