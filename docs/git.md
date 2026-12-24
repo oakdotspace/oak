@@ -173,7 +173,7 @@ oak export ../web-as-git --branch main --git-branch main
 
 - Every commit on the branch comes across with its author, message, and timestamp, so exporting the same history twice gives the same Git commit ids. Local `oak init --import-git` and `oak clone <git-url>` imports keep the original Git commit bytes, including signatures, in the local Oak database. Export from that database preserves IDs when the tree and parent IDs match, even after removing `.git`. Filtering files or cutting history changes IDs from the first affected commit onward. Older imports, fresh clones from an Oak server, and server-only `oak import` histories lack those local bytes and use reconstructed commits. The commits Oak makes on `main` are by the account that pushed, at `NAME@users.noreply.oak.space`.
 - Merges within the branch keep both parents. A squash-merge on `main` exports as one commit, the way it reads on Oak.
-- Every tracked file is written as Oak stores it. Your `.gitignore`, `.gitattributes`, hooks, and signing settings don't change what's exported.
+- Every tracked file is written as Oak stores it. Your `.gitignore`, `.gitattributes`, hooks, and signing settings don't change what's exported. The one thing left out, and listed, is a `.git` file an older version of Oak committed, which Git can't hold.
 - A checkpoint with no message gets `oak: <hash>` as its Git message.
 - From a shallow clone, the Git history starts at the oldest commit the clone has. Export from a full clone for all of it. A sparse clone needs the left-out directories first (`oak sparse add`).
 

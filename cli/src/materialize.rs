@@ -318,7 +318,11 @@ pub(crate) fn apply_manifest_unrecorded(
                 if !matches(&entry.path) || target_paths.contains(entry.path.as_str()) {
                     continue;
                 }
-                oak_core::validate_worktree_path(&entry.path)?;
+                if oak_core::worktree_path_problem(&entry.path).is_some() {
+                    // No checkout writes such a path (a `.git` file an older
+                    // Oak committed), so what is there isn't ours to delete.
+                    continue;
+                }
                 let parent = Path::new(&entry.path).parent().unwrap_or(Path::new(""));
                 if !real_directory_chain(root, parent)? {
                     // An ancestor was replaced by a target file or symlink.
@@ -1745,6 +1749,41 @@ mod tests {
             b"outside sentinel"
         );
         assert!(outside.join("sub").is_dir());
+    }
+
+    /// Older versions of Oak could commit a `.git` file. Dropping it from the
+    /// branch must not break the git worktree or submodule it belongs to.
+    #[test]
+    fn dropping_a_tracked_git_link_file_leaves_it_on_disk() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        fs::create_dir_all(root.join(".oak")).unwrap();
+        fs::create_dir(root.join("lib")).unwrap();
+        let repo = SqliteRepository::open(&root.join(".oak/oak.db")).unwrap();
+        let lock = WorkdirLock::acquire(&root.join(".oak")).unwrap();
+        let entry = |path: &str| {
+            fs::write(root.join(path), path).unwrap();
+            ManifestEntry {
+                path: path.into(),
+                blob_hash: repo.put_blob(path.as_bytes().to_vec()).unwrap(),
+                mode: FileMode::Regular,
+            }
+        };
+        let old = Manifest::new(vec![entry("lib/.git"), entry("lib/a"), entry("lib/b")]);
+        let target = Manifest::new(vec![entry("lib/a")]);
+        apply_manifest(
+            &lock,
+            root,
+            &repo,
+            &target,
+            ApplyOpts {
+                delete: DeleteScope::TrackedRemoved { old: &old },
+                ..ApplyOpts::default()
+            },
+        )
+        .unwrap();
+        assert!(root.join("lib/.git").exists());
+        assert!(!root.join("lib/b").exists());
     }
 
     #[cfg(unix)]

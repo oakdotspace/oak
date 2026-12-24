@@ -26,7 +26,7 @@
 //! blob that isn't stored locally (sparse or restricted) fails the export
 //! with the path that needs it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{BufWriter, Write};
 use std::path::{Component, Path};
@@ -544,15 +544,16 @@ fn write_stream(
     let mut commit_marks: HashMap<Hash, u64> = HashMap::new();
     let mut files: HashMap<Hash, Arc<FileMap>> = HashMap::new();
     let empty: Arc<FileMap> = Arc::new(HashMap::new());
+    let mut left_out = BTreeSet::new();
 
     for commit in &history.order {
-        let manifest = repo.get_manifest(&commit.manifest_hash)?.ok_or_else(|| {
+        let mut manifest = repo.get_manifest(&commit.manifest_hash)?.ok_or_else(|| {
             OakError::Server(format!(
                 "the tree of commit {} isn't stored locally",
                 commit.hash.short()
             ))
         })?;
-        reject_git_internal_paths(&manifest)?;
+        leave_out_git_internal_paths(&mut manifest, &mut left_out);
         let current = file_map(repo, &manifest, decrypt)?;
 
         let parents = history.parents(commit, &kept);
@@ -589,6 +590,13 @@ fn write_stream(
     writeln!(w, "done")?;
     w.flush()?;
     pb.finish_and_clear();
+    if !left_out.is_empty() {
+        output::warning(&format!(
+            "Left out {} path(s) git can't hold: {}",
+            left_out.len(),
+            Vec::from_iter(left_out).join(", ")
+        ));
+    }
     Ok(())
 }
 
@@ -747,18 +755,21 @@ fn quote_path(path: &str) -> String {
     }
 }
 
-fn reject_git_internal_paths(manifest: &oak_core::Manifest) -> Result<()> {
-    if let Some(entry) = manifest
-        .entries
-        .iter()
-        .find(|entry| is_git_internal_path(&entry.path))
-    {
-        return Err(OakError::InvalidPath(format!(
-            "cannot export path '{}': git can't hold a path inside a .git directory",
-            entry.path
-        )));
-    }
-    Ok(())
+/// Drop what git can't hold, paths inside a `.git`, adding them to
+/// `left_out`. Older versions of Oak could commit the `.git` file a git
+/// worktree or submodule has, and one such commit must not keep the rest of
+/// the history here.
+fn leave_out_git_internal_paths(
+    manifest: &mut oak_core::Manifest,
+    left_out: &mut BTreeSet<String>,
+) {
+    manifest.entries.retain(|entry| {
+        let internal = is_git_internal_path(&entry.path);
+        if internal {
+            left_out.insert(entry.path.clone());
+        }
+        !internal
+    });
 }
 
 fn is_git_internal_path(path: &str) -> bool {
@@ -926,7 +937,7 @@ mod tests {
     }
 
     #[test]
-    fn export_rejects_paths_inside_destination_git_dir() {
+    fn export_leaves_out_paths_inside_destination_git_dir() {
         for path in [
             ".git",
             ".git/config",
@@ -937,18 +948,18 @@ mod tests {
             ".Git/hooks/pre-commit",
             "vendor/.git/config",
         ] {
-            let err = reject_git_internal_paths(&manifest_with_path(path)).unwrap_err();
-            assert!(
-                err.to_string().contains("inside a .git directory"),
-                "expected .git export guard for {path:?}, got {err}"
-            );
+            let mut manifest = manifest_with_path(path);
+            let mut left_out = BTreeSet::new();
+            leave_out_git_internal_paths(&mut manifest, &mut left_out);
+            assert!(manifest.entries.is_empty(), "{path}");
+            assert_eq!(Vec::from_iter(left_out), [path]);
         }
     }
 
     #[test]
     fn export_allows_git_named_siblings() {
         for path in [".github/workflows/ci.yml", ".gitignore", "src/.gitkeep"] {
-            reject_git_internal_paths(&manifest_with_path(path)).unwrap();
+            assert!(!is_git_internal_path(path), "{path}");
         }
     }
 }

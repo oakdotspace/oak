@@ -899,6 +899,64 @@ fn export_of_oak_history_is_faithful_and_deterministic() {
         .starts_with("oak: "));
 }
 
+/// Older versions of Oak committed the `.git` file of a git worktree or
+/// submodule, which no checkout writes and git can't hold. The next commit
+/// takes it off the branch, leaves the file, and nothing is stuck after that.
+#[test]
+fn a_branch_with_a_git_link_file_heals_with_the_next_commit() {
+    use oak_core::{Commit, FileMode, Manifest, ManifestEntry, Repository, SqliteRepository};
+
+    let sb = Sandbox::new();
+    let dir = sb.path("repo");
+    fs::create_dir_all(dir.join("lib")).unwrap();
+    sb.oak_json(&dir, &["init", "--json"]);
+    write(&dir, "lib/a.txt", "a\n");
+    write(&dir, "lib/.git", "gitdir: ../elsewhere\n");
+    assert_eq!(sb.oak_ok(&dir, &["status"]), "A lib/a.txt\n");
+    {
+        let repo = SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
+        let branch = repo.get_current_branch_name().unwrap().unwrap();
+        let entry = |path: &str| ManifestEntry {
+            path: path.to_string(),
+            blob_hash: repo.put_blob(fs::read(dir.join(path)).unwrap()).unwrap(),
+            mode: FileMode::Regular,
+        };
+        let manifest = Manifest::new(vec![entry("lib/.git"), entry("lib/a.txt")]);
+        repo.store_manifest(&manifest).unwrap();
+        let commit = Commit::new(
+            branch.clone(),
+            None,
+            None,
+            manifest.hash.clone(),
+            "tester".to_string(),
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+        repo.store_commit(&commit).unwrap();
+        repo.set_branch_head(&branch, &commit.hash).unwrap();
+        repo.set_head(&commit.hash).unwrap();
+    }
+
+    assert_eq!(sb.oak_ok(&dir, &["status"]), "D lib/.git\n");
+    sb.oak_ok(&dir, &["commit"]);
+    assert_eq!(sb.oak_ok(&dir, &["status"]), "");
+    assert!(dir.join("lib/.git").exists());
+
+    sb.oak_ok(&dir, &["switch", "-c", "other"]);
+    write(&dir, "lib/a.txt", "b\n");
+    sb.oak_ok(&dir, &["commit"]);
+    let git = sb.path("git");
+    let out = sb.oak(&dir, &["export", git.to_str().unwrap()]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(stderr.contains("git can't hold: lib/.git"), "{stderr}");
+    for commit in sb.git(&git, &["rev-list", "HEAD"]).lines() {
+        let files = sb.git(&git, &["ls-tree", "-r", "--name-only", commit]);
+        assert_eq!(files, "lib/a.txt");
+    }
+}
+
 /// Export writes every tracked file, whatever the user's git setup says:
 /// ignore patterns, a global hook that would fail every commit, signing.
 #[test]

@@ -88,7 +88,7 @@ oak restore -s 3f9fab02 . -f
 
 Put gitignore patterns in `.oakignore` at the repository root. Without one, Oak reads `.gitignore`, so an imported git repository keeps working. When both exist, only `.oakignore` counts.
 
-Always ignored: `.oak/`, `.git/`, and OS files such as `.DS_Store`, `._*`, `Thumbs.db` and `desktop.ini`.
+Always ignored: `.oak/`, `.git` (a directory, or the file a git worktree or submodule has), and OS files such as `.DS_Store`, `._*`, `Thumbs.db` and `desktop.ini`.
 
 ## Scripts and symlinks on Windows
 
