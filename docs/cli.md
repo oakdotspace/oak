@@ -310,9 +310,10 @@ Squash-merge a branch (default: the current one) onto `main` and close it. The b
 oak conflict status [--json]
 oak conflict show [--json]
 oak conflict take <PATH> (--ours | --theirs) [--json]
+oak conflict resolved <PATH>... [--json]
 ```
 
-Inspect a conflict from `oak pull`, and resolve a file by taking one side of every conflict block. See [Resolving conflicts](merging.md).
+Inspect a conflict from `oak pull`, and resolve a file by taking one side: of every conflict block, or of the whole file where there are no markers (a binary, a file one side deleted). `resolved` says that a file without markers is settled as it is on disk. See [Resolving conflicts](merging.md).
 
 ## Syncing
 

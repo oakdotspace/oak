@@ -1993,18 +1993,35 @@ pub(super) enum ConflictCommands {
 
     /// Resolve a conflicted file by taking one side
     ///
-    /// Resolve one checkout conflict marker file by taking one side.
+    /// Where the file has conflict markers, that side of every block is kept.
+    /// Otherwise (a binary, a symlink, a file one side deleted) the whole
+    /// file becomes that side's, or is deleted if that side deleted it.
     Take {
         /// Repo-relative, cwd-relative, or absolute path to a conflicted file.
         path: PathBuf,
 
-        /// Keep this branch's side of every marker block.
+        /// Keep this branch's side.
         #[arg(long, conflicts_with = "theirs")]
         ours: bool,
 
-        /// Keep the parent/remote side of every marker block.
+        /// Keep the parent/remote side.
         #[arg(long)]
         theirs: bool,
+
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Say that a conflicted file is resolved as it is on disk
+    ///
+    /// For a conflict without markers (a binary, a symlink, a file one side
+    /// deleted) you resolved by hand: `oak pull --continue` then commits what
+    /// is on disk. A file you deleted stays deleted.
+    Resolved {
+        /// Repo-relative, cwd-relative, or absolute paths of conflicted files.
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
 
         /// Emit machine-readable JSON.
         #[arg(long)]

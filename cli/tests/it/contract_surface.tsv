@@ -26,6 +26,7 @@ clone	json
 close	json	
 commit	json	
 completions	exempt	prints a shell completion script
+conflict resolved	json	
 conflict show	json	
 conflict status	json	
 conflict take	json	

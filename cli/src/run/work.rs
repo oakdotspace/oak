@@ -230,6 +230,9 @@ pub(crate) fn conflict(cwd: &Path, args: ConflictArgs) -> oak_core::Result<()> {
                 commands::conflict::show_checkout_human(cwd)
             }
         }
+        ConflictCommands::Resolved { paths, json } => {
+            commands::conflict::resolved_checkout(cwd, &paths, json)
+        }
         ConflictCommands::Take {
             path,
             ours,

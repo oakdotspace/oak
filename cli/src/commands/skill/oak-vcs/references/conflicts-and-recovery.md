@@ -74,12 +74,15 @@ oak conflict show --json         # per-path facts
 # Edit <<<<<<< markers by hand, or pick one side:
 oak conflict take PATH --ours    # current branch
 oak conflict take PATH --theirs  # parent/remote
+oak conflict resolved PATH       # no markers: keep what is on disk now
 # Resume or abandon:
 oak pull --continue
 oak pull --abort
 ```
 
 Conflict blocks are diff3: `<<<<<<< <branch>`, ours, `||||||| original`, base, `=======`, theirs, `>>>>>>> <parent>`. Delete the base section and all markers. Any remaining column-0 marker sets `has_marker_lines: true` in `oak conflict show --json` and blocks `--continue`. Only when the file really contains such text (a fixture, a `=======` heading rule), use `oak pull --continue --allow-markers`.
+
+Conflicts without markers (`conflict_kind` in `show --json`: `binary`, `symlink`, `deleted_by_ours`, `deleted_by_theirs`, `mode`, `other`) have `needs_decision: true` until you run exactly one of the file's `choices`. Until then `oak pull --continue` exits `5` with `error.code: "conflict_undecided"`. Look at both sides before choosing; `take` deletes the file if that side deleted it.
 
 While a pull is paused, `oak commit`, `switch`, `reset`, `merge`, `sparse`, renaming the branch, and a second `oak pull` exit `5` with `error.code: "pull_paused"`; `oak finish` refuses too. Run the `recommended_next_commands`. `oak start`, `push`, and `fetch` work; `oak restore PATH` works on a conflicted path.
 - Paused pull's branch not checked out (left with an older Oak): `oak switch BRANCH` ends the paused pull and keeps every commit; then `oak pull` again.

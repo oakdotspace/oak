@@ -2433,6 +2433,7 @@ mod tests {
             ("commands/reset.rs", "reset_to_manifest(", 1, "definition"),
             ("commands/restore.rs", "apply_manifest(", 1, "oak restore: the user asks to discard"),
             ("commands/merge/conflicts.rs", "apply_manifest(", 1, "pull --abort: undoes exactly the paths the conflict write-out changed"),
+            ("unmarked_conflicts.rs", "apply_manifest(", 1, "conflict take: the user picks a side for that path; pull --abort puts the branch's back"),
             ("commands/sync.rs", "reset_to_manifest(", 1, "pull --continue of a sync paused by an older binary: commits and resets to the user's resolved whole-tree snapshot"),
             // Only where nothing is on disk.
             ("commands/hydrate.rs", "apply_manifest(", 1, "hydration writes files that are absent"),

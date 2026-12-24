@@ -16,7 +16,7 @@
 //! Subtrees and blobs the merge never reads — out-of-cone content, history
 //! the branch didn't change — are never required.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use oak_core::{
@@ -25,6 +25,7 @@ use oak_core::{
 };
 
 use crate::materialize::{apply_manifest, ApplyOpts, ApplyReport, DeleteScope, MissingBlobs};
+use crate::unmarked_conflicts::Unmarked;
 use crate::workdir_lock::WorkdirLock;
 use crate::worktree_update::{OnOverlap, Recovery, WorktreeUpdate};
 
@@ -63,6 +64,8 @@ pub(crate) struct TreeMerge {
     pub merged: MergedTree,
     pub conflict_paths: Vec<String>,
     pub binary_conflict_paths: Vec<String>,
+    /// The conflicts above that markers don't show, or don't show fully.
+    pub unmarked: BTreeMap<String, Unmarked>,
 }
 
 impl TreeMerge {
@@ -160,6 +163,9 @@ pub(crate) fn merge_roots(
     let mut resolution =
         resolve_tree_conflicts(repo, base_root, outcome.conflicts, branch_name, parent_name)?;
     for conflict in ambiguous {
+        resolution
+            .unmarked
+            .insert(conflict.path.clone(), Unmarked::Other);
         resolution.conflict_paths.push(conflict.path);
         if let Some(entry) = conflict.branch_entry.or(conflict.parent_entry) {
             resolution.entries.push(entry);
@@ -174,6 +180,10 @@ pub(crate) fn merge_roots(
         }
     }
     resolution.conflict_paths.sort();
+    let mut unmarked = BTreeMap::new();
+    for (path, why) in resolution.unmarked {
+        unmarked.insert(repo.decode_path(&path)?, why);
+    }
     let created = outcome.trees;
     let edited = {
         let index = pending(&created);
@@ -189,6 +199,7 @@ pub(crate) fn merge_roots(
         },
         conflict_paths: resolution.conflict_paths,
         binary_conflict_paths: resolution.binary_conflict_paths,
+        unmarked,
     })
 }
 

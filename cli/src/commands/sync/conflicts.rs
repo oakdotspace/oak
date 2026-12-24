@@ -1,5 +1,6 @@
 //! Paused sync conflict state, `--continue`, and `--abort`.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
@@ -11,9 +12,11 @@ use serde::{Deserialize, Serialize};
 
 use super::{complete_sync, SyncWorktree};
 use crate::atomic_file;
+use crate::commands::conflict::TakeSide;
 use crate::commands::merge;
-use crate::commands::merge_tree::{self, MergedTree};
+use crate::commands::merge_tree::{self, MergedTree, TreeMerge};
 use crate::output;
+use crate::unmarked_conflicts::Unmarked;
 use crate::workdir_lock::WorkdirLock;
 
 /// On-disk record (`.oak/SYNC_STATE`, JSON) of a conflicted parent-sync,
@@ -32,6 +35,13 @@ pub(super) struct SyncState {
     /// older version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) branch_head: Option<String>,
+    /// Conflicts that need a decision markers can't show, and the ones the
+    /// user decided: see [`crate::unmarked_conflicts`]. `None` in a record
+    /// from an older version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) unmarked: Option<BTreeMap<String, Unmarked>>,
+    #[serde(default)]
+    pub(super) decided: Vec<String>,
 }
 
 /// Persist a paused (conflicted) sync: write the conflicted tree to the
@@ -58,10 +68,14 @@ pub(crate) fn write_sync_conflict_state(
     parent_head: Option<&Hash>,
     reseed_old_tip: Option<&Hash>,
     worktree_root: &Hash,
-    merged: &MergedTree,
-    conflict_paths: &[String],
-    binary_conflict_paths: &[String],
+    merge: &TreeMerge,
 ) -> Result<()> {
+    let TreeMerge {
+        merged,
+        conflict_paths,
+        binary_conflict_paths,
+        unmarked,
+    } = merge;
     // Persist the merge result itself (its trees plus a SYNC_STATE record
     // of its root and the conflicted paths). That's what lets
     // `sync_continue` commit exactly "3-way merge result + the user's
@@ -99,6 +113,8 @@ pub(crate) fn write_sync_conflict_state(
             .cloned()
             .collect(),
         branch_head: repo.get_branch_head(branch_name)?.map(|head| head.0),
+        unmarked: Some(unmarked.clone()),
+        decided: Vec::new(),
     };
     let state_json =
         serde_json::to_string_pretty(&state).map_err(|e| OakError::Io(std::io::Error::other(e)))?;
@@ -124,13 +140,21 @@ pub(crate) fn write_sync_conflict_state(
     output::warning(&format!(
         "Sync conflict: {total_conflicts} file(s) need manual resolution"
     ));
-    for p in conflict_paths {
-        output::info(&format!("  CONFLICT (content): {p}"));
-    }
-    for p in binary_conflict_paths {
-        output::info(&format!("  CONFLICT (binary): {p} - kept branch version"));
+    for p in conflict_paths.iter().chain(binary_conflict_paths) {
+        match unmarked.get(p) {
+            Some(why) => output::info(&format!(
+                "  CONFLICT: {p} ({})",
+                why.describe(branch_name, parent_name)
+            )),
+            None => output::info(&format!("  CONFLICT (content): {p}")),
+        }
     }
     output::info("");
+    if !unmarked.is_empty() {
+        output::info(
+            "Pick a side for the files without conflict markers: 'oak conflict show' lists how",
+        );
+    }
     output::info("Fix the conflicts and then run 'oak pull --continue'");
     output::info("To abort the sync, run 'oak pull --abort'");
 
@@ -213,7 +237,15 @@ pub fn sync_continue_with(path: &Path, allow_markers: bool) -> Result<SyncContin
     let conflicted = match &state {
         _ if allow_markers => Vec::new(),
         Some(state) => {
-            merge::find_conflict_marker_delimiters_in_paths(root, &state.conflict_paths)?
+            // Oak wrote no markers into these: such a line is the file's own.
+            let unmarked = crate::unmarked_conflicts::all(root, &repo)?;
+            let marked: Vec<String> = state
+                .conflict_paths
+                .iter()
+                .filter(|path| unmarked.get(*path).is_none_or(|why| why.has_markers()))
+                .cloned()
+                .collect();
+            merge::find_conflict_marker_delimiters_in_paths(root, &marked)?
         }
         None => merge::find_conflict_marker_delimiters(root, root, &ignore)?,
     };
@@ -232,6 +264,7 @@ pub fn sync_continue_with(path: &Path, allow_markers: bool) -> Result<SyncContin
         );
         return Err(OakError::MergeConflict(conflicted.len()));
     }
+    crate::unmarked_conflicts::refuse_undecided(root, &repo, &branch_name, &parent_name)?;
 
     // Re-hash the working tree from disk (no-cache scan): the recorded sync
     // commit must reflect on-disk content and can never echo a stale
@@ -528,6 +561,18 @@ pub fn sync_abort(path: &Path) -> Result<()> {
         }
     }
 
+    // The restore below undoes what the pull wrote. A side the user has taken
+    // since is a change of its own where the pull had left the branch's file.
+    let unmarked = crate::unmarked_conflicts::all(root, &repo).unwrap_or_default();
+    let taken: Vec<_> = unmarked
+        .into_keys()
+        .filter_map(|path| {
+            let entry =
+                crate::unmarked_conflicts::side_entry(root, &repo, TakeSide::Ours, &path).ok()?;
+            Some((path, entry))
+        })
+        .collect();
+
     let sync_state_path = root.join(".oak/SYNC_STATE");
     let restore_status = merge::abort_recorded_merge_state(
         &lock,
@@ -537,6 +582,12 @@ pub fn sync_abort(path: &Path) -> Result<()> {
         &sync_msg_path,
         &sync_state_path,
     );
+
+    if restore_status != merge::AbortRestoreStatus::LeftUnchanged {
+        for (path, entry) in taken {
+            crate::unmarked_conflicts::write_side(&lock, root, &repo, &path, entry)?;
+        }
+    }
 
     if restore_status == merge::AbortRestoreStatus::Restored {
         output::success("Sync aborted, working directory restored");

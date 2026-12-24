@@ -571,6 +571,9 @@ pub fn classify_in(err: &OakError, context: &AdviceContext) -> ErrorContract {
         OakError::NoSyncInProgress => {
             contract(Code::NoSyncInProgress, Exit::Failure).next([Next::ConflictStatusJson])
         }
+        OakError::ConflictUndecided { next_commands, .. } => {
+            contract(Code::ConflictUndecided, Exit::Conflict).next(Next::carried(next_commands))
+        }
         OakError::PullPaused { next_commands, .. } => {
             contract(Code::PullPaused, Exit::Conflict).next(Next::carried(next_commands))
         }
@@ -919,6 +922,10 @@ pub fn sample_errors() -> Vec<OakError> {
         OakError::Usage(s("unexpected argument '--bogus' found")),
         OakError::DetachedHeadCommit(s("HEAD is detached")),
         OakError::NoSyncInProgress,
+        OakError::ConflictUndecided {
+            message: s("undecided"),
+            next_commands: vec![s("oak conflict show --json")],
+        },
         OakError::PullPaused {
             message: s("paused"),
             next_commands: vec![s("oak pull --continue"), s("oak pull --abort")],
@@ -1106,6 +1113,7 @@ mod tests {
             let (code, exit) = match error.kind() {
                 OakErrorKind::InterruptedWorktreeUpdate => ("interrupted_worktree_update", 4),
                 OakErrorKind::PullPaused => ("pull_paused", 5),
+                OakErrorKind::ConflictUndecided => ("conflict_undecided", 5),
                 OakErrorKind::PathOutsideView => ("path_outside_view", 4),
                 OakErrorKind::EncryptedPathLocked => ("encrypted_path_locked", 4),
                 OakErrorKind::LeavesEncryptedPath => ("leaves_encrypted_path", 4),

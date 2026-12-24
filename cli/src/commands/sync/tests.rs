@@ -771,6 +771,8 @@ fn sync_continue_fails_closed_when_recorded_merge_manifest_is_missing() {
             merged_manifest_hash: missing_merged_manifest.to_string(),
             conflict_paths: Vec::new(),
             branch_head: None,
+            unmarked: Some(Default::default()),
+            decided: Vec::new(),
         })
         .unwrap(),
     )
@@ -917,6 +919,8 @@ fn sync_abort_preserves_untracked_files_and_removes_recorded_merge_additions() {
             merged_manifest_hash: merged_manifest.to_string(),
             conflict_paths: vec!["tracked.txt".to_string()],
             branch_head: None,
+            unmarked: Some(Default::default()),
+            decided: Vec::new(),
         })
         .unwrap(),
     )
@@ -980,6 +984,8 @@ fn sync_abort_clears_state_when_head_manifest_is_missing() {
             merged_manifest_hash: Hash("56".repeat(32)).to_string(),
             conflict_paths: Vec::new(),
             branch_head: None,
+            unmarked: Some(Default::default()),
+            decided: Vec::new(),
         })
         .unwrap(),
     )
@@ -3791,6 +3797,7 @@ fn complete_reparent_publishes_ref_only_after_materialization() {
             merged,
             conflict_paths: Vec::new(),
             binary_conflict_paths: Vec::new(),
+            unmarked: Default::default(),
         },
     };
     let lock = WorkdirLock::acquire(&temp.path().join(".oak")).unwrap();

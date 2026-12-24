@@ -1,6 +1,6 @@
 //! Conflict resolution, conflict markers, and undoing a paused sync.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
 
@@ -17,6 +17,7 @@ use crate::commands::merge_tree;
 use crate::commands::{commit, known_loss, restricted};
 use crate::materialize::{apply_manifest, ApplyOpts, CaseRenames, DeleteScope};
 use crate::output;
+use crate::unmarked_conflicts::Unmarked;
 use crate::workdir_lock::WorkdirLock;
 
 /// Resolution of the per-path conflicts a manifest-level 3-way merge emitted,
@@ -29,6 +30,8 @@ pub(crate) struct ConflictResolution {
     pub entries: Vec<ManifestEntry>,
     pub conflict_paths: Vec<String>,
     pub binary_conflict_paths: Vec<String>,
+    /// The conflicts above that markers don't show, or don't show fully.
+    pub unmarked: BTreeMap<String, Unmarked>,
 }
 
 /// `base_entry` looks up a conflicting path's entry in the merge base.
@@ -42,6 +45,7 @@ pub(crate) fn resolve_conflicts_with_markers(
     let mut entries: Vec<ManifestEntry> = Vec::new();
     let mut conflict_paths: Vec<String> = Vec::new();
     let mut binary_conflict_paths: Vec<String> = Vec::new();
+    let mut unmarked: BTreeMap<String, Unmarked> = BTreeMap::new();
 
     for MergeConflict {
         path,
@@ -57,6 +61,7 @@ pub(crate) fn resolve_conflicts_with_markers(
                 if be.mode == oak_core::FileMode::Symlink || pe.mode == oak_core::FileMode::Symlink
                 {
                     entries.push(be);
+                    unmarked.insert(path.clone(), Unmarked::Symlink);
                     conflict_paths.push(path);
                     continue;
                 }
@@ -107,6 +112,7 @@ pub(crate) fn resolve_conflicts_with_markers(
                     .any(|bytes| oak_core::diff::is_binary(bytes))
                 {
                     entries.push(be);
+                    unmarked.insert(path.clone(), Unmarked::Binary);
                     binary_conflict_paths.push(path);
                     continue;
                 }
@@ -133,6 +139,9 @@ pub(crate) fn resolve_conflicts_with_markers(
                             blob_hash,
                             mode: mode.unwrap_or(be.mode),
                         });
+                        if mode.is_none() {
+                            unmarked.insert(path.clone(), Unmarked::Mode);
+                        }
                         if merged.conflicted || mode.is_none() {
                             conflict_paths.push(path);
                         }
@@ -140,6 +149,7 @@ pub(crate) fn resolve_conflicts_with_markers(
                     _ => {
                         // Binary: keep branch version
                         entries.push(be);
+                        unmarked.insert(path.clone(), Unmarked::Binary);
                         binary_conflict_paths.push(path);
                     }
                 }
@@ -147,11 +157,13 @@ pub(crate) fn resolve_conflicts_with_markers(
             (Some(be), None) => {
                 // Parent deleted, branch modified
                 entries.push(be);
+                unmarked.insert(path.clone(), Unmarked::DeletedByTheirs);
                 conflict_paths.push(path);
             }
             (None, Some(pe)) => {
                 // Branch deleted, parent modified
                 entries.push(pe);
+                unmarked.insert(path.clone(), Unmarked::DeletedByOurs);
                 conflict_paths.push(path);
             }
             (None, None) => {
@@ -164,6 +176,7 @@ pub(crate) fn resolve_conflicts_with_markers(
         entries,
         conflict_paths,
         binary_conflict_paths,
+        unmarked,
     })
 }
 

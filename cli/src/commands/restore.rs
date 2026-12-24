@@ -138,6 +138,8 @@ pub fn run_reporting(
     if restore_all || !target_relatives.iter().all(|path| conflicts.contains(path)) {
         crate::paused_pull::refuse_if_here(&ctx.oak_dir)?;
     }
+    // Any other caller was refused above, or the pull is not this branch's.
+    let settles_conflicts = !conflicts.is_empty() && !restore_all;
 
     let matches_target = |file_path: &str| -> bool {
         if restore_all {
@@ -287,6 +289,9 @@ pub fn run_reporting(
         } else {
             output::info("Specified paths are already at source state, nothing to restore");
         }
+        if settles_conflicts {
+            crate::unmarked_conflicts::decide(root, &target_relatives)?;
+        }
         return Ok(DiscardOutcome::default());
     }
 
@@ -417,6 +422,10 @@ pub fn run_reporting(
             .filter(|p| super::commit::is_tracked_path_now_ignored(p, root, &ignore_after))
             .collect();
         super::commit::explain_now_ignored_unclearable(&still_ignored, "restore");
+    }
+
+    if settles_conflicts {
+        crate::unmarked_conflicts::decide(root, &target_relatives)?;
     }
 
     Ok(DiscardOutcome::from_plan(

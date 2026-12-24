@@ -48,6 +48,7 @@ oak conflict show                # per-file details for every conflicted path
 
 $EDITOR src/render/tiles.rs      # resolve by hand: remove the <<<<<<< ======= >>>>>>> markers
 oak conflict take src/render/tiles.rs --theirs   # …or take one side of every block in a file
+oak conflict resolved logo.png   # keep a file without markers as it is on disk now
 
 oak pull --continue              # finish
 oak pull --abort                 # …or back out; the branch is left as it was
@@ -56,6 +57,7 @@ oak pull --abort                 # …or back out; the branch is left as it was
 `oak merge` never leaves a conflict in your files. If the branch conflicts with `main`, the merge is refused: run `oak pull`, resolve, `oak push`, then merge again.
 
 - Markers wrap only the lines that differ, not whole files.
+- Some conflicts have no markers: a binary, a symlink, a file one side deleted and the other changed. `oak pull` leaves one version on disk, and `oak pull --continue` refuses until you pick for each: `oak conflict take PATH --ours` or `--theirs` (which deletes the file if that side did), or `oak conflict resolved PATH` once the file on disk, or its absence, is what you want.
 - `--ours` keeps your branch's side; `--theirs` keeps `main`'s (or the remote's).
 - Every `oak conflict` command takes `--json`. `oak diff --check` finds markers you forgot to remove.
 - While a conflict is in progress, commands that would commit, replace, or leave the merged files (`oak commit`, `oak switch`, `oak reset`, `oak merge`, another `oak pull`) refuse and exit with code `5`. `oak start`, `oak push`, and `oak fetch` still work, and so does `oak restore PATH` on a conflicted file.

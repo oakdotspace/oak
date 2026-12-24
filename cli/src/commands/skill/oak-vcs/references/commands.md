@@ -69,8 +69,8 @@ Restore files to HEAD (or `-s` commit: hash, unique prefix, `HEAD~N`). An unknow
 ### oak reset [PATH] [-f] [--json]
 Discard uncommitted changes (whole tree or path; takes no commit, an unknown path exits `2`). `-f` skips prompt (required with `--json`; emits `kind: reset`, `changed`, `reverted`, `deleted`).
 
-### oak conflict status|show|take
-Inspect/resolve `oak pull` conflicts: `status [--json]`, `show --json`, `take PATH --ours|--theirs [--json]`. See [conflicts-and-recovery.md](conflicts-and-recovery.md).
+### oak conflict status|show|take|resolved
+Inspect/resolve `oak pull` conflicts: `status [--json]`, `show --json`, `take PATH --ours|--theirs [--json]` (any conflict, deletions included), `resolved PATH... [--json]` (no markers, settled as on disk). See [conflicts-and-recovery.md](conflicts-and-recovery.md).
 
 ## Branches & tasks
 

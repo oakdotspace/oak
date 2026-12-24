@@ -326,9 +326,7 @@ async fn sync_from(
             parent_head.as_ref(),
             None,
             &branch_root,
-            &merge.merged,
-            conflict_paths,
-            binary_conflict_paths,
+            &merge,
         )?;
         return Err(OakError::MergeConflict(total_conflicts));
     }

@@ -1,10 +1,13 @@
+use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use oak_core::{OakError, Result};
+use oak_core::{FileMode, OakError, Result, SqliteRepository};
 use serde::{Deserialize, Serialize};
 
 use crate::output;
+use crate::unmarked_conflicts::Unmarked;
+use crate::workdir_lock::WorkdirLock;
 
 const SCHEMA_VERSION: u32 = crate::work_state::SCHEMA_VERSION;
 const OURS_MARKER: &str = crate::commands::merge::OURS_MARKER;
@@ -19,7 +22,7 @@ pub enum TakeSide {
 }
 
 impl TakeSide {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             TakeSide::Ours => "ours",
             TakeSide::Theirs => "theirs",
@@ -63,6 +66,24 @@ struct ConflictPathJson {
     has_marker_lines: bool,
     resolution_state: String,
     can_take: bool,
+    /// `content`, or why the conflict has no markers: `binary`, `symlink`,
+    /// `deleted_by_ours`, `deleted_by_theirs`, `mode`, `other`.
+    conflict_kind: String,
+    /// `oak pull --continue` refuses until a side is taken, or the file is
+    /// declared resolved.
+    needs_decision: bool,
+    /// The commands that settle it: run one.
+    choices: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ConflictResolvedJson {
+    schema_version: u32,
+    context: String,
+    paths: Vec<String>,
+    remaining_conflict_count: usize,
+    remaining_conflict_paths: Vec<String>,
+    recommended_next_commands: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -133,11 +154,10 @@ pub fn take_checkout(cwd: &Path, input_path: &Path, side: TakeSide) -> Result<()
         result.path,
         side.as_str()
     ));
-    if result.remaining_conflict_count > 0 {
-        output::info("Run `oak conflict show --json` to inspect remaining conflicts.");
-    } else if let Some(next) = result.recommended_next_commands.first() {
-        output::info(&format!("Run `{next}` to continue."));
-    }
+    print_next(
+        result.remaining_conflict_count,
+        &result.recommended_next_commands,
+    );
     Ok(())
 }
 
@@ -145,47 +165,113 @@ pub fn take_checkout_json(cwd: &Path, input_path: &Path, side: TakeSide) -> Resu
     output::print_json(&take_checkout_inner(cwd, input_path, side)?)
 }
 
+/// The conflicted path `input` names. Printed commands use repo-relative
+/// paths, so those work from any folder; a path relative to `cwd` comes first.
+fn conflicted_path(
+    cwd: &Path,
+    ctx: &crate::resolve::RepoContext,
+    snapshot: &ConflictSnapshot,
+    input: &Path,
+) -> Result<String> {
+    if !snapshot.in_progress {
+        return Err(OakError::MergeFailed(
+            "no checkout conflict is in progress; run `oak conflict status --json` to inspect state"
+                .to_string(),
+        ));
+    }
+    let slashed = |path: &Path| path.to_string_lossy().replace('\\', "/");
+    let rel = slashed(&crate::pathutil::repo_relative(cwd, &ctx.work_tree, input));
+    // The leaf unresolved: a conflicted symlink is itself, not its target.
+    let folder = input.parent().unwrap_or(Path::new(""));
+    let unresolved = input.file_name().map(|name| {
+        let folder = crate::pathutil::repo_relative(cwd, &ctx.work_tree, folder);
+        slashed(&folder.join(name))
+    });
+    let as_printed = slashed(input.strip_prefix("./").unwrap_or(input));
+    let known = |path: &String| snapshot.conflict_paths.contains(path);
+    if let Some(path) = [unresolved, Some(rel.clone()), Some(as_printed)]
+        .into_iter()
+        .flatten()
+        .find(known)
+    {
+        return Ok(path);
+    }
+    if rel.starts_with("../") || rel == ".." || Path::new(&rel).is_absolute() {
+        return Err(OakError::InvalidPath(format!(
+            "path '{}' is not inside this checkout",
+            input.display()
+        )));
+    }
+    Err(OakError::MergeFailed(format!(
+        "'{rel}' is not recorded as part of the current conflict; run `oak conflict show --json`"
+    )))
+}
+
+/// The conflicts `oak pull --continue` would still refuse, and what to run
+/// next.
+fn remaining(cwd: &Path) -> Result<(Vec<String>, Vec<String>)> {
+    let snapshot = checkout_snapshot(cwd)?;
+    // A path still counts while `--continue` would refuse it, not only while
+    // it has a takeable block.
+    let paths: Vec<String> = snapshot
+        .conflicts
+        .iter()
+        .filter(|c| c.has_conflict_markers || c.has_marker_lines || c.needs_decision)
+        .map(|conflict| conflict.path.clone())
+        .collect();
+    let next = if paths.is_empty() {
+        snapshot.next_commands
+    } else {
+        vec!["oak conflict show --json".to_string()]
+    };
+    Ok((paths, next))
+}
+
+/// Resolve one recorded conflict path by keeping one side: of every marker
+/// block, or of the whole file where there are no markers.
 fn take_checkout_inner(cwd: &Path, input_path: &Path, side: TakeSide) -> Result<ConflictTakeJson> {
     let ctx = crate::resolve::resolve(cwd)?;
-    take_inner(cwd, &ctx.work_tree, input_path, side, "checkout", || {
-        checkout_snapshot(cwd)
+    let lock = WorkdirLock::acquire_during_paused_pull(&ctx.oak_dir)?;
+    let snapshot = checkout_snapshot(cwd)?;
+    let rel = conflicted_path(cwd, &ctx, &snapshot, input_path)?;
+    let root = &ctx.work_tree;
+    let repo = SqliteRepository::open(&ctx.db_path()?)?;
+    let why = crate::unmarked_conflicts::all(root, &repo)?
+        .get(&rel)
+        .copied();
+    let marked = snapshot
+        .conflicts
+        .iter()
+        .any(|conflict| conflict.path == rel && conflict.has_conflict_markers);
+
+    if marked || why.is_none() {
+        take_marker_blocks(root, &rel, side)?;
+    }
+    if why.is_some() {
+        crate::paused_pull::ensure_can_continue(&ctx.oak_dir, root, &repo)?;
+        let entry = crate::unmarked_conflicts::side_entry(root, &repo, side, &rel)?;
+        if !marked {
+            crate::unmarked_conflicts::write_side(&lock, root, &repo, &rel, entry)?;
+        } else if let Some(entry) = entry {
+            set_executable(&root.join(&rel), entry.mode == FileMode::Executable)?;
+        }
+        crate::unmarked_conflicts::decide(root, std::slice::from_ref(&rel))?;
+    }
+
+    let (remaining_conflict_paths, recommended_next_commands) = remaining(cwd)?;
+    Ok(ConflictTakeJson {
+        schema_version: SCHEMA_VERSION,
+        context: "checkout".to_string(),
+        path: rel,
+        side: side.as_str().to_string(),
+        remaining_conflict_count: remaining_conflict_paths.len(),
+        remaining_conflict_paths,
+        recommended_next_commands,
     })
 }
 
-/// Resolve one recorded conflict path by keeping one side of every marker
-/// block.
-fn take_inner(
-    cwd: &Path,
-    work_tree: &Path,
-    input_path: &Path,
-    side: TakeSide,
-    context: &str,
-    snapshot: impl Fn() -> Result<ConflictSnapshot>,
-) -> Result<ConflictTakeJson> {
-    let initial = snapshot()?;
-    if !initial.in_progress {
-        return Err(OakError::MergeFailed(format!(
-            "no {context} conflict is in progress; run `oak conflict status --json` to inspect state"
-        )));
-    }
-    let snapshot_now = initial;
-
-    let rel = crate::pathutil::repo_relative(cwd, work_tree, input_path)
-        .to_string_lossy()
-        .replace('\\', "/");
-    if rel.starts_with("../") || rel == ".." || Path::new(&rel).is_absolute() {
-        return Err(OakError::InvalidPath(format!(
-            "path '{}' is not inside this {context}",
-            input_path.display()
-        )));
-    }
-    if !snapshot_now.conflict_paths.iter().any(|p| p == &rel) {
-        return Err(OakError::MergeFailed(format!(
-            "'{rel}' is not recorded as part of the current conflict; run `oak conflict show --json`"
-        )));
-    }
-
-    let file_path = work_tree.join(&rel);
+fn take_marker_blocks(root: &Path, rel: &str, side: TakeSide) -> Result<()> {
+    let file_path = root.join(rel);
     let content = fs::read_to_string(&file_path).map_err(|e| {
         OakError::Io(std::io::Error::new(
             e.kind(),
@@ -197,40 +283,89 @@ fn take_inner(
             "'{rel}' no longer has conflict markers; run `oak pull --continue`"
         )));
     }
-
     let Some(resolved_content) = take_side_from_markers(&content, side) else {
         return Err(OakError::MergeFailed(format!(
             "'{rel}' has malformed conflict markers; edit it manually before continuing"
         )));
     };
-
     fs::write(&file_path, &resolved_content)?;
-    warn_if_unbalanced_delimiters(&rel, &resolved_content);
-    warn_if_marker_lines_remain(&rel, &resolved_content);
+    warn_if_unbalanced_delimiters(rel, &resolved_content);
+    warn_if_marker_lines_remain(rel, &resolved_content);
+    Ok(())
+}
 
-    // A path still counts while `--continue` would refuse it, not only while
-    // it has a takeable block.
-    let remaining_snapshot = snapshot()?;
-    let remaining_conflict_paths: Vec<String> = remaining_snapshot
-        .conflicts
-        .iter()
-        .filter(|conflict| conflict.has_conflict_markers || conflict.has_marker_lines)
-        .map(|conflict| conflict.path.clone())
-        .collect();
-    let recommended_next_commands = if remaining_conflict_paths.is_empty() {
-        remaining_snapshot.next_commands
+#[cfg(unix)]
+fn set_executable(path: &Path, executable: bool) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut permissions = fs::metadata(path)?.permissions();
+    let mode = permissions.mode();
+    let mode = if executable {
+        mode | ((mode & 0o444) >> 2)
     } else {
-        vec!["oak conflict show --json".to_string()]
+        mode & !0o111
     };
-    Ok(ConflictTakeJson {
-        schema_version: SCHEMA_VERSION,
-        context: context.to_string(),
-        path: rel,
-        side: side.as_str().to_string(),
-        remaining_conflict_count: remaining_conflict_paths.len(),
-        remaining_conflict_paths,
-        recommended_next_commands,
-    })
+    permissions.set_mode(mode);
+    fs::set_permissions(path, permissions)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn set_executable(_path: &Path, _executable: bool) -> Result<()> {
+    Ok(())
+}
+
+/// `oak conflict resolved PATH...`: what is on disk now, a missing file
+/// included, is the resolution.
+pub fn resolved_checkout(cwd: &Path, inputs: &[PathBuf], json: bool) -> Result<()> {
+    let ctx = crate::resolve::resolve(cwd)?;
+    let _lock = WorkdirLock::acquire_during_paused_pull(&ctx.oak_dir)?;
+    let snapshot = checkout_snapshot(cwd)?;
+    let paths: Vec<String> = inputs
+        .iter()
+        .map(|input| conflicted_path(cwd, &ctx, &snapshot, input))
+        .collect::<Result<_>>()?;
+    for conflict in &snapshot.conflicts {
+        if conflict.has_marker_lines && paths.contains(&conflict.path) {
+            return Err(OakError::MergeFailed(format!(
+                "'{}' still has conflict marker lines. Remove them, then run `oak pull --continue`. \
+                 If they belong in the file, run `oak pull --continue --allow-markers`",
+                conflict.path
+            )));
+        }
+    }
+    let repo = ctx.open()?;
+    crate::paused_pull::ensure_can_continue(&ctx.oak_dir, &ctx.work_tree, repo.as_ref())?;
+    crate::unmarked_conflicts::decide(&ctx.work_tree, &paths)?;
+
+    let (remaining_conflict_paths, recommended_next_commands) = remaining(cwd)?;
+    if json {
+        return output::print_json(&ConflictResolvedJson {
+            schema_version: SCHEMA_VERSION,
+            context: "checkout".to_string(),
+            paths,
+            remaining_conflict_count: remaining_conflict_paths.len(),
+            remaining_conflict_paths,
+            recommended_next_commands,
+        });
+    }
+    for path in &paths {
+        let kept = if ctx.work_tree.join(path).symlink_metadata().is_ok() {
+            "keeping the file on disk"
+        } else {
+            "leaving it deleted"
+        };
+        output::success(&format!("Resolved '{path}' by {kept}."));
+    }
+    print_next(remaining_conflict_paths.len(), &recommended_next_commands);
+    Ok(())
+}
+
+fn print_next(remaining: usize, next_commands: &[String]) {
+    if remaining > 0 {
+        output::info("Run `oak conflict show` to inspect remaining conflicts.");
+    } else if let Some(next) = next_commands.first() {
+        output::info(&format!("Run `{next}` to continue."));
+    }
 }
 
 /// Sidecar state files: the work tree's `.oak/` when present, else the
@@ -295,7 +430,26 @@ fn checkout_snapshot(path: &Path) -> Result<ConflictSnapshot> {
 
     conflict_paths.sort();
     conflict_paths.dedup();
-    let conflicts = conflict_facts(&ctx.work_tree, &conflict_paths, recorded_conflict_paths);
+    let (unmarked, undecided) = if recorded_conflict_paths {
+        let repo = ctx.open()?;
+        (
+            crate::unmarked_conflicts::all(&ctx.work_tree, repo.as_ref())?,
+            crate::unmarked_conflicts::undecided(&ctx.work_tree, repo.as_ref())?,
+        )
+    } else {
+        Default::default()
+    };
+    let mut conflicts = conflict_facts(&ctx.work_tree, &conflict_paths, recorded_conflict_paths);
+    for conflict in &mut conflicts {
+        note_unmarked(conflict, &unmarked, &undecided);
+    }
+    // `--continue` would refuse; `show` has each file's `choices`.
+    if !undecided.is_empty() && next_commands.iter().any(|c| c == "oak pull --continue") {
+        next_commands = vec![
+            "oak conflict show --json".to_string(),
+            "oak pull --abort".to_string(),
+        ];
+    }
 
     Ok(ConflictSnapshot {
         in_progress: kind.is_some(),
@@ -375,9 +529,36 @@ fn conflict_facts(root: &Path, paths: &[String], recorded: bool) -> Vec<Conflict
                     "missing".to_string()
                 },
                 can_take: has_conflict_markers,
+                conflict_kind: "content".to_string(),
+                needs_decision: false,
+                choices: Vec::new(),
             }
         })
         .collect()
+}
+
+fn note_unmarked(
+    conflict: &mut ConflictPathJson,
+    unmarked: &BTreeMap<String, Unmarked>,
+    undecided: &BTreeMap<String, Unmarked>,
+) {
+    let Some(why) = unmarked.get(&conflict.path) else {
+        return;
+    };
+    conflict.conflict_kind = why.as_str().to_string();
+    conflict.can_take = true;
+    if !why.has_markers() {
+        // Oak wrote none into this file: such a line is the file's own.
+        conflict.has_conflict_markers = false;
+        conflict.has_marker_lines = false;
+    }
+    conflict.choices = crate::unmarked_conflicts::choices(&conflict.path).to_vec();
+    conflict.needs_decision = undecided.contains_key(&conflict.path);
+    if conflict.needs_decision {
+        conflict.resolution_state = "unresolved".to_string();
+    } else if !conflict.has_conflict_markers {
+        conflict.resolution_state = "resolved".to_string();
+    }
 }
 
 fn take_side_from_markers(content: &str, side: TakeSide) -> Option<String> {
@@ -585,6 +766,15 @@ fn print_show_human(snapshot: &ConflictSnapshot, context: &str) {
                 output::print_line("    stray marker lines: yes (--continue will refuse)");
             }
             output::print_line(&format!("    can take: {}", yes_no(conflict.can_take)));
+            if conflict.needs_decision {
+                output::print_line(&format!(
+                    "    no markers to edit ({}); run one of:",
+                    conflict.conflict_kind.replace('_', " ")
+                ));
+                for choice in &conflict.choices {
+                    output::print_line(&format!("      {choice}"));
+                }
+            }
         }
     }
     if !snapshot.next_commands.is_empty() {

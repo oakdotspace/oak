@@ -3553,9 +3553,7 @@ async fn reparent_after_divergence(
                     Some(&plan.seed),
                     Some(&plan.old_tip),
                     &plan.old_tip_root,
-                    &plan.merge.merged,
-                    &plan.merge.conflict_paths,
-                    &plan.merge.binary_conflict_paths,
+                    &plan.merge,
                 )?;
                 return Err(OakError::MergeConflict(plan.conflict_count()));
             }

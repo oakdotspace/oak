@@ -29,6 +29,7 @@ pub mod resolve;
 pub mod system_open;
 mod test_waits;
 pub(crate) mod transfer;
+mod unmarked_conflicts;
 pub mod work_state;
 pub mod workdir_lock;
 pub(crate) mod worktree_seed;

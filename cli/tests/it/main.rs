@@ -79,6 +79,7 @@ mod sparse_restricted;
 mod stalled_server;
 mod subdirectory;
 mod tree_merge;
+mod unmarked_conflicts;
 mod windows;
 mod worktree_moves;
 mod worktree_seed;
