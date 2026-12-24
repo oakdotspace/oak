@@ -61,13 +61,13 @@ In `oak diff`, Tab or the arrow keys move between the file tree and the diff, an
 
 ## In the browser
 
-The repository's Branches page on oak.space lists open or closed branches: title, who pushed last, and when. Each row has Update and Merge. Click a row to preview its description and first changed file beside the list; the title opens the branch's page, which has:
+The repository's Branches page on oak.space lists open or closed branches, a line each: title, name, whether it's ready or conflicts, who pushed last, and when. Each line has Update and Merge. Click one to open the branch's page, which has:
 
 - its changed files and each file's diff;
 - Seen by, the people who have opened the page;
 - Merge, Update (merge the latest `main` into the branch), and Close or Reopen. When a merge would conflict, the page lists the files and offers a prompt for resolving them locally ([merging](merging.md)).
 
-Select several branches on the list and Merge selected lands them one after another.
+Select several branches on the list (Ctrl- or Cmd-click, or Shift-click for a range) and Merge selected lands them one after another.
 
 ## Then land it
 
