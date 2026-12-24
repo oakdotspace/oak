@@ -1,6 +1,7 @@
 //! Branches: switch, describe, review, finish, merge, close.
 
 use super::*;
+use commands::switch::FetchCopies;
 
 pub(crate) fn switch(cwd: &Path, args: SwitchArgs) -> oak_core::Result<()> {
     let SwitchArgs {
@@ -159,6 +160,7 @@ pub(crate) fn branch(cwd: &Path, rt: &Runtime, args: BranchArgs) -> oak_core::Re
                     ))
                 }
                 Ok(diff_mode) => {
+                    commands::switch::make_branch_local(cwd, &name, FetchCopies::Untouched)?;
                     let options = commands::review::DiffJsonOptions {
                         changed_files_limit,
                         changed_files_offset,
@@ -188,6 +190,7 @@ pub(crate) fn branch(cwd: &Path, rt: &Runtime, args: BranchArgs) -> oak_core::Re
                 changed_files_offset,
                 json: _,
             }) => {
+                commands::switch::make_branch_local(cwd, &name, FetchCopies::Untouched)?;
                 // Output is JSON (see `imply_json`).
                 commands::review::branch_review_json(
                     cwd,
@@ -342,9 +345,15 @@ pub(crate) fn merge(cwd: &Path, rt: &Runtime, args: MergeArgs) -> oak_core::Resu
                 "`oak merge --wait` cannot be combined with --dry-run".to_string(),
             ))
         } else {
+            if let Some(name) = branch.as_deref().filter(|_| !offline) {
+                commands::switch::make_branch_local(cwd, name, FetchCopies::Untouched)?;
+            }
             commands::review::merge_preview_branch_json(cwd, branch.as_deref(), offline, rt)
         }
     } else {
+        if let Some(name) = branch.as_deref() {
+            commands::switch::make_branch_local(cwd, name, FetchCopies::Missing)?;
+        }
         rt.block_on(commands::merge::run(cwd, branch.as_deref(), json))
     }
 }

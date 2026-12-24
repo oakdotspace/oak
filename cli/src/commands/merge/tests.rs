@@ -137,48 +137,114 @@ async fn a_412_is_one_refusal_and_never_polls_ci() {
     );
 }
 
-#[test]
-fn server_conflict_paths_parsed_from_message() {
-    let body = r#"{"error":"Merge conflict: 2 file(s) have overlapping edits on both branches: src/a.rs, src/b.rs"}"#;
-    match server_merge_conflict_error("feature", body) {
-        OakError::MergeConflict(n) => assert_eq!(n, 2),
-        other => panic!("expected MergeConflict, got: {other}"),
+/// The paths and next commands of a refused merge, with `b.rs` unknown here.
+fn conflict_refusal(body: &str, on_branch: bool) -> (String, Vec<String>, Vec<String>) {
+    let known = |path: &str| path != "src/b.rs";
+    match server_merge_conflict_error("feature", body, on_branch, known) {
+        OakError::MergeRefused {
+            reason: MergeRefusal::Conflicts,
+            message,
+            paths,
+            next_commands,
+        } => (message, paths, next_commands),
+        other => panic!("expected a conflict refusal, got: {other}"),
     }
+}
+
+#[test]
+fn server_conflict_names_known_paths_and_leads_with_pull() {
+    let body = r#"{"error":"Merge conflict: 2 file(s) have overlapping edits on both branches: src/a.rs, src/b.rs"}"#;
+    let (message, paths, next) = conflict_refusal(body, true);
+    assert_eq!(paths, ["src/a.rs"]);
+    assert!(message.contains("2 file(s)"), "{message}");
+    assert!(message.contains("src/a.rs"), "{message}");
+    assert!(!message.contains("src/b.rs"), "{message}");
+    assert_eq!(next[0], "oak pull --json");
+
+    let (_, _, next) = conflict_refusal(body, false);
+    assert_eq!(next[..2], ["oak switch feature", "oak pull --json"]);
 }
 
 #[test]
 fn server_conflict_structured_paths_win_over_message() {
     let body =
         r#"{"error":"Merge conflict: stale message","conflict_paths":["x.rs","y.rs","z.rs"]}"#;
-    match server_merge_conflict_error("feature", body) {
-        OakError::MergeConflict(n) => assert_eq!(n, 3),
-        other => panic!("expected MergeConflict, got: {other}"),
+    assert_eq!(conflict_refusal(body, true).1, ["x.rs", "y.rs", "z.rs"]);
+}
+
+#[test]
+fn a_merge_that_raced_says_what_moved_without_the_servers_text() {
+    for (code, moved) in [("main_moved", "'main'"), ("branch_moved", "'feature'")] {
+        let body = format!(r#"{{"error":"abc123","code":"{code}","conflict_paths":[]}}"#);
+        let error = server_merge_conflict_error("feature", &body, true, |_| true).to_string();
+        assert!(
+            error.contains(&format!("{moved} got new commits")),
+            "{error}"
+        );
+        assert!(!error.contains("abc123"), "{error}");
     }
 }
 
 #[test]
-fn server_conflict_without_paths_omits_server_message() {
-    let body = r#"{"error":"Merge conflict: branch is read-only"}"#;
-    match server_merge_conflict_error("feature", body) {
-        OakError::Server(msg) => {
-            assert_eq!(msg, "Merge failed: HTTP 409 Conflict")
+fn unrecognised_conflict_bodies_omit_the_servers_text() {
+    for body in [
+        r#"{"error":"Merge conflict: branch is read-only"}"#,
+        "<html>oops</html>",
+        "  ",
+    ] {
+        match server_merge_conflict_error("feature", body, true, |_| true) {
+            OakError::Server(msg) => assert_eq!(msg, "Merge failed: HTTP 409 Conflict"),
+            other => panic!("expected Server, got: {other}"),
         }
-        other => panic!("expected Server, got: {other}"),
     }
 }
 
 #[test]
-fn server_conflict_non_json_body_falls_back_to_generic() {
-    match server_merge_conflict_error("feature", "<html>oops</html>") {
-        OakError::Server(msg) => {
-            assert_eq!(msg, "Merge failed: HTTP 409 Conflict")
+fn a_key_that_cannot_merge_and_an_empty_merge_have_their_own_refusals() {
+    use oak_core::push_refusal::PushRefusal;
+    let refused = |refusal: PushRefusal, on_branch: bool| {
+        let body = serde_json::json!({ "error": refusal.message() }).to_string();
+        match merge_refusal(body.as_bytes(), "feature", on_branch) {
+            Some(OakError::MergeRefused {
+                reason,
+                message,
+                next_commands,
+                ..
+            }) => Some((reason, message, next_commands)),
+            Some(other) => panic!("unexpected {other}"),
+            None => None,
         }
-        other => panic!("expected Server, got: {other}"),
+    };
+    let org = || "acme".to_string();
+    let scope = |scope: &str| PushRefusal::MissingScope {
+        scope: scope.to_string(),
+        held: "read".to_string(),
+    };
+    for refusal in [
+        PushRefusal::GrantedKey { org: org() },
+        PushRefusal::OrgAgentKey { org: org() },
+        scope("merge"),
+    ] {
+        let (reason, message, next) = refused(refusal.clone(), true).unwrap();
+        assert_eq!(reason, MergeRefusal::KeyCannotMerge);
+        assert!(message.contains("can push but not merge"), "{message}");
+        assert_eq!(next, ["oak push --json", "oak ready --json"]);
+        let (_, _, next) = refused(refusal, false).unwrap();
+        assert_eq!(next, ["oak ready feature --json"]);
     }
-    match server_merge_conflict_error("feature", "  ") {
-        OakError::Server(msg) => assert_eq!(msg, "Merge failed: HTTP 409 Conflict"),
-        other => panic!("expected Server, got: {other}"),
-    }
+    assert!(refused(scope("write"), true).is_none());
+
+    let nothing = PushRefusal::NothingToMerge {
+        branch: "feature".to_string(),
+        target: "main".to_string(),
+    };
+    let (reason, message, _) = refused(nothing, true).unwrap();
+    assert_eq!(reason, MergeRefusal::NothingToMerge);
+    assert_eq!(
+        message,
+        "Nothing to merge: 'feature' has no changes from main. \
+         Commit some with `oak commit` first."
+    );
 }
 
 #[test]

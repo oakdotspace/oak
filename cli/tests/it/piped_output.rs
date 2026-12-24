@@ -1832,6 +1832,18 @@ fn diff_branch_covers_commits_and_dirty_worktree() {
     assert!(text.contains("+y"), "dirty hunk missing: {text}");
 }
 
+/// `oak diff main` on a branch reads as "how do I differ from main".
+#[test]
+fn diff_main_is_the_whole_branch() {
+    let temp = branch_fixture_repo();
+    for extra in [&["--stat"][..], &["--print"], &["--json", "--hunks"]] {
+        let with = |first: &str| stdout(&oak(temp.path(), &[&["diff", first], extra].concat()));
+        assert_eq!(with("main"), with("--branch"), "{extra:?}");
+    }
+    let text = stdout(&oak(temp.path(), &["diff", "main", "--stat", "--", "src"]));
+    assert_eq!(text, "M src/a.txt  +2 -1\n1 file changed, +2 -1\n");
+}
+
 #[test]
 fn diff_branch_json_covers_commits_and_dirty_worktree() {
     let temp = branch_fixture_repo();

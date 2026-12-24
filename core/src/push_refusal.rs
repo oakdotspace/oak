@@ -1,11 +1,11 @@
-//! Why a server refuses a push, in words both ends know.
+//! Why a server refuses a push or a merge, in words both ends know.
 //!
 //! The CLI doesn't print the body of a refused publication, since a server
 //! or a proxy can put anything in one. These refusals are the exception: the
 //! server sends one of the messages below as its `error`, and the CLI, having
 //! recognised it, says the same thing in its own copy of the words.
 
-/// A refusal of a push (or of a merge, for [`PushRefusal::NoWriteAccess`]).
+/// A refusal of a push or of a merge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PushRefusal {
     /// The caller may not write to the repository.
@@ -32,6 +32,22 @@ pub enum PushRefusal {
     EmailUnverified,
     /// The repository is archived.
     Archived,
+    /// The key was made for an agent working in `org`: it reads and pushes
+    /// there, and the request takes the person's own credential.
+    GrantedKey { org: String },
+    /// The key belongs to one of `org`'s agents, and the request takes a
+    /// person's credential.
+    OrgAgentKey { org: String },
+    /// The key lacks a scope the request takes. `held` lists what it has.
+    MissingScope { scope: String, held: String },
+    /// The key can only read.
+    ReadOnlyKey,
+    /// The branch being merged changes nothing on its target.
+    NothingToMerge { branch: String, target: String },
+    /// The branch being merged has no commits.
+    NoCommitsToMerge { branch: String },
+    /// The merge changes a path the caller may not write.
+    MergePathRestricted { path: String },
 }
 
 const NO_WRITE_ACCESS: &str = "You don't have write access to this repository";
@@ -52,6 +68,35 @@ pub(crate) const OUTSIDE_VIEW_END: &str = " is outside this view";
 pub const EMAIL_UNVERIFIED: &str = "Please verify your email address first: open the link we sent \
      you. Settings can send a new one.";
 const ARCHIVED: &str = "This repository has been archived and is read-only";
+const GRANTED_KEY: &str = "This API key carries a grant for '";
+const GRANTED_KEY_END: &str = "': it reads and pushes to that organization's repositories, and \
+     this endpoint takes your own credential";
+const ORG_AGENT_KEY: &str = "This API key belongs to an agent of '";
+const ORG_AGENT_KEY_END: &str = "': it reads and pushes to the repositories its groups can \
+     reach, and this endpoint takes a person's credential";
+const MISSING_SCOPE: &str = "This API key does not carry the '";
+const MISSING_SCOPE_HELD: &str = "' scope (it has: ";
+const MISSING_SCOPE_END: &str = ")";
+const READ_ONLY_KEY: &str = "This API key is read-only and cannot perform mutating requests";
+const MERGED_BRANCH: &str = "Branch '";
+const NOTHING_TO_MERGE_TARGET: &str = "' has no changes relative to '";
+const NOTHING_TO_MERGE_END: &str = "'; close it instead of merging.";
+const NO_COMMITS_TO_MERGE_END: &str = "' has no commits to merge";
+const MERGE_PATH_RESTRICTED: &str = "Merge rejected: it would modify '";
+const MERGE_PATH_RESTRICTED_END: &str =
+    "', which is under a restricted path you don't have access to.";
+
+/// What stands between `start` and `end` in `text`.
+fn between(text: &str, start: &str, end: &str) -> Option<String> {
+    Some(text.strip_prefix(start)?.strip_suffix(end)?.to_string())
+}
+
+/// The two values in `{start}A{middle}B{end}`.
+fn between_two(text: &str, start: &str, middle: &str, end: &str) -> Option<(String, String)> {
+    let inner = between(text, start, end)?;
+    let (first, second) = inner.split_once(middle)?;
+    Some((first.to_string(), second.to_string()))
+}
 
 impl PushRefusal {
     /// The server's `error` text.
@@ -68,6 +113,25 @@ impl PushRefusal {
                 return format!("{PATH_RESTRICTED}{path}{PATH_RESTRICTED_END}")
             }
             Self::OutsideView { path } => return format!("{path}{OUTSIDE_VIEW_END}"),
+            Self::GrantedKey { org } => return format!("{GRANTED_KEY}{org}{GRANTED_KEY_END}"),
+            Self::OrgAgentKey { org } => return format!("{ORG_AGENT_KEY}{org}{ORG_AGENT_KEY_END}"),
+            Self::MissingScope { scope, held } => {
+                return format!(
+                    "{MISSING_SCOPE}{scope}{MISSING_SCOPE_HELD}{held}{MISSING_SCOPE_END}"
+                )
+            }
+            Self::NothingToMerge { branch, target } => {
+                return format!(
+                    "{MERGED_BRANCH}{branch}{NOTHING_TO_MERGE_TARGET}{target}{NOTHING_TO_MERGE_END}"
+                )
+            }
+            Self::NoCommitsToMerge { branch } => {
+                return format!("{MERGED_BRANCH}{branch}{NO_COMMITS_TO_MERGE_END}")
+            }
+            Self::MergePathRestricted { path } => {
+                return format!("{MERGE_PATH_RESTRICTED}{path}{MERGE_PATH_RESTRICTED_END}")
+            }
+            Self::ReadOnlyKey => READ_ONLY_KEY,
             Self::EmailUnverified => EMAIL_UNVERIFIED,
             Self::Archived => ARCHIVED,
         }
@@ -86,15 +150,43 @@ impl PushRefusal {
             Self::BranchLimit,
             Self::EmailUnverified,
             Self::Archived,
+            Self::ReadOnlyKey,
         ]
         .into_iter()
         .find(|refusal| refusal.message() == error)
         .or_else(|| {
-            let path = error
-                .strip_prefix(PATH_RESTRICTED)?
-                .strip_suffix(PATH_RESTRICTED_END)?
-                .to_string();
+            let path = between(error, PATH_RESTRICTED, PATH_RESTRICTED_END)?;
             Some(Self::PathRestricted { path })
+        })
+        .or_else(|| {
+            let org = between(error, GRANTED_KEY, GRANTED_KEY_END)?;
+            Some(Self::GrantedKey { org })
+        })
+        .or_else(|| {
+            let org = between(error, ORG_AGENT_KEY, ORG_AGENT_KEY_END)?;
+            Some(Self::OrgAgentKey { org })
+        })
+        .or_else(|| {
+            let (scope, held) =
+                between_two(error, MISSING_SCOPE, MISSING_SCOPE_HELD, MISSING_SCOPE_END)?;
+            Some(Self::MissingScope { scope, held })
+        })
+        .or_else(|| {
+            let (branch, target) = between_two(
+                error,
+                MERGED_BRANCH,
+                NOTHING_TO_MERGE_TARGET,
+                NOTHING_TO_MERGE_END,
+            )?;
+            Some(Self::NothingToMerge { branch, target })
+        })
+        .or_else(|| {
+            let branch = between(error, MERGED_BRANCH, NO_COMMITS_TO_MERGE_END)?;
+            Some(Self::NoCommitsToMerge { branch })
+        })
+        .or_else(|| {
+            let path = between(error, MERGE_PATH_RESTRICTED, MERGE_PATH_RESTRICTED_END)?;
+            Some(Self::MergePathRestricted { path })
         })
         .or_else(|| {
             let path = error.strip_suffix(OUTSIDE_VIEW_END)?.to_string();
@@ -125,6 +217,27 @@ mod tests {
             },
             PushRefusal::EmailUnverified,
             PushRefusal::Archived,
+            PushRefusal::GrantedKey {
+                org: "acme".to_string(),
+            },
+            PushRefusal::OrgAgentKey {
+                org: "acme".to_string(),
+            },
+            PushRefusal::MissingScope {
+                scope: "merge".to_string(),
+                held: "read, write".to_string(),
+            },
+            PushRefusal::ReadOnlyKey,
+            PushRefusal::NothingToMerge {
+                branch: "fix".to_string(),
+                target: "main".to_string(),
+            },
+            PushRefusal::NoCommitsToMerge {
+                branch: "fix".to_string(),
+            },
+            PushRefusal::MergePathRestricted {
+                path: "secret/key.pem".to_string(),
+            },
         ] {
             assert_eq!(
                 PushRefusal::from_message(&refusal.message()),

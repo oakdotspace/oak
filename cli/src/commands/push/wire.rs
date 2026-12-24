@@ -291,16 +291,35 @@ pub(super) async fn refusal<'a>(
     what: &str,
 ) -> OakError {
     let status = response.status();
-    if let Some(error) = crate::http::credential_refusal(&response) {
+    if let Some(error) = refused_by_status(&response, endpoint_path) {
         return error;
-    }
-    if status == reqwest::StatusCode::NOT_FOUND {
-        return OakError::RemoteRepoNotFound(endpoint_path.to_string());
     }
     let body = crate::http::bounded_publication_body(response)
         .await
         .unwrap_or_default();
-    OakError::Server(known_refusal(&body, sent_paths).map_or_else(
+    refusal_from(status, &body, sent_paths, what)
+}
+
+/// The refusals the status alone tells: a credential the server won't take,
+/// or a repository it doesn't show.
+pub(super) fn refused_by_status(
+    response: &reqwest::Response,
+    endpoint_path: &str,
+) -> Option<OakError> {
+    crate::http::credential_refusal(response).or_else(|| {
+        (response.status() == reqwest::StatusCode::NOT_FOUND)
+            .then(|| OakError::RemoteRepoNotFound(endpoint_path.to_string()))
+    })
+}
+
+/// The rest of [`refusal`], of a body already read.
+pub(super) fn refusal_from<'a>(
+    status: reqwest::StatusCode,
+    body: &[u8],
+    sent_paths: impl Iterator<Item = &'a str>,
+    what: &str,
+) -> OakError {
+    OakError::Server(known_refusal(body, sent_paths).map_or_else(
         || {
             format!(
                 "{what} was rejected with HTTP {status}; the response body was omitted because remote diagnostics may contain secrets"
@@ -320,6 +339,9 @@ pub(super) fn sent_path<'a>(path: &str, mut sent: impl Iterator<Item = &'a str>)
     }
 }
 
+/// The scopes a key can lack, as the server names them.
+const SCOPES: [&str; 5] = ["read", "write", "merge", "admin", "release"];
+
 /// The reason in a refusal's body, if it is one Oak knows. A path is repeated
 /// only if this push sent it.
 pub(crate) fn known_refusal<'a>(
@@ -338,6 +360,27 @@ pub(crate) fn known_refusal<'a>(
             "{} is outside this partial checkout: you can't read it, or didn't clone it",
             sent_path(&path, sent_paths)
         ),
+        PushRefusal::MergePathRestricted { path } => {
+            let named = sent_path(&path, sent_paths);
+            let named = if named.starts_with('\'') {
+                &named
+            } else {
+                "a path"
+            };
+            format!("This merge changes {named} that a path rule keeps you from writing")
+        }
+        PushRefusal::GrantedKey { .. } | PushRefusal::OrgAgentKey { .. } => {
+            "This key can read and push, and no more. This takes a person's sign-in".to_string()
+        }
+        PushRefusal::ReadOnlyKey => "This key can only read".to_string(),
+        PushRefusal::MissingScope { scope, .. } => {
+            match SCOPES.iter().find(|known| **known == scope) {
+                Some(scope) => format!("This key doesn't have the '{scope}' scope"),
+                None => "This key's scopes don't cover this".to_string(),
+            }
+        }
+        PushRefusal::NothingToMerge { .. } => "The branch has no changes from main".to_string(),
+        PushRefusal::NoCommitsToMerge { .. } => "The branch has no commits".to_string(),
         known => known.message(),
     };
     Some(text.trim_end_matches('.').to_string())

@@ -44,7 +44,7 @@ Save working progress before a risky rewrite, after a coherent change passes its
 
 ## Decide whether to merge
 
-**Merge your own completed task branch by default** when the change is routine, scoped, and verified. No separate merge request is needed. Honor user and repository limits such as review first, push only, or required approval. Leave high-impact changes with unresolved risk (such as irreversible migrations) for review and explain the decision needed.
+**Merge your own completed task branch by default** when the change is routine, scoped, and verified. No separate merge request is needed. Honor user and repository limits such as review first, push only, or required approval. Leave high-impact changes with unresolved risk (such as irreversible migrations) for review and explain the decision needed. A key with a `grant` in `oak auth status --json` can push but not merge: push, `oak ready`, and leave it.
 
 1. Checkpoint remaining work, run `oak pull`, review `oak diff --branch --print`, and run relevant local checks on the synced result. Update `oak desc` with what changed and why.
 2. With a clean worktree, run `oak merge --dry-run --json`. Require `merge_would_succeed: true` even on exit 0. Fix conflicts or failures and repeat affected checks. If blocked, report the specific blocker and keep unfinished work off main.

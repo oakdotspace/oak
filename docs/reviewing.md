@@ -26,7 +26,7 @@ Each row carries:
 oak branch review fix-auth--a1b2c3d4 --merge-preview
 ```
 
-`oak branch review` gathers what one branch changed and what it's based on, and with `--merge-preview` whether it would merge cleanly and whether the predicted merge would undo work already on `main`. It reads the branch from your checkout, so switch to it or pull it first.
+`oak branch review` gathers what one branch changed and what it's based on, and with `--merge-preview` whether it would merge cleanly and whether the predicted merge would undo work already on `main`. A branch that's only on the server is fetched first, without switching to it.
 
 ## Read a diff without switching
 

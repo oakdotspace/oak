@@ -1,6 +1,7 @@
 mod journal;
 pub(crate) use journal::ensure_no_pending;
 
+use std::collections::BTreeMap;
 use std::io::IsTerminal;
 use std::path::Path;
 
@@ -466,7 +467,94 @@ fn fetch_remote_branch(
         repo.set_branch_head(name, &head)?;
     }
 
+    if let Some(head) = repo.get_branch_head(name)? {
+        let mut fetched = fetched_branches(&repo)?;
+        fetched.insert(name.to_string(), head.to_string());
+        repo.set_metadata(
+            MetadataKey::FetchedBranches,
+            &serde_json::to_string(&fetched)?,
+        )?;
+    }
     Ok(true)
+}
+
+/// See [`MetadataKey::FetchedBranches`].
+fn fetched_branches(repo: &dyn Repository) -> Result<BTreeMap<String, String>> {
+    Ok(repo
+        .get_metadata(MetadataKey::FetchedBranches)?
+        .and_then(|stored| serde_json::from_str(&stored).ok())
+        .unwrap_or_default())
+}
+
+/// Whether `name` is here only because it was fetched: nothing was committed
+/// to it in this checkout since.
+pub(crate) fn is_untouched_copy(repo: &dyn Repository, name: &str) -> Result<bool> {
+    let Some(head) = repo.get_branch_head(name)? else {
+        return Ok(false);
+    };
+    Ok(fetched_branches(repo)?.get(name).map(String::as_str) == Some(head.as_str()))
+}
+
+/// Which copies of a branch [`make_branch_local`] asks the server about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FetchCopies {
+    /// Only a branch that isn't here yet. For a command that acts on the
+    /// copy the user has seen.
+    Missing,
+    /// Also a fetched copy nothing was committed to, so that what is shown
+    /// is the branch as the server has it now.
+    Untouched,
+}
+
+/// Fetch `name` as `oak switch NAME` does, without switching: the working
+/// tree, HEAD and the current branch stay. A branch the server doesn't have
+/// is left for the caller to report. Main, the current branch and a branch
+/// with commits made here are never touched.
+///
+/// Blocks on its own runtime: call it from outside one.
+pub fn make_branch_local(path: &Path, name: &str, copies: FetchCopies) -> Result<()> {
+    let ctx = crate::resolve::resolve(path)?;
+    let repo = ctx.open()?;
+    if name == oak_core::DEFAULT_BRANCH || repo.get_current_branch_name()?.as_deref() == Some(name)
+    {
+        return Ok(());
+    }
+    let here = repo.get_branch_head(name)?;
+    if here.is_some()
+        && (copies == FetchCopies::Missing || !is_untouched_copy(repo.as_ref(), name)?)
+    {
+        return Ok(());
+    }
+    let Ok(remote) = super::branch::RemoteIdentity::from_repo(repo.as_ref()) else {
+        return Ok(());
+    };
+
+    let rt = tokio::runtime::Runtime::new().map_err(|e| OakError::Http(e.to_string()))?;
+    let there = rt.block_on(super::push::fetch_remote_branch_head(
+        &crate::http::api_client(),
+        &remote.remote_url,
+        &format!("{}/{}", remote.owner, remote.repo_name),
+        name,
+        remote.token.as_deref(),
+    ));
+    match there {
+        // Gone from the server, or never there.
+        Ok(None) => return Ok(()),
+        Ok(there) if there == here => return Ok(()),
+        Ok(Some(_)) => {}
+        Err(error) => {
+            output::warning(&match here {
+                Some(_) => format!(
+                    "Could not check the remote for '{name}', so this uses the copy fetched earlier: {error}"
+                ),
+                None => format!("Could not check the remote for '{name}': {error}"),
+            });
+            return Ok(());
+        }
+    }
+    drop(repo);
+    let lock = WorkdirLock::acquire(&ctx.oak_dir)?;
+    output::with_narration_on_stderr(|| fetch_remote_branch(&ctx, &lock, name)).map(|_| ())
 }
 
 /// What branch creation did: the `main` the new branch started from, with

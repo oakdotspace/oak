@@ -2281,7 +2281,8 @@ pub(super) struct DiffArgs {
     /// select the diff endpoints: `oak diff <branch>` shows the
     /// branch's contribution checkout-free, `oak diff <commit>` compares
     /// it to the working tree, `oak diff <rev> <rev>` diffs two
-    /// revisions. Remaining arguments (or everything after `--`) limit
+    /// revisions. `oak diff main` is `oak diff --branch`. A branch that
+    /// is only on the server is fetched. Remaining arguments (or everything after `--`) limit
     /// the diff to those files or directories
     pub(super) paths: Vec<PathBuf>,
 

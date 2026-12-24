@@ -69,7 +69,7 @@ oak logout [-r URL]
 oak whoami [-r URL] [--json]
 ```
 
-`oak login` signs in through your browser, with a password or GitHub (or prints a URL and asks for a one-time code when there's no browser) and saves a token in `~/.config/oak/credentials`. `whoami` prints the signed-in username, and this machine's device fingerprint when it has one; with `OAK_API_KEY` set it asks the server whose key it is. `logout` removes the saved token and ends it on the server, and removes the key the current checkout stored for that server; it never revokes an API key. See [Install and sign in](install.md).
+`oak login` signs in through your browser, with a password or GitHub (or prints a URL and asks for a one-time code when there's no browser) and saves a token in `~/.config/oak/credentials`. `whoami` prints the signed-in username, and this machine's device fingerprint when it has one; with `OAK_API_KEY` set it asks the server whose key it is, and what an agent's key is limited to. `logout` removes the saved token and ends it on the server, and removes the key the current checkout stored for that server; it never revokes an API key. See [Install and sign in](install.md).
 
 ### oak auth status / oak auth key
 
@@ -80,7 +80,7 @@ oak auth key create NAME [--read-only] [--only-repo OWNER/NAME] [--org ORG [--gr
 oak auth key rm ID [--json]
 ```
 
-`oak auth status` shows which credential the CLI would use (`OAK_API_KEY`, the checkout's key, or your login) and who the server says it belongs to. It never prints the secret.
+`oak auth status` shows which credential the CLI would use (`OAK_API_KEY`, the checkout's key, or your login) who the server says it belongs to, and what an agent's key is limited to. It never prints the secret.
 
 `oak auth key` lists, makes and revokes your API keys. `create` prints the new key once, alone on stdout, so it can go straight into a secret store. `--read-only` makes a key that can't change anything, `--only-repo` confines it to one repository, and `--expires` makes it stop working after that many days. `--org` with `--group` gives the key a grant: it then works only in that organization's repos and reaches only what those groups reach, never your own access. Use that for a key you hand to an agent. `rm` (or `revoke`) takes the key's id from `list`.
 
@@ -143,7 +143,7 @@ Show modified, added, and deleted files. `--short` / `--porcelain` print Git-com
 oak diff [REV [REV]] [PATHS...] [options]
 ```
 
-Show changes. With no revision: the working tree against your last checkpoint. One branch name: what that branch contributes, no checkout needed. One commit: that commit against the working tree. Two revisions: between them. A commit is a hash, a unique prefix, `HEAD`, or `HEAD~N` for the Nth one before it. On a terminal, opens the full-screen viewer.
+Show changes. With no revision: the working tree against your last checkpoint. One branch name: what that branch contributes, no checkout needed; a branch that's only on the server is fetched. `main`: this branch against `main`, the same as `--branch`. One commit: that commit against the working tree. Two revisions: between them. A commit is a hash, a unique prefix, `HEAD`, or `HEAD~N` for the Nth one before it. On a terminal, opens the full-screen viewer.
 
 | Flag | Effect |
 |---|---|

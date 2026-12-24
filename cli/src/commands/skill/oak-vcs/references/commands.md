@@ -75,7 +75,7 @@ Inspect/resolve `oak pull` conflicts: `status [--json]`, `show --json`, `take PA
 
 ### oak branch [list|show|diff|review|wait|triage|rename] [--json]
 - bare / `list` (`--show-current` prints current name), `show NAME`.
-- `diff NAME [--json --hunks]` — checkout-free branch diff (`patch_omitted_reason` explains omissions).
+- `diff NAME [--json --hunks]` — checkout-free branch diff, fetching a branch that is only on the server; `diff main` is `diff --branch` (`patch_omitted_reason` explains omissions).
 - `review NAME [--merge-preview] [--json]` — checkout-free review evidence (`--merge-preview` adds local uncertified prediction).
 - `triage [--against main] [--status closed|all] [--only BUCKET] [--limit N] [--analysis-depth D]` — batch analysis (always JSON).
 - `rename OLD NEW` — here and on the server; other checkouts follow on their next pull.
@@ -183,8 +183,8 @@ Refresh local `main` only; never touches working tree (`kind: fetch`, `head_befo
 
 ## Account & repos
 
-- `oak login` / `logout` / `whoami [-r URL] [--json]` (`remote`, `username`, `device`).
-- `oak auth status [-r URL] [--json]` — active credential source (never secret) and identity.
+- `oak login` / `logout` / `whoami [-r URL] [--json]` (`remote`, `username`, `device`, and `grant` for an agent's key).
+- `oak auth status [-r URL] [--json]` — active credential source (never secret) and identity; `identity.grant` marks an agent's key, which can't merge.
 - `oak auth key list|create NAME|rm ID [--json]` — your API keys. `create` prints the secret once, alone on stdout; `--read-only`, `--only-repo ORG/REPO`, `--expires DAYS`, `--org ORG --group G` (a grant: the key reaches only those groups, for agents).
 - `oak org list|show|create|set|members|role|audit [--org ORG] [--json]` — the org itself. `oak org agent list|create|disable|enable|delete|keys|key-create|key-rm` — org agents and their keys (`key-create` prints the secret once).
 - `oak repo list [--org ORG] [--limit N] [-r URL] [--json]` — visible repos (`owner`, `name`, `full_name`).

@@ -4262,13 +4262,18 @@ fn merge_dry_run_json_carries_four_tree_merge_safety_verdict() {
         "an uncertified dry-run must exit 7 so automation can tell it from certified-safe (0)\nstderr:\n{}",
         stderr(&out)
     );
-    assert!(
-        stderr(&out).contains("could not be certified") && stderr(&out).contains("oak fetch"),
-        "stderr must state certification was not possible and how to fix it: {}",
-        stderr(&out)
-    );
     let dry_run: Value =
         serde_json::from_str(&stdout(&out)).expect("dry-run still prints its JSON before exiting");
+    let message = dry_run["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("could not be certified") && message.contains("oak fetch"),
+        "the error must state certification was not possible and how to fix it: {message}"
+    );
+    assert!(
+        !stderr(&out).contains("could not be certified"),
+        "the document already holds the error: {}",
+        stderr(&out)
+    );
     assert_eq!(dry_run["error"]["code"], "merge_prediction_uncertified");
     assert_eq!(dry_run["clean"], true);
     assert_eq!(dry_run["invariant_violations"], serde_json::json!([]));
@@ -4390,19 +4395,18 @@ fn merge_dry_run_json_exits_uncertified_when_no_prediction_ran_at_all() {
         stdout(&out),
         stderr(&out)
     );
-    assert!(
-        stderr(&out).contains("prediction_unavailable")
-            && stderr(&out).contains("could not be certified")
-            && stderr(&out).contains("oak fetch"),
-        "stderr must name the cause and the fix: {}",
-        stderr(&out)
-    );
-
     // stdout is still exactly one JSON document — the payload, printed
     // before the non-zero exit, with no error envelope appended.
     let dry_run: Value = serde_json::from_str(&stdout(&out))
         .expect("dry-run prints its JSON payload before exiting non-zero");
     assert_eq!(dry_run["prediction_available"], false);
+    let message = dry_run["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("prediction_unavailable")
+            && message.contains("could not be certified")
+            && message.contains("oak fetch"),
+        "the error must name the cause and the fix: {message}"
+    );
     assert_eq!(dry_run["clean"], Value::Null);
     // The failing verdict is reported IN that one document: the same
     // `error` body an envelope would carry, so a non-zero exit always has
@@ -4427,9 +4431,8 @@ fn merge_dry_run_json_exits_uncertified_when_no_prediction_ran_at_all() {
         "an uncertified prediction never recommends the merge itself"
     );
     assert!(
-        stderr(&out).contains(&format!("oak merge --dry-run {branch} --json")),
-        "the hint must be a complete command: {}",
-        stderr(&out)
+        message.contains(&format!("oak merge --dry-run {branch} --json")),
+        "the hint must be a complete command: {message}"
     );
     assert!(
         dry_run["merge_safety"].is_null(),
@@ -5631,11 +5634,15 @@ fn local_branch_not_found_recommends_exact_remote_variant_when_remote_configured
                 "--json",
                 "--merge-preview",
             ],
-            "oak branch show remote-only --remote --json",
+            "oak branch list --remote --json",
         ),
         (
             vec!["branch", "diff", "remote-only", "--json"],
-            "oak branch show remote-only --remote --json",
+            "oak branch list --remote --json",
+        ),
+        (
+            vec!["merge", "remote-only", "--json"],
+            "oak branch list --remote --json",
         ),
         (
             vec!["branch", "show", "remote-only", "--json"],

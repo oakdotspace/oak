@@ -47,7 +47,7 @@ pub use diff::{
 };
 pub use error::{
     CommitPhaseError, DescriptionStaleState, ErrorCode, ExitCode, FinishBlocker, FinishPhaseError,
-    FinishPreflightError, OakError, OakErrorKind, Result, WorktreeTransition,
+    FinishPreflightError, MergeRefusal, OakError, OakErrorKind, Result, WorktreeTransition,
 };
 pub use hash::{hash_bytes, hash_string, Hash, HashKind};
 pub use hash_format::HashFormat;
@@ -1520,6 +1520,10 @@ pub enum MetadataKey {
     /// The encrypted paths the server lists for this reader, with their key
     /// lists ([`crypt::EncryptedPaths`] as JSON). Absent means none.
     EncryptedPaths,
+    /// Branches fetched from the remote by name, each with the head fetched
+    /// (a JSON object). While a branch's local head is still that one, nothing
+    /// was committed to it here and the copy may be replaced by a newer one.
+    FetchedBranches,
 }
 
 impl MetadataKey {
@@ -1545,6 +1549,7 @@ impl MetadataKey {
             MetadataKey::KnownLostBlobs => "known_lost_blobs",
             MetadataKey::ParentSyncDeferred => "parent_sync_deferred",
             MetadataKey::EncryptedPaths => "encrypted_paths",
+            MetadataKey::FetchedBranches => "fetched_branches",
         }
     }
 }

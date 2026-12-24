@@ -468,9 +468,7 @@ pub fn branch_diff_json(
     let ancestry = ancestry_diagnostic(repo.as_ref(), &comparison)?;
     let mut caveats = comparison.caveats.clone();
     caveats.extend(computed.extra_caveats);
-    caveats.push(
-        "No remote fetch was performed; remote main or branch state may be newer.".to_string(),
-    );
+    caveats.push("Main is as this checkout last fetched it; the remote may be newer.".to_string());
 
     let mut recommended_next_commands = branch_diff_recommendations(branch, against, diff_mode);
     if hunks_truncated {
@@ -533,8 +531,8 @@ pub fn branch_review_json(
     validate_changed_files_window(changed_files_limit)?;
     let ctx = crate::resolve::resolve(path)?;
     let repo = ctx.open()?;
-    // A local review is read-only: it makes no request for main and never
-    // advances the local ref. It reports main as on record, which never
+    // A local review makes no request for main and never advances its local
+    // ref. It reports main as on record, which never
     // certifies; `oak merge --dry-run` and `--remote` review verify.
     let target = remote_head::on_record(repo.as_ref())?;
     let comparison = branch_comparison(repo.as_ref(), branch, against)?;
@@ -605,8 +603,8 @@ pub fn branch_review_json(
     let mut caveats = comparison.caveats.clone();
     caveats.extend(tree_evidence.extra_caveats.clone());
     caveats.push(match cached_main_checked_at {
-        Some(checked) => format!("This review uses cached main checked against the remote at Unix time {checked}; this review did not fetch, and remote branch state may be newer."),
-        None => "No remote fetch was performed; remote main or branch state may be newer.".to_string(),
+        Some(checked) => format!("This review uses cached main checked against the remote at Unix time {checked}; this review did not fetch main, which may have moved since."),
+        None => "Main is as this checkout last fetched it; the remote may be newer.".to_string(),
     });
     if dirty_merge_withheld {
         caveats.push(
@@ -964,7 +962,7 @@ pub(crate) fn endpoint_diff_json(
         hunks::attach_line_numbers(&mut changed_files);
     }
     let mut caveats = caveats;
-    caveats.push("No remote fetch was performed; local branch state may be behind.".to_string());
+    caveats.push("Main, and any branch with commits made here, are as this checkout has them; the remote may be newer.".to_string());
 
     let conflict_file_count = conflict_paths.len();
     let mut recommended_next_commands = vec![format!("{stub} --print"), format!("{stub} --stat")];
@@ -1750,6 +1748,9 @@ pub fn merge_preview_branch_json(
             .get_current_branch_name()?
             .ok_or_else(|| OakError::BranchNotFound("no current branch set".to_string()))?,
     };
+    if branch_name == DEFAULT_BRANCH {
+        return Err(crate::commands::merge::merge_main_refusal());
+    }
     // The head request is made only when its answer is used: a branch
     // without a parent has no `main` target to verify.
     let targets_main = repo
@@ -1791,6 +1792,15 @@ pub fn merge_preview_branch_json(
                 changes.len()
             ));
         }
+    }
+    let described = repo
+        .get_branch(&branch_name)?
+        .and_then(|branch| branch.description)
+        .is_some_and(|text| !text.trim().is_empty());
+    if !described && repo.count_commits_for_branch(&branch_name)? > 0 {
+        preview.caveats.push(format!(
+            "'{branch_name}' has no description here, so its commit on main would be titled '{branch_name}'. Set one with `oak desc` before merging."
+        ));
     }
     let violations = preview.invariant_violations.clone().unwrap_or_default();
     // Fail closed: a claimed prediction with no merge_safety block at all
@@ -1928,6 +1938,24 @@ pub(crate) fn merge_preview_for_branch_from(
     };
     let branch_commit_count = repo.count_commits_for_branch(branch)?;
     let comparison = branch_comparison(repo, branch, parent.as_deref().unwrap_or(DEFAULT_BRANCH))?;
+    // The remote just answered that its main has no commits.
+    let main_is_empty = matches!(
+        target_origin,
+        merge_safety::TargetDataOrigin::LiveFetched { head: None, .. }
+    );
+    if main_is_empty
+        && parent_head.is_none()
+        && branch_head.is_some()
+        && comparison.branch_snapshot_available
+    {
+        return first_merge_preview(
+            repo,
+            branch,
+            branch_head,
+            &comparison,
+            "The remote's main has no commits, so this is the first merge onto it.",
+        );
+    }
     merge_preview_from_evidence(
         repo,
         branch,
@@ -1975,38 +2003,13 @@ fn merge_preview_for_remote_branch_with_content(
         && comparison.comparison_snapshot_available
         && remote_content::snapshot_content_verified(repo, &comparison)?
     {
-        let files =
-            tree_diff_evidence(repo, &comparison, &source.name, &target.name)?.changed_files;
-        let mut preview = unavailable_merge_preview(
+        return first_merge_preview(
+            repo,
             &source.name,
-            source.parent.clone(),
             source.head.clone(),
-            None,
             &comparison,
-            "target initialization",
-            Vec::new(),
+            "The remote explicitly identified an open headless initialization target; the source snapshot and bytes were verified. No fork commit exists.",
         );
-        preview.prediction_available = true;
-        preview.prediction_method = "verified_target_initialization";
-        preview.clean = Some(true);
-        preview.target_risk = TargetRisk::None;
-        preview.changed_file_count = Some(files.len());
-        preview.changed_files = files;
-        preview.invariant_violations = Some(Vec::new());
-        preview.merge_would_succeed = Some(true);
-        preview.merge_safety = Some(merge_safety::MergeSafetyJson {
-            assessment_kind: "target_initialization", certified: true, verdict: "safe", uncertified_cause: None,
-            target_head_source: "live_remote_fetch", assessed_target: target.name.clone(),
-            fetched_target: Some(target.name.clone()), fetched_target_head: None,
-            fork_base_commit: None, branch_head: source.head.as_ref().map(ToString::to_string), target_head: None,
-            target_head_observed_at: None,
-            invariant_violation_count: 0, invariant_violations_sample: Vec::new(), overlap_count: 0,
-            overlap_paths_sample: Vec::new(), reasons: vec!["The remote explicitly identified an open headless initialization target; the source snapshot and bytes were verified. No fork commit exists.".into()],
-        });
-        preview.caveats = vec!["Point-in-time initialization preview from a live target-state receipt. Publication still checks the current source and target under the server writer lock.".into()];
-        preview.recommended_next_commands =
-            merge_next_commands(&source.name, false, MergeReadiness::Clean);
-        return Ok(preview);
     }
     merge_preview_from_evidence(
         repo,
@@ -2022,6 +2025,68 @@ fn merge_preview_for_remote_branch_with_content(
         },
         content,
     )
+}
+
+/// The preview of a repository's first merge: the remote's `main` has no
+/// commits, so every file of the branch is added and nothing can conflict.
+/// `evidence` says how that is known.
+fn first_merge_preview(
+    repo: &dyn Repository,
+    branch: &str,
+    branch_head: Option<Hash>,
+    comparison: &BranchComparison,
+    evidence: &str,
+) -> Result<MergePreviewJson> {
+    let files = tree_diff_evidence(repo, comparison, branch, DEFAULT_BRANCH)?.changed_files;
+    let lands = !files.is_empty();
+    let head = branch_head.as_ref().map(ToString::to_string);
+    let mut preview = unavailable_merge_preview(
+        branch,
+        Some(DEFAULT_BRANCH.to_string()),
+        branch_head,
+        None,
+        comparison,
+        "target initialization",
+        Vec::new(),
+    );
+    preview.prediction_available = true;
+    preview.prediction_method = "verified_target_initialization";
+    preview.clean = Some(true);
+    preview.target_risk = TargetRisk::None;
+    preview.changed_file_count = Some(files.len());
+    preview.changed_files = files;
+    preview.invariant_violations = Some(Vec::new());
+    preview.merge_would_succeed = Some(lands);
+    preview.merge_safety = Some(merge_safety::MergeSafetyJson {
+        assessment_kind: "target_initialization",
+        certified: true,
+        verdict: "safe",
+        uncertified_cause: None,
+        target_head_source: "live_remote_fetch",
+        assessed_target: DEFAULT_BRANCH.to_string(),
+        fetched_target: Some(DEFAULT_BRANCH.to_string()),
+        fetched_target_head: None,
+        fork_base_commit: None,
+        branch_head: head,
+        target_head: None,
+        target_head_observed_at: None,
+        invariant_violation_count: 0,
+        invariant_violations_sample: Vec::new(),
+        overlap_count: 0,
+        overlap_paths_sample: Vec::new(),
+        reasons: vec![evidence.to_string()],
+    });
+    preview.caveats = vec!["Point-in-time initialization preview from a live target-state receipt. Publication still checks the current source and target under the server writer lock.".into()];
+    preview.recommended_next_commands = merge_next_commands(
+        branch,
+        false,
+        if lands {
+            MergeReadiness::Clean
+        } else {
+            MergeReadiness::NothingToMerge
+        },
+    );
+    Ok(preview)
 }
 
 /// Conflict preview over explicit evidence. Remote callers supply the heads
@@ -2041,7 +2106,7 @@ fn merge_preview_from_evidence(
     let branch_manifest_result = manifest_for_head(repo, branch_head.as_ref());
     let mut caveats = comparison.caveats.clone();
     caveats.push(match target_origin {
-        merge_safety::TargetDataOrigin::LocalOnly => "No remote fetch was performed; conflict prediction uses only local commits, manifests, and blobs.".to_string(),
+        merge_safety::TargetDataOrigin::LocalOnly => "Main was not checked against the remote; conflict prediction uses only local commits, manifests, and blobs.".to_string(),
         merge_safety::TargetDataOrigin::VerificationFailed { error } => format!("The target head could not be verified against the remote ({error}); conflict prediction uses only local commits, manifests, and blobs, and the target may have moved."),
         merge_safety::TargetDataOrigin::LiveFetched { .. } => "Conflict prediction uses the pinned immutable cache from the preceding remote fetch; it performs no additional fetch.".to_string(),
     });

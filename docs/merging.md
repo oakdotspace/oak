@@ -23,13 +23,13 @@ What each step is for:
 - **`oak merge --dry-run`** predicts the merge without pushing or touching files. It checks `main`'s head on the server first, so the prediction is for the `main` the merge would land on; `--offline` skips that and says the prediction is uncertified.
 - **`oak merge`** asks the server to squash the branch onto `main` and close it.
 
-Merging the branch you're on moves you to a fresh branch on the new `main`. You can also merge a branch you aren't on: `oak merge fix-login-redirect`. That leaves your checkout as it was: same branch, same files, same uncommitted edits. On oak.space, a branch's page has a Merge button, and the Branches list has Merge selected for landing several branches at once.
+Merging the branch you're on moves you to a fresh branch on the new `main`. You can also merge a branch you aren't on: `oak merge fix-login-redirect`. If it's only on the server, it is fetched first. Merging it leaves your checkout as it was: same branch, same files, same uncommitted edits. On oak.space, a branch's page has a Merge button, and the Branches list has Merge selected for landing several branches at once.
 
 ## What lands on main
 
 One commit:
 
-- **Message:** the branch description (or the branch name, if it has none).
+- **Message:** the branch description, or the branch name if it has none. `oak merge` asks for a description on a terminal, and otherwise prints a warning and merges.
 - **Contents:** the branch's final tree, merged with `main`.
 - **Ancestry:** the squash commit points at the branch's last checkpoint (`merge_parent_hash`), so the branch's own history stays reachable.
 
@@ -92,5 +92,8 @@ Open the commit on oak.space and press Revert: Oak lands a new commit on `main` 
 |---|---|---|
 | Conflicts (409 with `conflict_paths`) | The branch and `main` changed the same lines. | `oak pull`, resolve, push, merge again. |
 | `main_moved` / `branch_moved` (409, retryable) | Someone landed on `main`, or pushed to the branch, during the merge. Nothing was merged. | Retry. |
+| "Nothing to merge" | The branch has no changes from `main`. | Commit something, or leave it. |
+| "This key can push but not merge" | You're using an [agent key](api-keys.md). | `oak push`, then `oak ready`, and a person merges. |
+| "the server has commits on ... that aren't here" | Someone pushed to a branch you aren't on since you fetched it. Nothing was merged. | `oak diff <name>` fetches and shows them; then merge again. |
 | "already closed" (400) | The branch was already merged or closed. | Check `oak branch show <name> --remote`. |
 | "Repository isn't linked to an organization yet" | The repo has never been pushed. | `oak push --repo <org>/<name>` first. |

@@ -2,7 +2,10 @@
 
 use std::path::Path;
 
-use oak_core::{BranchStatus, Hash, MetadataKey, OakError, Repository, Result, SqliteRepository};
+use oak_core::push_refusal::PushRefusal;
+use oak_core::{
+    BranchStatus, Hash, MergeRefusal, MetadataKey, OakError, Repository, Result, SqliteRepository,
+};
 use serde::{Deserialize, Serialize};
 
 use super::reconcile::{
@@ -124,6 +127,21 @@ struct MergeSuccessJson<'a> {
     /// The ownership boundaries the merged branch touched. Absent when the repo has no boundaries.
     #[serde(skip_serializing_if = "Option::is_none")]
     impact: Option<access::ImpactJson>,
+    recommended_next_commands: Vec<String>,
+}
+
+/// What is left to do once the branch is on main. The checkout is on a fresh
+/// branch and ready for the next task; a worktree made for the merged one can
+/// go.
+fn after_merge_commands(root: &Path) -> Vec<String> {
+    if !commands::worktree::is_worktree(root) {
+        return Vec::new();
+    }
+    let quoted = |path: &Path| output::shell_quote(&path.display().to_string());
+    vec![
+        format!("cd {}", quoted(&commands::worktree::home_checkout(root))),
+        format!("oak worktree remove {}", quoted(root)),
+    ]
 }
 
 fn is_false(value: &bool) -> bool {
@@ -278,6 +296,7 @@ pub(crate) async fn merge_to_main_with_reply(
         }
     };
     let status = reply.status;
+    let on_branch = repo.get_current_branch_name()?.as_deref() == Some(branch_name);
     if status == reqwest::StatusCode::PRECONDITION_FAILED {
         // A refusal, not an ambiguous mutation outcome. Never render the
         // remote body: proxies and custom servers
@@ -332,7 +351,12 @@ pub(crate) async fn merge_to_main_with_reply(
             output::item(&format!("To wait for it: {wait}"));
             return Ok(());
         }
-        return Err(server_merge_conflict_error(branch_name, &body));
+        return Err(server_merge_conflict_error(
+            branch_name,
+            &body,
+            on_branch,
+            path_known_here(repo, branch_name),
+        ));
     }
     if status == reqwest::StatusCode::UNAUTHORIZED {
         return Err(OakError::AuthRequired {
@@ -353,7 +377,12 @@ pub(crate) async fn merge_to_main_with_reply(
         {
             return recover_already_closed_branch(lock, repo, root, branch_name, json).await;
         }
-        if let Some(reason) = push::known_refusal(body.as_bytes(), std::iter::empty()) {
+        if let Some(refused) = merge_refusal(body.as_bytes(), branch_name, on_branch) {
+            return Err(refused);
+        }
+        let changed = access::branch_changed_paths(repo, root).unwrap_or_default();
+        let changed = changed.iter().map(String::as_str).filter(|_| on_branch);
+        if let Some(reason) = push::known_refusal(body.as_bytes(), changed) {
             return Err(OakError::Server(format!(
                 "Merge publication was rejected with {status}: {reason}"
             )));
@@ -480,6 +509,11 @@ pub(crate) async fn merge_to_main_with_reply(
             parent_hash: merged.parent_hash.as_deref(),
             merge_parent_hash: merged.merge_parent_hash.as_deref(),
             impact,
+            recommended_next_commands: if new_branch_name.is_some() {
+                after_merge_commands(root)
+            } else {
+                Vec::new()
+            },
         })?;
     }
 
@@ -645,6 +679,7 @@ pub(super) async fn recover_already_closed_branch(
                 parent_hash: None,
                 merge_parent_hash: None,
                 impact: None,
+                recommended_next_commands: after_merge_commands(root),
             })?;
         } else {
             output::success(&format!(
@@ -689,6 +724,7 @@ pub(super) async fn recover_already_closed_branch(
                     parent_hash: None,
                     merge_parent_hash: None,
                     impact: None,
+                    recommended_next_commands: after_merge_commands(root),
                 })?;
             } else {
                 print_remote_merge_reconcile(&reconciled);
@@ -724,24 +760,77 @@ pub(super) async fn recover_already_closed_branch(
             parent_hash: None,
             merge_parent_hash: None,
             impact: None,
+            recommended_next_commands: after_merge_commands(root),
         })?;
     }
     Ok(())
 }
 
-/// Render a server-side squash-merge conflict (HTTP 409) with its bounded
-/// conflict count and safe recovery advice. The server lists paths in its
-/// error message ("… on both branches: a, b"); a structured
-/// `conflict_paths` field wins when present. Remote path strings are not
-/// echoed because this response is not independently verified against local
-/// content.
+/// The refusal of a merge the server gave a reason for, when it has its own
+/// next step: a key that can't merge, or nothing to merge. Read from the
+/// known reasons only ([`PushRefusal`]), and said in our own words.
+/// `on_branch`: the checkout is on `branch`.
+pub(crate) fn merge_refusal(body: &[u8], branch: &str, on_branch: bool) -> Option<OakError> {
+    let body: serde_json::Value = serde_json::from_slice(body).ok()?;
+    match PushRefusal::from_message(body.get("error")?.as_str()?)? {
+        PushRefusal::GrantedKey { .. } | PushRefusal::OrgAgentKey { .. } => {}
+        PushRefusal::MissingScope { scope, .. } if scope == "merge" => {}
+        PushRefusal::NothingToMerge { .. } | PushRefusal::NoCommitsToMerge { .. } => {
+            return Some(OakError::MergeRefused {
+                reason: MergeRefusal::NothingToMerge,
+                message: format!(
+                    "Nothing to merge: '{branch}' has no changes from main. \
+                     Commit some with `oak commit` first."
+                ),
+                paths: Vec::new(),
+                next_commands: vec!["oak status --json".to_string()],
+            });
+        }
+        _ => return None,
+    }
+    // The other branch is on the server already.
+    let (how, next_commands) = if on_branch {
+        (
+            "run `oak push`, then `oak ready`".to_string(),
+            vec![
+                "oak push --json".to_string(),
+                "oak ready --json".to_string(),
+            ],
+        )
+    } else {
+        let ready = format!("oak ready {}", output::shell_quote(branch));
+        (format!("run `{ready}`"), vec![format!("{ready} --json")])
+    };
+    Some(OakError::MergeRefused {
+        reason: MergeRefusal::KeyCannotMerge,
+        message: format!(
+            "This key can push but not merge, so '{branch}' was not merged. \
+             To leave it for a person to merge, {how}."
+        ),
+        paths: Vec::new(),
+        next_commands,
+    })
+}
+
+/// A squash merge the server refused over its state (HTTP 409): a conflict,
+/// or `main` or the branch moving meanwhile. The server lists a conflict's
+/// paths in `conflict_paths`, or in its message ("… on both branches: a, b").
+/// Only a path `known` here is repeated, since the rest of the response isn't
+/// checked against anything local.
 /// Anything that doesn't match the server's envelope (a proxy error page,
 /// an older server) falls back to status-only rendering so arbitrary remote
 /// text cannot disclose private diagnostics.
-pub(super) fn server_merge_conflict_error(branch_name: &str, body: &str) -> OakError {
+pub(super) fn server_merge_conflict_error(
+    branch_name: &str,
+    body: &str,
+    on_branch: bool,
+    known: impl Fn(&str) -> bool,
+) -> OakError {
     #[derive(serde::Deserialize)]
     struct ConflictBody {
         error: String,
+        #[serde(default)]
+        code: Option<String>,
         #[serde(default)]
         conflict_paths: Vec<String>,
     }
@@ -760,17 +849,66 @@ pub(super) fn server_merge_conflict_error(branch_name: &str, body: &str) -> OakE
         parsed.conflict_paths
     };
     if paths.is_empty() {
-        return OakError::Server("Merge failed: HTTP 409 Conflict".to_string());
+        let moved = match parsed.code.as_deref() {
+            Some("main_moved") => "main",
+            Some("branch_moved") => branch_name,
+            _ => return OakError::Server("Merge failed: HTTP 409 Conflict".to_string()),
+        };
+        return OakError::Server(format!(
+            "'{moved}' got new commits while this was merging, and nothing was merged. \
+             Run the merge again"
+        ));
     }
 
-    output::warning(&format!(
-        "Merge conflict: {} file(s) changed on both '{branch_name}' and main",
-        paths.len()
-    ));
-    output::info("Run 'oak pull' to merge main into this branch and resolve the conflicts,");
-    output::info("then run 'oak merge' again.");
+    let count = paths.len();
+    let paths: Vec<String> = paths.into_iter().filter(|path| known(path)).collect();
+    let named = if paths.is_empty() {
+        String::new()
+    } else {
+        format!(
+            ": {}",
+            super::super::merge_safety::bounded_path_list(&paths)
+        )
+    };
+    let mut next_commands = vec![
+        "oak pull --json".to_string(),
+        "oak conflict status --json".to_string(),
+        "oak pull --continue".to_string(),
+        "oak merge --json".to_string(),
+    ];
+    let switch = if on_branch {
+        String::new()
+    } else {
+        let switch = format!("oak switch {}", output::shell_quote(branch_name));
+        next_commands.insert(0, switch.clone());
+        format!("`{switch}`, then ")
+    };
+    OakError::MergeRefused {
+        reason: MergeRefusal::Conflicts,
+        message: format!(
+            "Merge conflict: '{branch_name}' and main both changed {count} file(s){named}. \
+             Nothing was merged. Run {switch}`oak pull` to merge main into the branch and \
+             resolve them, then `oak merge` again."
+        ),
+        paths,
+        next_commands,
+    }
+}
 
-    OakError::MergeConflict(paths.len())
+/// Whether `branch`'s snapshot or main's, as stored here, has the path.
+fn path_known_here(repo: &dyn Repository, branch: &str) -> impl Fn(&str) -> bool {
+    let snapshots: Vec<_> = [branch, oak_core::DEFAULT_BRANCH]
+        .into_iter()
+        .filter_map(|name| {
+            let head = repo.get_branch_head(name).ok()??;
+            commands::review::manifest_for_head(repo, Some(&head)).ok()
+        })
+        .collect();
+    move |path| {
+        snapshots
+            .iter()
+            .any(|manifest| manifest.entries.iter().any(|entry| entry.path == path))
+    }
 }
 
 /// Reconstruct `main`'s new HEAD locally from a merge response, without

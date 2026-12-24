@@ -188,6 +188,16 @@ pub enum OakError {
         next_commands: Vec<String>,
     },
 
+    /// `oak merge` landed nothing, for a reason with its own next step.
+    /// `paths`: the conflicting files, for [`MergeRefusal::Conflicts`].
+    #[error("{message}")]
+    MergeRefused {
+        reason: MergeRefusal,
+        message: String,
+        paths: Vec<String>,
+        next_commands: Vec<String>,
+    },
+
     /// A remote content-integrity proof ran out of budget before it could
     /// conclude. This is neither proof of health nor evidence of missing
     /// content; callers must not treat it as either.
@@ -500,6 +510,7 @@ closed_vocabulary! {
         RepoLocked => "repo_locked",
         NoCommits => "no_commits",
         NoEdits => "no_edits",
+        NothingToMerge => "nothing_to_merge",
         BranchNotFound => "branch_not_found",
         BranchAlreadyExists => "branch_already_exists",
         BranchClosed => "branch_closed",
@@ -587,6 +598,21 @@ closed_vocabulary! {
         RemoteUnverified => "remote_unverified",
         LocalChanged => "local_changed",
     }
+}
+
+/// Why `oak merge` landed nothing ([`OakError::MergeRefused`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MergeRefusal {
+    /// The branch and `main` changed the same lines.
+    Conflicts,
+    /// The branch changes nothing on `main`.
+    NothingToMerge,
+    /// The credential is a key that can push but not merge.
+    KeyCannotMerge,
+    /// The server has commits on the branch that this checkout doesn't.
+    BranchBehind,
+    /// The branch named is `main`.
+    IntoItself,
 }
 
 /// Which kind of working-tree transition refused with
@@ -746,6 +772,7 @@ closed_vocabulary! {
         MergeConflict => "MergeConflict",
         MergeInvariantViolation => "MergeInvariantViolation",
         MergePredictionUncertified => "MergePredictionUncertified",
+        MergeRefused => "MergeRefused",
         IntegrityInconclusive => "IntegrityInconclusive",
         CloneAdmissionTokenTooLarge => "CloneAdmissionTokenTooLarge",
         IntegrityAdmissionBusy => "IntegrityAdmissionBusy",
@@ -835,6 +862,7 @@ impl OakError {
             OakError::NoVerifiedCommonAncestor { .. } => OakErrorKind::NoVerifiedCommonAncestor,
             OakError::MergeConflict(_) => OakErrorKind::MergeConflict,
             OakError::MergeInvariantViolation { .. } => OakErrorKind::MergeInvariantViolation,
+            OakError::MergeRefused { .. } => OakErrorKind::MergeRefused,
             OakError::MergePredictionUncertified { .. } => OakErrorKind::MergePredictionUncertified,
             OakError::IntegrityInconclusive { .. } => OakErrorKind::IntegrityInconclusive,
             OakError::CloneAdmissionTokenTooLarge { .. } => {

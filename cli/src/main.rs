@@ -132,16 +132,18 @@ fn command_emits_machine_rows(command: &Commands) -> bool {
 /// nothing about the error to stderr — unless a JSON document already
 /// landed on stdout (`output::print_json` records that; a document that
 /// reports a failing verdict embeds this error, see
-/// `output::print_json_with_error`), in which case stdout is left alone and
-/// the error goes to stderr. Otherwise the error goes to stderr. The exit
-/// code, the code, and the advice all come from the one contract mapping
-/// (`oak_cli::contract::classify_in`), given the context gathered here.
+/// `output::print_json_with_error`), in which case stdout is left alone, and
+/// the error goes to stderr unless that document embeds it. Otherwise the
+/// error goes to stderr. The exit code, the code, and the advice all come
+/// from the one contract mapping (`oak_cli::contract::classify_in`), given
+/// the context gathered here.
 fn exit_with_error(
     e: &oak_core::OakError,
     json_mode: bool,
     cwd: Option<&std::path::Path>,
     remote_retry: Option<oak_cli::contract::RemoteRetry>,
 ) -> ! {
+    use oak_cli::contract::NextCommand;
     // The `--remote` form of a branch command is only worth offering where
     // there is a remote to ask.
     let remote_retry = remote_retry.filter(|_| cwd.is_some_and(checkout_has_configured_remote));
@@ -156,12 +158,19 @@ fn exit_with_error(
         .as_ref()
         .filter(|retry| contract.next.first() == Some(&retry.command))
         .map(|retry| retry.command.render());
+    let lists_remote = contract.next.first() == Some(&NextCommand::BranchListRemote);
+    if json_mode && output::error_reported_in_json() {
+        // The document on stdout already carries this error.
+        exit_with_json_envelope(None, code);
+    }
     if json_mode && !output::json_payload_emitted() {
         let mut envelope = output::JsonErrorEnvelope::from_error_in(e, &context, cwd);
         if let Some(command) = &remote_form {
-            envelope.error.message.push_str(&format!(
-                " (not found locally; it may exist only on the remote: `{command}`)"
-            ));
+            envelope.error.message.push_str(&if lists_remote {
+                format!(" (`{command}` lists the branches on the server)")
+            } else {
+                format!(" (not found locally; it may exist only on the remote: `{command}`)")
+            });
         }
         // The envelope IS the error report, and it goes to *stdout*. If
         // stdout was genuinely unwritable the caller received nothing at
@@ -169,7 +178,7 @@ fn exit_with_error(
         // stderr (where a JSON consumer can still see it) and keeps the
         // error's own nonzero code. A vanished pipe reader records nothing
         // and is unaffected.
-        exit_with_json_envelope(&envelope, code);
+        exit_with_json_envelope(Some(&envelope), code);
     }
     // The non-JSON error report itself is stderr-only, so it cannot be lost
     // here. What makes skipping the stdout-health check safe is the exit
@@ -182,6 +191,9 @@ fn exit_with_error(
     // a recorded stdout error here would also print it twice whenever `e`
     // *is* that error, arriving from the epilogue chain.
     match &remote_form {
+        Some(command) if lists_remote => output::error(&format!(
+            "{e} (`{command}` lists the branches on the server)"
+        )),
         Some(command) => output::error(&format!(
             "{e} (not found locally; it may exist only on the remote). Try: {command}"
         )),
@@ -284,12 +296,12 @@ fn exit_with_git_habit(habit: git_habits::Habit, json_mode: bool) -> ! {
     let context = oak_cli::contract::AdviceContext::for_process(None);
     let mut envelope = output::JsonErrorEnvelope::from_error_in(&error, &context, None);
     envelope.error.recommended_next_commands = habit.next.into_iter().collect();
-    exit_with_json_envelope(&envelope, oak_core::ExitCode::Usage.code())
+    exit_with_json_envelope(Some(&envelope), oak_core::ExitCode::Usage.code())
 }
 
 /// Print `envelope` as the command's one JSON document and exit with `code`.
-fn exit_with_json_envelope(envelope: &output::JsonErrorEnvelope, code: i32) -> ! {
-    if let Err(print_err) = output::print_json_error_envelope(envelope) {
+fn exit_with_json_envelope(envelope: Option<&output::JsonErrorEnvelope>, code: i32) -> ! {
+    if let Some(Err(print_err)) = envelope.map(output::print_json_error_envelope) {
         output::error(&print_err.to_string());
     }
     output::exit_process(code)
@@ -406,11 +418,21 @@ fn current_branch_has_description(cwd: &std::path::Path) -> bool {
         .is_some_and(|description| !description.trim().is_empty())
 }
 
-/// For a local (non-`--remote`) `oak branch show|diff|review NAME`, the exact
-/// `--remote` invocation to recommend if NAME turns out not to exist locally
-/// (fb-83), as a typed command.
+/// For a command that names a branch, the one to recommend if NAME turns out
+/// not to exist locally (fb-83): `oak branch show`'s own `--remote` form, or
+/// the server's list for `oak merge` and `oak branch diff|review`.
 fn branch_remote_retry_command(command: &Commands) -> Option<oak_cli::contract::RemoteRetry> {
     use oak_cli::contract::{NextCommand, RemoteRetry};
+    if let Commands::Merge(MergeArgs {
+        branch: Some(branch),
+        ..
+    }) = command
+    {
+        return Some(RemoteRetry {
+            branch: branch.clone(),
+            command: NextCommand::BranchListRemote,
+        });
+    }
     let Commands::Branch(BranchArgs {
         action: Some(action),
         ..
@@ -424,10 +446,10 @@ fn branch_remote_retry_command(command: &Commands) -> Option<oak_cli::contract::
             remote: false,
             ..
         } => (name, NextCommand::BranchShowRemote { name: name.clone() }),
-        // A branch that isn't here can be read from the remote, and
-        // switched to for a diff or review.
+        // These fetch a branch that is only on the server, so a missing one
+        // is misspelled, already merged, or out of reach.
         BranchCommands::Diff { name, .. } | BranchCommands::Review { name, .. } => {
-            (name, NextCommand::BranchShowRemote { name: name.clone() })
+            (name, NextCommand::BranchListRemote)
         }
         _ => return None,
     };
@@ -756,7 +778,7 @@ fn exit_without_a_folder(error: &std::io::Error, json_mode: bool) -> ! {
     if gone {
         envelope.error.recommended_next_commands.extend(go_to);
     }
-    exit_with_json_envelope(&envelope, oak_core::ExitCode::Failure.code())
+    exit_with_json_envelope(Some(&envelope), oak_core::ExitCode::Failure.code())
 }
 
 fn remote_arg_or_env(remote: Option<&str>) -> oak_core::Result<Option<String>> {

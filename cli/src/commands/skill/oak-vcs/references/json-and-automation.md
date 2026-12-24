@@ -36,7 +36,7 @@ Any failing `--json` invocation (including CLI parse errors and commands without
   - `oak pull --json` exit `5` (`conflict_detected` + `conflict_paths`) or any parent-sync failure.
 - **Exceptions without `error`:** exit-code-answering commands (`oak diff --exit-code`, `--check`, `oak doctor file`, multi-branch `oak close --remote`), `oak doctor --json` exit `6`/`8` (`outcome` is the answer), and `oak feedback` (usage `2`, failed request `1`).
 
-Common `error.code` values: `branch_not_found`, `branch_already_exists`, `branch_closed`, `branch_is_server_only` (`oak switch main`), `commit_not_found`, `blob_not_found`, `manifest_not_found`, `group_not_found`, `no_commits`, `no_edits`, `repo_already_exists`, `invalid_hash`, `merge_failed`, `no_sync_in_progress`, `merge_invariant_violation` (5), `merge_prediction_uncertified` (7), `local_commits_not_in_remote_history` (5), `remote_commits_not_in_local_history` (5), `remote_moved`, `restricted_content`, `io_error`, `database_error`, `serialization_error`, `git_error`, `remote_repo_not_found` (6), `remote_repo_already_exists` (6), `auth_required` (6; `oak whoami` with `OAK_API_KEY` queries the server).
+Common `error.code` values: `branch_not_found`, `branch_already_exists`, `branch_closed`, `branch_is_server_only` (`oak switch main`, `oak merge main`), `nothing_to_merge` (1; `oak merge` of a branch with no changes from main), `conflict_detected` (5; from `oak merge`, start with `oak pull --json`), `commit_not_found`, `blob_not_found`, `manifest_not_found`, `group_not_found`, `no_commits`, `no_edits`, `repo_already_exists`, `invalid_hash`, `merge_failed`, `no_sync_in_progress`, `merge_invariant_violation` (5), `merge_prediction_uncertified` (7), `local_commits_not_in_remote_history` (5), `remote_commits_not_in_local_history` (5), `remote_moved`, `restricted_content`, `io_error`, `database_error`, `serialization_error`, `git_error`, `remote_repo_not_found` (6), `remote_repo_already_exists` (6), `auth_required` (6; `oak whoami` with `OAK_API_KEY` queries the server), `auth_denied` (6; from `oak merge`, a key that can push but not merge).
 
 ### Small receipts
 
@@ -50,7 +50,7 @@ All carry `schema_version`, `kind`, operation fields, and `recommended_next_comm
 | `oak pull --continue --json` | `pull_continue` | `branch`, `parent`, `head`, `checkout_branch` |
 | `oak reset [PATH] -f --json` | `reset` | `changed`, `reverted`, `deleted` (≤200 each), `reverted_count`, `deleted_count`, `paths_truncated` |
 | `oak restore [PATHS] -f --json` | `restore` | same as `reset` |
-| `oak whoami --json` | `whoami` | `remote`, `username`, `device` (`name`, `fingerprint`) |
+| `oak whoami --json` | `whoami` | `remote`, `username`, `device` (`name`, `fingerprint`), `grant` (`org`, `groups`; agent keys only) |
 | `oak sparse set\|add\|remove\|disable --json` | `sparse` | `sparse`, `paths` |
 
 `oak status --reconcile --json` reconciles then prints status. `oak reset`/`restore` require `-f` under `--json` (no-op reports `changed: false`). `oak switch --json` requires `NAME` or `-c`.

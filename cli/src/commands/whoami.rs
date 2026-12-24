@@ -11,6 +11,7 @@ use oak_core::{OakError, Result};
 
 use crate::output;
 
+use super::auth_status::KeyGrant;
 use super::credentials::get_username_for_server;
 
 pub async fn run(remote: &str, json: bool) -> Result<()> {
@@ -19,9 +20,12 @@ pub async fn run(remote: &str, json: bool) -> Result<()> {
         .ok()
         .map(|key| key.trim().to_string())
         .filter(|key| !key.is_empty());
-    let username = match env_key {
-        Some(key) => Some(server_username(&remote, &key).await?),
-        None => get_username_for_server(&remote),
+    let (username, grant) = match env_key {
+        Some(key) => {
+            let who = server_identity(&remote, &key).await?;
+            (Some(who.username), who.grant)
+        }
+        None => (get_username_for_server(&remote), None),
     };
     // This machine's device identity, when it has one.
     let device = crate::crypt_state::device()
@@ -29,19 +33,28 @@ pub async fn run(remote: &str, json: bool) -> Result<()> {
         .flatten()
         .map(|device| device.public().clone());
     match username {
-        Some(username) if json => output::print_json(&serde_json::json!({
-            "schema_version": 1,
-            "kind": "whoami",
-            "remote": crate::http::redact_url_userinfo(&remote),
-            "username": username,
-            "device": device.map(|device| serde_json::json!({
-                "name": device.name,
-                "fingerprint": device.fingerprint(),
-            })),
-        })),
+        Some(username) if json => {
+            let mut receipt = serde_json::json!({
+                "schema_version": 1,
+                "kind": "whoami",
+                "remote": crate::http::redact_url_userinfo(&remote),
+                "username": username,
+                "device": device.map(|device| serde_json::json!({
+                    "name": device.name,
+                    "fingerprint": device.fingerprint(),
+                })),
+            });
+            if let Some(grant) = grant {
+                receipt["grant"] = serde_json::json!(grant);
+            }
+            output::print_json(&receipt)
+        }
         Some(username) => {
             output::info(&username);
             // Not on stdout, which is the username alone for scripts.
+            if let Some(grant) = grant {
+                eprintln!("{}", grant.describe());
+            }
             if let Some(device) = device {
                 eprintln!(
                     "device {} ({})",
@@ -55,12 +68,15 @@ pub async fn run(remote: &str, json: bool) -> Result<()> {
     }
 }
 
-/// The username the server resolves `key` to.
-async fn server_username(remote: &str, key: &str) -> Result<String> {
-    #[derive(serde::Deserialize)]
-    struct Whoami {
-        username: String,
-    }
+#[derive(serde::Deserialize)]
+struct Whoami {
+    username: String,
+    #[serde(default)]
+    grant: Option<KeyGrant>,
+}
+
+/// Who the server resolves `key` to, and what the key is limited to.
+async fn server_identity(remote: &str, key: &str) -> Result<Whoami> {
     let timeout = crate::http::read_only_probe_timeout();
     let response = crate::http::api_client()
         .get(format!("{remote}/api/whoami"))
@@ -80,7 +96,6 @@ async fn server_username(remote: &str, key: &str) -> Result<String> {
         200 => response
             .json::<Whoami>()
             .await
-            .map(|who| who.username)
             .map_err(|_| OakError::Server("the server's identity reply was unreadable".into())),
         401 | 403 => Err(OakError::AuthRequired {
             remote: remote.to_string(),

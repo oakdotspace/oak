@@ -16,6 +16,18 @@ mod refusal_tests {
         assert_eq!(said("token abc123 is bad", &[]), None);
         assert_eq!(known_refusal(b"<html>no</html>", std::iter::empty()), None);
 
+        let key = PushRefusal::GrantedKey {
+            org: "token abc123".to_string(),
+        };
+        let key = said(&key.message(), &[]).unwrap();
+        assert!(key.contains("This key can read and push"), "{key}");
+        assert!(!key.contains("abc123"), "{key}");
+        let scope = PushRefusal::MissingScope {
+            scope: "abc123".to_string(),
+            held: "read".to_string(),
+        };
+        assert!(!said(&scope.message(), &[]).unwrap().contains("abc123"));
+
         let rule = PushRefusal::PathRestricted {
             path: "secret/key".to_string(),
         }

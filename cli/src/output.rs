@@ -19,6 +19,7 @@ static START: OnceLock<Instant> = OnceLock::new();
 static STRUCTURED_OUTPUT: AtomicBool = AtomicBool::new(false);
 static JSON_PAYLOAD_EMITTED: AtomicBool = AtomicBool::new(false);
 static NARRATION_TO_STDERR: AtomicBool = AtomicBool::new(false);
+static ERROR_REPORTED_IN_JSON: AtomicBool = AtomicBool::new(false);
 
 /// Record that a command already wrote its full JSON payload to stdout.
 ///
@@ -528,6 +529,15 @@ pub fn route_narration_to_stderr() {
     NARRATION_TO_STDERR.store(true, Ordering::Relaxed);
 }
 
+/// Run `work` with its narration on stderr: a step taken on the way to a
+/// command's own output, which keeps stdout to itself.
+pub fn with_narration_on_stderr<T>(work: impl FnOnce() -> T) -> T {
+    let before = NARRATION_TO_STDERR.swap(true, Ordering::Relaxed);
+    let result = work();
+    NARRATION_TO_STDERR.store(before, Ordering::Relaxed);
+    result
+}
+
 /// Internal: write a complete diagnostic line to the capture buffer or to
 /// stderr. Warnings and errors go here rather than [`emit_line`] so they
 /// never interleave with parseable data on stdout — piping `oak log`/`oak
@@ -811,7 +821,18 @@ pub fn print_json_with_error<T: Serialize>(
             .collect();
     }
     let _error_field = JsonAppendix::install("error", &envelope.error)?;
-    print_json(value)
+    print_json(value)?;
+    // A write the reader never got leaves the error unreported.
+    if json_payload_emitted() {
+        ERROR_REPORTED_IN_JSON.store(true, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+/// True once [`print_json_with_error`] put this run's failure on stdout, so
+/// stderr doesn't repeat it.
+pub fn error_reported_in_json() -> bool {
+    ERROR_REPORTED_IN_JSON.load(Ordering::Relaxed)
 }
 
 pub fn print_json_error_envelope(value: &JsonErrorEnvelope) -> oak_core::Result<()> {
@@ -944,6 +965,9 @@ impl JsonErrorEnvelope {
         // Detail blocks: each is a projection of one variant's own fields.
         // They add to the envelope; they never decide code/exit/advice.
         match err {
+            oak_core::OakError::MergeRefused { paths, .. } => {
+                body.conflict_paths = paths.clone();
+            }
             oak_core::OakError::FinishPreflight(details) => {
                 body.finish = Some(FinishErrorJson {
                     phase: "preflight".to_string(),

@@ -53,8 +53,34 @@ pub struct IdentityJson {
     pub username: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+    /// Present when the credential is an agent's key, which can push but not
+    /// merge: what it is limited to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grant: Option<KeyGrant>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+}
+
+/// What an agent's key is limited to, as `GET /api/whoami` answers it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KeyGrant {
+    pub org: String,
+    #[serde(default)]
+    pub groups: Vec<String>,
+}
+
+impl KeyGrant {
+    pub fn describe(&self) -> String {
+        let groups = if self.groups.is_empty() {
+            "no groups".to_string()
+        } else {
+            format!("groups: {}", self.groups.join(", "))
+        };
+        format!(
+            "agent key for {} ({groups}); it can push but not merge",
+            self.org
+        )
+    }
 }
 
 #[derive(Deserialize)]
@@ -62,6 +88,8 @@ struct WhoamiWire {
     username: String,
     #[serde(default)]
     display_name: Option<String>,
+    #[serde(default)]
+    grant: Option<KeyGrant>,
 }
 
 /// Where the credential for `remote` would come from: env, then the
@@ -166,6 +194,7 @@ pub async fn status(remote: &str, remote_source: &str, cwd: &Path) -> Result<Aut
                 http_status: Some(200),
                 username: Some(who.username),
                 display_name: who.display_name,
+                grant: who.grant,
                 detail: None,
             },
             Err(_) => IdentityJson {
@@ -173,6 +202,7 @@ pub async fn status(remote: &str, remote_source: &str, cwd: &Path) -> Result<Aut
                 http_status: Some(200),
                 username: None,
                 display_name: None,
+                grant: None,
                 detail: Some("the server's identity reply was unreadable".to_string()),
             },
         },
@@ -181,6 +211,7 @@ pub async fn status(remote: &str, remote_source: &str, cwd: &Path) -> Result<Aut
             http_status: Some(status),
             username: None,
             display_name: None,
+            grant: None,
             detail: Some(if token.is_some() {
                 "the server rejected the credential".to_string()
             } else {
@@ -192,6 +223,7 @@ pub async fn status(remote: &str, remote_source: &str, cwd: &Path) -> Result<Aut
             http_status: Some(status),
             username: None,
             display_name: None,
+            grant: None,
             detail: Some(format!(
                 "unexpected HTTP {status} from the identity endpoint"
             )),
@@ -201,6 +233,7 @@ pub async fn status(remote: &str, remote_source: &str, cwd: &Path) -> Result<Aut
             http_status: None,
             username: None,
             display_name: None,
+            grant: None,
             detail: Some(reason),
         },
     };
@@ -243,6 +276,9 @@ pub fn print_human(status: &AuthStatusJson) {
     match (&status.identity.username, status.identity.state) {
         (Some(username), _) => output::print_line(&format!("Identity: {username}")),
         (None, state) => output::print_line(&format!("Identity: {state}")),
+    }
+    if let Some(grant) = &status.identity.grant {
+        output::print_line(&format!("Key: {}", grant.describe()));
     }
     for command in &status.recommended_next_commands {
         output::print_line(&format!("Next: {command}"));

@@ -1,14 +1,11 @@
 use std::path::Path;
 
+use oak_core::{Branch, MergeRefusal, OakError, Repository, Result};
 #[cfg(test)]
-use oak_core::{
-    BranchStatus, Hash, Manifest, ManifestEntry, MergeConflict, MetadataKey, Repository,
-};
-use oak_core::{OakError, Result};
+use oak_core::{BranchStatus, Hash, Manifest, ManifestEntry, MergeConflict, MetadataKey};
 #[cfg(test)]
 use std::fs;
 
-#[cfg(test)]
 use crate::output;
 use crate::workdir_lock::WorkdirLock;
 
@@ -52,7 +49,8 @@ use server::{
     MergeResponse,
 };
 pub(crate) use server::{
-    merge_to_main_via_server, merge_to_main_with_reply, next_open_personal_branch_name, MergeReply,
+    merge_refusal, merge_to_main_via_server, merge_to_main_with_reply,
+    next_open_personal_branch_name, MergeReply,
 };
 
 /// Merge the current branch into `main`.
@@ -91,6 +89,9 @@ async fn run_once(path: &Path, branch: Option<&str>, json: bool) -> Result<()> {
         .get_current_branch_name()?
         .ok_or_else(|| OakError::BranchNotFound("no current branch set".to_string()))?;
     let branch_name = branch.unwrap_or(&current_branch_name).to_string();
+    if branch_name == oak_core::DEFAULT_BRANCH {
+        return Err(merge_main_refusal());
+    }
 
     // Refuse to merge the current branch over uncommitted work: afterwards
     // the working tree is reset to main's new head, which would silently
@@ -112,7 +113,7 @@ async fn run_once(path: &Path, branch: Option<&str>, json: bool) -> Result<()> {
         .get_branch(&branch_name)?
         .ok_or_else(|| OakError::BranchNotFound(branch_name.clone()))?;
 
-    let parent_name = branch.parent_branch.ok_or_else(|| {
+    let parent_name = branch.parent_branch.clone().ok_or_else(|| {
         OakError::BranchNotFound(format!(
             "branch '{branch_name}' has no parent to merge into"
         ))
@@ -126,6 +127,9 @@ async fn run_once(path: &Path, branch: Option<&str>, json: bool) -> Result<()> {
             "branch '{branch_name}' has no parent to merge into"
         )));
     }
+
+    let on_branch = branch_name == current_branch_name;
+    ensure_described(path, repo.as_ref(), &branch, on_branch, json).await?;
 
     // Push the branch first: the server merges *its* copy of the branch, so
     // `oak commit && oak merge` without a push used to squash-merge a stale
@@ -147,7 +151,13 @@ async fn run_once(path: &Path, branch: Option<&str>, json: bool) -> Result<()> {
         }
     };
     let (merged, impact) = tokio::join!(push_branch_for_merge(&ctx, &branch_name, json), impact);
-    match merged? {
+    let merged = merged.map_err(|error| match error {
+        OakError::RemoteCommitsNotInLocalHistory if !on_branch => {
+            branch_behind_refusal(repo.as_ref(), &branch_name)
+        }
+        error => error,
+    })?;
+    match merged {
         Some(reply) => {
             merge_to_main_with_reply(
                 &lock,
@@ -166,5 +176,97 @@ async fn run_once(path: &Path, branch: Option<&str>, json: bool) -> Result<()> {
     if !json && branch_name == current_branch_name {
         super::worktree::suggest_removal(root);
     }
+    Ok(())
+}
+
+/// `oak merge main`. Someone after main's changes wants `oak pull`.
+pub(crate) fn merge_main_refusal() -> OakError {
+    OakError::MergeRefused {
+        reason: MergeRefusal::IntoItself,
+        message: "`oak merge` lands a branch on main, so there is no merging main itself. \
+                  To bring main's changes into this branch, run `oak pull`."
+            .to_string(),
+        paths: Vec::new(),
+        next_commands: vec!["oak pull --json".to_string()],
+    }
+}
+
+/// The server has commits on `branch`, which isn't checked out, that aren't
+/// here. Landing them unseen is refused; `oak diff` refreshes a fetched copy,
+/// and a branch with work of its own here is pulled.
+fn branch_behind_refusal(repo: &dyn Repository, branch: &str) -> OakError {
+    let quoted = output::shell_quote(branch);
+    let untouched = super::switch::is_untouched_copy(repo, branch).unwrap_or(false);
+    let (then, next_commands) = if untouched {
+        (
+            format!("See them with `oak diff {quoted}`, then run `oak merge {quoted}` again."),
+            vec![
+                format!("oak diff {quoted} --json"),
+                format!("oak merge {quoted} --json"),
+            ],
+        )
+    } else {
+        (
+            format!("Run `oak switch {quoted}`, then `oak pull`, then `oak merge` again."),
+            vec![
+                format!("oak switch {quoted}"),
+                "oak pull --json".to_string(),
+                "oak merge --json".to_string(),
+            ],
+        )
+    };
+    OakError::MergeRefused {
+        reason: MergeRefusal::BranchBehind,
+        message: format!(
+            "Nothing was merged: the server has commits on '{branch}' that aren't here. {then}"
+        ),
+        paths: Vec::new(),
+        next_commands,
+    }
+}
+
+/// A branch lands under its description, or under its own name when it has
+/// none. Before that happens, ask for one on a terminal, and say so
+/// elsewhere. Never refuses the merge.
+async fn ensure_described(
+    path: &Path,
+    repo: &dyn Repository,
+    branch: &Branch,
+    on_branch: bool,
+    json: bool,
+) -> Result<()> {
+    let described = |text: Option<&str>| text.is_some_and(|text| !text.trim().is_empty());
+    if described(branch.description.as_deref()) || repo.count_commits_for_branch(&branch.name)? == 0
+    {
+        return Ok(());
+    }
+    // It may have been described on the server. If that can't be read, the
+    // merge itself says what is wrong.
+    let remote = super::branch::RemoteIdentity::from_repo(repo)?;
+    match super::branch::fetch_remote_branch(&remote, &branch.name).await {
+        Ok(Some(there)) if described(there.description.as_deref()) => return Ok(()),
+        Err(_) => return Ok(()),
+        Ok(_) => {}
+    }
+
+    if on_branch && !json && output::can_prompt() {
+        let description: String = dialoguer::Input::new()
+            .with_prompt("Description")
+            .allow_empty(true)
+            .interact_text()
+            .map_err(|e| OakError::Io(std::io::Error::other(e)))?;
+        if described(Some(&description)) {
+            return super::branch::edit_current_branch(path, description.trim()).await;
+        }
+    }
+    output::warning(&format!(
+        "'{0}' has no description, so its commit on main is titled '{0}'. {1}",
+        branch.name,
+        if on_branch {
+            "Next time, set one first: `oak desc \"What this branch does\"`."
+        } else {
+            "Next time, set one first with `oak desc`, on that branch."
+        }
+    ));
     Ok(())
 }

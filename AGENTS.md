@@ -46,6 +46,7 @@ requires review or a branch-only handoff. After pulling, review
 With a clean worktree, check `oak merge --dry-run --json` for
 `merge_would_succeed: true`. Resolve blockers and repeat affected checks.
 When verified and safe, run `oak merge --json` and confirm the merge commit.
+An agent's key can push but not merge: push it and run `oak ready` instead.
 
 For a completed branch that needs review, publish without merging.
 

@@ -64,7 +64,7 @@ Inside a repository, [path rules](path-permissions.md) treat the key as a member
 - It does an agent's work: clone, pull, push branches, describe and close them, move the [marks](marks.md) its groups own and write their logs. Merging and anything under settings take your own credential.
 - If its groups can't read every directory, it's a [restricted reader](path-permissions.md) like any other. It gets a checkout without those directories and doesn't see branches that touch them.
 
-`GET /api/whoami` with such a key answers with a `grant` block (`org`, `groups`), so an agent can tell what it is.
+`GET /api/whoami` with such a key answers with a `grant` block (`org`, `groups`), so an agent can tell what it is. `oak auth status` and `oak whoami` show it too.
 
 Two things to know:
 

@@ -334,13 +334,30 @@ pub fn dispatch(path: &Path, request: DiffRequest) -> Result<bool> {
     let ctx = DiffWorkspace::resolve(path)?;
     let work_tree = ctx.work_tree.clone();
     let repo = ctx.open()?;
-
-    let (endpoints, paths) = split_endpoint_args(
+    fetch_endpoint_branches(
         repo.as_ref(),
         path,
         &request.args,
         request.forced_path_count,
     )?;
+
+    let (mut endpoints, paths) = split_endpoint_args(
+        repo.as_ref(),
+        path,
+        &request.args,
+        request.forced_path_count,
+    )?;
+    // `oak diff main` asks how this branch differs from main, which is
+    // `oak diff --branch`. (Main on its own has no parent to be read against.)
+    let mut request = request;
+    if request.against.is_none()
+        && request.mode.is_none()
+        && matches!(endpoints.as_slice(), [Endpoint::Branch(name)] if name == oak_core::DEFAULT_BRANCH)
+        && on_a_task_branch(repo.as_ref())?
+    {
+        endpoints.clear();
+        request.branch = true;
+    }
     let mode = request
         .mode
         .as_deref()
@@ -877,6 +894,38 @@ fn resolve_revision(repo: &dyn Repository, arg: &str) -> Result<Option<Endpoint>
         return Ok(Some(Endpoint::Branch(arg.to_string())));
     }
     Ok(None)
+}
+
+/// Whether the checkout is on a branch that lands on main.
+fn on_a_task_branch(repo: &dyn Repository) -> Result<bool> {
+    let Some(name) = repo.get_current_branch_name()? else {
+        return Ok(false);
+    };
+    Ok(repo
+        .get_branch(&name)?
+        .is_some_and(|branch| branch.parent_branch.is_some()))
+}
+
+/// Fetch the branches the leading arguments name, where they are only on the
+/// server or moved there since ([`super::switch::make_branch_local`]). Stops
+/// at the first argument that is a path.
+fn fetch_endpoint_branches(
+    repo: &dyn Repository,
+    cwd: &Path,
+    args: &[std::path::PathBuf],
+    forced_path_count: Option<usize>,
+) -> Result<()> {
+    let candidates = args.len().saturating_sub(forced_path_count.unwrap_or(0));
+    for arg in args.iter().take(candidates.min(2)) {
+        if forced_path_count.is_none() && cwd.join(arg).exists() {
+            break;
+        }
+        let name = arg.to_string_lossy();
+        if !matches!(resolve_revision(repo, &name)?, Some(Endpoint::Commit(_))) {
+            super::switch::make_branch_local(cwd, &name, super::switch::FetchCopies::Untouched)?;
+        }
+    }
+    Ok(())
 }
 
 /// Split `oak diff`'s positional args into leading revision endpoints (at

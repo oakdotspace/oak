@@ -74,6 +74,8 @@ pub enum NextCommand {
     RepoListJson,
     /// `oak branch list --json`
     BranchListJson,
+    /// `oak branch list --remote --json`
+    BranchListRemote,
     /// `oak branch show NAME --remote --json`
     BranchShowRemote { name: String },
     /// The exact command line this process was invoked with ("try the same
@@ -116,6 +118,7 @@ oak_core::closed_vocabulary! {
         AuthStatusJson => "auth_status_json",
         RepoListJson => "repo_list_json",
         BranchListJson => "branch_list_json",
+        BranchListRemote => "branch_list_remote",
         BranchShowRemote => "branch_show_remote",
         SameInvocation => "same_invocation",
         SameInvocationClean => "same_invocation_clean",
@@ -146,6 +149,7 @@ impl NextCommand {
             NextCommand::AuthStatusJson => NextCommandKind::AuthStatusJson,
             NextCommand::RepoListJson => NextCommandKind::RepoListJson,
             NextCommand::BranchListJson => NextCommandKind::BranchListJson,
+            NextCommand::BranchListRemote => NextCommandKind::BranchListRemote,
             NextCommand::BranchShowRemote { .. } => NextCommandKind::BranchShowRemote,
             NextCommand::SameInvocation(_) => NextCommandKind::SameInvocation,
             NextCommand::SameInvocationClean(_) => NextCommandKind::SameInvocationClean,
@@ -179,6 +183,7 @@ impl NextCommand {
             NextCommand::AuthStatusJson,
             NextCommand::RepoListJson,
             NextCommand::BranchListJson,
+            NextCommand::BranchListRemote,
             NextCommand::BranchShowRemote {
                 name: "feature/x".to_string(),
             },
@@ -217,6 +222,7 @@ impl NextCommand {
             NextCommand::AuthStatusJson => "oak auth status --json".to_string(),
             NextCommand::RepoListJson => "oak repo list --json".to_string(),
             NextCommand::BranchListJson => "oak branch list --json".to_string(),
+            NextCommand::BranchListRemote => "oak branch list --remote --json".to_string(),
             NextCommand::BranchShowRemote { name } => {
                 format!("oak branch show {} --remote --json", shell_quote(name))
             }
@@ -308,9 +314,9 @@ pub struct AdviceContext {
     /// redacted, for "run the same command again" advice. `None` when it is
     /// not known (library callers).
     pub invoked: Option<String>,
-    /// For a local `oak branch show|diff|review NAME` in a checkout that has
-    /// a remote: NAME and the `--remote` form of the same command, offered
-    /// when NAME turns out not to exist locally (fb-83).
+    /// For a command that names a branch, in a checkout that has a remote:
+    /// NAME and the command that looks for it there, offered when NAME turns
+    /// out not to exist locally (fb-83).
     pub remote_retry: Option<RemoteRetry>,
 }
 
@@ -449,7 +455,7 @@ pub fn classify_in(err: &OakError, context: &AdviceContext) -> ErrorContract {
         OakError::NoEdits => contract(Code::NoEdits, Exit::Failure).next([Next::StatusJson]),
         OakError::BranchNotFound(missing) => {
             // fb-83: a branch missing locally may exist only on the remote;
-            // lead with the exact `--remote` form of the same command.
+            // lead with the command that looks there.
             let remote_form = context
                 .remote_retry
                 .as_ref()
@@ -546,6 +552,21 @@ pub fn classify_in(err: &OakError, context: &AdviceContext) -> ErrorContract {
                 Next::PullContinue,
                 Next::PullAbort,
             ])
+        }
+        OakError::MergeRefused {
+            reason,
+            next_commands,
+            ..
+        } => {
+            use oak_core::MergeRefusal as Refusal;
+            let (code, exit) = match reason {
+                Refusal::Conflicts => (Code::ConflictDetected, Exit::Conflict),
+                Refusal::NothingToMerge => (Code::NothingToMerge, Exit::Failure),
+                Refusal::KeyCannotMerge => (Code::AuthDenied, Exit::Remote),
+                Refusal::BranchBehind => (Code::RemoteCommitsNotInLocalHistory, Exit::Conflict),
+                Refusal::IntoItself => (Code::BranchIsServerOnly, Exit::Failure),
+            };
+            contract(code, exit).next(Next::carried(next_commands))
         }
         OakError::NoSyncInProgress => {
             contract(Code::NoSyncInProgress, Exit::Failure).next([Next::ConflictStatusJson])
@@ -814,6 +835,12 @@ pub fn sample_errors() -> Vec<OakError> {
             right: s("b"),
         },
         OakError::MergeConflict(2),
+        OakError::MergeRefused {
+            reason: oak_core::MergeRefusal::Conflicts,
+            message: s("conflict in 'a.txt'"),
+            paths: vec![s("a.txt")],
+            next_commands: vec![s("oak pull --json"), s("oak merge --json")],
+        },
         OakError::MergeInvariantViolation {
             detail: s("a.txt"),
             next_commands: vec![s("oak branch review feature --merge-preview --json")],

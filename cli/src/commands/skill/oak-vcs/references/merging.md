@@ -12,7 +12,7 @@ Merging is a server-side squash of the branch into `main`; the branch descriptio
 ## oak merge
 
 ```bash
-oak merge [BRANCH]           # squash-merge into main (default: current branch)
+oak merge [BRANCH]           # squash-merge into main (default: current branch; fetched if only on the server)
 oak merge --dry-run --json   # certified merge prediction vs remote main (no push/writes; --offline skips check, exit 7)
 oak merge --json             # machine-readable server merge result
 ```
