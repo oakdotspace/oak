@@ -473,6 +473,12 @@ pub fn classify_in(err: &OakError, context: &AdviceContext) -> ErrorContract {
         OakError::BranchClosed(_) => {
             contract(Code::BranchClosed, Exit::Failure).next([Next::BranchListJson])
         }
+        OakError::ClosedWithoutMerge(name) => {
+            contract(Code::BranchClosed, Exit::Failure).next([Next::Carried(format!(
+                "oak branch reopen {}",
+                shell_quote(name)
+            ))])
+        }
         OakError::TrunkIsServerOnly(_) => {
             contract(Code::BranchIsServerOnly, Exit::Failure).next([Next::BranchListJson])
         }
@@ -545,14 +551,17 @@ pub fn classify_in(err: &OakError, context: &AdviceContext) -> ErrorContract {
         }
 
         // ---- history, merges, conflicts -------------------------------------
-        OakError::MergeConflict(_) | OakError::ConflictDetected => {
-            contract(Code::ConflictDetected, Exit::Conflict).next([
-                Next::ConflictStatusJson,
-                Next::ConflictShowJson,
-                Next::PullContinue,
-                Next::PullAbort,
-            ])
+        // The server refused a push over commits this checkout doesn't have:
+        // there is no local conflict to continue or abort yet.
+        OakError::ConflictDetected => {
+            contract(Code::ConflictDetected, Exit::Conflict).next([Next::Pull])
         }
+        OakError::MergeConflict(_) => contract(Code::ConflictDetected, Exit::Conflict).next([
+            Next::ConflictStatusJson,
+            Next::ConflictShowJson,
+            Next::PullContinue,
+            Next::PullAbort,
+        ]),
         OakError::MergeRefused {
             reason,
             next_commands,
@@ -692,18 +701,24 @@ pub fn classify_in(err: &OakError, context: &AdviceContext) -> ErrorContract {
             &details.manual_recovery_commands,
             true,
         )),
-        OakError::FinishPhaseFailed(details) => contract(Code::FinishPhaseFailed, Exit::Remote)
-            .next(saga_next_commands(
-                details.retry_command.as_deref(),
-                &details.manual_recovery_commands,
-                true,
-            )),
-        OakError::CommitPhaseFailed(details) => contract(Code::CommitPhaseFailed, Exit::Remote)
-            .next(saga_next_commands(
-                details.retry_command.as_deref(),
-                &details.manual_recovery_commands,
-                false,
-            )),
+        OakError::FinishPhaseFailed(details) => contract(
+            Code::FinishPhaseFailed,
+            phase_exit(details.cause.as_deref(), context),
+        )
+        .next(saga_next_commands(
+            details.retry_command.as_deref(),
+            &details.manual_recovery_commands,
+            true,
+        )),
+        OakError::CommitPhaseFailed(details) => contract(
+            Code::CommitPhaseFailed,
+            phase_exit(details.cause.as_deref(), context),
+        )
+        .next(saga_next_commands(
+            details.retry_command.as_deref(),
+            &details.manual_recovery_commands,
+            false,
+        )),
         OakError::DescriptionStale {
             state,
             refresh_commands,
@@ -746,6 +761,43 @@ fn finish_blocker_exit(blocker: oak_core::FinishBlocker) -> ExitCode {
         | Blocker::RemoteNotConfigured
         | Blocker::RemoteIdentityMissing => ExitCode::Failure,
     }
+}
+
+/// A phase that failed exits as its cause does on its own.
+fn phase_exit(cause: Option<&OakError>, context: &AdviceContext) -> ExitCode {
+    cause.map_or(ExitCode::Remote, |cause| classify_in(cause, context).exit)
+}
+
+/// An error's message, ending in a full stop so more can follow it.
+pub fn sentence(error: &OakError) -> String {
+    let message = error.to_string();
+    if message.ends_with(['.', '!', '?']) {
+        message
+    } else {
+        format!("{message}.")
+    }
+}
+
+/// What to say and offer after a push inside another command (`oak finish`,
+/// `oak commit --push`) failed on `cause`: the cause's own next commands, or
+/// another push when only the network or the server was in the way. Returns
+/// the sentence to add to the message, the retry, and the commands.
+pub fn after_failed_push(cause: &OakError) -> (&'static str, Option<String>, Vec<String>) {
+    if matches!(
+        cause,
+        OakError::Http(_) | OakError::Server(_) | OakError::R2(_)
+    ) {
+        return (
+            " Run `oak push` to retry.",
+            Some("oak push".to_string()),
+            vec!["oak status --json".to_string()],
+        );
+    }
+    let mut own = classify(cause).rendered_next_commands();
+    if own.is_empty() {
+        own.push("oak status --json".to_string());
+    }
+    ("", None, own)
 }
 
 /// The commands a failed multi-phase command (finish, commit --push) carries:
@@ -806,6 +858,7 @@ pub fn sample_errors() -> Vec<OakError> {
         OakError::BranchNotFound(s("nope")),
         OakError::BranchAlreadyExists(s("dup")),
         OakError::BranchClosed(s("old")),
+        OakError::ClosedWithoutMerge(s("old")),
         OakError::NoEdits,
         OakError::ManifestNotFound(s("abc")),
         OakError::UncommittedChanges,
@@ -963,6 +1016,7 @@ pub fn sample_errors() -> Vec<OakError> {
             message: s("push failed"),
             retry_command: Some(s("oak finish --json")),
             manual_recovery_commands: vec![s("oak push --json")],
+            cause: Some(Box::new(OakError::Http(s("connection refused")))),
         })),
         OakError::CommitPhaseFailed(Box::new(CommitPhaseError {
             phase: s("push"),
@@ -977,6 +1031,7 @@ pub fn sample_errors() -> Vec<OakError> {
             message: s("push failed"),
             retry_command: Some(s("oak push --json")),
             manual_recovery_commands: vec![s("oak status --json")],
+            cause: None,
         })),
         OakError::RepoLocked,
         OakError::Unsupported {
@@ -1019,6 +1074,35 @@ mod tests {
     use super::*;
     use oak_core::OakErrorKind;
     use std::collections::HashSet;
+
+    #[test]
+    fn a_failed_phase_exits_and_advises_as_its_cause() {
+        let cause = OakError::RemoteCommitsNotInLocalHistory;
+        let (hint, retry, commands) = after_failed_push(&cause);
+        assert_eq!((hint, retry), ("", None));
+        assert_eq!(commands, ["oak pull"]);
+        let failed = OakError::FinishPhaseFailed(Box::new(oak_core::FinishPhaseError {
+            phase: "push".to_string(),
+            completed_phases: Vec::new(),
+            pending_phases: Vec::new(),
+            message: "push failed".to_string(),
+            retry_command: None,
+            manual_recovery_commands: commands,
+            cause: None,
+        }))
+        .caused_by(cause);
+        let contract = classify(&failed);
+        assert_eq!(contract.exit, ExitCode::Conflict);
+        assert_eq!(contract.rendered_next_commands(), ["oak pull"]);
+
+        // The network: only another push helps.
+        let (hint, retry, _) = after_failed_push(&OakError::Http("connection refused".into()));
+        assert_eq!(hint, " Run `oak push` to retry.");
+        assert_eq!(retry.as_deref(), Some("oak push"));
+        // Refused for what it is: pushing again fails the same way.
+        let (hint, retry, _) = after_failed_push(&OakError::InvalidArgument("bad".into()));
+        assert_eq!((hint, retry), ("", None));
+    }
 
     #[test]
     fn every_variant_has_a_sample() {

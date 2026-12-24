@@ -144,6 +144,21 @@ fn exit_with_error(
     remote_retry: Option<oak_cli::contract::RemoteRetry>,
 ) -> ! {
     use oak_cli::contract::NextCommand;
+    // SQLite reports a full disk as an error of its own; it reads the same as
+    // one hit while writing files.
+    let disk_full;
+    let e = match e {
+        oak_core::OakError::Database(message) if message == "database or disk is full" => {
+            disk_full = oak_core::OakError::DiskFull {
+                path: cwd
+                    .unwrap_or(std::path::Path::new("."))
+                    .display()
+                    .to_string(),
+            };
+            &disk_full
+        }
+        e => e,
+    };
     // The `--remote` form of a branch command is only worth offering where
     // there is a remote to ask.
     let remote_retry = remote_retry.filter(|_| cwd.is_some_and(checkout_has_configured_remote));

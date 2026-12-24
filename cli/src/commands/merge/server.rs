@@ -9,8 +9,8 @@ use oak_core::{
 use serde::{Deserialize, Serialize};
 
 use super::reconcile::{
-    apply_remote_merge_reconcile, plan_remote_merge_reconcile, print_remote_merge_reconcile,
-    RemoteMergeReconcileScope,
+    apply_remote_merge_reconcile, main_history_contains_merge_parent, plan_remote_merge_reconcile,
+    print_remote_merge_reconcile, RemoteMergeReconcileScope,
 };
 use crate::commands::{self, access, credentials, init, merge_tree, push, sync};
 use crate::output;
@@ -651,7 +651,9 @@ pub(super) fn switch_to_fresh_main_branch_with_output(
 /// Only the *current* branch triggers the switch; an explicit
 /// `oak merge <other-branch>` for an already-closed branch just reports the
 /// fact, since yanking the working tree out from under a branch the user isn't
-/// standing on would be surprising.
+/// standing on would be surprising. Closed also covers a branch abandoned
+/// without merging, so "already merged" is said only when main shows it, and
+/// otherwise the local branch and its commits stay.
 pub(super) async fn recover_already_closed_branch(
     lock: &WorkdirLock,
     repo: &dyn Repository,
@@ -661,6 +663,9 @@ pub(super) async fn recover_already_closed_branch(
 ) -> Result<()> {
     let current_branch = repo.get_current_branch_name()?;
     if current_branch.as_deref() != Some(branch_name) {
+        if !landed_on_main(repo, branch_name).await? {
+            return Err(OakError::ClosedWithoutMerge(branch_name.to_string()));
+        }
         // Best-effort: mirror the server's closed state and drop the stale row
         // so it stops cluttering `oak switch`. Don't move the user.
         let _ = repo.update_branch_status(branch_name, BranchStatus::Closed);
@@ -764,6 +769,37 @@ pub(super) async fn recover_already_closed_branch(
         })?;
     }
     Ok(())
+}
+
+/// Whether main's history, refreshed from the server, has the squash commit of
+/// `branch_name`, by its head there or here.
+async fn landed_on_main(repo: &dyn Repository, branch_name: &str) -> Result<bool> {
+    let Some(main) =
+        sync::fetch_parent_from_server(repo, "main", sync::AncestryNeed::Complete).await?
+    else {
+        return Ok(false);
+    };
+    let mut heads: Vec<Hash> = repo.get_branch_head(branch_name)?.into_iter().collect();
+    if let Some(remote) = repo.get_metadata(MetadataKey::RemoteUrl)? {
+        let (owner, repo_name) = commands::read_repo_identity(repo)?;
+        let token = credentials::effective_token_for_repository(&remote, repo);
+        heads.extend(
+            push::fetch_remote_branch_head(
+                &crate::http::api_client(),
+                remote.trim_end_matches('/'),
+                &format!("{owner}/{repo_name}"),
+                branch_name,
+                token.as_deref(),
+            )
+            .await?,
+        );
+    }
+    for head in heads {
+        if main_history_contains_merge_parent(repo, &main, &head)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The refusal of a merge the server gave a reason for, when it has its own

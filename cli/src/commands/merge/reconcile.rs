@@ -229,7 +229,7 @@ pub(crate) fn plan_remote_merge_reconcile(
     }))
 }
 
-fn main_history_contains_merge_parent(
+pub(super) fn main_history_contains_merge_parent(
     repo: &dyn Repository,
     main_head: &Hash,
     merged_branch_head: &Hash,

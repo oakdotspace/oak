@@ -1861,12 +1861,14 @@ fn finalize_commit_outcome(
                             vec!["oak auth status --json".to_string(), "oak push".to_string()],
                         )
                     } else {
+                        let (hint, retry, commands) = crate::contract::after_failed_push(&err);
                         (
                             format!(
-                            "commit saved locally, but push failed: {err}. Retry with `oak push`."
-                        ),
-                            Some("oak push".to_string()),
-                            vec!["oak status --json".to_string(), "oak push".to_string()],
+                                "commit saved locally, but push failed: {}{hint}",
+                                crate::contract::sentence(&err)
+                            ),
+                            retry,
+                            commands,
                         )
                     };
                 return Err(OakError::CommitPhaseFailed(Box::new(CommitPhaseError {
@@ -1882,6 +1884,7 @@ fn finalize_commit_outcome(
                     message,
                     retry_command,
                     manual_recovery_commands,
+                    cause: Some(Box::new(err)),
                 })));
             }
         }

@@ -277,6 +277,21 @@ async fn run_inner(path: &Path, new_description: Option<&str>) -> Result<FinishJ
     let mut committed = false;
     if was_dirty {
         crate::commands::commit::run(&ctx.work_tree).map_err(|e| {
+            let commands = crate::contract::classify(&e).rendered_next_commands();
+            if !commands.is_empty() {
+                return finish_phase_failed_owned(
+                    "commit",
+                    &completed_phases,
+                    &["commit", "push", "metadata_sync"],
+                    format!(
+                        "finish could not commit dirty work: {}",
+                        crate::contract::sentence(&e)
+                    ),
+                    None,
+                    commands,
+                )
+                .caused_by(e);
+            }
             finish_phase_failed(
                 "commit",
                 &completed_phases,
@@ -287,6 +302,7 @@ async fn run_inner(path: &Path, new_description: Option<&str>) -> Result<FinishJ
                 Some("oak commit".to_string()),
                 &["oak status --json"],
             )
+            .caused_by(e)
         })?;
         committed = true;
         completed_phases.push("commit".to_string());
@@ -356,17 +372,20 @@ async fn run_inner(path: &Path, new_description: Option<&str>) -> Result<FinishJ
                     commands,
                 )
             } else {
-                finish_phase_failed(
+                let (hint, retry, commands) = crate::contract::after_failed_push(&e);
+                let message = format!(
+                    "finish could not push {unpushed} unpushed commit(s) on '{branch_name}': {}{hint}",
+                    crate::contract::sentence(&e)
+                );
+                finish_phase_failed_owned(
                     "push",
                     &completed_phases,
                     &["push", "metadata_sync"],
-                    format!(
-                        "finish could not push {unpushed} unpushed commit(s) on '{branch_name}': {e}. \
-                         Run `oak push` to retry."
-                    ),
-                    Some("oak push".to_string()),
-                    &["oak finish --desc-file <file> --json"],
+                    message,
+                    retry,
+                    commands,
                 )
+                .caused_by(e)
             }
         })?;
         pushed = true;
@@ -433,6 +452,7 @@ async fn run_inner(path: &Path, new_description: Option<&str>) -> Result<FinishJ
                     Some("oak finish --desc-file <file> --json".to_string()),
                     &["oak desc --file <file>"],
                 )
+                .caused_by(e)
             }
         })?;
         completed_phases.push("metadata_sync".to_string());
@@ -813,6 +833,7 @@ fn finish_phase_failed_owned(
         message: message.into(),
         retry_command,
         manual_recovery_commands,
+        cause: None,
     }))
 }
 

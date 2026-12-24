@@ -23,6 +23,8 @@ pub struct FinishPhaseError {
     pub message: String,
     pub retry_command: Option<String>,
     pub manual_recovery_commands: Vec<String>,
+    /// What the phase failed on: it decides the exit code.
+    pub cause: Option<Box<OakError>>,
 }
 
 impl std::fmt::Display for FinishPhaseError {
@@ -45,12 +47,27 @@ pub struct CommitPhaseError {
     pub message: String,
     pub retry_command: Option<String>,
     pub manual_recovery_commands: Vec<String>,
+    /// What the phase failed on: it decides the exit code.
+    pub cause: Option<Box<OakError>>,
 }
 
 impl std::fmt::Display for CommitPhaseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.message)
     }
+}
+
+/// The HTTP client's text for a reply it could not read says nothing a person
+/// can act on.
+fn http_failure(message: &str) -> std::borrow::Cow<'_, str> {
+    if message.starts_with("error decoding response body") {
+        return format!(
+            "the server's reply was cut short, or did not come from an Oak server. Try again; if it \
+             keeps failing, check the server address ({message})"
+        )
+        .into();
+    }
+    message.into()
 }
 
 #[derive(Error, Debug)]
@@ -89,6 +106,13 @@ pub enum OakError {
 
     #[error("Branch '{0}' is closed. Start a new one with `oak switch -c`")]
     BranchClosed(String),
+
+    /// A merge of a branch the server has closed, when no merge of it is on
+    /// `main`.
+    #[error(
+        "Branch '{0}' is closed on the server, and main has no merge of it, so nothing was merged. Its commits are kept. To land them, reopen the branch and merge again."
+    )]
+    ClosedWithoutMerge(String),
 
     #[error("No commits in branch")]
     NoEdits,
@@ -320,7 +344,7 @@ pub enum OakError {
     #[error("Serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
 
-    #[error("HTTP error: {0}")]
+    #[error("HTTP error: {}", http_failure(.0))]
     Http(String),
 
     #[error("Server error: {0}")]
@@ -776,6 +800,7 @@ closed_vocabulary! {
         BranchNotFound => "BranchNotFound",
         BranchAlreadyExists => "BranchAlreadyExists",
         BranchClosed => "BranchClosed",
+        ClosedWithoutMerge => "ClosedWithoutMerge",
         NoEdits => "NoEdits",
         ManifestNotFound => "ManifestNotFound",
         UncommittedChanges => "UncommittedChanges",
@@ -843,6 +868,16 @@ closed_vocabulary! {
 }
 
 impl OakError {
+    /// Record what a failed phase of a multi-step command failed on.
+    pub fn caused_by(mut self, error: OakError) -> Self {
+        match &mut self {
+            OakError::FinishPhaseFailed(details) => details.cause = Some(Box::new(error)),
+            OakError::CommitPhaseFailed(details) => details.cause = Some(Box::new(error)),
+            _ => {}
+        }
+        self
+    }
+
     /// Name the transition a [`OakError::LocalChangesWouldBeOverwritten`]
     /// refused, so its message and next commands fit it. Any other error is
     /// returned unchanged.
@@ -867,6 +902,7 @@ impl OakError {
             OakError::BranchNotFound(_) => OakErrorKind::BranchNotFound,
             OakError::BranchAlreadyExists(_) => OakErrorKind::BranchAlreadyExists,
             OakError::BranchClosed(_) => OakErrorKind::BranchClosed,
+            OakError::ClosedWithoutMerge(_) => OakErrorKind::ClosedWithoutMerge,
             OakError::NoEdits => OakErrorKind::NoEdits,
             OakError::ManifestNotFound(_) => OakErrorKind::ManifestNotFound,
             OakError::UncommittedChanges => OakErrorKind::UncommittedChanges,
@@ -974,5 +1010,19 @@ mod contract_vocabulary_tests {
     fn every_kind_is_listed_once() {
         let unique: HashSet<_> = OakErrorKind::ALL.iter().collect();
         assert_eq!(unique.len(), OakErrorKind::ALL.len());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reply_that_could_not_be_read_says_what_to_do() {
+        let error = OakError::Http("error decoding response body: EOF".to_string()).to_string();
+        assert!(error.contains("Try again"), "{error}");
+        assert!(error.contains("EOF"), "{error}");
+        let other = OakError::Http("connection refused".to_string()).to_string();
+        assert_eq!(other, "HTTP error: connection refused");
     }
 }

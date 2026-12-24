@@ -909,6 +909,9 @@ pub struct FinishErrorJson {
     pub retry_command: Option<String>,
     pub manual_recovery_commands: Vec<String>,
     pub blocker: Option<String>,
+    /// The `error.code` of what the phase failed on, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cause_code: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -924,6 +927,9 @@ pub struct CommitErrorJson {
     pub unpushed_commit_count: usize,
     pub retry_command: Option<String>,
     pub manual_recovery_commands: Vec<String>,
+    /// The `error.code` of what the phase failed on, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cause_code: Option<String>,
 }
 
 impl JsonErrorEnvelope {
@@ -985,6 +991,7 @@ impl JsonErrorEnvelope {
                     retry_command: details.retry_command.clone(),
                     manual_recovery_commands: details.manual_recovery_commands.clone(),
                     blocker: Some(details.blocker.to_string()),
+                    cause_code: None,
                 });
             }
             oak_core::OakError::FinishPhaseFailed(details) => {
@@ -995,6 +1002,7 @@ impl JsonErrorEnvelope {
                     retry_command: details.retry_command.clone(),
                     manual_recovery_commands: details.manual_recovery_commands.clone(),
                     blocker: None,
+                    cause_code: cause_code(details.cause.as_deref()),
                 });
             }
             oak_core::OakError::CommitPhaseFailed(details) => {
@@ -1010,6 +1018,7 @@ impl JsonErrorEnvelope {
                     unpushed_commit_count: details.unpushed_commit_count,
                     retry_command: details.retry_command.clone(),
                     manual_recovery_commands: details.manual_recovery_commands.clone(),
+                    cause_code: cause_code(details.cause.as_deref()),
                 });
             }
             oak_core::OakError::LocalChangesWouldBeOverwritten { paths, total, .. } => {
@@ -1043,6 +1052,10 @@ impl JsonErrorEnvelope {
             error: body,
         }
     }
+}
+
+fn cause_code(cause: Option<&oak_core::OakError>) -> Option<String> {
+    cause.map(|cause| crate::contract::classify(cause).code.to_string())
 }
 
 /// Upper bound on a rendered transport (`OakError::Http`) error message.

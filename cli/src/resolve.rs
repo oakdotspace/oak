@@ -39,9 +39,20 @@ impl RepoContext {
     }
 
     pub(crate) fn open_for_switch(&self) -> Result<Box<dyn Repository>> {
-        Ok(Box::new(SqliteRepository::open(
-            &self.oak_dir.join("oak.db"),
-        )?))
+        let db = self.oak_dir.join("oak.db");
+        // SQLite opens an emptied file as a new database, and the checkout
+        // would then read as a repository with no branch and no commits.
+        if std::fs::metadata(&db).is_ok_and(|file| file.len() == 0)
+            && !self.oak_dir.join("oak.db-wal").exists()
+        {
+            return Err(OakError::Database(format!(
+                "{} is empty, so this checkout has lost its branches and commits. The files in \
+                 the working tree are untouched: clone the repository into a new folder and copy \
+                 the ones you changed into it",
+                db.display()
+            )));
+        }
+        Ok(Box::new(SqliteRepository::open(&db)?))
     }
 }
 
@@ -411,6 +422,22 @@ mod tests {
         GLOBAL_STATE_ONLY_ENTRIES,
     };
     use oak_core::OakError;
+
+    /// SQLite takes an emptied file for a new database: without the check the
+    /// checkout reads as a repository with no branch.
+    #[test]
+    fn an_emptied_database_is_reported_not_recreated() {
+        let temp = tempfile::TempDir::new().unwrap();
+        crate::commands::init::run(temp.path(), false).unwrap();
+        let ctx = resolve(temp.path()).unwrap();
+        drop(ctx.open().unwrap());
+        let db = ctx.oak_dir.join("oak.db");
+        let _ = std::fs::remove_file(ctx.oak_dir.join("oak.db-wal"));
+        std::fs::write(&db, b"").unwrap();
+        let error = ctx.open().err().expect("an emptied database must not open");
+        assert!(error.to_string().contains("is empty"), "{error}");
+        assert_eq!(std::fs::metadata(&db).unwrap().len(), 0);
+    }
 
     #[test]
     fn interrupted_clone_marker_refuses_repo_resolution() {
