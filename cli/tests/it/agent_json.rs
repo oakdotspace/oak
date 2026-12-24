@@ -55,6 +55,97 @@ fn current_branch(dir: &Path) -> String {
     repo.get_current_branch_name().unwrap().unwrap()
 }
 
+/// What an unreadable file holds isn't known. Status says so and still shows
+/// the rest; a commit names every one of them and records nothing, least of
+/// all their deletion.
+#[cfg(unix)]
+#[test]
+fn unreadable_paths_are_named_and_never_committed_as_deleted() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = fixture_repo();
+    let dir = temp.path();
+    let chmod = |path: &str, mode: u32| {
+        std::fs::set_permissions(dir.join(path), std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    std::fs::create_dir(dir.join("private")).unwrap();
+    for file in ["key.txt", "private/a.txt", "private/b.txt"] {
+        std::fs::write(dir.join(file), format!("{file}\n")).unwrap();
+    }
+    assert!(oak(dir, &["commit"]).status.success());
+    std::fs::write(dir.join("tracked.txt"), "edited\n").unwrap();
+    std::fs::write(dir.join("untracked.txt"), "new\n").unwrap();
+    let locked = ["key.txt", "private", "untracked.txt"];
+    for path in locked {
+        chmod(path, 0o000);
+    }
+    if std::fs::read(dir.join("key.txt")).is_ok() {
+        return; // root reads everything
+    }
+
+    for args in [&["status"][..], &["status", "--porcelain"]] {
+        let out = oak(dir, args);
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_eq!(stdout(&out), "M tracked.txt\n");
+        for path in locked {
+            assert!(
+                stderr(&out).contains(&format!("cannot read {path}: Permission denied")),
+                "{}",
+                stderr(&out)
+            );
+        }
+    }
+    let full: Value =
+        serde_json::from_slice(&oak(dir, &["status", "--json"]).stdout).expect("one document");
+    let named: Vec<&str> = full["unreadable"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(named, locked);
+    assert_eq!(
+        full["working_changes"]["changes"].as_array().unwrap().len(),
+        1
+    );
+
+    let head = |dir: &Path| stdout(&oak(dir, &["hash"]));
+    let before = head(dir);
+    for args in [
+        &["commit"][..],
+        &["commit", "tracked.txt", "private/a.txt"],
+        &["diff", "--stat"],
+    ] {
+        let out = oak(dir, args);
+        assert!(!out.status.success(), "{args:?}");
+        let error = stderr(&out);
+        assert!(error.contains("private: Permission denied"), "{error}");
+        if args.len() == 1 {
+            assert!(error.contains("key.txt: Permission denied"), "{error}");
+            assert!(
+                error.contains("untracked.txt: Permission denied"),
+                "{error}"
+            );
+        }
+    }
+    assert_eq!(head(dir), before);
+
+    // Work elsewhere can still be committed, and leaves them as they were.
+    let out = oak(dir, &["commit", "tracked.txt"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let compact: Value =
+        serde_json::from_slice(&oak(dir, &["status", "--json", "--compact"]).stdout).unwrap();
+    assert_eq!(compact["change_count"], 0);
+    assert_eq!(compact["dirty"], true);
+    assert_eq!(compact["unreadable_count"], 3);
+
+    chmod("private", 0o755);
+    chmod("key.txt", 0o644);
+    chmod("untracked.txt", 0o644);
+    let out = oak(dir, &["status", "--porcelain"]);
+    assert_eq!(stdout(&out), "A untracked.txt\n");
+}
+
 #[test]
 fn review_rejects_unknown_explicit_against_branch() {
     let temp = fixture_repo();

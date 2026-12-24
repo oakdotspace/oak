@@ -26,7 +26,7 @@ pub fn run(path: &Path, reconcile: bool) -> Result<()> {
         )? {
             match crate::workdir_lock::WorkdirLock::acquire(&ctx.oak_dir) {
                 Ok(lock) => {
-                    let (changes, _, _) = crate::commands::commit::compute_changes_for_status(
+                    let scan = crate::commands::commit::scan_status_noting_unreadable(
                         repo.as_ref(),
                         &ctx.work_tree,
                     )?;
@@ -34,7 +34,7 @@ pub fn run(path: &Path, reconcile: bool) -> Result<()> {
                         &lock,
                         repo.as_ref(),
                         &ctx.work_tree,
-                        changes.is_empty(),
+                        scan.changes.is_empty() && scan.unreadable.is_empty(),
                         plan,
                     )? {
                         crate::commands::merge::print_remote_merge_reconcile(&reconciled);
@@ -56,7 +56,8 @@ pub fn run(path: &Path, reconcile: bool) -> Result<()> {
         }
     }
 
-    let scan = crate::commands::commit::scan_status(repo.as_ref(), &ctx.work_tree)?;
+    let scan =
+        crate::commands::commit::scan_status_noting_unreadable(repo.as_ref(), &ctx.work_tree)?;
     let changes = scan.changes;
 
     print_status(
@@ -66,6 +67,7 @@ pub fn run(path: &Path, reconcile: bool) -> Result<()> {
         scan.head,
         scan.branch_name,
         &scan.head_manifest,
+        &scan.unreadable,
     )?;
     if let Some(hint) = crate::commands::commit::kept_spelling_hint(
         &crate::commands::commit::kept_spellings(&ctx.work_tree, &ctx.oak_dir, &changes),
@@ -123,7 +125,7 @@ fn status_json(
     ctx: &crate::resolve::RepoContext,
     compact: bool,
 ) -> Result<()> {
-    let scan = crate::commands::commit::scan_status(repo, &ctx.work_tree)?;
+    let scan = crate::commands::commit::scan_status_noting_unreadable(repo, &ctx.work_tree)?;
     // Renames that are only the filesystem's spelling of a tracked file are
     // listed as top-level `kept_spellings`, the same field update receipts
     // carry, so they can be told apart from the user's own renames.
@@ -136,10 +138,10 @@ fn status_json(
 pub fn run_porcelain(path: &Path) -> Result<()> {
     let ctx = crate::resolve::resolve(path)?;
     let repo = ctx.open()?;
-    let (changes, _, _) =
-        crate::commands::commit::compute_changes_for_status(repo.as_ref(), &ctx.work_tree)?;
+    let scan =
+        crate::commands::commit::scan_status_noting_unreadable(repo.as_ref(), &ctx.work_tree)?;
 
-    print_status_porcelain(&changes);
+    print_status_porcelain(&scan.changes, &scan.unreadable);
     Ok(())
 }
 
@@ -154,6 +156,7 @@ fn print_status_json(
         head,
         branch_name,
         head_manifest,
+        unreadable,
         ..
     } = scan;
     let branch = match branch_name.as_deref() {
@@ -189,7 +192,7 @@ fn print_status_json(
         branch_name.as_deref(),
         branch.as_ref(),
         head.as_ref(),
-        !changes.is_empty(),
+        !changes.is_empty() || !unreadable.is_empty(),
         &progress.json,
     )?;
     if let Some(deferred) = &parent_sync_deferred {
@@ -213,7 +216,7 @@ fn print_status_json(
             parent: branch.as_ref().and_then(|b| b.parent_branch.clone()),
             head: head.map(|h| h.to_string()),
             branch_status: branch.as_ref().map(|b| b.status.as_str().to_string()),
-            dirty: change_count > 0,
+            dirty: change_count > 0 || !unreadable.is_empty(),
             change_count,
             change_counts: counts,
             changes: changes
@@ -223,6 +226,7 @@ fn print_status_json(
             changes_omitted,
             changes_truncated,
             restricted_count: restricted.len(),
+            unreadable_count: unreadable.len(),
             sync_in_progress: progress.sync_in_progress,
             progress_state: progress.json,
             recommended_next_commands,
@@ -255,6 +259,7 @@ fn print_status_json(
         working_changes,
         branch_changes,
         restricted,
+        unreadable,
         encrypted_paths: crate::crypt_state::paths_json(repo),
         merge_in_progress: false,
         sync_in_progress: progress.sync_in_progress,
@@ -318,9 +323,16 @@ fn has_linked_remote(repo: &dyn Repository) -> Result<bool> {
         && repo.get_metadata(MetadataKey::RepoName)?.is_some())
 }
 
-fn print_status_porcelain(changes: &[oak_core::FileChange]) {
+fn print_status_porcelain(
+    changes: &[oak_core::FileChange],
+    unreadable: &[output::UnreadablePathJson],
+) {
     for change in changes {
         output::print_line(&output::compact_change_line(change));
+    }
+    // Notes stay off the porcelain rows.
+    for output::UnreadablePathJson { path, reason } in unreadable {
+        eprintln!("oak: cannot read {path}: {reason}");
     }
 }
 
@@ -331,6 +343,7 @@ fn print_status(
     head: Option<oak_core::Hash>,
     branch_name: Option<String>,
     head_manifest: &oak_core::Manifest,
+    unreadable: &[output::UnreadablePathJson],
 ) -> Result<()> {
     let detached_note = || {
         format!(
@@ -345,8 +358,7 @@ fn print_status(
         if branch_name.is_none() {
             eprintln!("oak: {}", detached_note());
         }
-        print_status_porcelain(changes);
-        // Notes stay off the porcelain rows.
+        print_status_porcelain(changes, unreadable);
         for path in crate::crypt_state::paths(repo)? {
             eprintln!("oak: {}", crate::crypt_state::describe_path(&path));
         }
@@ -475,7 +487,9 @@ fn print_status(
     output::blank();
 
     if changes.is_empty() {
-        output::success("Nothing to commit");
+        if unreadable.is_empty() {
+            output::success("Nothing to commit");
+        }
     } else {
         output::header(&format!("Changes ({})", changes.len()));
         output::blank();
@@ -495,6 +509,15 @@ fn print_status(
                     &change.path,
                 ));
             }
+        }
+    }
+
+    if !unreadable.is_empty() {
+        output::blank();
+        output::header(&format!("Unreadable ({})", unreadable.len()));
+        output::blank();
+        for output::UnreadablePathJson { path, reason } in unreadable {
+            output::item(&format!("{path} ({reason})"));
         }
     }
 
@@ -789,6 +812,7 @@ mod tests {
                     scan.head,
                     scan.branch_name,
                     &scan.head_manifest,
+                    &scan.unreadable,
                 )
                 .unwrap();
             }),

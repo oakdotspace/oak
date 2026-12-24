@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use dialoguer::Confirm;
@@ -122,6 +122,9 @@ fn scan_working_dir_for_capture_after_inventory(
 
 #[derive(Clone, Copy)]
 struct ScanPolicy {
+    /// List the paths that can't be read in [`WorkingDirScan::unreadable`]
+    /// instead of failing over them.
+    note_unreadable: bool,
     use_cache: bool,
     /// Store the blobs of cache misses. A scan that doesn't keeps their bytes
     /// (status needs them for rename scoring).
@@ -133,6 +136,7 @@ struct ScanPolicy {
 impl ScanPolicy {
     const fn commit() -> Self {
         Self {
+            note_unreadable: false,
             use_cache: true,
             store_misses: true,
             update_cache: true,
@@ -142,6 +146,7 @@ impl ScanPolicy {
 
     const fn no_cache_commit() -> Self {
         Self {
+            note_unreadable: false,
             use_cache: false,
             store_misses: true,
             update_cache: true,
@@ -151,6 +156,7 @@ impl ScanPolicy {
 
     const fn status() -> Self {
         Self {
+            note_unreadable: false,
             use_cache: true,
             store_misses: false,
             update_cache: true,
@@ -160,10 +166,18 @@ impl ScanPolicy {
 
     const fn capture() -> Self {
         Self {
+            note_unreadable: false,
             use_cache: false,
             store_misses: true,
             update_cache: false,
             verify_stable: true,
+        }
+    }
+
+    const fn noting_unreadable(self) -> Self {
+        Self {
+            note_unreadable: true,
+            ..self
         }
     }
 }
@@ -196,6 +210,77 @@ struct WorkingDirScan {
     /// Content read for cache misses when the scan intentionally did not store
     /// those blobs. Status needs this only for rename-with-edit detection.
     ephemeral_blobs: HashMap<Hash, Vec<u8>>,
+    /// Files and directories that are there but can't be read, by path. None
+    /// of them, or of the files under them, is in `entries`. Always empty
+    /// unless the policy asked for them.
+    unreadable: Vec<output::UnreadablePathJson>,
+}
+
+/// What a scan found it couldn't read, from all of its threads.
+#[derive(Default)]
+struct ReadFailures {
+    unreadable: std::sync::Mutex<Vec<output::UnreadablePathJson>>,
+    /// Every path that gave no content, gone or unreadable.
+    without_content: std::sync::Mutex<HashSet<String>>,
+}
+
+impl ReadFailures {
+    /// A path that is gone since its directory was listed is simply not in
+    /// the working tree. Any other failure says nothing about the file, so it
+    /// must not pass for a deletion.
+    fn note(&self, path: &str, error: &std::io::Error) {
+        use std::io::ErrorKind::{NotADirectory, NotFound};
+        if !matches!(error.kind(), NotFound | NotADirectory) {
+            self.unreadable
+                .lock()
+                .unwrap()
+                .push(output::UnreadablePathJson {
+                    path: path.to_string(),
+                    reason: error.to_string(),
+                });
+        }
+        self.without_content
+            .lock()
+            .unwrap()
+            .insert(path.to_string());
+    }
+}
+
+/// Whether `path` is, or is under, one of the `unreadable` paths.
+fn is_unreadable(path: &str, unreadable: &[output::UnreadablePathJson]) -> bool {
+    unreadable
+        .iter()
+        .any(|u| super::diff::path_matches(path, std::slice::from_ref(&u.path)))
+}
+
+/// Refuse to go on without the content of `unreadable`, naming all of it.
+fn unreadable_error(unreadable: &[output::UnreadablePathJson], hint: &str) -> OakError {
+    let mut message = format!("cannot read {} path(s) here:", unreadable.len());
+    for output::UnreadablePathJson { path, reason } in unreadable {
+        message.push_str(&format!("\n  {path}: {reason}"));
+    }
+    message.push_str(&format!(
+        "\nMake them readable, or list untracked ones in .oakignore, then try again{hint}"
+    ));
+    std::io::Error::other(message).into()
+}
+
+/// Give `entries` what `tracked` has at the `unreadable` paths, so that they
+/// compare as unchanged: what they hold now isn't known.
+fn carry_unreadable(
+    entries: &mut Vec<ManifestEntry>,
+    unreadable: &[output::UnreadablePathJson],
+    tracked: &Manifest,
+) {
+    if !unreadable.is_empty() {
+        entries.extend(
+            tracked
+                .entries
+                .iter()
+                .filter(|entry| is_unreadable(&entry.path, unreadable))
+                .cloned(),
+        );
+    }
 }
 
 fn scan_working_dir_for_changes(
@@ -274,13 +359,14 @@ fn scan_working_dir_inner(
         root: &Path,
         ignore: &IgnorePatterns,
         strict_paths: bool,
+        failures: &ReadFailures,
     ) -> Result<Vec<WalkedFile>> {
         fn walked_file(
             path: &Path,
             rel_path: String,
             kind: EntryKind,
             stat: Option<FileStat>,
-        ) -> Result<Option<WalkedFile>> {
+        ) -> std::io::Result<Option<WalkedFile>> {
             let odd_path = (path.to_str().is_none() || cfg!(windows)).then(|| path.to_path_buf());
             match (kind, stat) {
                 (EntryKind::Symlink, _) => {
@@ -367,10 +453,24 @@ fn scan_working_dir_inner(
 
         let mut files = Vec::new();
         let mut subdirs = Vec::new();
-        let entries = if strict_paths {
-            dir_listing::list_names(dir)?
+        let listed = if strict_paths {
+            dir_listing::list_names(dir)
         } else {
-            dir_listing::list(dir)?
+            dir_listing::list(dir)
+        };
+        let entries = match listed {
+            Ok(entries) => entries,
+            Err(error) if dir == root => {
+                return Err(std::io::Error::new(
+                    error.kind(),
+                    format!("cannot read {}: {error}", root.display()),
+                )
+                .into());
+            }
+            Err(error) => {
+                failures.note(&scan_relative_path(rel_dir, strict_paths)?, &error);
+                return Ok(files);
+            }
         };
         files.reserve(entries.len());
         for entry in entries {
@@ -402,13 +502,13 @@ fn scan_working_dir_inner(
                                     EntryKind::Other
                                 };
                                 let rel_path = scan_relative_path(rel, strict_paths)?;
-                                if let Some(file) = walked_file(&abs, rel_path, kind, None)? {
-                                    files.push(file);
+                                match walked_file(&abs, rel_path, kind, None) {
+                                    Ok(file) => files.extend(file),
+                                    Err(error) => failures.note(tracked, &error),
                                 }
                             }
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => return Err(e.into()),
+                        Err(error) => failures.note(tracked, &error),
                     }
                 }
                 // The rest of the metadata dir is never walked.
@@ -436,13 +536,16 @@ fn scan_working_dir_inner(
 
             if is_real_dir {
                 subdirs.push((path, relative_path.to_path_buf()));
-            } else if let Some(file) = walked_file(&path, rel_path, entry.kind, entry.stat)? {
-                files.push(file);
+            } else {
+                match walked_file(&path, rel_path.clone(), entry.kind, entry.stat) {
+                    Ok(file) => files.extend(file),
+                    Err(error) => failures.note(&rel_path, &error),
+                }
             }
         }
         let nested: Vec<Vec<WalkedFile>> = subdirs
             .par_iter()
-            .map(|(dir, rel_dir)| walk_dir(dir, rel_dir, root, ignore, strict_paths))
+            .map(|(dir, rel_dir)| walk_dir(dir, rel_dir, root, ignore, strict_paths, failures))
             .collect::<Result<_>>()?;
         files.reserve(nested.iter().map(Vec::len).sum());
         files.extend(nested.into_iter().flatten());
@@ -461,9 +564,17 @@ fn scan_working_dir_inner(
         let rows = cache_rows.get_or_init(|| rows);
         Ok(index_paths(rows.iter().map(|row| row.path)))
     };
+    let failures = Arc::new(ReadFailures::default());
     let (inventory, cache) = std::thread::scope(|scope| {
         let cache = scope.spawn(load_cache);
-        let inventory = walk_dir(root, Path::new(""), root, ignore, policy.verify_stable);
+        let inventory = walk_dir(
+            root,
+            Path::new(""),
+            root,
+            ignore,
+            policy.verify_stable,
+            &failures,
+        );
         (inventory, cache.join())
     });
     let inventory = inventory?;
@@ -562,6 +673,7 @@ fn scan_working_dir_inner(
             let expected_mtime = f.stable_mtime;
             let expected_ctime_ns = f.stable_ctime_ns;
             let verify_stable = policy.verify_stable;
+            let failures = failures.clone();
             BlobSource::new(Some(f.size.max(0) as u64), move || {
                 if verify_stable {
                     verify_capture_file_metadata(
@@ -576,22 +688,27 @@ fn scan_working_dir_inner(
                 let content = if is_symlink {
                     symlink_target_bytes(&abs_path)
                 } else {
-                    Ok(fs::read(&abs_path)?)
-                }
-                .map_err(|error| {
-                    if verify_stable
-                        && matches!(
-                            &error,
-                            OakError::Io(io) if io.kind() == std::io::ErrorKind::NotFound
-                        )
+                    fs::read(&abs_path).map_err(OakError::from)
+                };
+                let content = match content {
+                    Err(OakError::Io(error))
+                        if verify_stable && error.kind() == std::io::ErrorKind::NotFound =>
                     {
-                        OakError::WorktreeCaptureRaced {
-                            detail: format!("{rel_path:?} could not be read consistently: {error}"),
-                        }
-                    } else {
-                        error
+                        return Err(OakError::WorktreeCaptureRaced {
+                            detail: format!(
+                                "{rel_path:?} could not be read consistently: IO error: {error}"
+                            ),
+                        });
                     }
-                })?;
+                    // Go on without it, so that one scan finds every such
+                    // file. The empty content standing in for it is dropped
+                    // with its entry below.
+                    Err(OakError::Io(error)) => {
+                        failures.note(&rel_path, &error);
+                        return Ok(Vec::new());
+                    }
+                    content => content?,
+                };
                 if verify_stable {
                     verify_capture_file_metadata(
                         &abs_path,
@@ -637,8 +754,17 @@ fn scan_working_dir_inner(
             })
             .collect()
     };
+    let without_content = std::mem::take(&mut *failures.without_content.lock().unwrap());
+    let mut unreadable = std::mem::take(&mut *failures.unreadable.lock().unwrap());
+    unreadable.sort_by(|a, b| a.path.cmp(&b.path));
+    if !unreadable.is_empty() && !policy.note_unreadable {
+        return Err(unreadable_error(&unreadable, ""));
+    }
     let mut upserts = Vec::new();
     for (f, blob_hash) in misses.into_iter().zip(hashes) {
+        if without_content.contains(&f.rel_path) {
+            continue;
+        }
         // A scan that stores nothing can only vouch for bytes the store has:
         // those the file's old row named. They are what a copied or touched
         // file holds, which every status would otherwise read again.
@@ -675,7 +801,11 @@ fn scan_working_dir_inner(
             for entry in &entries {
                 cache.remove(entry.path.as_str());
             }
-            cache.into_keys().map(str::to_string).collect()
+            cache
+                .into_keys()
+                .filter(|path| !is_unreadable(path, &unreadable))
+                .map(str::to_string)
+                .collect()
         } else {
             Vec::new()
         };
@@ -688,7 +818,14 @@ fn scan_working_dir_inner(
     }
 
     if let Some(mut before) = before_capture {
-        let after = walk_dir(root, Path::new(""), root, ignore, policy.verify_stable);
+        let after = walk_dir(
+            root,
+            Path::new(""),
+            root,
+            ignore,
+            policy.verify_stable,
+            &failures,
+        );
         let mut after = after.map_err(|error| OakError::WorktreeCaptureRaced {
             detail: format!("the working-tree inventory changed: {error}"),
         })?;
@@ -717,6 +854,7 @@ fn scan_working_dir_inner(
     Ok(WorkingDirScan {
         entries,
         ephemeral_blobs,
+        unreadable,
     })
 }
 
@@ -1163,11 +1301,25 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
 
     // The scan of the working directory and the parent's manifest (below)
     // don't depend on each other, so they overlap, as in `oak status`.
-    let (entries, old_manifest) = rayon::join(
-        || scan_working_dir(&work_tree, &work_tree, repo.as_ref(), &ignore),
+    let (scan, old_manifest) = rayon::join(
+        || {
+            scan_working_dir_inner(
+                &work_tree,
+                &work_tree,
+                repo.as_ref(),
+                &ignore,
+                ScanPolicy::commit().noting_unreadable(),
+                None,
+                None,
+            )
+        },
         || manifest_for_head_or_empty(repo.as_ref(), parent_hash.as_ref(), &branch_name),
     );
-    let mut entries = entries?;
+    let WorkingDirScan {
+        mut entries,
+        mut unreadable,
+        ..
+    } = scan?;
     output::vlog(&format!(
         "commit: scanned working dir ({} entries)",
         entries.len()
@@ -1181,8 +1333,8 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
     let cone = oak_core::SparseCone::from_metadata(
         repo.get_metadata(MetadataKey::SparsePaths)?.as_deref(),
     );
+    let filters = super::diff::resolve_filters(path, &work_tree, &opts.paths)?;
     if let Some(c) = &cone {
-        let filters = super::diff::resolve_filters(path, &work_tree, &opts.paths)?;
         if let Some(outside) = filters.iter().find(|f| !c.intersects(f)) {
             return Err(OakError::InvalidArgument(format!(
                 "'{outside}' is outside the sparse cone ({}); sparse commits carry out-of-cone paths forward unchanged, so changes there can't be committed. Widen the cone with `oak sparse add {outside}` first",
@@ -1195,6 +1347,24 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
     // no bytes outside its cone, but the full manifest identity is retained so
     // the commit can carry those entries forward unchanged.
     let old_manifest = old_manifest?;
+
+    // What an unreadable file holds isn't known, so a commit it belongs in
+    // can't be made. One of other paths leaves it as it was.
+    carry_unreadable(&mut entries, &unreadable, &old_manifest);
+    unreadable.retain(|u| {
+        cone.as_ref().is_none_or(|cone| cone.intersects(&u.path))
+            && (filters.is_empty()
+                || super::diff::path_matches(&u.path, &filters)
+                || filters
+                    .iter()
+                    .any(|filter| super::diff::path_matches(filter, std::slice::from_ref(&u.path))))
+    });
+    if !unreadable.is_empty() {
+        return Err(unreadable_error(
+            &unreadable,
+            ". To commit other work first, name its paths: oak commit <paths>",
+        ));
+    }
 
     // Only its entries are read: what the commit stores is built below, so
     // its tree isn't hashed here as well.
@@ -1299,7 +1469,6 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
     // scoped commit always agree on which files are in. Whatever isn't
     // selected keeps its parent-commit state in the new manifest and stays a
     // working-tree change for a later commit.
-    let filters = super::diff::resolve_filters(path, &work_tree, &opts.paths)?;
     let mut unselected = {
         let total = changes.len();
         changes = super::diff::filter_changes(changes, &filters);
@@ -2365,7 +2534,7 @@ pub fn compute_changes(
     repo: &dyn Repository,
     work_tree: &Path,
 ) -> Result<(Vec<FileChange>, Option<Hash>, Option<String>)> {
-    let scan = compute_changes_inner(repo, work_tree, true)?;
+    let scan = compute_changes_inner(repo, work_tree, ScanPolicy::commit())?;
     Ok((scan.changes, scan.head, scan.branch_name))
 }
 
@@ -2693,6 +2862,10 @@ pub(crate) struct StatusScan {
     /// keyed by blob hash.
     pub ephemeral_blobs: HashMap<Hash, Vec<u8>>,
     pub head_manifest: Manifest,
+    /// What the scan couldn't read, for a caller that asked with
+    /// [`scan_status_noting_unreadable`]. Nothing at or under these paths is
+    /// in `changes`.
+    pub unreadable: Vec<output::UnreadablePathJson>,
 }
 
 /// Run `load` (which reads the store) while the working tree is scanned. On a
@@ -2718,7 +2891,16 @@ fn load_and_scan<T: Send>(
 /// The read-only status pass (dirty blobs are hashed, never persisted): one
 /// working-tree scan and one HEAD-manifest load.
 pub(crate) fn scan_status(repo: &dyn Repository, work_tree: &Path) -> Result<StatusScan> {
-    compute_changes_inner(repo, work_tree, false)
+    compute_changes_inner(repo, work_tree, ScanPolicy::status())
+}
+
+/// [`scan_status`] for showing the state of the working tree: files that can't
+/// be read are listed beside the changes instead of failing it.
+pub(crate) fn scan_status_noting_unreadable(
+    repo: &dyn Repository,
+    work_tree: &Path,
+) -> Result<StatusScan> {
+    compute_changes_inner(repo, work_tree, ScanPolicy::status().noting_unreadable())
 }
 
 /// Prefix of the detached-HEAD commit refusal; the JSON error envelope keys
@@ -2729,7 +2911,7 @@ pub(crate) const DETACHED_HEAD_COMMIT_REFUSAL: &str =
 fn compute_changes_inner(
     repo: &dyn Repository,
     work_tree: &Path,
-    store_misses: bool,
+    policy: ScanPolicy,
 ) -> Result<StatusScan> {
     // Determine the current head: prefer DB branch, fall back to legacy head.
     // For a branch with no commits of its own, walk parent_branch so status
@@ -2744,12 +2926,7 @@ fn compute_changes_inner(
     // working tree (filesystem stats) don't depend on each other, so overlap
     // them. A manifest error still wins over a scan error, as when the two ran
     // in sequence.
-    let policy = if store_misses {
-        ScanPolicy::commit()
-    } else {
-        ScanPolicy::status()
-    };
-    let (head_manifest, (changes, ephemeral_blobs)) = scan_changes_vs_base(
+    let (head_manifest, (changes, ephemeral_blobs), mut unreadable) = scan_changes_vs_base(
         repo,
         work_tree,
         || {
@@ -2761,7 +2938,15 @@ fn compute_changes_inner(
         },
         policy,
     )?;
+    if !unreadable.is_empty() {
+        if let Some(cone) = oak_core::SparseCone::from_metadata(
+            repo.get_metadata(MetadataKey::SparsePaths)?.as_deref(),
+        ) {
+            unreadable.retain(|u| cone.intersects(&u.path));
+        }
+    }
     Ok(StatusScan {
+        unreadable,
         changes,
         head,
         branch_name,
@@ -2794,17 +2979,24 @@ pub(crate) fn compute_worktree_changes_vs_base(
     work_tree: &Path,
     load_base: impl FnOnce() -> Result<Manifest> + Send,
 ) -> Result<(Manifest, ChangesWithEphemeralBlobs)> {
-    scan_changes_vs_base(repo, work_tree, load_base, ScanPolicy::status())
+    let (base, changes, _) =
+        scan_changes_vs_base(repo, work_tree, load_base, ScanPolicy::status())?;
+    Ok((base, changes))
 }
 
 /// Scan the working tree while `load_base` reads what to compare it with and
-/// its paths are indexed, then compare the two.
+/// its paths are indexed, then compare the two. Also gives what the scan
+/// couldn't read (see [`WorkingDirScan::unreadable`]).
 fn scan_changes_vs_base(
     repo: &dyn Repository,
     work_tree: &Path,
     load_base: impl FnOnce() -> Result<Manifest> + Send,
     policy: ScanPolicy,
-) -> Result<(Manifest, ChangesWithEphemeralBlobs)> {
+) -> Result<(
+    Manifest,
+    ChangesWithEphemeralBlobs,
+    Vec<output::UnreadablePathJson>,
+)> {
     let base = OnceLock::new();
     let (index, scan) = load_and_scan(
         || {
@@ -2817,11 +3009,12 @@ fn scan_changes_vs_base(
     );
     let index = index?;
     let scan = scan?;
+    let unreadable = scan.unreadable.clone();
     let manifest = base.get().expect("the index is of this manifest");
     let changes = changes_vs_manifest(repo, scan, manifest, &index)?;
     drop(index);
     let base = base.into_inner().expect("the base was loaded");
-    Ok((base, changes))
+    Ok((base, changes, unreadable))
 }
 
 /// Scan the working tree and diff it against `old_manifest` — the shared core
@@ -2903,6 +3096,7 @@ fn changes_vs_manifest(
     old_manifest: &Manifest,
     old_index: &PathIndex<'_>,
 ) -> Result<ChangesWithEphemeralBlobs> {
+    carry_unreadable(&mut scan.entries, &scan.unreadable, old_manifest);
     // Compute file changes. Same two-pass logic as commit: exact-hash
     // renames, then content-similarity to catch rename-with-edit.
     let activity = output::activity("Comparing snapshots...");
@@ -3726,6 +3920,45 @@ mod tests {
             matches!(error, OakError::WorktreeCaptureRaced { .. }),
             "unexpected error: {error:?}"
         );
+    }
+
+    /// Editors and builds delete files all the time: one that goes between the
+    /// listing and the read was simply never there.
+    #[test]
+    fn a_file_that_vanishes_during_the_scan_is_absent() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path();
+        std::fs::create_dir(root.join(".oak")).unwrap();
+        let repo = oak_core::SqliteRepository::open(&root.join(".oak/oak.db")).unwrap();
+        let ignore = IgnorePatterns::new(root).unwrap();
+        std::fs::write(root.join("kept.txt"), "kept").unwrap();
+        for policy in [ScanPolicy::commit(), ScanPolicy::status()] {
+            std::fs::create_dir(root.join("dir")).unwrap();
+            for gone in ["gone.txt", "dir/gone.txt"] {
+                std::fs::write(root.join(gone), "gone").unwrap();
+            }
+            #[cfg(unix)]
+            std::os::unix::fs::symlink("kept.txt", root.join("link")).unwrap();
+            let remove = || {
+                std::fs::remove_file(root.join("gone.txt")).unwrap();
+                std::fs::remove_dir_all(root.join("dir")).unwrap();
+                // A directory in its path can be a file by now, too.
+                std::fs::write(root.join("dir"), "a file now").unwrap();
+                #[cfg(unix)]
+                std::fs::remove_file(root.join("link")).unwrap();
+            };
+            let scan =
+                scan_working_dir_inner(root, root, &repo, &ignore, policy, Some(&remove), None)
+                    .unwrap();
+            let paths: Vec<&str> = scan.entries.iter().map(|e| e.path.as_str()).collect();
+            assert_eq!(paths, ["kept.txt"]);
+            assert!(repo
+                .stat_cache_rows()
+                .unwrap()
+                .iter()
+                .all(|row| !row.path.contains("gone")));
+            std::fs::remove_file(root.join("dir")).unwrap();
+        }
     }
 
     /// A file whose blob the server withheld under path-based permissions

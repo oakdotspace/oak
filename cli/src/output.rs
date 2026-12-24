@@ -1236,6 +1236,12 @@ pub struct StatusJson {
     /// Not deletions; excluded from `changes`. Absent means none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub restricted: Vec<String>,
+    /// Files and directories in the working tree that couldn't be read. What
+    /// they hold isn't known, so nothing at or under them is in
+    /// `working_changes`, and `oak commit` refuses until they can be read or
+    /// it is given other paths. Absent means none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unreadable: Vec<UnreadablePathJson>,
     /// The repository's encrypted paths, locked or unlocked here. Absent
     /// means none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1257,6 +1263,13 @@ pub struct StatusJson {
     /// converging with its parent; cleared by the next full `oak pull`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_sync_deferred: Option<ParentSyncDeferredJson>,
+}
+
+/// A working-tree path that couldn't be read, and what the system said.
+#[derive(Debug, Clone, Serialize)]
+pub struct UnreadablePathJson {
+    pub path: String,
+    pub reason: String,
 }
 
 /// The branch still needs a parent sync (fb-314).
@@ -1317,6 +1330,10 @@ pub struct StatusCompactJson {
     /// `StatusJson::restricted`; run `oak status --json` for the paths).
     #[serde(skip_serializing_if = "usize_is_zero")]
     pub restricted_count: usize,
+    /// Count of working-tree paths that couldn't be read, which also makes
+    /// `dirty` true (see `StatusJson::unreadable`).
+    #[serde(skip_serializing_if = "usize_is_zero")]
+    pub unreadable_count: usize,
     #[serde(skip_serializing_if = "bool_is_false")]
     pub sync_in_progress: bool,
     #[serde(skip_serializing_if = "progress_state_is_idle")]

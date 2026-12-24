@@ -135,7 +135,7 @@ Print a shell-completion script. `--install` writes it to the shell's completion
 oak status [--json [--compact]] [--short | --porcelain] [--reconcile]
 ```
 
-Show modified, added, and deleted files. `--short` / `--porcelain` print Git-compatible short rows; `--json` adds `recommended_next_commands`, what to run next; `--json --compact` is bounded output for agents; `--reconcile` applies any pending reconciliation after a remote merge first.
+Show modified, added, and deleted files. `--short` / `--porcelain` print Git-compatible short rows; `--json` adds `recommended_next_commands`, what to run next; `--json --compact` is bounded output for agents; `--reconcile` applies any pending reconciliation after a remote merge first. Files and folders that can't be read are listed separately, with the reason, not as deleted (`unreadable` in the JSON, stderr beside the short rows); `oak commit` refuses while there are any, unless you name other paths to commit.
 
 ### oak diff
 

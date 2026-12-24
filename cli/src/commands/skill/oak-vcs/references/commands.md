@@ -43,6 +43,7 @@ Clone from the server (bare `repo` defaults to personal org; omitting repo opens
 ### oak status
 - `--json`, `--compact` (bounded JSON with recall metadata), `--porcelain` / `-s, --short` (compact rows), `--reconcile` (apply pending remote-merge reconciliation first).
 - Full JSON separates `working_changes` (uncommitted vs HEAD) from `branch_changes` (committed contribution, fork base to head).
+- Paths that can't be read are in `unreadable` (`path`, `reason`; compact: `unreadable_count`), never in the changes; `oak commit` refuses while there are any, unless given other paths.
 - `recommended_next_commands` (both forms): what to run next, first choice first, from local state only; absent when there is nothing to do.
 
 ### oak diff [REVS] [PATHS]
