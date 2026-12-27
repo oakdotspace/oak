@@ -61,10 +61,11 @@ pub use merge::{
 };
 pub use sparse::SparseCone;
 pub use tree::{
-    build_tree, collect_tree_objects, diff_tree_entries, diff_trees, edit_tree, flatten_tree,
+    build_tree, check_depth, collect_tree_objects, diff_tree_entries, diff_tree_entries_within,
+    diff_trees, diff_trees_within, edit_tree, flatten_tree, flatten_tree_within,
     is_metadata_dir_component, normalize_path, resolve_path, subtree_at_path, validate_entry_name,
     validate_tree_path, validate_worktree_path, windows_name_problem, worktree_path_problem,
-    BuiltTree, Tree, TreeEntry, TreeEntryKind,
+    BuiltTree, Listing, ListingLimit, Tree, TreeEntry, TreeEntryKind, MAX_TREE_DEPTH,
 };
 pub use view::{
     derive_view_commit, graft_tree, prune_tree, DerivedViewCommit, ViewSpec, VIEW_PROTOCOL,

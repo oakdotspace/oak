@@ -23,6 +23,9 @@ A push that would go over either allowance is refused, and nothing it carried is
 | Open branches per external contributor in a repository | 20 |
 | Data in one push | 25 GiB |
 | File versions in one push | 50,000 |
+| Files and folders in one version of a repository | 1,000,000 |
+| Files and folders in a change shown on the web | 200,000 |
+| Folders inside folders | 256 |
 | Organizations you can own | 10 |
 | Organizations you can own with no repositories | 3 |
 

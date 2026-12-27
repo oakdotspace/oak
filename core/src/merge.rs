@@ -282,6 +282,7 @@ where
     if branch == base {
         return Ok(parent.cloned());
     }
+    tree::check_depth(prefix)?;
     let load = |hash: Option<&Hash>, fetch: &mut F| match hash {
         Some(hash) => tree::load_tree(hash, fetch),
         None => Ok(Tree::empty()),
@@ -380,6 +381,7 @@ where
     F: FnMut(&Hash) -> Result<Tree>,
 {
     let mut flat: [Manifest; 3] = [Manifest::empty(), Manifest::empty(), Manifest::empty()];
+    let mut listing = tree::Listing::new(tree::ListingLimit::WHOLE_TREE);
     for (side, entry) in flat.iter_mut().zip(sides) {
         let Some(entry) = entry else { continue };
         match entry.kind {
@@ -389,7 +391,8 @@ where
                 mode: entry.mode,
             }),
             TreeEntryKind::Tree => {
-                tree::flatten_subtree_into(&entry.hash, path, fetch, &mut side.entries)?
+                let files = &mut side.entries;
+                tree::flatten_subtree_into(&entry.hash, path, fetch, files, &mut listing)?
             }
         }
     }

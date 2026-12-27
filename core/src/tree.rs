@@ -672,6 +672,76 @@ fn build_subtree(entries: Vec<ManifestEntry>, trees: &mut Vec<Tree>) -> Tree {
     Tree::new_unchecked(tree_entries)
 }
 
+/// The deepest folder a walk follows. The walks recurse, so a chain of folders
+/// without an end would run them out of stack.
+pub const MAX_TREE_DEPTH: usize = 256;
+
+/// The most a walk that lists a tree's files may list. Trees are
+/// content-addressed, so one can name the same subtree many times over, and a
+/// few dozen small trees can stand for more files than fit in memory. A server
+/// lists trees other people pushed, so it always sets a limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ListingLimit {
+    /// Files and folders passed.
+    pub entries: usize,
+    /// Bytes of their paths.
+    pub path_bytes: usize,
+}
+
+impl ListingLimit {
+    /// For trees of one's own.
+    pub const NONE: Self = Self {
+        entries: usize::MAX,
+        path_bytes: usize::MAX,
+    };
+    /// Everything in one tree somebody else made.
+    pub const WHOLE_TREE: Self = Self {
+        entries: 1_000_000,
+        path_bytes: 256 * 1024 * 1024,
+    };
+}
+
+/// What a walk may still list of its [`ListingLimit`].
+#[derive(Debug)]
+pub struct Listing {
+    left: ListingLimit,
+}
+
+impl Listing {
+    pub fn new(limit: ListingLimit) -> Self {
+        Self { left: limit }
+    }
+
+    /// Count the file or folder at `path`; an error once past the limit.
+    pub fn add(&mut self, path: &str) -> Result<()> {
+        match (
+            self.left.entries.checked_sub(1),
+            self.left.path_bytes.checked_sub(path.len()),
+        ) {
+            (Some(entries), Some(path_bytes)) => {
+                self.left = ListingLimit {
+                    entries,
+                    path_bytes,
+                };
+                Ok(())
+            }
+            _ => Err(OakError::InvalidArgument(
+                "too many files to list at once".to_string(),
+            )),
+        }
+    }
+}
+
+/// Refuse to follow the folder at `path` when it is nested too deeply.
+pub fn check_depth(path: &str) -> Result<()> {
+    if path.bytes().filter(|byte| *byte == b'/').count() >= MAX_TREE_DEPTH {
+        return Err(OakError::InvalidArgument(format!(
+            "folders are nested more than {MAX_TREE_DEPTH} deep"
+        )));
+    }
+    Ok(())
+}
+
 /// Walk a tree depth-first, producing the equivalent flat list of entries
 /// (with full paths). Subtrees are fetched via the provided closure.
 ///
@@ -681,12 +751,20 @@ pub fn flatten_tree<F>(root: &Hash, fetch: &mut F) -> Result<Vec<ManifestEntry>>
 where
     F: FnMut(&Hash) -> Result<Tree>,
 {
-    if root == &Tree::empty_hash() {
-        return Ok(Vec::new());
-    }
+    flatten_tree_within(root, ListingLimit::NONE, fetch)
+}
+
+/// [`flatten_tree`], failing on a tree with more than `limit` in it.
+pub fn flatten_tree_within<F>(
+    root: &Hash,
+    limit: ListingLimit,
+    fetch: &mut F,
+) -> Result<Vec<ManifestEntry>>
+where
+    F: FnMut(&Hash) -> Result<Tree>,
+{
     let mut out = Vec::new();
-    let tree = fetch(root)?;
-    flatten_recursive(&tree, "", fetch, &mut out)?;
+    flatten_subtree_into(root, "", fetch, &mut out, &mut Listing::new(limit))?;
     Ok(out)
 }
 
@@ -711,6 +789,7 @@ pub(crate) fn flatten_subtree_into<F>(
     prefix: &str,
     fetch: &mut F,
     out: &mut Vec<ManifestEntry>,
+    listing: &mut Listing,
 ) -> Result<()>
 where
     F: FnMut(&Hash) -> Result<Tree>,
@@ -718,8 +797,9 @@ where
     if root == &Tree::empty_hash() {
         return Ok(());
     }
+    check_depth(prefix)?;
     let tree = fetch(root)?;
-    flatten_recursive(&tree, prefix, fetch, out)
+    flatten_recursive(&tree, prefix, fetch, out, listing)
 }
 
 fn flatten_recursive<F>(
@@ -727,12 +807,14 @@ fn flatten_recursive<F>(
     prefix: &str,
     fetch: &mut F,
     out: &mut Vec<ManifestEntry>,
+    listing: &mut Listing,
 ) -> Result<()>
 where
     F: FnMut(&Hash) -> Result<Tree>,
 {
     for entry in &tree.entries {
         let path = child_path(prefix, &entry.name);
+        listing.add(&path)?;
         match entry.kind {
             TreeEntryKind::Blob => {
                 out.push(ManifestEntry {
@@ -742,8 +824,9 @@ where
                 });
             }
             TreeEntryKind::Tree => {
+                check_depth(&path)?;
                 let sub = fetch(&entry.hash)?;
-                flatten_recursive(&sub, &path, fetch, out)?;
+                flatten_recursive(&sub, &path, fetch, out, listing)?;
             }
         }
     }
@@ -842,12 +925,26 @@ pub fn diff_trees<F>(
     a_root: Option<&Hash>,
     b_root: Option<&Hash>,
     fetch: &mut F,
+    config: &RenameConfig,
+) -> Result<Vec<FileChange>>
+where
+    F: FnMut(&Hash) -> Result<Tree>,
+{
+    diff_trees_within(a_root, b_root, ListingLimit::NONE, fetch, config)
+}
+
+/// [`diff_trees`], failing on a change with more than `limit` in it.
+pub fn diff_trees_within<F>(
+    a_root: Option<&Hash>,
+    b_root: Option<&Hash>,
+    limit: ListingLimit,
+    fetch: &mut F,
     _config: &RenameConfig,
 ) -> Result<Vec<FileChange>>
 where
     F: FnMut(&Hash) -> Result<Tree>,
 {
-    let (old_side, new_side) = diff_tree_entries(a_root, b_root, fetch)?;
+    let (old_side, new_side) = diff_tree_entries_within(a_root, b_root, limit, fetch)?;
     let old = Manifest {
         hash: a_root.cloned().unwrap_or_else(Tree::empty_hash),
         entries: old_side,
@@ -868,6 +965,19 @@ pub fn diff_tree_entries<F>(
 where
     F: FnMut(&Hash) -> Result<Tree>,
 {
+    diff_tree_entries_within(a_root, b_root, ListingLimit::NONE, fetch)
+}
+
+/// [`diff_tree_entries`], failing on a change with more than `limit` in it.
+pub fn diff_tree_entries_within<F>(
+    a_root: Option<&Hash>,
+    b_root: Option<&Hash>,
+    limit: ListingLimit,
+    fetch: &mut F,
+) -> Result<(Vec<ManifestEntry>, Vec<ManifestEntry>)>
+where
+    F: FnMut(&Hash) -> Result<Tree>,
+{
     let empty = Tree::empty_hash();
     let mut old_side = Vec::new();
     let mut new_side = Vec::new();
@@ -878,6 +988,7 @@ where
         fetch,
         &mut old_side,
         &mut new_side,
+        &mut Listing::new(limit),
     )?;
     Ok((old_side, new_side))
 }
@@ -1094,6 +1205,7 @@ fn diff_subtrees<F>(
     fetch: &mut F,
     old: &mut Vec<ManifestEntry>,
     new: &mut Vec<ManifestEntry>,
+    listing: &mut Listing,
 ) -> Result<()>
 where
     F: FnMut(&Hash) -> Result<Tree>,
@@ -1101,6 +1213,8 @@ where
     if a == b {
         return Ok(());
     }
+    listing.add(prefix)?;
+    check_depth(prefix)?;
     let a_tree = load_tree(a, fetch)?;
     let b_tree = load_tree(b, fetch)?;
     let a_entries = entries_by_name(&a_tree);
@@ -1114,11 +1228,11 @@ where
         };
         match order {
             std::cmp::Ordering::Less => {
-                push_entry_files(a_entries[i], prefix, fetch, old)?;
+                push_entry_files(a_entries[i], prefix, fetch, old, listing)?;
                 i += 1;
             }
             std::cmp::Ordering::Greater => {
-                push_entry_files(b_entries[j], prefix, fetch, new)?;
+                push_entry_files(b_entries[j], prefix, fetch, new, listing)?;
                 j += 1;
             }
             std::cmp::Ordering::Equal => {
@@ -1130,10 +1244,10 @@ where
                 }
                 if x.kind == TreeEntryKind::Tree && y.kind == TreeEntryKind::Tree {
                     let path = child_path(prefix, &x.name);
-                    diff_subtrees(&x.hash, &y.hash, &path, fetch, old, new)?;
+                    diff_subtrees(&x.hash, &y.hash, &path, fetch, old, new, listing)?;
                 } else {
-                    push_entry_files(x, prefix, fetch, old)?;
-                    push_entry_files(y, prefix, fetch, new)?;
+                    push_entry_files(x, prefix, fetch, old, listing)?;
+                    push_entry_files(y, prefix, fetch, new, listing)?;
                 }
             }
         }
@@ -1147,11 +1261,13 @@ fn push_entry_files<F>(
     prefix: &str,
     fetch: &mut F,
     out: &mut Vec<ManifestEntry>,
+    listing: &mut Listing,
 ) -> Result<()>
 where
     F: FnMut(&Hash) -> Result<Tree>,
 {
     let path = child_path(prefix, &entry.name);
+    listing.add(&path)?;
     match entry.kind {
         TreeEntryKind::Blob => {
             out.push(ManifestEntry {
@@ -1161,7 +1277,7 @@ where
             });
             Ok(())
         }
-        TreeEntryKind::Tree => flatten_subtree_into(&entry.hash, &path, fetch, out),
+        TreeEntryKind::Tree => flatten_subtree_into(&entry.hash, &path, fetch, out, listing),
     }
 }
 
@@ -1540,6 +1656,57 @@ mod tests {
         let flat = flatten_tree(&built.root_hash, &mut fetch).unwrap();
         let round_tripped = Manifest::new(flat);
         assert_eq!(original.hash, round_tripped.hash);
+    }
+
+    /// `levels` trees over one file, each naming the one below `copies` times.
+    fn nested(levels: usize, copies: usize) -> (Hash, Vec<Tree>) {
+        let mut trees = vec![build_tree(&[entry("f", "x")]).unwrap().trees.remove(0)];
+        for _ in 0..levels {
+            let below = trees.last().unwrap().hash.clone();
+            let entries = (0..copies).map(|i| TreeEntry {
+                name: format!("d{i}"),
+                kind: TreeEntryKind::Tree,
+                hash: below.clone(),
+                mode: FileMode::Regular,
+                size: None,
+            });
+            trees.push(Tree::new(entries.collect()).unwrap());
+        }
+        (trees.last().unwrap().hash.clone(), trees)
+    }
+
+    #[test]
+    fn listing_a_tree_that_repeats_itself_stops_at_the_limit() {
+        let limit = |entries, path_bytes| ListingLimit {
+            entries,
+            path_bytes,
+        };
+        let (root, trees) = nested(60, 2);
+        let mut fetch = fetcher(trees);
+        for limit in [limit(1_000, usize::MAX), limit(usize::MAX, 100_000)] {
+            assert!(flatten_tree_within(&root, limit, &mut fetch).is_err());
+            let config = RenameConfig::default();
+            assert!(diff_trees_within(None, Some(&root), limit, &mut fetch, &config).is_err());
+            assert!(diff_trees_within(Some(&root), None, limit, &mut fetch, &config).is_err());
+        }
+        // Six folders and four files.
+        let (root, trees) = nested(2, 2);
+        let mut fetch = fetcher(trees);
+        let listed = flatten_tree_within(&root, limit(10, 1_000), &mut fetch).unwrap();
+        assert_eq!(listed.len(), 4);
+        assert!(flatten_tree_within(&root, limit(9, 1_000), &mut fetch).is_err());
+    }
+
+    #[test]
+    fn folders_are_followed_to_a_depth() {
+        let none = ListingLimit::NONE;
+        let (root, trees) = nested(MAX_TREE_DEPTH, 1);
+        let mut fetch = fetcher(trees);
+        assert_eq!(flatten_tree(&root, &mut fetch).unwrap().len(), 1);
+        let (root, trees) = nested(5_000, 1);
+        let mut fetch = fetcher(trees);
+        assert!(flatten_tree(&root, &mut fetch).is_err());
+        assert!(diff_tree_entries_within(None, Some(&root), none, &mut fetch).is_err());
     }
 
     #[test]
