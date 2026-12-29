@@ -232,6 +232,7 @@ pub async fn list(target: RepoTarget, changed: bool, json: bool) -> Result<()> {
     for m in &marks {
         let owner = match (&m.owner_group, m.owner.as_str()) {
             (Some(g), _) => format!("@group/{g}"),
+            (None, "group") if target.signed_out() => "a group".to_string(),
             (None, "group") => "admins only".to_string(),
             _ => "writers".to_string(),
         };
@@ -271,6 +272,9 @@ pub async fn show(target: RepoTarget, mark: &str, json: bool) -> Result<()> {
         "Moved (forward or back) by: {}",
         match &m.owner_group {
             Some(g) => format!("@group/{g} (and repo admins)"),
+            None if m.owner == "group" && target.signed_out() => {
+                "a group (sign in to see it)".to_string()
+            }
             None if m.owner == "group" => "repo admins (its group was deleted)".to_string(),
             None => "anyone who can write the repo".to_string(),
         }

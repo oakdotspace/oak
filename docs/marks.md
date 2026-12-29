@@ -172,7 +172,7 @@ oak mark moves web                     # its moves, with the headline of each lo
 
 ## On the web
 
-Marks show on the History tab. Each commit's line starts with its marks, in a column the same width on every line so the messages line up, each in its owner group's colour. Above the commits, **Find a mark** searches marks by name (a mark's exact name opens its page), the owner groups narrow the page to one group's marks (**writers** for marks with no group), **Moved lately** names the marks that moved most recently and where they are, and **All marks** lists every mark with where it is, the message of the commit it points at and when it moved.
+Marks show on the History tab. Each commit's line starts with its marks, in a column the same width on every line so the messages line up, each in its owner group's colour. Above the commits, **Find a mark** searches marks by name (a mark's exact name opens its page), the owner groups narrow the page to one group's marks (**writers** for marks with no group), **Moved lately** names the marks that moved most recently and where they are, and **All marks** lists every mark with where it is, the message of the commit it points at and when it moved. Signed out, a public repository's marks show without their groups: no name, colour or filter.
 
 A mark's page says who owns it and where it is. While its check or deploy runs, a **Now** line under that says what is running, on which commit, the step, the time so far and the estimate; it opens in place to the steps and the end of the output, and keeps up without a reload. While a change waits for the follower, the line says why. Then the page lists the commits it has been at, newest first, with who moved it there and when, and under each the mark's log there, opening in place to its whole text. If you may move the mark, **Move** takes a commit (`main`, a hash or a unique prefix): a later commit moves it forward, an earlier one rolls it back, under the same rules as `oak mark move` and `oak mark rollback`. A commit's page lists every mark's log there, in full.
 
@@ -180,7 +180,7 @@ A mark's page says who owns it and where it is. While its check or deploy runs, 
 
 | Request | What |
 |---|---|
-| `GET /api/:owner/:name/marks` | Every mark, with how far behind `main` it is |
+| `GET /api/:owner/:name/marks` | Every mark, with how far behind `main` it is. Signed out, `owner_group` is left out |
 | `POST /api/:owner/:name/marks` | Create one (`name`, `commit`, `owner_group`, `followers`, `paths`) |
 | `GET`, `PATCH`, `DELETE /api/:owner/:name/marks/:mark` | Show, change, delete |
 | `POST /api/:owner/:name/marks/:mark/move`, `…/rollback` | `{"commit", "note"}` |

@@ -146,6 +146,11 @@ pub struct RepoTarget {
 }
 
 impl RepoTarget {
+    /// Is there no credential to send? The server then names no groups.
+    pub(crate) fn signed_out(&self) -> bool {
+        self.token.is_none()
+    }
+
     /// `--repo OWNER/NAME` (with `--remote`), or the checkout at `cwd`.
     pub fn resolve(cwd: &Path, repo: Option<&str>, remote: Option<&str>) -> Result<Self> {
         if let Some(slug) = repo {
