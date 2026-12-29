@@ -227,6 +227,7 @@ fn commands_without_json_are_exactly_the_reasoned_exempt_list() {
         "finish",
         "reset",
         "restore",
+        "undo",
         "whoami",
         "clone",
         "log",

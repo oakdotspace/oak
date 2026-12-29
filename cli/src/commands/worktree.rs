@@ -77,6 +77,11 @@ struct Unfinished {
 /// killed.
 const MAKING_FILE: &str = "making";
 
+/// The checkout is a worktree that is still being filled.
+pub(crate) fn is_being_made(oak_dir: &Path) -> bool {
+    oak_dir.join(MAKING_FILE).exists()
+}
+
 impl Unfinished {
     /// Its folder is there: neither about to be made nor deleted since.
     fn exists(&self) -> bool {
@@ -859,7 +864,7 @@ fn clone_file(from: &Path, to: &Path) -> Result<&'static str> {
 }
 
 #[cfg(target_vendor = "apple")]
-fn reflink(from: &Path, to: &Path) -> bool {
+pub(crate) fn reflink(from: &Path, to: &Path) -> bool {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     let (Ok(src), Ok(dst)) = (
@@ -873,7 +878,7 @@ fn reflink(from: &Path, to: &Path) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn reflink(from: &Path, to: &Path) -> bool {
+pub(crate) fn reflink(from: &Path, to: &Path) -> bool {
     use std::os::fd::AsRawFd;
     let Ok(src) = fs::File::open(from) else {
         return false;
@@ -891,7 +896,7 @@ fn reflink(from: &Path, to: &Path) -> bool {
 }
 
 #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
-fn reflink(_from: &Path, _to: &Path) -> bool {
+pub(crate) fn reflink(_from: &Path, _to: &Path) -> bool {
     false
 }
 

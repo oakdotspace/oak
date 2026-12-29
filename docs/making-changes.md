@@ -75,7 +75,29 @@ oak restore path/to/file      # put a file back to your last checkpoint
 oak restore -s 3f9fab02 file  # …or to how it was at another commit
 oak reset                     # discard every uncommitted change (asks first; -f to skip)
 oak reset src/                # …or only under a path
+oak undo                      # bring back what one of these threw away
 ```
+
+### Get lost work back
+
+Oak saves your uncommitted changes, files never committed included, right before a command throws them away: `oak reset`, `oak restore`, `oak switch --clean`, `oak pull --abort` and `oak conflict take`.
+
+```bash
+oak undo                      # put the files back; run it again to go further back
+oak undo src/                 # …only under a path
+oak undo --list               # what is saved
+oak undo --to 12              # go to one save
+oak undo --clear              # delete every save
+```
+
+What an undo replaces is saved first, so it can be undone with the `oak undo --to` line it prints. Commits stay: going back past one brings the older files back as uncommitted changes.
+
+- Saves stay on this machine, in `.oak/undo`, readable only by you. They are never pushed.
+- Ignored files are not saved. A secret in a file Oak doesn't ignore is, until the save is deleted. So is a file under an [encrypted path](encrypted-paths.md), readable as it is in your checkout.
+- Oak deletes saves after 14 days, and the oldest ones past 200 saves or 5 GB. The newest is kept.
+- On APFS, Btrfs and XFS a save takes almost no space. On file systems that can't clone files it is a copy, and a file over 100 MB is left out; Oak says so.
+- Oak doesn't see what other programs do. To save before each step of an agent, [call `oak undo --save` from its hooks](agents.md#save-before-each-step).
+- `oak worktree remove --force` deletes the folder and its saves.
 
 A file you save while `oak reset`, `oak restore`, `oak switch` or `oak pull` is running is kept: the command names it and says what to do next.
 

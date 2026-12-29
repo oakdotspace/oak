@@ -645,6 +645,7 @@ fn main() {
                 | Commands::Commit(_)
                 | Commands::Restore(_)
                 | Commands::Reset(_)
+                | Commands::Undo(_)
                 | Commands::Switch(_)
                 | Commands::Branch(_)
                 | Commands::Blame(_)
@@ -684,6 +685,7 @@ fn main() {
         Commands::Pull(args) => run::sync::pull(&cwd, &rt, args),
         Commands::Fetch(args) => run::sync::fetch(&cwd, &rt, args),
         Commands::Reset(args) => run::work::reset(&cwd, args),
+        Commands::Undo(args) => run::work::undo(&cwd, args),
         Commands::Clone(args) => run::setup::clone(&cwd, &rt, args),
         Commands::Doctor(args) => run::inspect::doctor(&cwd, &rt, args),
         Commands::Environment(args) => run::inspect::environment(args),

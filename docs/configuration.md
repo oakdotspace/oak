@@ -6,7 +6,7 @@ The files Oak reads in a repository and in your home directory, and every enviro
 
 | Path | Versioned? | Purpose |
 |---|---|---|
-| `.oak/` | No, but for `.oak/attributes` | The local repository: its database (`.oak/oak.db`), in-progress conflict state, and hooks. |
+| `.oak/` | No, but for `.oak/attributes` | The local repository: its database (`.oak/oak.db`), in-progress conflict state, saves for `oak undo` (`.oak/undo/`), and hooks. |
 | `.oak/hooks/pre-commit`, `post-commit` | No | Local [hooks](making-changes.md). |
 | `.oakignore` | Yes | Files Oak should ignore, in `.gitignore` syntax. |
 | `.oak/attributes` | Yes | Files whose merges [keep both sides](merging.md#files-that-keep-both-sides). |

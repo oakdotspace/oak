@@ -2582,6 +2582,7 @@ mod tests {
             ("commands/reset.rs", "apply_manifest(", 1, "reset_to_manifest"),
             ("commands/reset.rs", "reset_to_manifest(", 1, "definition"),
             ("commands/restore.rs", "apply_manifest_to_discard(", 1, "oak restore: the user asks to discard"),
+            ("commands/undo.rs", "apply_manifest_to_discard(", 1, "oak undo: what it replaces was saved first"),
             ("commands/merge/conflicts.rs", "apply_manifest(", 1, "pull --abort: undoes exactly the paths the conflict write-out changed"),
             ("unmarked_conflicts.rs", "apply_manifest(", 1, "conflict take: the user picks a side for that path; pull --abort puts the branch's back"),
             ("commands/sync.rs", "reset_to_manifest(", 1, "pull --continue of a sync paused by an older binary: commits and resets to the user's resolved whole-tree snapshot"),

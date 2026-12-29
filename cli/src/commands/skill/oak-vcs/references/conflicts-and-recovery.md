@@ -104,6 +104,8 @@ oak push -f                     # overwrite diverged remote with local history
 
 `reset`/`restore` prompt without `-f`. They discard only what was there when they started: a file saved while they run is kept and named (exit `4`, `dirty_worktree`); run them again to discard it too. Force `push` discards remote history; confirm which side wins before using it.
 
+Threw away something you needed? `oak undo` puts the files back, never-committed ones included; `oak undo PATH` only some; `oak undo --list` shows the saves. Not covered: ignored files, `oak worktree remove --force`, and files deleted by other programs (`rm`) unless `oak undo --save` ran before.
+
 ## Inspecting old states
 
 ```bash

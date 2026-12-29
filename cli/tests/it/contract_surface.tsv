@@ -159,6 +159,7 @@ sparse set	json
 start	json	
 status	json	
 switch	json	
+undo	json	
 upgrade	exempt	self-update with human progress output
 webhook	json	
 webhook add	json	

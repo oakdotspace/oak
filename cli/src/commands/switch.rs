@@ -120,6 +120,10 @@ pub fn run_with_policy(
         ));
     }
 
+    if policy == WorktreePolicy::Discard {
+        crate::undo::before_discard(&lock, root, repo.as_ref(), "oak switch --clean");
+    }
+
     if detach {
         // --detach: treat name as a commit hash or a unique prefix of one
         let hash = resolve_commit_ref(repo.as_ref(), name)?;
@@ -689,6 +693,9 @@ fn create_from_main_inner(
         }
     };
     let head_before_refresh = repo_probe.get_head()?;
+    if discard {
+        crate::undo::before_discard(&lock, &root, repo_probe.as_ref(), "oak switch --clean");
+    }
     drop(repo_probe);
     let base = observe_main_for_branch_creation(&ctx)?;
     let main_head = base.head.clone();

@@ -89,11 +89,6 @@ pub(crate) const VERBS: &[(&str, &str, Option<&str>)] = &[
         None,
     ),
     (
-        "undo",
-        "`oak reset` discards uncommitted changes, and `oak revert COMMIT` undoes a commit on the server.",
-        None,
-    ),
-    (
         "bisect",
         "Oak has no bisect. `oak switch -d COMMIT` checks out a commit to test.",
         None,

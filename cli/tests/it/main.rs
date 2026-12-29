@@ -80,6 +80,7 @@ mod sparse_restricted;
 mod stalled_server;
 mod subdirectory;
 mod tree_merge;
+mod undo;
 mod unmarked_conflicts;
 mod why;
 mod windows;

@@ -228,6 +228,8 @@ pub fn run_reporting(
         }
     }
 
+    crate::undo::before_discard(&lock, root, repo.as_ref(), "oak reset");
+
     // Materialize through the shared materializer, as `oak restore` does:
     // the files found to differ, and the untracked ones to delete.
     let planned = super::restore::PlannedPaths::new(&paths_to_reset, &files_to_delete);

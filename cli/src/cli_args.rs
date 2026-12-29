@@ -228,6 +228,19 @@ pub(super) enum Commands {
     /// Asks first; `-f` skips the question.
     Reset(ResetArgs),
 
+    /// Bring back uncommitted work a command threw away
+    ///
+    /// Oak saves uncommitted changes, files never committed included, before
+    /// `oak reset`, `oak restore`, `oak switch --clean`, `oak pull --abort`
+    /// and `oak conflict take`. `oak undo` puts the files back; run it again
+    /// to go further back. What it replaces is saved too, so an undo can be
+    /// undone. Commits stay: files from before one come back as uncommitted
+    /// changes.
+    ///
+    /// Saves stay on this machine, in `.oak/undo`, for 14 days. Ignored files
+    /// are not saved.
+    Undo(UndoArgs),
+
     /// Clone a repository
     ///
     /// Puts you on a new branch of your own, from the latest main. A git URL
@@ -868,6 +881,33 @@ pub(super) struct ResetArgs {
 
     /// Emit one JSON receipt on stdout (the discard list goes to
     /// stderr). Cannot prompt, so it requires --force.
+    #[arg(long)]
+    pub(super) json: bool,
+}
+
+#[derive(Args)]
+pub(super) struct UndoArgs {
+    /// Only these files or folders. If omitted, everything.
+    #[arg(conflicts_with_all = ["list", "save", "clear"])]
+    pub(super) paths: Vec<PathBuf>,
+
+    /// The save to go back to, by its number in --list
+    #[arg(long, value_name = "SAVE", conflicts_with_all = ["list", "save", "clear"])]
+    pub(super) to: Option<u64>,
+
+    /// List the saves, newest first
+    #[arg(long, conflicts_with_all = ["save", "clear"])]
+    pub(super) list: bool,
+
+    /// Save the files as they are now (for an agent's hooks)
+    #[arg(long, conflicts_with = "clear")]
+    pub(super) save: bool,
+
+    /// Delete every save
+    #[arg(long)]
+    pub(super) clear: bool,
+
+    /// Emit one JSON receipt on stdout
     #[arg(long)]
     pub(super) json: bool,
 }

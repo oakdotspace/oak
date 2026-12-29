@@ -51,6 +51,8 @@ All carry `schema_version`, `kind`, operation fields, and `recommended_next_comm
 | `oak pull --continue --json` | `pull_continue` | `branch`, `parent`, `head`, `checkout_branch` |
 | `oak reset [PATH] -f --json` | `reset` | `changed`, `reverted`, `deleted` (≤200 each), `reverted_count`, `deleted_count`, `paths_truncated` |
 | `oak restore [PATHS] -f --json` | `restore` | same as `reset` |
+| `oak undo [PATHS] --json` | `undo` | `changed`, `save` (`id`, `at`, `before`, `branch`, `head`, `changed_files`), `previous_state_save_id`, `branch`, `restored`, `deleted`, `left_alone` (≤200 each), `restored_count`, `deleted_count`, `paths_truncated` |
+| `oak undo --list\|--save\|--clear --json` | `undo_list`, `undo_save`, `undo_clear` | `saves`; `saved`, `id`; `deleted_saves` |
 | `oak whoami --json` | `whoami` | `remote`, `username`, `device` (`name`, `fingerprint`), `grant` (`org`, `groups`; agent keys only) |
 | `oak sparse set\|add\|remove\|disable --json` | `sparse` | `sparse`, `paths` |
 

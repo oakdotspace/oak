@@ -213,6 +213,94 @@ pub(crate) fn reset(cwd: &Path, args: ResetArgs) -> oak_core::Result<()> {
     }
 }
 
+pub(crate) fn undo(cwd: &Path, args: UndoArgs) -> oak_core::Result<()> {
+    let UndoArgs {
+        paths,
+        to,
+        list,
+        save,
+        clear,
+        json,
+    } = args;
+    if json {
+        output::route_narration_to_stderr();
+    }
+    if list {
+        let saves = commands::undo::list(cwd)?;
+        if json {
+            return print_receipt("undo_list", serde_json::json!({ "saves": saves }));
+        }
+        commands::undo::print_list(&saves);
+        return Ok(());
+    }
+    if save {
+        let id = commands::undo::save(cwd)?;
+        if json {
+            let facts = serde_json::json!({ "saved": id.is_some(), "id": id });
+            return print_receipt("undo_save", facts);
+        }
+        match id {
+            Some(id) => output::success(&format!("Save {id}")),
+            None => output::info("Nothing new to save"),
+        }
+        return Ok(());
+    }
+    if clear {
+        let count = commands::undo::clear(cwd)?;
+        if json {
+            return print_receipt("undo_clear", serde_json::json!({ "deleted_saves": count }));
+        }
+        output::success(&format!("Deleted {count} save(s)"));
+        return Ok(());
+    }
+
+    let undone = commands::undo::run(cwd, &paths, to)?;
+    if json {
+        return print_receipt("undo", undo_receipt(&undone));
+    }
+    let Some(save) = &undone.to else {
+        return Ok(());
+    };
+    for path in &undone.restored {
+        output::print_line(&format!("  restored:  {path}"));
+    }
+    for path in &undone.deleted {
+        output::print_line(&format!("  deleted:   {path}"));
+    }
+    for path in &undone.left_alone {
+        output::warning(&format!("{path} isn't in the save, so undo left it alone"));
+    }
+    output::success(&format!("Back to save {}, made {}", save.id, save.made()));
+    if let Some(from) = undone.from {
+        output::info(&format!("To undo this: `oak undo --to {from}`"));
+    }
+    Ok(())
+}
+
+fn undo_receipt(undone: &commands::undo::Undone) -> serde_json::Value {
+    let bounded = |paths: &[String]| paths[..paths.len().min(DISCARD_RECEIPT_PATH_LIMIT)].to_vec();
+    let mut next = vec![oak_cli::contract::NextCommand::StatusJsonCompact.render()];
+    next.extend(
+        undone
+            .from
+            .map(|from| format!("oak undo --to {from} --json")),
+    );
+    serde_json::json!({
+        "changed": undone.to.is_some(),
+        "save": undone.to,
+        "previous_state_save_id": undone.from,
+        "branch": undone.branch,
+        "restored_count": undone.restored.len(),
+        "deleted_count": undone.deleted.len(),
+        "restored": bounded(&undone.restored),
+        "deleted": bounded(&undone.deleted),
+        "left_alone": bounded(&undone.left_alone),
+        "paths_truncated": undone.restored.len() > DISCARD_RECEIPT_PATH_LIMIT
+            || undone.deleted.len() > DISCARD_RECEIPT_PATH_LIMIT,
+        "recommended_next_commands": next,
+    })
+}
+
 pub(crate) fn conflict(cwd: &Path, args: ConflictArgs) -> oak_core::Result<()> {
     let ConflictArgs { action } = args;
     match action {

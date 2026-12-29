@@ -110,7 +110,7 @@ Details: [references/commands.md](references/commands.md#groups-and-path-rules).
 
 - **Prefer `--json`:** follow `recommended_next_commands` rather than guessing flags; failures return one JSON object with `error.code` ([references/json-and-automation.md](references/json-and-automation.md)).
 - **Non-interactive forms:** bare `oak diff` opens a full-screen viewer (use `--print`, `--stat`, `--json`); pass a name to `oak switch` and a repo to `oak clone`.
-- **Destructive commands:** `oak reset` / `oak restore` prompt; pass `-f` only after `oak status` confirms what will be discarded.
+- **Destructive commands:** `oak reset` / `oak restore` prompt; pass `-f` only after `oak status` confirms what will be discarded. `oak undo` brings discarded work back.
 - **Lost?** Run `oak status --json --compact`.
 - **Pre-push check:** run `oak diff --branch --stat` to confirm only your files changed.
 

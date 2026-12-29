@@ -69,6 +69,9 @@ Restore files to HEAD (or `-s` commit: hash, unique prefix, `HEAD~N`). An unknow
 ### oak reset [PATH] [-f] [--json]
 Discard uncommitted changes (whole tree or path; takes no commit, an unknown path exits `2`). `-f` skips prompt (required with `--json`; emits `kind: reset`, `changed`, `reverted`, `deleted`).
 
+### oak undo [PATHS] [--to SAVE] | --list | --save | --clear [--json]
+Bring back uncommitted work, never-committed files included, that `reset`, `restore`, `switch --clean`, `pull --abort` or `conflict take` threw away. No prompt: what it replaces is saved first. Repeat to go further back; `--to` picks from `--list`. Returns to the save's branch; never undoes commits. `--save` saves the current files (for hooks). Ignored files are not saved; saves are local and last 14 days.
+
 ### oak conflict status|show|take|resolved
 Inspect/resolve `oak pull` conflicts: `status [--json]`, `show --json`, `take PATH --ours|--theirs [--json]` (any conflict, deletions included), `resolved PATH... [--json]` (no markers, settled as on disk). See [conflicts-and-recovery.md](conflicts-and-recovery.md).
 

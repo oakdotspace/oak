@@ -104,6 +104,7 @@ pub(crate) fn help_groups() -> Vec<HelpGroup> {
                 ("commit", "Checkpoint your changes on this branch"),
                 ("restore", "Restore files from HEAD or another commit"),
                 ("reset", "Discard uncommitted changes"),
+                ("undo", "Bring back uncommitted work a command threw away"),
                 ("conflict", "Inspect and resolve a conflict"),
                 ("sparse", "Choose which folders this checkout holds"),
             ],

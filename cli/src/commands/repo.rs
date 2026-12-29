@@ -27,8 +27,11 @@ fn format_relative_time(timestamp: &str) -> String {
     let Ok(dt) = chrono::DateTime::parse_from_rfc3339(timestamp) else {
         return String::new();
     };
-    let now = chrono::Utc::now();
-    let duration = now.signed_duration_since(dt);
+    format_time_ago(dt.to_utc())
+}
+
+pub(crate) fn format_time_ago(at: chrono::DateTime<chrono::Utc>) -> String {
+    let duration = chrono::Utc::now().signed_duration_since(at);
 
     if duration.num_days() > 365 {
         format!("{} year(s) ago", duration.num_days() / 365)

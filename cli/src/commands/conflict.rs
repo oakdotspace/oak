@@ -252,6 +252,8 @@ fn take_checkout_inner(cwd: &Path, input_path: &Path, side: TakeSide) -> Result<
         .iter()
         .any(|conflict| conflict.path == rel && conflict.has_conflict_markers);
 
+    let command = format!("oak conflict take {}", crate::output::shell_quote(&rel));
+    crate::undo::before_discard(&lock, root, &repo, &command);
     if marked || why.is_none() {
         take_marker_blocks(root, &rel, side)?;
     }

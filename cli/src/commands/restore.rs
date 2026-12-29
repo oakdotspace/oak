@@ -358,6 +358,8 @@ pub fn run_reporting(
         )?;
     }
 
+    crate::undo::before_discard(&lock, root, repo.as_ref(), "oak restore");
+
     let planned = PlannedPaths::new(&paths_to_restore, &files_to_delete);
     let is_planned = |path: &str| {
         matches_target(path)

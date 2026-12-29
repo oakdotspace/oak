@@ -67,6 +67,23 @@ Follow `recommended_next_commands` instead of guessing flags.
 
 Exit codes: `3` repo locked (retry), `4` dirty tree, `5` conflicts, `6` network/server/auth. Full table in [cli](cli.md).
 
+## Save before each step
+
+`oak undo --save` saves the uncommitted files in this checkout, new ones included, so that [`oak undo`](making-changes.md#get-lost-work-back) can go back one step at a time. It does nothing when no file changed. In Claude Code, run it before each command or edit, in `.claude/settings.json`:
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Edit|Write",
+        "hooks": [{ "type": "command", "command": "oak undo --save --json >/dev/null 2>&1 || true" }]
+      }
+    ]
+  }
+}
+```
+
 ## Finishing a task
 
 ```bash

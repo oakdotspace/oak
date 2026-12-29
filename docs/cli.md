@@ -184,7 +184,18 @@ Restore files (or everything) to the last checkpoint, or to `COMMIT` (a hash, a 
 oak reset [PATH] [-f]
 ```
 
-Discard uncommitted changes: everything, or under `PATH`. It takes no commit, and never moves the branch. Asks first unless `-f` (or `-y`, `--yes`).
+Discard uncommitted changes: everything, or under `PATH`. It takes no commit, and never moves the branch. Asks first unless `-f` (or `-y`, `--yes`). `oak undo` brings them back.
+
+### oak undo
+
+```text
+oak undo [PATHS...] [--to SAVE] [--json]
+oak undo --list [--json]
+oak undo --save [--json]
+oak undo --clear [--json]
+```
+
+Bring back uncommitted work that `oak reset`, `oak restore`, `oak switch --clean`, `oak pull --abort` or `oak conflict take` threw away: everything, or `PATHS`. Run again, it goes further back; `--to` picks a save from `--list`. It returns to the branch the save was made on, and never undoes a commit. `--save` saves the files as they are now; `--clear` deletes every save. See [get lost work back](making-changes.md#get-lost-work-back).
 
 ## Branches
 
