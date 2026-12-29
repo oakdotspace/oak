@@ -42,6 +42,25 @@ impl Visibility {
 #[derive(Deserialize)]
 struct RepoWire {
     is_public: bool,
+    /// The mark the public sees `main` up to; `Some(None)` for all of it, and
+    /// `None` from a server that can't hold the public to one.
+    #[serde(default, deserialize_with = "present")]
+    public_mark: Option<Option<String>>,
+}
+
+fn present<'de, D: serde::Deserializer<'de>>(
+    from: D,
+) -> std::result::Result<Option<Option<String>>, D::Error> {
+    Option::deserialize(from).map(Some)
+}
+
+impl RepoWire {
+    fn mark(&self) -> &str {
+        self.public_mark
+            .as_ref()
+            .and_then(Option::as_deref)
+            .unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -51,6 +70,9 @@ pub struct VisibilityJson {
     pub remote: String,
     pub visibility: &'static str,
     pub is_public: bool,
+    /// The mark the public sees `main` up to. Absent when it sees all of it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_mark: Option<String>,
     /// Whether this invocation changed the setting. Absent on a read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub changed: Option<bool>,
@@ -89,7 +111,7 @@ pub(super) fn resolve_remote(work_path: &Path, explicit: Option<&str>) -> String
 /// Upper bound on a visibility response body; real ones are a few dozen bytes.
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 
-/// Send one request and read `{ "is_public": bool }` back. Like `oak repo
+/// Send one request and read the repository record back. Like `oak repo
 /// list`, this bounds the request time and the body, and never echoes a
 /// server error body: error pages can carry server diagnostics.
 async fn send(
@@ -98,7 +120,7 @@ async fn send(
     remote: &str,
     full: &str,
     writing: bool,
-) -> Result<bool> {
+) -> Result<RepoWire> {
     let timeout = crate::http::read_only_probe_timeout();
     let mut req = req.timeout(timeout);
     if let Some(t) = token {
@@ -134,6 +156,11 @@ async fn send(
                 status: 403,
             })
         }
+        409 if writing => {
+            return Err(OakError::Server(format!(
+                "{full}'s main follows a git repository, so the public can't be shown less of it here; let Oak lead main first, in the repository's Settings, under GitHub"
+            )));
+        }
         404 => return Err(OakError::RemoteRepoNotFound(full.to_string())),
         _ => {
             return Err(OakError::Server(format!(
@@ -151,19 +178,21 @@ async fn send(
         }
         body.extend_from_slice(&chunk);
     }
-    let repo: RepoWire = serde_json::from_slice(&body).map_err(|_| {
+    serde_json::from_slice(&body).map_err(|_| {
         OakError::Server("the server returned an unreadable repository record".to_string())
-    })?;
-    Ok(repo.is_public)
+    })
 }
 
-/// Show the visibility of a repo, or set it when `target` is given. Setting
-/// a repo to what it already is succeeds without a write.
+/// Show the visibility of a repo, or set it when `target` is given.
+/// `public_mark` is the mark to show the public `main` up to: empty for all
+/// of it, `None` to leave that alone. Setting a repo to what it already is
+/// succeeds without a write.
 pub async fn run(
     work_path: &Path,
     repo_arg: Option<&str>,
     remote: Option<&str>,
     target: Option<Visibility>,
+    public_mark: Option<&str>,
 ) -> Result<VisibilityJson> {
     let (owner, name) = resolve_repo(work_path, repo_arg)?;
     let full = format!("{owner}/{name}");
@@ -179,19 +208,41 @@ pub async fn run(
         false,
     )
     .await?;
-    let (is_public, changed) = match target {
+    // A server that doesn't know the setting would ignore it and show the
+    // public everything, so nothing is sent to one.
+    if public_mark.is_some() && current.public_mark.is_none() {
+        return Err(OakError::Server(format!(
+            "the server can't show the public only part of {full}; nothing was changed"
+        )));
+    }
+    let same_mark = public_mark.is_none_or(|mark| mark == current.mark());
+    let (now, changed) = match target {
         None => (current, None),
-        Some(target) if Visibility::from_public(current) == target => (current, Some(false)),
+        Some(target) if Visibility::from_public(current.is_public) == target && same_mark => {
+            (current, Some(false))
+        }
         Some(target) => {
+            let mut body = serde_json::json!({ "is_public": target == Visibility::Public });
+            if let Some(mark) = public_mark {
+                body["public_mark"] = mark.into();
+            }
             let req = client
                 .patch(format!("{remote}/api/{owner}/{name}/visibility"))
-                .json(&serde_json::json!({ "is_public": target == Visibility::Public }));
-            let confirmed = send(req, token.as_deref(), &remote, &full, true).await?;
+                .json(&body);
+            let confirmed = send(req, token.as_deref(), &remote, &full, true)
+                .await
+                .map_err(|error| match (error, public_mark) {
+                    // The repo was just read, so what's missing is the mark.
+                    (OakError::RemoteRepoNotFound(_), Some(mark)) if !mark.is_empty() => {
+                        OakError::InvalidArgument(format!("{full} has no mark named {mark}"))
+                    }
+                    (error, _) => error,
+                })?;
             (confirmed, Some(true))
         }
     };
 
-    let visibility = Visibility::from_public(is_public);
+    let visibility = Visibility::from_public(now.is_public);
     let flip = match visibility {
         Visibility::Public => Visibility::Private,
         Visibility::Private => Visibility::Public,
@@ -201,7 +252,8 @@ pub async fn run(
         repo: full.clone(),
         remote: crate::http::redact_url_userinfo(&remote),
         visibility: visibility.as_str(),
-        is_public,
+        is_public: now.is_public,
+        public_mark: now.public_mark.flatten().filter(|_| now.is_public),
         changed,
         recommended_next_commands: vec![format!(
             "oak repo visibility {} --repo {}",
@@ -212,10 +264,14 @@ pub async fn run(
 }
 
 pub fn print_human(result: &VisibilityJson) {
+    let what = match &result.public_mark {
+        Some(mark) => format!("{} up to the mark {mark}", result.visibility),
+        None => result.visibility.to_string(),
+    };
     match result.changed {
-        Some(true) => output::success(&format!("{} is now {}", result.repo, result.visibility)),
-        Some(false) => output::info(&format!("{} is already {}", result.repo, result.visibility)),
-        None => output::print_line(&format!("{} is {}", result.repo, result.visibility)),
+        Some(true) => output::success(&format!("{} is now {what}", result.repo)),
+        Some(false) => output::info(&format!("{} is already {what}", result.repo)),
+        None => output::print_line(&format!("{} is {what}", result.repo)),
     }
 }
 
@@ -260,6 +316,7 @@ mod tests {
             remote: "https://oak.space".into(),
             visibility: "public",
             is_public: true,
+            public_mark: None,
             changed: None,
             recommended_next_commands: vec![],
         })

@@ -48,7 +48,7 @@ When the server can't read its storage it answers with a 5xx, never with an empt
 | `POST` | `/repos` | Create one: `{"name", "description"?, "is_public"?, "organization_slug"?}`. |
 | `GET` | `/{owner}/{name}` | A repository: name, visibility, head, and more. |
 | `DELETE` | `/{owner}/{name}` | Delete a repository. It can be [restored](organizations.md) for 30 days, on the web. |
-| `PATCH` | `/{owner}/{name}/visibility` | `{"is_public": true\|false}`. |
+| `PATCH` | `/{owner}/{name}/visibility` | `{"is_public": true\|false, "public_mark"?}`. `public_mark` names the [mark the public sees `main` up to](marks.md#showing-the-public-main-up-to-a-mark); `""` shows them all of it, and left out it stays as it is. |
 | `POST` | `/{owner}/{name}/transfer` | Move it to another organization: `{"to_organization": "slug"}`. |
 | `POST` | `/{owner}/{name}/archive` | Archive it: every write except unarchive, transfer, and delete then gets `403` (org owners and admins). |
 | `POST` | `/{owner}/{name}/unarchive` | Make an archived repo writable again (org owners and admins). |

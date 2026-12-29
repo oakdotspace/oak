@@ -554,10 +554,12 @@ A webhook POSTs a JSON event to URL when something happens in the repo: `branch.
 ### oak repo visibility
 
 ```text
-oak repo visibility [public | private] [--repo OWNER/NAME] [--json] [-r URL]
+oak repo visibility [public | private] [--up-to MARK | --all] [--repo OWNER/NAME] [--json] [-r URL]
 ```
 
 With no argument, print whether the repository is public or private (this checkout's, unless `--repo`). With `public` or `private`, change it; only owners and admins of the repository's organization can. `oak group grant public REPO` and `oak group revoke public REPO` do the same through the group commands.
+
+`public --up-to MARK` shows the public `main` only [as of a mark](marks.md#showing-the-public-main-up-to-a-mark), and `public --all` shows them all of it again.
 
 ### oak branch triage
 

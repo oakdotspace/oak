@@ -2,7 +2,7 @@
 
 Rules on folders: who owns, reads and writes them, and publishing a folder of a private repository.
 
-[Groups](groups.md) decide who can see a repository at all. Inside a repository, path rules decide who reads and writes each folder or file. A private repository can also publish a folder to everyone.
+[Groups](groups.md) decide who can see a repository at all. Inside a repository, path rules decide who reads and writes each folder or file. A private repository can also publish a folder to everyone. To hold back a public repository's newest commits rather than a folder, [show the public `main` up to a mark](marks.md#showing-the-public-main-up-to-a-mark).
 
 Path rules live on the server, in the repository's Settings → Access: a row per rule (its readers, writers and owner group). **Edit** opens a rule in place, and **Add rule** makes one. Organization owners and admins change them there; a group's maintainers can also change the rules their group owns with `oak` or the API. A change takes effect on the next request and is recorded in the organization's audit log. Nothing about them is in the repository's files, so a branch can't change the rules that apply to it.
 

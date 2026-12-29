@@ -134,6 +134,31 @@ oak mark rollback web 1d9e0c77
 oak mark resume web
 ```
 
+## Showing the public main up to a mark
+
+A public repository can show the public `main` as of a mark instead of its newest commit. Land and deploy a security fix, then move the mark, and that is when the public sees it:
+
+```bash
+oak mark create public
+oak repo visibility public --up-to public --repo acme/web
+oak mark move public main              # show the public everything so far
+oak repo visibility public --all --repo acme/web   # stop: the public sees all of main
+```
+
+Owners and admins of the organization set it, there or in Settings → Access. Any mark will do. The public is everyone who can read the repository only because it's public: people signed out, and accounts with no [group](groups.md) that reaches it, members of the organization included.
+
+For them the repository ends at the mark, everywhere: web pages, the API, clones and pulls, MCP, live updates and events. Nothing says there is more.
+
+- **Branches.** They see branches that were merged by the mark, and branches from outside contributors that are built on commits they can see. The team's open branches are hidden, since work in progress can give a fix away.
+- **Outside contributors** branch from the commit the mark is at. A conflict with something newer shows only to the team, so tell the contributor when you move the mark. A branch name the team is using is refused as taken.
+- **Webhooks** hear only what the public sees, unless **Who reads it** is a group ([Webhooks](webhooks.md#who-reads-it)).
+- **GitHub sync** sends `main` up to the mark and no branches, and Oak has to be the one that makes `main`.
+- **[Sites](pages.md)** are deployed from the mark's commit, again each time it moves.
+- **Moving the mark publishes.** Give it an owner group of the people who may. Rolling it back hides the later commits again, but not from anyone who already has them, nor on GitHub.
+- The mark can't be deleted while the public sees the repository up to it.
+
+It covers whole commits. To keep a folder from some readers for good, use a [path rule](path-permissions.md).
+
 ## Mark logs
 
 What was done with a mark at a commit is the mark's [log](mark-logs.md) there: its follower writes them as it checks and deploys, and anyone who can write the repository can write one with `oak mark log`, such as a note on why a deploy was held back.

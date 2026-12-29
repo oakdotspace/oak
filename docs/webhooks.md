@@ -46,7 +46,7 @@ List them with `GET /api/{owner}/{name}/webhooks` and remove one with `DELETE /a
 
 ## Who reads it
 
-A webhook only sends what the people reading it can see. Oak can't know who reads the channel or endpoint, so by default that's anyone who can read the repo. When a [path rule](path-permissions.md) hides a folder from some readers, a branch that touches that folder, and its merge to `main`, are left out.
+A webhook only sends what the people reading it can see. Oak can't know who reads the channel or endpoint, so by default that's anyone who can read the repo. When a [path rule](path-permissions.md) hides a folder from some readers, a branch that touches that folder, and its merge to `main`, are left out. When the public sees a repository [up to a mark](marks.md#showing-the-public-main-up-to-a-mark), so is everything past the mark, and the team's branches.
 
 If a webhook posts somewhere only one group reads, such as your team's own channel, set **Who reads it** to that group. It then sends everything that group can see. Only a member of the group, or an owner or admin of the organization, can choose it. Over the API, pass `"audience": "<group>"` when you create a webhook, or change it later:
 

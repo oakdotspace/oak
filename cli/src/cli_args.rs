@@ -2167,11 +2167,26 @@ pub(super) enum RepoCommands {
     ///
     /// With no argument, prints the current visibility. `public` or
     /// `private` changes it; only owners and admins of the repo's
-    /// organization may. Defaults to this checkout's repo.
+    /// organization may. `public --up-to MARK` shows the public `main` only
+    /// as of the commit MARK is at: move the mark to show them more.
+    /// Defaults to this checkout's repo.
     Visibility {
         /// New visibility; omit to show the current one
         #[arg(value_enum)]
         visibility: Option<commands::repo_visibility::Visibility>,
+
+        /// Show the public `main` only up to this mark
+        #[arg(
+            long,
+            value_name = "MARK",
+            requires = "visibility",
+            conflicts_with = "all"
+        )]
+        up_to: Option<String>,
+
+        /// Show the public all of `main` again
+        #[arg(long, requires = "visibility")]
+        all: bool,
 
         /// Repository as OWNER/NAME (default: this checkout's repo)
         #[arg(long, value_name = "OWNER/NAME")]

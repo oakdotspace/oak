@@ -58,6 +58,7 @@ GitHub gets what every reader of the Oak repository may read: anyone, for a publ
 - A commit that changed only hidden files isn't sent. One that changed hidden files and others is sent with the message "(also changes paths outside your view)" in place of its description.
 - When a folder is opened, with or without its history, the next commit sends it whole as it is then. Commits already on GitHub stay as they were.
 - Oak makes `main`: GitHub's copy has no hidden folders, so a commit made there would delete them.
+- A public repository that shows the public [`main` up to a mark](marks.md#showing-the-public-main-up-to-a-mark) sends `main` up to that mark and no branches, and Oak makes `main`.
 - Branches and pull requests aren't synced, since a branch's name and description can tell what it changes in a hidden folder.
 
 ## Import with oak clone

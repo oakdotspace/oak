@@ -49,17 +49,37 @@ pub(crate) fn repo(cwd: &Path, rt: &Runtime, args: RepoArgs) -> oak_core::Result
             action:
                 RepoCommands::Visibility {
                     visibility,
+                    up_to,
+                    all,
                     repo,
                     json,
                     remote,
                 },
         } => (|| {
             let remote = remote_arg_or_env(remote.as_deref())?;
+            let public_mark = match (&up_to, all) {
+                (Some(mark), _) if mark.trim().is_empty() => {
+                    return Err(oak_core::OakError::InvalidArgument(
+                        "--up-to needs the name of a mark".to_string(),
+                    ));
+                }
+                (Some(mark), _) => Some(mark.trim()),
+                (None, true) => Some(""),
+                (None, false) => None,
+            };
+            if public_mark.is_some()
+                && visibility != Some(commands::repo_visibility::Visibility::Public)
+            {
+                return Err(oak_core::OakError::InvalidArgument(
+                    "--up-to and --all go with `public`".to_string(),
+                ));
+            }
             let result = rt.block_on(commands::repo_visibility::run(
                 cwd,
                 repo.as_deref(),
                 remote.as_deref(),
                 visibility,
+                public_mark,
             ))?;
             if json {
                 output::print_json(&result)
