@@ -34,6 +34,7 @@ curl -X POST https://oak.space/api/api-keys \
 | `repo` | Optional `owner/name`. The key then works only for that one repo. |
 | `expires_in` | Optional lifetime in seconds, from one minute to 366 days. Omitted, the key lasts until you revoke it. |
 | `org`, `groups` | Make it a key for an agent. |
+| `branch`, `paths` | Make it a key for one task. |
 
 The full key is shown once, when it's created; after that only its first characters are. List your keys with `GET /api/api-keys` and revoke one with `DELETE /api/api-keys/{id}`.
 
@@ -70,6 +71,33 @@ Two things to know:
 
 - **Groups take access away only where a path rule lists readers or writers.** A key on `web` still reads every directory that's open to all of the repository's readers.
 - **A key protects you only where the agent can't reach your login.** `oak login` stores a session in `~/.config/oak/credentials`, and a session can make new keys. Give an agent this key in a container, on a remote machine, or in a sandbox without your home directory.
+
+## A key for one task
+
+A key can be held to some folders and one branch, with no groups or path rules set up first:
+
+```bash
+oak start "fix the date picker" --only apps/web
+```
+
+This makes the branch, a key for it, and a checkout that holds only `apps/web` and uses that key. It also prints a line that makes the same checkout somewhere else, such as in a container:
+
+```bash
+OAK_API_KEY=oak_... oak clone acme/web --server https://oak.space --branch fix-the-date-picker --shallow --path apps/web
+```
+
+The server holds the key to its task, whatever program uses it:
+
+- It reads only those folders, on `main` and on its branch. Other files, other branches and commits that touched nothing in the folders are left out. In a commit that touched both, the rest is left out.
+- It pushes only that branch, and only changes inside the folders. It can describe the branch, mark it ready and close it. It can't merge it, make another branch, or reach marks, docs, settings or other repositories.
+- [Path rules](path-permissions.md) still apply inside the folders, as they do to any agent's key.
+- It ends when the branch is merged, closed or deleted. Reopening the branch doesn't bring it back; make another. Renaming the branch keeps it.
+
+If someone else pushes a change outside the folders to the branch, the key no longer sees the branch.
+
+Over the API, give `repo`, `branch` (an open branch) and `paths` (up to 32 folders). You need to be able to write to the repository, and the key's groups have to read and write each folder. Without `groups` it gets the groups you are on. `expires_in` works as usual.
+
+As with any agent's key, this protects the other folders only where the agent can't reach your login.
 
 ## Organization agents
 

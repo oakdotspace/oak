@@ -2672,6 +2672,16 @@ pub(super) struct StartArgs {
     #[arg(long, value_name = "PATH", conflicts_with = "no_push")]
     pub(super) unlock: Vec<String>,
 
+    /// Give the task a key and a checkout that reach only this folder. The
+    /// key pushes only the new branch, and ends when it is merged or closed.
+    /// Repeatable.
+    #[arg(
+        long,
+        value_name = "FOLDER",
+        conflicts_with_all = ["no_push", "private", "unlock"]
+    )]
+    pub(super) only: Vec<String>,
+
     /// Do not push the new branch.
     #[arg(long)]
     pub(super) no_push: bool,

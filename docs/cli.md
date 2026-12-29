@@ -203,6 +203,7 @@ Bring back uncommitted work that `oak reset`, `oak restore`, `oak switch --clean
 
 ```text
 oak start SUMMARY [--name NAME] [--private PATH] [--unlock PATH]... [--no-push] [--dir DIR] [--no-build-cache] [--json]
+oak start SUMMARY --only FOLDER [--only FOLDER]... [--name NAME] [--dir DIR] [--json]
 ```
 
 Begin a task in a new worktree: make a checkout beside this one, create a branch there from `main`'s head named after `SUMMARY`, set its description to `SUMMARY`, and push it. This checkout is left as it is. Build caches (`target/`, `node_modules/`) are copied in as reflinks where the file system allows. The receipt's `worktree` names the folder; work there, and `oak finish` there removes it. A push failure keeps the branch, and the receipt says what to retry. See [Working with agents](agents.md).
@@ -212,10 +213,13 @@ Begin a task in a new worktree: make a checkout beside this one, create a branch
 | `--name <NAME>` | Branch name to use instead of the slugified summary. |
 | `--private <PATH>` | Keep the summary as the note of this [encrypted path](encrypted-paths.md), and give the branch a generated name. |
 | `--unlock <PATH>` | Check out this encrypted path in the worktree. Encrypted paths are left out otherwise (unless the branch isn't pushed). |
+| `--only <FOLDER>` | Make a checkout that holds only this folder, with an API key that reads and writes only it and pushes only this branch. Repeat it for more folders. |
 | `--no-push` | Don't push the new branch. Also skipped when the checkout isn't linked to a remote yet. |
 | `--dir <DIR>` | Folder for the new worktree (default: beside this checkout, named after the branch). |
 | `--no-build-cache` | Don't copy build caches (`target/`, `node_modules/`) into the worktree. |
 | `--json` | Print a machine-readable receipt. |
+
+With `--only`, the checkout is a clone of its own, made with a [key for one task](api-keys.md#a-key-for-one-task) that it keeps as its credential. The key stops working when the branch is merged or closed. The receipt prints the key once, with the command that makes the same checkout in a container or on another machine. Files of the repository outside the folders aren't in the checkout or its database. It isn't listed by `oak worktree list`; delete the folder when you are done with it.
 
 ### oak worktree
 

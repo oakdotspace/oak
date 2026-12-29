@@ -85,10 +85,11 @@ Inspect/resolve `oak pull` conflicts: `status [--json]`, `show --json`, `take PA
 - `rename OLD NEW` — here and on the server; other checkouts follow on their next pull.
 - **Remote review/triage bounds:** deduplicates shared bases; max 256 commit IDs/fetch; 128 MiB response bytes + 30s cooperative deadline across prep; tree expansion budget 1M entries / 64 MiB path bytes / depth 256 / 100k unique trees. Exhaustion or missing objects yield explicit unavailable evidence, never a clean merge certification. Read-only (no branch switch or dirty-file scan).
 
-### oak start "SUMMARY" [--name NAME] [--dir DIR] [--private PATH] [--unlock PATH]... [--no-push] [--no-build-cache] [--json]
+### oak start "SUMMARY" [--name NAME] [--dir DIR] [--private PATH] [--unlock PATH]... [--only FOLDER]... [--no-push] [--no-build-cache] [--json]
 Start a task in a new sibling worktree (`../<checkout>-<branch>` or `--dir`; leaves current checkout untouched), branching from `main` (verified online; receipt reports `base_branch`, `base_head`, `base_head_source: "verified_remote"|"unverified"`, `base_head_observed_at`, `base_head_error`), slugifying SUMMARY (suffixing `-2`/`-3` on collision, or `--name`), setting description, and pushing.
 - Receipt's first field is `worktree`; `cd` there for all task commands.
 - `build_caches` lists ignored `target/`/`node_modules/` (up to 3 levels deep) reflinked on CoW filesystems (APFS, btrfs, XFS); `--no-build-cache` skips.
+- `--only FOLDER` (repeatable; not with `--private`, `--unlock`, `--no-push`) — makes a standalone checkout holding only those folders, with its own API key: reads/writes only them, pushes only this branch, can't merge, ends when the branch merges or closes. Receipt adds `only[]` and `key` (`id`, `secret` shown once, `clone_command` to run elsewhere with `OAK_API_KEY=secret`). For handing a task to an agent in a container. Not in `oak worktree list`.
 - `--no-push` (or unlinked repo) skips push. Receipt separates `metadata_synced` from `pushed` / `pushed_head` / `push_error` / `branch_url`. Unchanged branch seed requires server `branch_seed_protocol=parent_head_cas_v1` (explicit `expected_head` CAS + ancestry proof; refuses `parent_head_v1`/unknown versions and never rewinds). Unconfirmed replies give read-only reconciliation commands. Legacy `--worktree [DIR]` and `--clean` remain accepted.
 
 ### oak worktree add|list|remove|prune

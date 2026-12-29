@@ -129,6 +129,7 @@ Manage worktrees with `oak worktree add DIR`, `oak worktree list`, and `oak work
 ## Credentials, MCP, and feedback
 
 - **Unattended credentials:** export `OAK_API_KEY=oak_...` instead of `oak login`. Scope agent keys to one org and only the needed groups; agent keys can push but never merge. See [api-keys](api-keys.md).
+- **One folder, one branch:** `oak start "fix the date picker" --only apps/web` makes a checkout and a key that reach only that folder and that branch, until it is merged or closed. The receipt has the command that makes the same checkout in a container. See [a key for one task](api-keys.md#a-key-for-one-task).
 - **MCP:** connect URL-based agents via the [MCP server](mcp.md).
 - **Feedback:** `oak feedback -m "message" --json` (or `--file`; fails without `-m`/`--file` when non-interactive).
 

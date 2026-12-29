@@ -88,6 +88,7 @@ pub(crate) fn start(cwd: &Path, rt: &Runtime, args: StartArgs) -> oak_core::Resu
         name,
         private,
         unlock,
+        only,
         no_push,
         dir,
         no_build_cache,
@@ -97,6 +98,16 @@ pub(crate) fn start(cwd: &Path, rt: &Runtime, args: StartArgs) -> oak_core::Resu
         tip: _,
         json,
     } = args;
+    if !only.is_empty() {
+        return rt.block_on(commands::start_only::run(
+            cwd,
+            &summary,
+            name.as_deref(),
+            dir.or(worktree.flatten()),
+            &only,
+            json,
+        ));
+    }
     rt.block_on(commands::start::run(
         cwd,
         &summary,

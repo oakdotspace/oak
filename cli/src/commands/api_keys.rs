@@ -43,6 +43,13 @@ fn reach(key: &Value) -> String {
             format!("{org} as {}", groups.join(", "))
         });
     }
+    if let (Some(branch), Some(paths)) = (key["branch"].as_str(), key["paths"].as_array()) {
+        let paths: Vec<&str> = paths.iter().filter_map(Value::as_str).collect();
+        parts.push(format!(
+            "only {} on branch {branch}, until it is merged or closed",
+            paths.join(", ")
+        ));
+    }
     if let Some(expires) = key["expires_at"].as_str() {
         parts.push(format!("until {}", &expires[..expires.len().min(10)]));
     }
