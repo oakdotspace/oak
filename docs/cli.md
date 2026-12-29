@@ -88,7 +88,7 @@ oak auth key rm ID [--json]
 
 ```text
 oak repo list [--org ORG] [--limit N] [--json] [-r URL]
-oak repo create OWNER/NAME [--public] [--description TEXT] [--json] [-r URL]
+oak repo create OWNER/NAME [--public] [--description TEXT] [--folder REPO:PATH] [--json] [-r URL]
 oak repo delete OWNER/NAME [--yes] [--json] [-r URL]
 oak repo archive [--repo OWNER/NAME] [--json]
 oak repo unarchive [--repo OWNER/NAME] [--json]
@@ -98,7 +98,7 @@ oak repo access grant USER read|write [--repo OWNER/NAME] [--json]
 oak repo access revoke USER [--repo OWNER/NAME] [--json]
 ```
 
-`list` shows repositories you can see (public ones only when signed out); `--limit` defaults to 200. `create` makes an empty repository owned by an organization or by you, private unless `--public`. `delete` takes it off the server; its organization's Settings page can bring it back for 30 days. `archive` makes a repository read-only and `unarchive` undoes it. `transfer` gives it to another organization, or to you (pass your username); its name stays the same. `access` lists the groups and people that can read or write it, and `access grant`/`access revoke` give one person their own Read or Write. Prefer a group (`oak group grant`); a grant to one person is for an outside collaborator. Subcommands that act on one repository use this checkout's unless `--repo` names one.
+`list` shows repositories you can see (public ones only when signed out); `--limit` defaults to 200. `create` makes an empty repository owned by an organization or by you, private unless `--public`; with `--folder company:libs/ui` it shows that folder of another of the organization's repositories instead ([A folder as its own repository](folder-repos.md)). `delete` takes it off the server; its organization's Settings page can bring it back for 30 days. `archive` makes a repository read-only and `unarchive` undoes it. `transfer` gives it to another organization, or to you (pass your username); its name stays the same. `access` lists the groups and people that can read or write it, and `access grant`/`access revoke` give one person their own Read or Write. Prefer a group (`oak group grant`); a grant to one person is for an outside collaborator. Subcommands that act on one repository use this checkout's unless `--repo` names one.
 
 ### oak skill
 

@@ -45,9 +45,13 @@ pub async fn create(
     spec: &str,
     public: bool,
     description: Option<&str>,
+    folder: Option<&str>,
     json_out: bool,
 ) -> Result<()> {
     let (owner, name) = split_spec(spec)?;
+    let folder = folder
+        .map(|value| split_folder(value, &owner))
+        .transpose()?;
     let api = Api::new(remote);
     let mine = my_username(&api).await?;
     let mut body = json!({ "name": name, "is_public": public });
@@ -56,6 +60,9 @@ pub async fn create(
     }
     if let Some(description) = description {
         body["description"] = json!(description);
+    }
+    if let Some((repo, path)) = &folder {
+        body["folder"] = json!({ "repo": repo, "path": path });
     }
     let created = api
         .send(
@@ -71,14 +78,46 @@ pub async fn create(
             "action": "create",
             "repo": slug,
             "is_public": created["is_public"],
+            "folder": folder
+                .as_ref()
+                .map(|(repo, path)| json!({ "repo": format!("{owner}/{repo}"), "path": path })),
             "web_url": format!("{}/{slug}", api.remote),
             "recommended_next_commands": [format!("oak clone {}", output::shell_quote(&slug))],
         }),
         &format!(
-            "Created {slug} ({}). Clone it with `oak clone {slug}`",
-            if public { "public" } else { "private" }
+            "Created {slug} ({}{}). Clone it with `oak clone {slug}`",
+            if public { "public" } else { "private" },
+            folder
+                .as_ref()
+                .map(|(repo, path)| format!(", {path} of {owner}/{repo}"))
+                .unwrap_or_default(),
         ),
     )
+}
+
+/// `--folder REPO:PATH`, where REPO may carry the new repo's own owner.
+fn split_folder<'a>(value: &'a str, owner: &str) -> Result<(&'a str, &'a str)> {
+    let bad = || {
+        OakError::InvalidArgument(format!(
+            "--folder is REPO:PATH, like company:libs/ui, not '{value}'"
+        ))
+    };
+    let (repo, path) = value.split_once(':').ok_or_else(bad)?;
+    let repo = match repo.split_once('/') {
+        Some((of, repo)) if of.eq_ignore_ascii_case(owner) => repo,
+        Some(_) => {
+            return Err(OakError::InvalidArgument(format!(
+                "A folder can only be its own repo in the organization that has it, and that \
+                 isn't {owner}"
+            )))
+        }
+        None => repo,
+    };
+    let path = path.trim_matches('/');
+    if repo.is_empty() || path.is_empty() {
+        return Err(bad());
+    }
+    Ok((repo, path))
 }
 
 /// `oak repo delete OWNER/NAME`.

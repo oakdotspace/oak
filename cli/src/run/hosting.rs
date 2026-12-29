@@ -94,6 +94,7 @@ pub(crate) fn repo(cwd: &Path, rt: &Runtime, args: RepoArgs) -> oak_core::Result
                     name,
                     public,
                     description,
+                    folder,
                     server,
                 },
         } => {
@@ -103,6 +104,7 @@ pub(crate) fn repo(cwd: &Path, rt: &Runtime, args: RepoArgs) -> oak_core::Result
                 &name,
                 public,
                 description.as_deref(),
+                folder.as_deref(),
                 server.json,
             ))
         }

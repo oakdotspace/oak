@@ -45,7 +45,7 @@ When the server can't read its storage it answers with a 5xx, never with an empt
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/repos?sort=name\|updated` | Repositories you can access, up to 5,000 at a time (`?limit=` for fewer). `next_offset` is set when there are more: pass it as `?offset=`. |
-| `POST` | `/repos` | Create one: `{"name", "description"?, "is_public"?, "organization_slug"?}`. |
+| `POST` | `/repos` | Create one: `{"name", "description"?, "is_public"?, "organization_slug"?, "folder"?}`. With `"folder": {"repo", "path"}` it shows that folder of another of the organization's repositories ([A folder as its own repository](folder-repos.md)). |
 | `GET` | `/{owner}/{name}` | A repository: name, visibility, head, and more. |
 | `DELETE` | `/{owner}/{name}` | Delete a repository. It can be [restored](organizations.md) for 30 days, on the web. |
 | `PATCH` | `/{owner}/{name}/visibility` | `{"is_public": true\|false, "public_mark"?}`. `public_mark` names the [mark the public sees `main` up to](marks.md#showing-the-public-main-up-to-a-mark); `""` shows them all of it, and left out it stays as it is. |

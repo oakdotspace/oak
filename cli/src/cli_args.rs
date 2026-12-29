@@ -2206,11 +2206,16 @@ pub(super) enum RepoCommands {
         remote: Option<String>,
     },
 
-    /// Create an empty repository on the server
+    /// Create a repository on the server
     ///
     /// OWNER is an org you can create repos in, or your username. Private
     /// unless --public. `oak push --repo OWNER/NAME` from a checkout also
     /// creates one.
+    ///
+    /// With --folder it isn't empty: it shows that folder of another of the
+    /// org's repos, live. A clone holds only the folder, and a merge is a
+    /// commit in the repo the folder is in. Takes an owner or admin of the
+    /// org.
     Create {
         /// The new repository, as OWNER/NAME.
         #[arg(value_name = "OWNER/NAME")]
@@ -2221,6 +2226,9 @@ pub(super) enum RepoCommands {
         /// A line saying what it is.
         #[arg(long)]
         description: Option<String>,
+        /// Show this folder of another repo of the same org.
+        #[arg(long, value_name = "REPO:PATH")]
+        folder: Option<String>,
         #[command(flatten)]
         server: RepoServerArgs,
     },
