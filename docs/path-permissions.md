@@ -118,11 +118,11 @@ Outsiders can read a published directory on the web (the file tree and the files
 
 | Request | Does |
 |---|---|
-| `GET /api/{owner}/{repo}/boundaries` | The rules whose paths you can read, plus `view_required` and `hidden_directories` |
+| `GET /api/{owner}/{repo}/boundaries` | The rules whose paths you can read, plus `view_required` and `hidden_directories`. Signed out, `owner_group` is empty and `readers` and `writers` keep only `*` and `@public`: no group or person is named |
 | `POST /api/{owner}/{repo}/boundaries` | Add one: `{"path", "owner_group", "readers"?, "writers"?}` |
 | `PATCH /api/{owner}/{repo}/boundaries/{id}` | Change one; `readers`/`writers` take `null` for the default. `history` takes `"from_now"`, or a list of `{"from"?, "to"?, "readers"?}` spans (`[]` removes them; `readers` left out keeps the rule's readers before the change) |
 | `DELETE /api/{owner}/{repo}/boundaries/{id}` | Delete one |
-| `GET /api/{owner}/{repo}/owners?path=P` | The rule that owns `P` |
+| `GET /api/{owner}/{repo}/owners?path=P` | The rule that owns `P`, told the same way |
 | `GET /api/orgs/{org}/groups` | Every group, with members and maintainers |
 | `POST /api/orgs/{org}/groups` | Create one: `{"slug", "parent"?, "description"?}` |
 | `PATCH /api/orgs/{org}/groups/{group}` | Change its description or parent |

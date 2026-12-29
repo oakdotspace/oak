@@ -34,7 +34,8 @@ pub struct Boundary {
     pub id: i64,
     /// The directory or file it covers (`""` is the whole repo).
     pub path: String,
-    /// The owning group. Older servers send `owner_team`.
+    /// The owning group; empty when signed out, as the server then names no
+    /// group or person. Older servers send `owner_team`.
     #[serde(rename = "owner_group", alias = "owner_team")]
     pub owner_team: String,
     /// `None`: everyone who can read the repo (and the boundary above).
@@ -76,7 +77,7 @@ pub struct SpanBound {
 }
 
 impl HistorySpan {
-    fn label(&self) -> String {
+    fn label(&self, rule: &Boundary) -> String {
         let end = |b: &Option<SpanBound>| match b {
             None => String::new(),
             Some(SpanBound {
@@ -88,7 +89,7 @@ impl HistorySpan {
             "{}..{} read: {}",
             end(&self.from),
             end(&self.to),
-            access_label(&self.readers, "everyone who can read the repo")
+            rule.access_label(&self.readers, "everyone who can read the repo")
         )
     }
 }
@@ -385,6 +386,26 @@ fn display_path(path: &str) -> String {
     }
 }
 
+/// `@group/web`, or a word when the server didn't name it.
+fn owner_label(owner: &str) -> String {
+    if owner.is_empty() {
+        "a group (sign in to see it)".to_string()
+    } else {
+        format!("@group/{owner}")
+    }
+}
+
+impl Boundary {
+    /// [`access_label`], without reading a list the server took names out of
+    /// as one that never had any.
+    fn access_label(&self, list: &Option<Vec<String>>, default: &str) -> String {
+        if self.owner_team.is_empty() && list.as_ref().is_some_and(Vec::is_empty) {
+            return "some people (sign in to see them)".to_string();
+        }
+        access_label(list, default)
+    }
+}
+
 fn access_label(list: &Option<Vec<String>>, default: &str) -> String {
     match list {
         None => default.to_string(),
@@ -426,23 +447,26 @@ pub async fn access(target: RepoTarget, json: bool) -> Result<()> {
     sorted.sort_by(|a, b| a.path.cmp(&b.path));
     for b in &sorted {
         output::print_line(&format!(
-            "{:<32} @group/{}{}",
+            "{:<32} {}{}",
             display_path(&b.path),
-            b.owner_team,
+            owner_label(&b.owner_team),
             if b.encrypted { "  encrypted" } else { "" }
         ));
         output::print_line(&format!(
             "{:<32} read: {}  write: {}",
             "",
-            if b.encrypted && b.readers.as_ref().is_some_and(Vec::is_empty) {
+            if b.encrypted
+                && !b.owner_team.is_empty()
+                && b.readers.as_ref().is_some_and(Vec::is_empty)
+            {
                 "its owner group".to_string()
             } else {
-                access_label(&b.readers, "everyone who can read the repo")
+                b.access_label(&b.readers, "everyone who can read the repo")
             },
-            access_label(&b.writers, "everyone who can read it"),
+            b.access_label(&b.writers, "everyone who can read it"),
         ));
         for span in &b.history {
-            output::print_line(&format!("{:<32} history {}", "", span.label()));
+            output::print_line(&format!("{:<32} history {}", "", span.label(b)));
         }
     }
     Ok(())
@@ -475,10 +499,10 @@ pub async fn owners(target: RepoTarget, path: &str, json: bool) -> Result<()> {
     }
     match boundary {
         Some(b) => output::print_line(&format!(
-            "{} is covered by the path rule on {}, owned by @group/{}{}",
+            "{} is covered by the path rule on {}, owned by {}{}",
             display_path(&path),
             display_path(&b.path),
-            b.owner_team,
+            owner_label(&b.owner_team),
             if b.encrypted { ". It is encrypted" } else { "" }
         )),
         None => output::print_line(&format!(
@@ -847,10 +871,10 @@ pub async fn branch_impact(cwd: &Path, json: bool) -> Result<()> {
     }
     for t in &impact.touched_boundaries {
         output::print_line(&format!(
-            "touches {:<28} {} file(s)  @group/{}",
+            "touches {:<28} {} file(s)  {}",
             display_path(&t.path),
             t.changed_files,
-            t.owner_team,
+            owner_label(&t.owner_team),
         ));
     }
     Ok(())
@@ -884,6 +908,20 @@ mod tests {
         assert_eq!(owner_of(&all, "apps/webby/a.ts").unwrap().id, 2);
         assert_eq!(owner_of(&all, "README.md").unwrap().id, 1);
         assert!(owner_of(&all[1..], "README.md").is_none());
+    }
+
+    #[test]
+    fn a_rule_without_names_says_so() {
+        let mut rule = boundary(1, "apps", "");
+        assert!(owner_label(&rule.owner_team).contains("sign in"));
+        assert_eq!(owner_label("web"), "@group/web");
+        let none = Some(Vec::new());
+        assert!(rule.access_label(&none, "all").contains("sign in"));
+        assert_eq!(rule.access_label(&None, "all"), "all");
+        let public = Some(vec!["@public".to_string()]);
+        assert_eq!(rule.access_label(&public, "all"), "@public");
+        rule.owner_team = "web".to_string();
+        assert_eq!(rule.access_label(&none, "all"), "org owners and admins");
     }
 
     #[test]
