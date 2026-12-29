@@ -123,7 +123,7 @@ To keep a site private, set a password in **Settings → Pages** or with `oak pa
 
 | | Limit |
 |---|---|
-| Sites per organization | 10 |
+| Sites per organization | 50 |
 | Custom domains per site | 5 |
 | Bandwidth per site, per month | 50 GiB |
 | Bandwidth per organization, per month | 200 GiB |
