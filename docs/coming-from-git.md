@@ -49,6 +49,7 @@ Type a git command Oak doesn't have, such as `add` or `push origin main`, after 
 | `git blame` | `oak blame` | `-L` works as in Git, for line numbers. |
 | `git rev-parse HEAD` | `oak hash` | |
 | `.gitignore` | `.oakignore` | Same syntax. Oak reads `.gitignore` when there's no `.oakignore`. |
+| `merge=union` in `.gitattributes` | `merge=union` in `.oak/attributes` | The server follows it too. See [merging](merging.md#files-that-keep-both-sides). |
 | `.git/hooks/pre-commit` | `.oak/hooks/pre-commit` | Local only, like Git. |
 | GitHub Actions | Your own CI, plus [marks](marks.md) | Oak runs no checks. Your tests record what passed by moving a mark, and deploy machines follow one. |
 | `CODEOWNERS` | Path rules | Set per folder in the repository's Settings → Access: who owns, reads and writes it. See [path-permissions](path-permissions.md). |

@@ -75,6 +75,7 @@ pub(crate) fn write_sync_conflict_state(
         conflict_paths,
         binary_conflict_paths,
         unmarked,
+        kept_both: _,
     } = merge;
     // Persist the merge result itself (its trees plus a SYNC_STATE record
     // of its root and the conflicted paths). That's what lets

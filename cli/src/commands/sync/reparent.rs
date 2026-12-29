@@ -237,6 +237,7 @@ pub(crate) async fn prepare_reparent(
         )
     })
     .await?;
+    merge.report_kept_both();
 
     Ok(ReparentCheck::Ready(Box::new(ReparentPlan {
         seed,

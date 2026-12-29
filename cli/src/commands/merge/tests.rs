@@ -1723,6 +1723,7 @@ fn resolver_flags_single_long_line_conflict_without_trailing_newline() {
         &repo,
         &mut |path| Ok(base.get(path).cloned()),
         conflicts,
+        &mut |_| Ok(false),
         "pin-button",
         "main",
     )

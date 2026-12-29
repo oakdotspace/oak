@@ -2234,11 +2234,18 @@ fn merge_preview_from_evidence(
     outcome
         .conflicts
         .retain(|c| !ambiguous.iter().any(|a| a.path == c.path));
-    let target_risk =
-        target_risk_from_manifest_conflicts(repo, &base_blobs, &base_manifest, &outcome.conflicts)?;
+    let rules = crate::commands::merge_tree::manifest_merge_rules(repo, &parent_manifest)?;
+    let target_risk = target_risk_from_manifest_conflicts(
+        repo,
+        &base_blobs,
+        &base_manifest,
+        &outcome.conflicts,
+        &rules,
+    )?;
     let mut prediction = predict_conflicts_with(
         &base_manifest,
         outcome.conflicts,
+        &rules,
         branch,
         parent_name,
         |hash| overlay_bytes(repo, &base_blobs, hash),
@@ -3333,10 +3340,15 @@ fn predict_merge_against(
     outcome
         .conflicts
         .retain(|c| !ambiguous.iter().any(|a| a.path == c.path));
-    let mut prediction =
-        predict_conflicts_with(&base_manifest, outcome.conflicts, branch, against, |hash| {
-            overlay_bytes(repo, &base_blobs, hash)
-        })?;
+    let rules = crate::commands::merge_tree::manifest_merge_rules(repo, &against_manifest)?;
+    let mut prediction = predict_conflicts_with(
+        &base_manifest,
+        outcome.conflicts,
+        &rules,
+        branch,
+        against,
+        |hash| overlay_bytes(repo, &base_blobs, hash),
+    )?;
     add_ambiguous_predictions(&mut prediction, ambiguous);
     let mut conflict_paths: Vec<String> = prediction
         .conflict_files
@@ -4173,6 +4185,7 @@ fn add_ambiguous_predictions(prediction: &mut MergePrediction, conflicts: Vec<Me
 fn predict_conflicts_with(
     base_manifest: &Manifest,
     conflicts: Vec<MergeConflict>,
+    rules: &oak_core::MergeRules,
     branch_name: &str,
     parent_name: &str,
     load: impl Fn(&Hash) -> Result<Option<Vec<u8>>>,
@@ -4205,10 +4218,10 @@ fn predict_conflicts_with(
                 let text = oak_core::diff::mergeable_text;
                 match (text(base_bytes), text(branch_bytes), text(parent_bytes)) {
                     (Some(base_text), Some(branch_text), Some(parent_text)) => {
-                        let merged = crate::commands::merge::create_conflict_content(
-                            &base_text,
-                            &branch_text,
-                            &parent_text,
+                        let merged = merge_text_by_rules(
+                            rules,
+                            &path,
+                            [&base_text, &branch_text, &parent_text],
                             branch_name,
                             parent_name,
                         );
@@ -4261,6 +4274,33 @@ fn predict_conflicts_with(
     })
 }
 
+/// The text merge a merge would make of `path`, with the rules in
+/// `.oak/attributes` applied.
+fn merge_text_by_rules(
+    rules: &oak_core::MergeRules,
+    path: &str,
+    [base, branch, parent]: [&str; 3],
+    branch_name: &str,
+    parent_name: &str,
+) -> crate::commands::merge::MergedText {
+    let merged = crate::commands::merge::create_conflict_content(
+        base,
+        branch,
+        parent,
+        branch_name,
+        parent_name,
+    );
+    if merged.conflicted && rules.keeps_both(path) {
+        if let Some(content) = oak_core::keep_both_sides(base, branch, parent) {
+            return crate::commands::merge::MergedText {
+                content,
+                conflicted: false,
+            };
+        }
+    }
+    merged
+}
+
 fn overlay_bytes(
     repo: &dyn Repository,
     blobs: &HashMap<Hash, Vec<u8>>,
@@ -4277,9 +4317,10 @@ fn target_risk_from_manifest_conflicts(
     blobs: &HashMap<Hash, Vec<u8>>,
     base_manifest: &Manifest,
     conflicts: &[MergeConflict],
+    rules: &oak_core::MergeRules,
 ) -> Result<TargetRisk> {
     for conflict in conflicts {
-        match conflict_reverts_target(repo, blobs, base_manifest, conflict)? {
+        match conflict_reverts_target(repo, blobs, base_manifest, conflict, rules)? {
             Some(true) => return Ok(TargetRisk::RevertsTargetExact),
             Some(false) => {}
             None => return Ok(TargetRisk::Unknown),
@@ -4293,6 +4334,7 @@ fn conflict_reverts_target(
     blobs: &HashMap<Hash, Vec<u8>>,
     base_manifest: &Manifest,
     conflict: &MergeConflict,
+    rules: &oak_core::MergeRules,
 ) -> Result<Option<bool>> {
     if conflict.file_or_folder {
         return Ok(Some(false));
@@ -4343,10 +4385,10 @@ fn conflict_reverts_target(
                 },
                 None => String::new(),
             };
-            let merged = crate::commands::merge::create_conflict_content(
-                &base_text,
-                &branch_text,
-                &parent_text,
+            let merged = merge_text_by_rules(
+                rules,
+                &conflict.path,
+                [&base_text, &branch_text, &parent_text],
                 "",
                 "",
             );

@@ -24,7 +24,7 @@ pub(crate) use conflicts::{
     content_has_conflict_markers, create_conflict_content, find_conflict_marker_delimiters,
     find_conflict_marker_delimiters_in_paths, find_conflict_markers, refuse_conflicts_outside_cone,
     resolve_conflicts_with_markers, respell_dropped_paths, AbortRestoreStatus, ConflictResolution,
-    BASE_MARKER, OURS_MARKER, THEIRS_MARKER,
+    MergedText, BASE_MARKER, OURS_MARKER, THEIRS_MARKER,
 };
 #[cfg(test)]
 use merge_base::nearby_ancestor_base;

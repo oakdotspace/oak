@@ -3792,6 +3792,7 @@ fn complete_reparent_publishes_ref_only_after_materialization() {
             conflict_paths: Vec::new(),
             binary_conflict_paths: Vec::new(),
             unmarked: Default::default(),
+            kept_both: Vec::new(),
         },
     };
     let lock = WorkdirLock::acquire(&temp.path().join(".oak")).unwrap();

@@ -32,16 +32,23 @@ pub(crate) struct ConflictResolution {
     pub binary_conflict_paths: Vec<String>,
     /// The conflicts above that markers don't show, or don't show fully.
     pub unmarked: BTreeMap<String, Unmarked>,
+    /// Files that would conflict, merged by keeping both sides' added lines
+    /// because `.oak/attributes` says so.
+    pub kept_both: Vec<String>,
 }
 
+/// `keeps_both` answers whether a path is one `.oak/attributes` marks
+/// `merge=union`; it is asked only about files whose lines conflict.
 /// `base_entry` looks up a conflicting path's entry in the merge base.
 pub(crate) fn resolve_conflicts_with_markers(
     repo: &dyn Repository,
     base_entry: &mut dyn FnMut(&str) -> Result<Option<ManifestEntry>>,
     conflicts: Vec<MergeConflict>,
+    keeps_both: &mut dyn FnMut(&str) -> Result<bool>,
     branch_name: &str,
     parent_name: &str,
 ) -> Result<ConflictResolution> {
+    let mut kept_both: Vec<String> = Vec::new();
     let mut entries: Vec<ManifestEntry> = Vec::new();
     let mut conflict_paths: Vec<String> = Vec::new();
     let mut binary_conflict_paths: Vec<String> = Vec::new();
@@ -132,8 +139,17 @@ pub(crate) fn resolve_conflicts_with_markers(
 
                 match (base_text, branch_text, parent_text) {
                     (Ok(base_text), Ok(bt), Ok(pt)) => {
-                        let merged =
+                        let mut merged =
                             create_conflict_content(&base_text, &bt, &pt, branch_name, parent_name);
+                        if merged.conflicted && keeps_both(&path)? {
+                            if let Some(content) = oak_core::keep_both_sides(&base_text, &bt, &pt) {
+                                merged = MergedText {
+                                    content,
+                                    conflicted: false,
+                                };
+                                kept_both.push(path.clone());
+                            }
+                        }
                         // Both sides editing the same file only means the
                         // manifest hashes diverge — NOT that the edits collide.
                         // Non-overlapping hunks merge cleanly; only the merge's
@@ -186,6 +202,7 @@ pub(crate) fn resolve_conflicts_with_markers(
         conflict_paths,
         binary_conflict_paths,
         unmarked,
+        kept_both,
     })
 }
 

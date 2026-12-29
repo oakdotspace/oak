@@ -20,8 +20,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use oak_core::{
-    FileChange, Hash, Manifest, ManifestEntry, MergeConflict, MergeOutcome, OakError, Repository,
-    Result, Tree, TreeEntryKind,
+    FileChange, FileMode, Hash, Manifest, ManifestEntry, MergeConflict, MergeOutcome, OakError,
+    Repository, Result, Tree, TreeEntryKind,
 };
 
 use crate::materialize::{apply_manifest, ApplyOpts, ApplyReport, DeleteScope, MissingBlobs};
@@ -66,12 +66,63 @@ pub(crate) struct TreeMerge {
     pub binary_conflict_paths: Vec<String>,
     /// The conflicts above that markers don't show, or don't show fully.
     pub unmarked: BTreeMap<String, Unmarked>,
+    /// Files merged by keeping both sides' added lines ([`merge_rules`]).
+    pub kept_both: Vec<String>,
 }
 
 impl TreeMerge {
     pub(crate) fn conflict_count(&self) -> usize {
         self.conflict_paths.len() + self.binary_conflict_paths.len()
     }
+
+    /// Name the files a rule settled, so nobody is surprised by the result.
+    pub(crate) fn report_kept_both(&self) {
+        for path in &self.kept_both {
+            crate::output::info(&format!(
+                "Kept the lines both sides added to {path} ({} says so).",
+                oak_core::ATTRIBUTES_FILE
+            ));
+        }
+    }
+}
+
+/// The merge rules in the snapshot `root`, the side being merged in. A file
+/// that isn't there or can't be read here has none, so its files conflict.
+fn merge_rules(
+    repo: &dyn Repository,
+    root: &Hash,
+    left: &str,
+    right: &str,
+) -> Result<oak_core::MergeRules> {
+    let path = oak_core::ATTRIBUTES_FILE;
+    let mut fetch = |hash: &Hash| fetch_tree(repo, hash, left, right);
+    let entry = oak_core::resolve_path(root, path, &mut fetch)?
+        .filter(|entry| entry.kind == TreeEntryKind::Blob && entry.mode != FileMode::Symlink);
+    let Some(entry) = entry else {
+        return Ok(oak_core::MergeRules::default());
+    };
+    Ok(rules_from(repo.worktree_content(path, &entry.hash)?))
+}
+
+/// [`merge_rules`] of a snapshot given as a flat manifest.
+pub(crate) fn manifest_merge_rules(
+    repo: &dyn Repository,
+    manifest: &Manifest,
+) -> Result<oak_core::MergeRules> {
+    let path = oak_core::ATTRIBUTES_FILE;
+    Ok(match manifest.get(path) {
+        Some(entry) if entry.mode != FileMode::Symlink => {
+            rules_from(repo.worktree_content(path, &entry.blob_hash)?)
+        }
+        _ => oak_core::MergeRules::default(),
+    })
+}
+
+fn rules_from(content: Option<Vec<u8>>) -> oak_core::MergeRules {
+    content
+        .and_then(oak_core::diff::mergeable_text)
+        .map(|text| oak_core::MergeRules::parse(&text))
+        .unwrap_or_default()
 }
 
 /// Trees built by a merge and not stored yet, by hash.
@@ -174,8 +225,14 @@ pub(crate) fn merge_roots(
             }
         }
     }
-    let mut resolution =
-        resolve_tree_conflicts(repo, base_root, outcome.conflicts, branch_name, parent_name)?;
+    let mut resolution = resolve_tree_conflicts(
+        repo,
+        base_root,
+        parent_root,
+        outcome.conflicts,
+        branch_name,
+        parent_name,
+    )?;
     resolution.entries.append(&mut folders);
     for conflict in ambiguous {
         resolution
@@ -189,6 +246,7 @@ pub(crate) fn merge_roots(
     for paths in [
         &mut resolution.conflict_paths,
         &mut resolution.binary_conflict_paths,
+        &mut resolution.kept_both,
     ] {
         for path in paths.iter_mut() {
             *path = repo.decode_path(path)?;
@@ -215,14 +273,17 @@ pub(crate) fn merge_roots(
         conflict_paths: resolution.conflict_paths,
         binary_conflict_paths: resolution.binary_conflict_paths,
         unmarked,
+        kept_both: resolution.kept_both,
     })
 }
 
 /// [`super::merge::resolve_conflicts_with_markers`] with each conflict's base
-/// entry looked up in the base tree (O(depth) per conflict).
+/// entry looked up in the base tree (O(depth) per conflict), and the parent's
+/// merge rules read once a file's lines conflict.
 fn resolve_tree_conflicts(
     repo: &dyn Repository,
     base_root: &Hash,
+    parent_root: &Hash,
     conflicts: Vec<MergeConflict>,
     branch_name: &str,
     parent_name: &str,
@@ -238,10 +299,19 @@ fn resolve_tree_conflicts(
             _ => None,
         })
     };
+    let mut rules: Option<oak_core::MergeRules> = None;
+    let mut keeps_both = |path: &str| -> Result<bool> {
+        if rules.is_none() {
+            rules = Some(merge_rules(repo, parent_root, branch_name, parent_name)?);
+        }
+        let path = repo.decode_path(path)?;
+        Ok(rules.as_ref().is_some_and(|rules| rules.keeps_both(&path)))
+    };
     super::merge::resolve_conflicts_with_markers(
         repo,
         &mut base_entry,
         conflicts,
+        &mut keeps_both,
         branch_name,
         parent_name,
     )

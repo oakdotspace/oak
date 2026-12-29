@@ -1137,3 +1137,66 @@ async fn criss_cross_clean_base_edits_preserve_either_later_revert() {
         assert!(temp.path().join("ours").exists());
     }
 }
+
+/// `CHANGELOG.md merge=union` in the parent's `.oak/attributes` keeps the
+/// lines both sides added. Only the parent's copy counts, only added lines are
+/// settled, and other files conflict as before.
+#[tokio::test(flavor = "current_thread")]
+async fn sync_keeps_both_additions_where_the_parents_attributes_say_so() {
+    const RULE: &str = "CHANGELOG.md merge=union\n";
+    let old = "# Changes\n- old\n";
+    let mine = "# Changes\n- mine\n- old\n";
+    let theirs = "# Changes\n- theirs\n- old\n";
+    // Path, the rules on each side, both sides' text, and the merge (`None`
+    // for a conflict).
+    let cases = [
+        (
+            "CHANGELOG.md",
+            ["", RULE],
+            [mine, theirs],
+            Some("# Changes\n- mine\n- theirs\n- old\n"),
+        ),
+        ("CHANGELOG.md", [RULE, ""], [mine, theirs], None),
+        ("notes.md", ["", RULE], [mine, theirs], None),
+        (
+            "CHANGELOG.md",
+            ["", RULE],
+            ["# Changes\n- mine\n", "# Changes\n- theirs\n"],
+            None,
+        ),
+    ];
+    for (path, [branch_rules, parent_rules], [ours, theirs], expected) in cases {
+        let temp = TempDir::new().unwrap();
+        let repo = init_repo(temp.path());
+        let side = |text: &str, rules: &str| {
+            let mut entries = vec![entry(
+                path,
+                &repo.put_blob(text.as_bytes().to_vec()).unwrap(),
+            )];
+            if !rules.is_empty() {
+                let blob = repo.put_blob(rules.as_bytes().to_vec()).unwrap();
+                entries.insert(0, entry(".oak/attributes", &blob));
+            }
+            entries
+        };
+        let base = commit(&repo, "dev", None, side(old, ""));
+        commit(&repo, "feature", Some(&base), side(ours, branch_rules));
+        commit(&repo, "dev", Some(&base), side(theirs, parent_rules));
+        check_out_feature(temp.path(), &repo);
+        drop(repo);
+
+        let result = oak_cli::commands::sync::sync_from_local_branch(temp.path(), "dev").await;
+        let merged = read(temp.path(), path);
+        match expected {
+            Some(expected) => {
+                result.unwrap();
+                assert_eq!(merged, expected);
+            }
+            None => {
+                let err = result.unwrap_err();
+                assert!(matches!(err, OakError::MergeConflict(1)), "{path}: {err}");
+                assert!(merged.contains("<<<<<<< feature"), "{path}: {merged}");
+            }
+        }
+    }
+}

@@ -6,6 +6,7 @@ pub mod hash;
 pub mod hash_format;
 pub mod ignore;
 pub mod merge;
+mod merge_rules;
 /// Wire protocol DTOs for the push/pull/clone sync protocol (shared by the
 /// CLI client and the hosted server). Not gated behind
 /// `local-repo` — server-side consumers need it with `default-features = false`.
@@ -59,6 +60,7 @@ pub use merge::{
     three_way_merge_manifests, three_way_merge_text, three_way_merge_trees, MergeConflict,
     MergeOutcome, TextMerge, TreeMergeOutcome,
 };
+pub use merge_rules::{keep_both_sides, MergeRules, ATTRIBUTES_FILE};
 pub use sparse::SparseCone;
 pub use tree::{
     build_tree, check_depth, collect_tree_objects, diff_tree_entries, diff_tree_entries_within,

@@ -84,6 +84,8 @@ Conflict blocks are diff3: `<<<<<<< <branch>`, ours, `||||||| original`, base, `
 
 Conflicts without markers (`conflict_kind` in `show --json`: `binary`, `symlink`, `deleted_by_ours`, `deleted_by_theirs`, `mode`, `file_or_folder`, `other`) have `needs_decision: true` until you run exactly one of the file's `choices`. Until then `oak pull --continue` exits `5` with `error.code: "conflict_undecided"`. Look at both sides before choosing; `take` deletes the file if that side deleted it. For `file_or_folder`, everything at and under the path is one conflict: to keep both, take the folder, add the other side's file inside it or under another name, then `resolved`.
 
+If a list people only add to (a changelog) keeps conflicting, suggest `CHANGELOG.md merge=union` in the versioned `.oak/attributes`. Once on `main`, pulls and merges keep the lines both sides added; changed or removed lines still conflict.
+
 While a pull is paused, `oak commit`, `switch`, `reset`, `merge`, `sparse`, renaming the branch, and a second `oak pull` exit `5` with `error.code: "pull_paused"`; `oak finish` refuses too. Run the `recommended_next_commands`. `oak start`, `push`, and `fetch` work; `oak restore PATH` works on a conflicted path.
 - Paused pull's branch not checked out (left with an older Oak): `oak switch BRANCH` ends the paused pull and keeps every commit; then `oak pull` again.
 - Branch has commits made since the pull paused: `oak pull --abort` changes no file or commit; then `oak pull` again.

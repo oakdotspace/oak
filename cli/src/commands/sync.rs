@@ -307,6 +307,7 @@ async fn sync_from(
         }
         _ => merge_with_parent()?,
     };
+    merge.report_kept_both();
     let conflict_paths = &merge.conflict_paths;
     let binary_conflict_paths = &merge.binary_conflict_paths;
     let total_conflicts = merge.conflict_count();

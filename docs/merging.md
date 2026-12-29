@@ -64,6 +64,23 @@ oak pull --abort                 # …or back out; the branch is left as it was
 - If `oak pull --abort` can't put every file back (a folder is read-only, the remote is needed and can't be reached), it exits with code `5`, names the files that are left, and the pull stays paused. Fix the cause and run it again.
 - `oak pull --continue` refuses while a conflicted file still has a marker line. If the file really contains such text, use `oak pull --continue --allow-markers`.
 
+### Files that keep both sides
+
+Two branches that each add a line to the top of a changelog conflict, although both lines belong there. Name such files in `.oak/attributes`, one pattern a line:
+
+```
+CHANGELOG.md merge=union
+/docs/news/ merge=union
+```
+
+Where a branch and `main` both added lines at the same place, the merge then keeps them all, the branch's first, each side's exactly as written. If both added the same heading along with different lines, it's there twice. `oak pull`, `oak merge` and the Merge button on oak.space all do this, and `oak pull` names the files it settled.
+
+- Patterns use `.oakignore` syntax: `CHANGELOG.md` matches in every folder, `/CHANGELOG.md` only at the top, and a folder covers everything in it. Write a space in a name as `\ `.
+- `main`'s copy of `.oak/attributes` decides, so a new line takes effect for every branch once it's merged.
+- Only added lines are settled. If either side changed or removed lines the other's edit touches, or both sides created the file, it's a conflict as usual.
+- Use it for lists people only add to, not for code: nothing checks that the two additions make sense together.
+- Older CLIs don't know the setting. Their `oak pull` stops at the conflict, and `oak upgrade` fixes that.
+
 ### When a pushed branch conflicts
 
 A conflicting branch's page lists the conflicted files in place of Merge. The conflict is resolved locally, on the branch.
