@@ -173,6 +173,7 @@ pub(crate) fn help_groups() -> Vec<HelpGroup> {
                 ("page", "Serve a folder of main as a website"),
                 ("webhook", "Manage a repo's webhooks"),
                 ("retention", "Keep only the newest versions of files"),
+                ("forget", "Erase a file's contents from every commit"),
                 ("open", "Open the repo in a browser"),
             ],
         ),

@@ -429,6 +429,7 @@ pub mod feedback;
 pub mod fetch;
 pub mod file;
 pub mod finish;
+pub mod forget;
 pub mod git_clone;
 pub mod hash;
 pub mod hooks;

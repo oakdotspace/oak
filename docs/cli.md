@@ -485,6 +485,14 @@ oak retention run [--json]
 
 Lists or changes the repo's [retention rules](retention.md): keep only the newest N versions of each file under a directory. `run` applies the rules now instead of on the server's next pass. Changing a rule needs an organization owner or admin.
 
+### oak forget
+
+```text
+oak forget PATH [-y|--yes] [--repo OWNER/NAME] [-r URL] [--json]
+```
+
+[Erases a file's contents](retention.md#forgetting-a-file) from every commit on every branch, for good. Commits keep their hashes. The version on `main` now stays, so remove or replace the file there first. It shows what would go and asks for the path to be typed; `--yes` skips that. Needs an organization owner or admin.
+
 ### oak groups / oak group
 
 ```text

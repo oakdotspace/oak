@@ -9,6 +9,28 @@ mod refusal_tests {
     }
 
     #[test]
+    fn a_forgotten_file_is_named_by_its_path() {
+        let hash = "ab".repeat(32);
+        let body = serde_json::json!({
+            "error": PushRefusal::Forgotten { file: hash.clone() }.message()
+        })
+        .to_string();
+        let sent = [("a.txt", "00"), ("prod.env", hash.as_str())];
+        let said = super::super::wire::forgotten_refusal(body.as_bytes(), sent.into_iter())
+            .unwrap()
+            .to_string();
+        assert!(
+            said.contains("prod.env") && !said.contains("a.txt"),
+            "{said}"
+        );
+        let said = super::super::wire::forgotten_refusal(body.as_bytes(), std::iter::empty())
+            .unwrap()
+            .to_string();
+        assert!(said.contains(&hash), "{said}");
+        assert!(super::super::wire::forgotten_refusal(b"{}", std::iter::empty()).is_none());
+    }
+
+    #[test]
     fn only_known_refusals_and_sent_paths_are_repeated() {
         assert!(said(&PushRefusal::ContributionsOff.message(), &[])
             .unwrap()

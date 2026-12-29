@@ -181,6 +181,10 @@ struct BlobInfoResponse {
     /// (as opposed to hashes it doesn't know). Older servers omit this.
     #[serde(default)]
     restricted: Vec<String>,
+    /// Requested hashes whose content expired under a retention rule or was
+    /// removed with `oak forget`.
+    #[serde(default)]
+    expired: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -203,12 +207,27 @@ struct ChunkDownloadResponse {
     /// Requested chunk hashes withheld under path-based permissions.
     #[serde(default)]
     restricted: Vec<String>,
+    /// Requested chunks of files that expired or were forgotten.
+    #[serde(default)]
+    expired: Vec<String>,
     /// Requested chunks the server keeps packed with others, as ranges.
     #[serde(default)]
     pack_ranges: Vec<oak_core::protocol::PackRange>,
     /// Where several of them can be fetched with one request.
     #[serde(default)]
     pack_batch_url: Option<String>,
+}
+
+/// Asked for content the server no longer has, on purpose.
+fn content_removed(hashes: &[String]) -> OakError {
+    let mut hashes: Vec<&String> = hashes.iter().collect();
+    hashes.sort();
+    OakError::Server(format!(
+        "the content of {} file(s) is no longer on the server: it expired under the repository's \
+         retention rules, or was removed with `oak forget`. First: {}",
+        hashes.len(),
+        hashes[0]
+    ))
 }
 
 fn with_auth(builder: reqwest::RequestBuilder, api_key: Option<&str>) -> reqwest::RequestBuilder {
@@ -872,6 +891,7 @@ async fn ensure_blobs_local_with_legacy_branch(
                 )
                 .await?,
                 restricted: Vec::new(),
+                expired: Vec::new(),
             }
         } else if !info_resp.status().is_success() {
             return Err(OakError::Server(format!(
@@ -909,6 +929,17 @@ async fn ensure_blobs_local_with_legacy_branch(
                 super::restricted::ACCESS_HINT,
                 restricted[0],
             )));
+        }
+
+        // Content the server no longer has on purpose. Record it, so later
+        // commands skip it without asking.
+        if !info.expired.is_empty() {
+            super::known_loss::record_known_lost_blobs(repo, &info.expired)?;
+            if !allow_restricted {
+                return Err(content_removed(&info.expired));
+            }
+            need_info.retain(|hash| !info.expired.contains(hash));
+            withheld.extend(info.expired.iter().cloned());
         }
 
         if legacy_full_branch {
@@ -998,6 +1029,7 @@ async fn ensure_blobs_local_with_legacy_branch(
             let mut dl = ChunkDownloadResponse {
                 chunks: Vec::new(),
                 restricted: Vec::new(),
+                expired: Vec::new(),
                 pack_ranges: Vec::new(),
                 pack_batch_url: None,
             };
@@ -1035,6 +1067,7 @@ async fn ensure_blobs_local_with_legacy_branch(
                         .iter()
                         .map(|chunk| chunk.hash.as_str())
                         .chain(page.restricted.iter().map(String::as_str))
+                        .chain(page.expired.iter().map(String::as_str))
                         .chain(
                             page.pack_ranges.iter().flat_map(|range| {
                                 range.files.iter().map(|file| file.hash.as_str())
@@ -1046,6 +1079,12 @@ async fn ensure_blobs_local_with_legacy_branch(
                 dl.pack_batch_url = dl.pack_batch_url.or(page.pack_batch_url);
                 dl.chunks.extend(page.chunks);
                 dl.restricted.extend(page.restricted);
+                dl.expired.extend(page.expired);
+            }
+            // `blobs/info` leaves these files out, so they were removed since.
+            // Trying again gets that answer.
+            if !dl.expired.is_empty() {
+                return Err(content_removed(&dl.expired));
             }
 
             if !dl.restricted.is_empty() && !allow_restricted {

@@ -48,6 +48,8 @@ pub enum PushRefusal {
     NoCommitsToMerge { branch: String },
     /// The merge changes a path the caller may not write.
     MergePathRestricted { path: String },
+    /// It has the content `file` (a hash), which `oak forget` removed.
+    Forgotten { file: String },
     /// The push or merge changes a folder that one open branch at a time may
     /// change, and another has it. `branch` is `None` when the caller can't
     /// see that branch.
@@ -92,6 +94,9 @@ const NO_COMMITS_TO_MERGE_END: &str = "' has no commits to merge";
 const MERGE_PATH_RESTRICTED: &str = "Merge rejected: it would modify '";
 const MERGE_PATH_RESTRICTED_END: &str =
     "', which is under a restricted path you don't have access to.";
+const FORGOTTEN: &str = "The content of file ";
+const FORGOTTEN_END: &str = " was removed from this repository with `oak forget`, and can't be \
+     added again. Remove the file, or start a new branch from main if an earlier commit has it.";
 const FOLDER_TAKEN_START: &str = "Only one open branch at a time can change '";
 const FOLDER_TAKEN_NAMED: &str = "', and for now that is '";
 const FOLDER_TAKEN_NAMED_END: &str = "'. It is free again once that branch is merged or closed.";
@@ -143,6 +148,7 @@ impl PushRefusal {
             Self::MergePathRestricted { path } => {
                 return format!("{MERGE_PATH_RESTRICTED}{path}{MERGE_PATH_RESTRICTED_END}")
             }
+            Self::Forgotten { file } => return format!("{FORGOTTEN}{file}{FORGOTTEN_END}"),
             Self::FolderTaken { path, branch } => {
                 return match branch {
                     Some(branch) => format!(
@@ -156,6 +162,17 @@ impl PushRefusal {
             Self::Archived => ARCHIVED,
         }
         .to_string()
+    }
+
+    /// The [`Self::Forgotten`] refusal inside `error`, which storage can wrap
+    /// in words of its own.
+    pub fn forgotten_in(error: &str) -> Option<Self> {
+        let (before, _) = error.split_once(FORGOTTEN_END)?;
+        let (_, file) = before.rsplit_once(FORGOTTEN)?;
+        crate::Hash::from_hex(file).ok()?;
+        Some(Self::Forgotten {
+            file: file.to_string(),
+        })
     }
 
     /// The refusal `error` is, if it is one of these.
@@ -208,6 +225,7 @@ impl PushRefusal {
             let path = between(error, MERGE_PATH_RESTRICTED, MERGE_PATH_RESTRICTED_END)?;
             Some(Self::MergePathRestricted { path })
         })
+        .or_else(|| Self::forgotten_in(error).filter(|refusal| refusal.message() == error))
         .or_else(|| {
             let path = between(error, FOLDER_TAKEN_START, FOLDER_TAKEN_UNNAMED_END)?;
             Some(Self::FolderTaken { path, branch: None })
@@ -274,6 +292,9 @@ mod tests {
             PushRefusal::MergePathRestricted {
                 path: "secret/key.pem".to_string(),
             },
+            PushRefusal::Forgotten {
+                file: "ab".repeat(32),
+            },
             PushRefusal::FolderTaken {
                 path: "art".to_string(),
                 branch: Some("new-logo".to_string()),
@@ -289,5 +310,20 @@ mod tests {
             );
         }
         assert_eq!(PushRefusal::from_message("something else"), None);
+    }
+
+    #[test]
+    fn a_forgotten_file_is_found_in_a_wrapped_error() {
+        let refusal = PushRefusal::Forgotten {
+            file: "ab".repeat(32),
+        };
+        let wrapped = format!("Database error: {}", refusal.message());
+        assert_eq!(PushRefusal::forgotten_in(&wrapped), Some(refusal));
+        assert_eq!(PushRefusal::from_message(&wrapped), None);
+        // Only a hash is taken for one.
+        let other = PushRefusal::Forgotten {
+            file: "some words".to_string(),
+        };
+        assert_eq!(PushRefusal::forgotten_in(&other.message()), None);
     }
 }

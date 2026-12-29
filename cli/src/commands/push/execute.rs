@@ -36,8 +36,8 @@ use super::transport::{
 };
 use super::wire::{
     admit_commit_file_changes, admit_outgoing_wire_objects, branch_to_push_data, commit_to_wire,
-    push_wire_body, refusal, refusal_from, refused_by_status, with_auth, WireBody,
-    JSON_CONTENT_TYPE,
+    forgotten_refusal, push_wire_body, refusal, refusal_from, refused_by_status, with_auth,
+    WireBody, JSON_CONTENT_TYPE,
 };
 use crate::output;
 use crate::transfer::{self, ChunkBusyRetryState, ChunkUploader, TransferSession};
@@ -1575,6 +1575,12 @@ pub(super) async fn push_async_with_endpoint_outcome(
                 let body = crate::http::bounded_publication_body(response)
                     .await
                     .unwrap_or_default();
+                let sent = ordinary_request.commits.iter().flat_map(|c| &c.files);
+                let sent = sent
+                    .filter_map(|file| Some((file.path.as_str(), file.new_blob_hash.as_deref()?)));
+                if let Some(refused) = forgotten_refusal(&body, sent) {
+                    return Err(refused);
+                }
                 if let Some(branch) = branch_name.filter(|_| is_push_merge) {
                     let on_branch = repo.get_current_branch_name()?.as_deref() == Some(branch);
                     if let Some(refused) =

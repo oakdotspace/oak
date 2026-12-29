@@ -329,6 +329,35 @@ pub(super) fn refusal_from<'a>(
     ))
 }
 
+/// The refusal of a push that has a forgotten file, naming the file: the
+/// server says only its hash. `sent` is `(path, content hash)`.
+pub(super) fn forgotten_refusal<'a>(
+    body: &[u8],
+    sent: impl Iterator<Item = (&'a str, &'a str)>,
+) -> Option<OakError> {
+    use oak_core::push_refusal::PushRefusal;
+    let body: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let PushRefusal::Forgotten { file } = PushRefusal::from_message(body.get("error")?.as_str()?)?
+    else {
+        return None;
+    };
+    let mut paths: Vec<&str> = sent
+        .filter(|(_, hash)| *hash == file)
+        .map(|(path, _)| path)
+        .collect();
+    paths.sort_unstable();
+    paths.dedup();
+    let named = match paths.as_slice() {
+        [] => format!("a file whose content (hash {file})"),
+        paths => format!("{}, whose content", paths.join(", ")),
+    };
+    Some(OakError::Server(format!(
+        "This push has {named} was removed from the repository with `oak forget` and can't be \
+         added again. Nothing was published. Every commit in the push has to be without it: \
+         start a new branch from main and bring over your other changes"
+    )))
+}
+
 /// `path`, if it or something under it is among `sent`.
 pub(super) fn sent_path<'a>(path: &str, mut sent: impl Iterator<Item = &'a str>) -> String {
     let under = format!("{path}/");

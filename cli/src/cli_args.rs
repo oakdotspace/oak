@@ -314,6 +314,17 @@ pub(super) enum Commands {
     /// live on the server; changing one takes an org owner or admin.
     Retention(RetentionArgs),
 
+    /// Erase a file's contents from every commit, for good
+    ///
+    /// For a file that should never have been committed. Every version the
+    /// path has had goes, on every branch, and can't be added again. Commits
+    /// keep their hashes, so nobody has to clone again. The version on main
+    /// now stays, so remove or replace the file there first.
+    ///
+    /// Copies people already have stay with them: change any password or key
+    /// the file held. Takes an org owner or admin.
+    Forget(ForgetArgs),
+
     /// Encrypt a folder, and give its readers the key
     ///
     /// Files in an encrypted path, and their names, are encrypted on this
@@ -1052,6 +1063,34 @@ pub(super) struct RetentionArgs {
 
     /// Emit machine-readable JSON.
     #[arg(long, global = true)]
+    pub(super) json: bool,
+}
+
+#[derive(Args)]
+pub(super) struct ForgetArgs {
+    /// The file, from the root of the repository.
+    #[arg(value_name = "PATH")]
+    pub(super) path: String,
+
+    /// Erase it without asking for the path to be typed.
+    #[arg(short = 'y', long)]
+    pub(super) yes: bool,
+
+    /// The repository as OWNER/NAME, instead of this checkout's.
+    #[arg(long, value_name = "OWNER/NAME")]
+    pub(super) repo: Option<String>,
+
+    /// Server URL (with --repo).
+    #[arg(
+        long = "server",
+        short_alias = 'r',
+        alias = "remote",
+        value_name = "URL"
+    )]
+    pub(super) remote: Option<String>,
+
+    /// Emit machine-readable JSON.
+    #[arg(long)]
     pub(super) json: bool,
 }
 

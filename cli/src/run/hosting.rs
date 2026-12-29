@@ -634,6 +634,14 @@ pub(crate) fn retention(cwd: &Path, rt: &Runtime, args: RetentionArgs) -> oak_co
     }
 }
 
+pub(crate) fn forget(cwd: &Path, rt: &Runtime, args: ForgetArgs) -> oak_core::Result<()> {
+    let target =
+        commands::access::RepoTarget::resolve(cwd, args.repo.as_deref(), args.remote.as_deref())?;
+    rt.block_on(commands::forget::run(
+        target, &args.path, args.yes, args.json,
+    ))
+}
+
 pub(crate) fn crypt(cwd: &Path, rt: &Runtime, args: CryptArgs) -> oak_core::Result<()> {
     let CryptArgs { action, json } = args;
     match action {

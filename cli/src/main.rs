@@ -696,6 +696,7 @@ fn main() {
         Commands::Mark(args) => run::hosting::mark(&cwd, &rt, args),
         Commands::Docs(args) => run::hosting::docs(&cwd, &rt, args),
         Commands::Retention(args) => run::hosting::retention(&cwd, &rt, args),
+        Commands::Forget(args) => run::hosting::forget(&cwd, &rt, args),
         Commands::Crypt(args) => run::hosting::crypt(&cwd, &rt, args),
         Commands::Device(args) => run::hosting::device(&cwd, &rt, args),
         Commands::Access(args) => run::hosting::access(&cwd, &rt, args),

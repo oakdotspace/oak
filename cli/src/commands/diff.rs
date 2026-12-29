@@ -1654,7 +1654,7 @@ pub(crate) fn read_blob_bytes(repo: &dyn Repository, hash: &Hash) -> Result<Vec<
         None if super::known_loss::load_known_lost_blobs(repo).contains(hash.as_str()) => {
             Err(OakError::InvalidArgument(format!(
                 "blob {hash} is a historical version the server no longer stores (expired by \
-                 the repository's retention rules, or lost), so it can't be diffed"
+                 the repository's retention rules, removed with `oak forget`, or lost), so it can't be diffed"
             )))
         }
         None => Err(OakError::IncompleteBlobData {

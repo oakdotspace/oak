@@ -1462,12 +1462,16 @@ async fn get_single_repo(
         .as_ref()
         .map(|(_, head)| head)
         .or(response_head.as_ref());
-    let declared_missing: std::collections::HashSet<String> = known_lost.iter().cloned().collect();
+    let never_at_head = super::pull::never_at_head(
+        &pull_resp.missing_content,
+        pinned_selection.as_ref().map(|(name, _)| name.as_str()),
+    )
+    .inspect_err(|_| cleanup())?;
     super::pull::validate_known_loss_absent_from_selected_head(
         &repo,
         &pull_resp,
         content_head,
-        &declared_missing,
+        &never_at_head,
     )
     .inspect_err(|_| cleanup())?;
     super::known_loss::record_known_lost_blobs(&repo, &known_lost).inspect_err(|_| cleanup())?;

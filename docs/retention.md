@@ -31,6 +31,31 @@ Commits on branches don't count as versions, but their content under a rule expi
 
 Older CLIs can't skip expired versions, so a full clone or pull that needs them fails and asks you to upgrade or clone `--shallow`.
 
+## Forgetting a file
+
+`oak forget` erases a file that should never have been committed: a key, a password, someone's personal data.
+
+```bash
+oak forget config/prod.env
+```
+
+It shows what would go, then asks you to type the path. Scripts pass `--yes`. Unlike a rule, it acts at once, it covers every branch, and **it can't be undone**.
+
+- **Every version goes except the one on `main` now.** To erase that one too, first merge a change that removes or replaces the file.
+- **Commits keep their hashes.** The history still shows the path and when it changed, clones and pulls skip the content, and nobody has to clone again.
+- **The same content goes at every path**, on every branch. The command lists the other paths, and the open branches that have it. A branch that added it can't merge until it removes the file, and anyone who opens one gets it without that file. (Older CLIs can't open such a branch at all.) If `main` has the same content anywhere, that content stays.
+- **It can't be added again.** A push with a commit that adds the content is refused. Branches from before you forgot it can still be pushed.
+
+What it doesn't do:
+
+- **It can't reach copies people already have.** If the file held a password or a key, change it.
+- **The hash stays in the history.** Someone who guesses a short or predictable content can check the guess against the hash.
+- **A linked git repository keeps its copy.** [Syncing](git.md) stops when it needs the forgotten content, since git needs every version.
+
+Oak stops serving the content right away. A small file's stored bytes are deleted then too; a large file's follow within about a day. A download link handed out just before can work for up to an hour, and backups keep a copy for a limited time.
+
+Only organization owners and admins can forget a file, and each time is in the organization's audit log.
+
 ## Managing rules
 
 Organization owners and admins change rules, from the repository's **Settings → Retention** or the CLI. Every change is in the organization's audit log, with the rule before and after. Anyone who can read the repository can list the rules.
@@ -42,4 +67,4 @@ oak retention set / --keep 100 --repo acme/data
 
 Rules take effect on the next retention run, which a change queues right away; repositories are also rechecked daily.
 
-The same operations are on the [HTTP API](api.md): `GET`, `PUT` (`{"path", "keep_versions"}`) and `DELETE ?path=` on `/api/:owner/:name/retention`, and `POST /api/:owner/:name/retention/run` queues a run.
+The same operations are on the [HTTP API](api.md): `GET`, `PUT` (`{"path", "keep_versions"}`) and `DELETE ?path=` on `/api/:owner/:name/retention`, and `POST /api/:owner/:name/retention/run` queues a run. To forget a file, `GET /api/:owner/:name/retention/forget?path=FILE` says what would go, and `POST` to the same path with `{"path", "versions"}` erases it; `versions` is the number the `GET` gave, and `409` means it has changed since.

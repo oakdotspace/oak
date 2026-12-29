@@ -94,7 +94,7 @@ pub fn report_history(items: &[oak_core::protocol::MissingContentData]) {
 
 pub fn warning(count: usize) -> String {
     format!(
-        "{count} historical file version(s) are no longer stored on the server (expired by the repository's retention rules, or lost); Oak kept the history and skipped only that content"
+        "{count} historical file version(s) are no longer stored on the server (expired by the repository's retention rules, removed with `oak forget`, or lost); Oak kept the history and skipped only that content"
     )
 }
 

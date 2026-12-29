@@ -57,6 +57,7 @@ export	exempt	writes a git repository with human progress output
 feedback	json	
 fetch	json	
 finish	json	
+forget	json	
 group add	json	
 group agent add	json	
 group agent list	json	

@@ -463,6 +463,23 @@ pub(crate) fn response_head_for_branch(
     Ok(branch_name.map(|name| (name, head)))
 }
 
+/// Which of a pull's missing content the head of `branch` may not have.
+/// Everything, for `main` or an unnamed branch: the server never removes what
+/// `main` has. Another open branch can still have a file that was removed with
+/// `oak forget`, which arrives as retention-expired; the checkout leaves it
+/// out, as it does in an old commit.
+pub(crate) fn never_at_head(
+    declared: &[oak_core::protocol::MissingContentData],
+    branch: Option<&str>,
+) -> Result<std::collections::HashSet<String>> {
+    match branch {
+        Some(name) if name != oak_core::DEFAULT_BRANCH => {
+            Ok(super::repo::split_pull_missing_content(declared)?.0)
+        }
+        _ => super::repo::parse_pull_missing_content(declared),
+    }
+}
+
 /// Defense-in-depth for the historical-only known-loss contract. The hosted
 /// server proves that no published branch head contains a declared lost blob;
 /// the client independently proves the selected response head before it
@@ -3314,7 +3331,10 @@ pub(crate) async fn pull_async_with_stats(
         repo,
         &pull_resp,
         response_head.as_ref().map(|(_, head)| head),
-        &known_lost,
+        &never_at_head(
+            &pull_resp.missing_content,
+            response_head.as_ref().map(|(name, _)| name.as_str()),
+        )?,
     )?;
     let mut known_lost_hashes: Vec<String> = known_lost.iter().cloned().collect();
     known_lost_hashes.sort();
@@ -4680,6 +4700,27 @@ mod pull_ingest_publish_tests {
             },
             commit_hash,
         )
+    }
+
+    #[test]
+    fn only_a_branch_can_have_a_forgotten_file_at_its_head() {
+        let item = |hash: &str, reason: &str| oak_core::protocol::MissingContentData {
+            kind: "blob".to_string(),
+            hash: hash.repeat(32),
+            reason_code: reason.to_string(),
+        };
+        let declared = [
+            item("a1", oak_core::protocol::RETENTION_EXPIRED_REASON),
+            item("b2", oak_core::protocol::OPERATOR_LOSS_REASON),
+        ];
+        let lost_only = std::collections::HashSet::from(["b2".repeat(32)]);
+        assert_eq!(
+            super::never_at_head(&declared, Some("fix")).unwrap(),
+            lost_only
+        );
+        for branch in [Some("main"), None] {
+            assert_eq!(super::never_at_head(&declared, branch).unwrap().len(), 2);
+        }
     }
 
     #[test]

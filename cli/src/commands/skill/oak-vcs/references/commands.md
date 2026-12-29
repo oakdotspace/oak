@@ -344,6 +344,8 @@ oak retention run                          # apply the rules now, not on the ser
 
 - **Expired versions:** clone/pull send `retention_protocol=expired_v1`, silently skip `retention_expired` blobs; `switch`/`restore -s` skip them; `diff` notes they're unstored. Policy, not corruption: never `oak pull -f` or re-clone. Legacy clients get HTTP 409 (upgrade or `--shallow`).
 
+- **`oak forget PATH [--yes] [--json]`** (org owners/admins): permanently erases every version of a file except the one on `main` now, on all branches; hashes stay. **No undo**: run it only when the user asks for that file by name, and show them what it prints without `--yes` first. Pushing the content again is refused (HTTP 422): start a new branch from main without it. A leaked key still has to be changed.
+
 ## Repo health
 
 - `oak doctor --repo ORG/REPO [-r URL] --verify metadata|existence|bytes [--depth N] [--max-chunks N|--max-bytes N] [--json]` — remote integrity check. `metadata` (default): history and folders only; `existence`: every file is stored; `bytes`: stored files hash correctly (last two require login; `bytes` requires `--depth` + cap). Stops at 10,000 objects / 64 MiB unless capped otherwise. `outcome`: `verified` (`0`), `failed` (`6`), `inconclusive` (`8`, narrow `--depth` or raise `--max-chunks`). May include non-fatal `advisories`.

@@ -18,7 +18,7 @@ Requests without a token can read public resources only.
 
 **Format:** request and response bodies are JSON (`Content-Type: application/json`). `{owner}` is an organization slug (including personal organizations, which are named after their user).
 
-**Errors** use the usual status codes: `400` bad request, `401` not signed in, `403` signed in but not allowed (including a key missing a scope), `404` not found (also returned for things you can't see), `409` conflict, `410` content a [retention rule](retention.md) has expired, `412` precondition failed, `429` too many requests (see [limits](limits.md)), `500` something went wrong on our side, `503` temporarily unavailable. The body looks like:
+**Errors** use the usual status codes: `400` bad request, `401` not signed in, `403` signed in but not allowed (including a key missing a scope), `404` not found (also returned for things you can't see), `409` conflict, `410` content a [retention rule](retention.md) has expired or `oak forget` removed, `412` precondition failed, `429` too many requests (see [limits](limits.md)), `500` something went wrong on our side, `503` temporarily unavailable. The body looks like:
 
 ```json
 { "error": "human-readable message" }
@@ -113,6 +113,7 @@ Outside the JSON API, `https://oak.space/{owner}/{name}/docs/llms.txt` is the sa
 | Method | Path | Description |
 |---|---|---|
 | `GET` `PUT` `DELETE` | `/{owner}/{name}/retention` | [Retention](retention.md) rules. |
+| `GET` `POST` | `/{owner}/{name}/retention/forget` | What [forgetting a file](retention.md#forgetting-a-file) would erase, and erasing it. |
 | `GET` `POST` | `/{owner}/{name}/boundaries` | [Path rules](path-permissions.md). |
 | `PATCH` `DELETE` | `/{owner}/{name}/boundaries/{id}` | Change or delete one. |
 | `GET` | `/{owner}/{name}/owners?path=P` | The rule that covers a path. |
