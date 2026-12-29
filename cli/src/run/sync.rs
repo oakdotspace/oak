@@ -26,7 +26,7 @@ pub(crate) fn push(cwd: &Path, rt: &Runtime, args: PushArgs) -> oak_core::Result
             repo.as_deref(),
         ))
     } else {
-        let asked = commands::others::before_push(cwd);
+        let asked = commands::others::before_push(cwd, remote.as_deref());
         rt.block_on(commands::push::run_with_merge_check(
             cwd,
             remote.as_deref(),

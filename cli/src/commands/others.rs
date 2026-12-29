@@ -156,7 +156,7 @@ pub fn for_status(
     changes: &[FileChange],
 ) -> Option<Others> {
     let branch = branch?;
-    if disabled() || !has_remote(repo) {
+    if disabled() || !asks_linked_server(repo, None) {
         return None;
     }
     let now = now();
@@ -173,14 +173,15 @@ pub fn for_status(
 }
 
 /// Ask again as a push begins; [`after_push`] shows the answer if it came.
-pub fn before_push(cwd: &Path) -> Option<u64> {
+/// `remote` is the server the push names, if it does.
+pub fn before_push(cwd: &Path, remote: Option<&str>) -> Option<u64> {
     if disabled() {
         return None;
     }
     let ctx = crate::resolve::resolve(cwd).ok()?;
     let repo = ctx.open().ok()?;
     let branch = repo.get_current_branch_name().ok()??;
-    if branch == oak_core::DEFAULT_BRANCH || !has_remote(repo.as_ref()) {
+    if branch == oak_core::DEFAULT_BRANCH || !asks_linked_server(repo.as_ref(), remote) {
         return None;
     }
     let kept = load(&ctx.oak_dir).filter(|kept| kept.branch == branch);
@@ -209,14 +210,25 @@ pub fn after_push(cwd: &Path, started: Option<u64>) {
     }
 }
 
-fn has_remote(repo: &dyn Repository) -> bool {
-    [
-        MetadataKey::RemoteUrl,
-        MetadataKey::RepoOwner,
-        MetadataKey::RepoName,
-    ]
-    .into_iter()
-    .all(|key| matches!(repo.get_metadata(key), Ok(Some(_))))
+/// Is the checkout linked to a repository, and is that the server in use? A
+/// command sent to another one (`remote`, or `OAK_REMOTE`) must not contact it.
+fn asks_linked_server(repo: &dyn Repository, remote: Option<&str>) -> bool {
+    let get = |key| repo.get_metadata(key).ok().flatten();
+    let (Some(linked), Some(_), Some(_)) = (
+        get(MetadataKey::RemoteUrl),
+        get(MetadataKey::RepoOwner),
+        get(MetadataKey::RepoName),
+    ) else {
+        return false;
+    };
+    let used = match remote {
+        Some(remote) => Some(remote.to_string()),
+        None => match super::push::env_remote_override() {
+            Ok(remote) => remote,
+            Err(_) => return false,
+        },
+    };
+    used.is_none_or(|used| used.trim_end_matches('/') == linked.trim_end_matches('/'))
 }
 
 fn ask_in_background(
