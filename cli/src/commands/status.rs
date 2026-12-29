@@ -59,6 +59,12 @@ pub fn run(path: &Path, reconcile: bool) -> Result<()> {
     let scan =
         crate::commands::commit::scan_status_noting_unreadable(repo.as_ref(), &ctx.work_tree)?;
     let changes = scan.changes;
+    let others = crate::commands::others::for_status(
+        &ctx,
+        repo.as_ref(),
+        scan.branch_name.as_deref(),
+        &changes,
+    );
 
     print_status(
         &ctx,
@@ -69,6 +75,19 @@ pub fn run(path: &Path, reconcile: bool) -> Result<()> {
         &scan.head_manifest,
         &scan.unreadable,
     )?;
+    if let Some(others) = &others {
+        let terminal = std::io::stdout().is_terminal();
+        if terminal {
+            output::blank();
+        }
+        for line in crate::commands::others::lines(others) {
+            if terminal {
+                output::info(&line);
+            } else {
+                eprintln!("oak: {line}");
+            }
+        }
+    }
     if let Some(hint) = crate::commands::commit::kept_spelling_hint(
         &crate::commands::commit::kept_spellings(&ctx.work_tree, &ctx.oak_dir, &changes),
     ) {
@@ -173,6 +192,7 @@ fn print_status_json(
         Some(name) => crate::commands::commit::unmerged_commit_count(repo, name)?,
         None => 0,
     };
+    let others = crate::commands::others::for_status(ctx, repo, branch_name.as_deref(), &changes);
     let changes: Vec<output::StatusChangeJson> =
         changes.into_iter().map(status_change_json).collect();
 
@@ -230,6 +250,7 @@ fn print_status_json(
             sync_in_progress: progress.sync_in_progress,
             progress_state: progress.json,
             recommended_next_commands,
+            others,
             parent_sync_deferred,
         })?;
         return Ok(());
@@ -266,6 +287,7 @@ fn print_status_json(
         progress_state: progress.json,
         recommended_next_commands,
         identity,
+        others,
         parent_sync_deferred,
     })
 }

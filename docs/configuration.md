@@ -52,6 +52,7 @@ If `XDG_CONFIG_HOME` is set to an absolute path, Oak uses `$XDG_CONFIG_HOME/oak`
 | Variable | Effect |
 |---|---|
 | `OAK_NO_UPDATE_CHECK` | Turn off the daily check for a new CLI version. |
+| `OAK_NO_OVERLAP_CHECK` | Turn off asking the server which other branches [change the same files](branches.md#who-else-is-in-a-file). |
 | `OAK_URL` | Where `oak upgrade` and the update check download releases (default `https://oak.space`). |
 | `OAK_UPLOAD_CONCURRENCY` | Parallel uploads during push. |
 | `OAK_PUSH_COMPRESSION` | `off` sends large push bodies uncompressed (default: zstd when the server reads it). |

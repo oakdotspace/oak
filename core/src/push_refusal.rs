@@ -48,6 +48,13 @@ pub enum PushRefusal {
     NoCommitsToMerge { branch: String },
     /// The merge changes a path the caller may not write.
     MergePathRestricted { path: String },
+    /// The push or merge changes a folder that one open branch at a time may
+    /// change, and another has it. `branch` is `None` when the caller can't
+    /// see that branch.
+    FolderTaken {
+        path: String,
+        branch: Option<String>,
+    },
 }
 
 const NO_WRITE_ACCESS: &str = "You don't have write access to this repository";
@@ -85,6 +92,11 @@ const NO_COMMITS_TO_MERGE_END: &str = "' has no commits to merge";
 const MERGE_PATH_RESTRICTED: &str = "Merge rejected: it would modify '";
 const MERGE_PATH_RESTRICTED_END: &str =
     "', which is under a restricted path you don't have access to.";
+const FOLDER_TAKEN_START: &str = "Only one open branch at a time can change '";
+const FOLDER_TAKEN_NAMED: &str = "', and for now that is '";
+const FOLDER_TAKEN_NAMED_END: &str = "'. It is free again once that branch is merged or closed.";
+const FOLDER_TAKEN_UNNAMED_END: &str =
+    "', and another branch has it. It is free again once that branch is merged or closed.";
 
 /// What stands between `start` and `end` in `text`.
 fn between(text: &str, start: &str, end: &str) -> Option<String> {
@@ -130,6 +142,14 @@ impl PushRefusal {
             }
             Self::MergePathRestricted { path } => {
                 return format!("{MERGE_PATH_RESTRICTED}{path}{MERGE_PATH_RESTRICTED_END}")
+            }
+            Self::FolderTaken { path, branch } => {
+                return match branch {
+                    Some(branch) => format!(
+                        "{FOLDER_TAKEN_START}{path}{FOLDER_TAKEN_NAMED}{branch}{FOLDER_TAKEN_NAMED_END}"
+                    ),
+                    None => format!("{FOLDER_TAKEN_START}{path}{FOLDER_TAKEN_UNNAMED_END}"),
+                }
             }
             Self::ReadOnlyKey => READ_ONLY_KEY,
             Self::EmailUnverified => EMAIL_UNVERIFIED,
@@ -189,6 +209,22 @@ impl PushRefusal {
             Some(Self::MergePathRestricted { path })
         })
         .or_else(|| {
+            let path = between(error, FOLDER_TAKEN_START, FOLDER_TAKEN_UNNAMED_END)?;
+            Some(Self::FolderTaken { path, branch: None })
+        })
+        .or_else(|| {
+            let (path, branch) = between_two(
+                error,
+                FOLDER_TAKEN_START,
+                FOLDER_TAKEN_NAMED,
+                FOLDER_TAKEN_NAMED_END,
+            )?;
+            Some(Self::FolderTaken {
+                path,
+                branch: Some(branch),
+            })
+        })
+        .or_else(|| {
             let path = error.strip_suffix(OUTSIDE_VIEW_END)?.to_string();
             Some(Self::OutsideView { path })
         })
@@ -237,6 +273,14 @@ mod tests {
             },
             PushRefusal::MergePathRestricted {
                 path: "secret/key.pem".to_string(),
+            },
+            PushRefusal::FolderTaken {
+                path: "art".to_string(),
+                branch: Some("new-logo".to_string()),
+            },
+            PushRefusal::FolderTaken {
+                path: "art".to_string(),
+                branch: None,
             },
         ] {
             assert_eq!(

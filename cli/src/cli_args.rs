@@ -479,6 +479,9 @@ pub(super) enum Commands {
     /// coding agents such as Claude Code. They're built into this binary, so
     /// an installed skill describes the CLI that wrote it.
     Skill(SkillArgs),
+    /// Ask who else is changing the same files, for the next `oak status`
+    #[command(name = commands::others::REFRESH_COMMAND, hide = true)]
+    RefreshOthers,
 }
 
 #[derive(Args)]
@@ -1129,6 +1132,11 @@ pub(super) enum AccessCommands {
         /// Who may write it (repeatable or comma-separated).
         #[arg(long = "write", value_name = "WHO")]
         writers: Option<Vec<String>>,
+        /// Let only one open branch at a time change it, for files that
+        /// can't be merged. The first branch pushed has it until it is
+        /// merged or closed.
+        #[arg(long)]
+        one_branch: bool,
     },
     /// Change a path rule's owner, readers or writers
     Set {
@@ -1149,6 +1157,14 @@ pub(super) enum AccessCommands {
         /// Let everyone who can read it write it again.
         #[arg(long)]
         write_default: bool,
+        /// Let only one open branch at a time change it, for files that
+        /// can't be merged. The first branch pushed has it until it is
+        /// merged or closed.
+        #[arg(long, conflicts_with = "any_branches")]
+        one_branch: bool,
+        /// Let any number of branches change it again.
+        #[arg(long)]
+        any_branches: bool,
         /// `from-now` keeps every commit so far with the readers the rule
         /// had until now, so a wider `--read` opens only what comes next;
         /// `shown` removes the rule's history spans.

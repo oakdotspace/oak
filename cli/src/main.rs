@@ -585,6 +585,7 @@ fn main() {
     // this, so library/test paths are covered too.
     oak_cli::http::ensure_crypto_provider();
     oak_cli::crypt_state::install();
+    commands::others::enable();
 
     // CLI commands only log when OAK_LOG is set; there's no long-running
     // process here that wants always-on logging.
@@ -618,6 +619,7 @@ fn main() {
         cli.command,
         Commands::Upgrade(_)
             | Commands::Completions(_)
+            | Commands::RefreshOthers
             | Commands::Doctor(DoctorArgs {
                 action: Some(DoctorCommands::File { .. }),
                 ..
@@ -719,6 +721,7 @@ fn main() {
         Commands::Skill(args) => run::account::skill(&cwd, args),
         Commands::Start(args) => run::setup::start(&cwd, &rt, args),
         Commands::Worktree(args) => run::setup::worktree(&cwd, &rt, args),
+        Commands::RefreshOthers => rt.block_on(commands::others::refresh(&cwd)),
     };
 
     // A command that succeeded but answers through its exit code (`oak diff

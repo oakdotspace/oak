@@ -1272,6 +1272,10 @@ pub struct StatusJson {
     /// checkout is not linked to a remote).
     #[serde(flatten)]
     pub identity: crate::commands::RepoIdentityJson,
+    /// Other open branches changing the same files, as the server last said
+    /// (at `checked_at`, up to 15 minutes ago). Absent means none are known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub others: Option<crate::commands::others::Others>,
     /// Present when `oak pull --branch-only` refreshed this branch without
     /// converging with its parent; cleared by the next full `oak pull`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1353,6 +1357,9 @@ pub struct StatusCompactJson {
     pub progress_state: ProgressStateJson,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub recommended_next_commands: Vec<String>,
+    /// See [`StatusJson::others`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub others: Option<crate::commands::others::Others>,
     /// See [`StatusJson::parent_sync_deferred`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_sync_deferred: Option<ParentSyncDeferredJson>,

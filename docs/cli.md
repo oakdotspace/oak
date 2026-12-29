@@ -137,6 +137,8 @@ oak status [--json [--compact]] [--short | --porcelain] [--reconcile]
 
 Show modified, added, and deleted files. `--short` / `--porcelain` print Git-compatible short rows; `--json` adds `recommended_next_commands`, what to run next; `--json --compact` is bounded output for agents; `--reconcile` applies any pending reconciliation after a remote merge first. Files and folders that can't be read are listed separately, with the reason, not as deleted (`unreadable` in the JSON, stderr beside the short rows); `oak commit` refuses while there are any, unless you name other paths to commit.
 
+It also says when another open branch is [changing the same files](branches.md#who-else-is-in-a-file) (`others` in the JSON, stderr when piped).
+
 ### oak diff
 
 ```text
@@ -340,7 +342,7 @@ Inspect a conflict from `oak pull`, and resolve a file by taking one side: of ev
 oak push [--repo ORG/REPO] [-f] [--json] [--plan --json] [-r URL]
 ```
 
-Publish the current branch. `--repo` (or `OAK_REPO`) links a new repo on its first push without a prompt; the organization must exist, and the repo is created. `-f` overwrites a diverged remote branch. `--plan --json` reports what would be sent without sending it; before a first push, add `--repo ORG/REPO` to name the destination (nothing is linked or created).
+Publish the current branch. `--repo` (or `OAK_REPO`) links a new repo on its first push without a prompt; the organization must exist, and the repo is created. `-f` overwrites a diverged remote branch. `--plan --json` reports what would be sent without sending it; before a first push, add `--repo ORG/REPO` to name the destination (nothing is linked or created). Afterwards it names other open branches [changing the same files](branches.md#who-else-is-in-a-file), if the server has answered by then.
 
 ### oak pull
 
@@ -431,14 +433,14 @@ Open the repo on oak.space, or just print its URL. `--page NAME` opens that [Oak
 oak owners PATH [--json]
 oak owners --branch [--json]
 oak access list [--repo OWNER/NAME] [--json]
-oak access add PATH --owner GROUP [--read WHO]... [--write WHO]... [--json]
-oak access set PATH [--owner GROUP] [--read WHO... | --read-default] [--write WHO... | --write-default] [--history from-now|shown | --history-span SPAN...] [--json]
+oak access add PATH --owner GROUP [--read WHO]... [--write WHO]... [--one-branch] [--json]
+oak access set PATH [--owner GROUP] [--read WHO... | --read-default] [--write WHO... | --write-default] [--one-branch | --any-branches] [--history from-now|shown | --history-span SPAN...] [--json]
 oak access rm PATH [--json]
 ```
 
 `oak owners PATH` shows the [path rule](path-permissions.md) that covers a path: its owner group, readers and writers. `oak owners --branch` shows what the current branch touches. `oak access` lists the repo's path rules you can see.
 
-`oak access add` puts a folder under a group. Readers default to everyone who can read the repo, and writers to everyone who can read the folder; `--read` and `--write` narrow them to people (`@user`) and groups (`@group/web`, `@public`), repeatable or comma-separated, and `--read ""` leaves only organization owners and admins. `set` changes a rule's owner, readers or writers; `--read-default` and `--write-default` go back to the defaults. `--history from-now`, given with a new `--read`, keeps every commit so far readable only by the old readers, so the new readers see what comes next and not the past; `--history-span "FROM..TO WHO"` (repeatable) sets those spans by hand, each end a commit on `main`, a date or an RFC 3339 time, and `--history shown` removes them. `rm` removes a rule, and its whole history becomes readable to the repository's readers, so widen a rule with `--history from-now` instead when the past should stay hidden. Changing a path rule takes an organization owner or admin, or a maintainer of the group that owns it; a change that opens a folder to people who aren't signed in takes an owner or admin.
+`oak access add` puts a folder under a group. Readers default to everyone who can read the repo, and writers to everyone who can read the folder; `--read` and `--write` narrow them to people (`@user`) and groups (`@group/web`, `@public`), repeatable or comma-separated, and `--read ""` leaves only organization owners and admins. `set` changes a rule's owner, readers or writers; `--read-default` and `--write-default` go back to the defaults. `--one-branch` lets [one open branch at a time](path-permissions.md#one-branch-at-a-time) change the folder, and `--any-branches` ends that. `--history from-now`, given with a new `--read`, keeps every commit so far readable only by the old readers, so the new readers see what comes next and not the past; `--history-span "FROM..TO WHO"` (repeatable) sets those spans by hand, each end a commit on `main`, a date or an RFC 3339 time, and `--history shown` removes them. `rm` removes a rule, and its whole history becomes readable to the repository's readers, so widen a rule with `--history from-now` instead when the past should stay hidden. Changing a path rule takes an organization owner or admin, or a maintainer of the group that owns it; a change that opens a folder to people who aren't signed in takes an owner or admin.
 
 ### oak crypt
 

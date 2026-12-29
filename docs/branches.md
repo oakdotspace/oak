@@ -62,6 +62,22 @@ oak status --json               # repo, branch, parent, remote, and linked-repo 
 
 Each takes `--json`. To compare or review branches without switching to them, see [reviewing](reviewing.md).
 
+## Who else is in a file
+
+`oak status` says when another open branch changes the files you're changing:
+
+```text
+`fix-login` is also changing auth.rs
+```
+
+It compares against what other people have pushed, so work that is only on someone's machine doesn't show. It looks through the 1,000 most recently active open branches, and leaves out branches that change more than 4,096 files. A branch you aren't allowed to see is never named.
+
+Status doesn't wait for the server. It shows the last answer, up to 15 minutes old, and asks again in the background at most once a minute, so the first status on a branch may say nothing yet. It works the same offline. `oak push` asks too, and shows the answer if it is back when the push is done.
+
+What's sent is file names: the files your branch has committed changes to, and tracked files you've edited. New files you haven't committed and files in [encrypted paths](encrypted-paths.md) aren't sent, and neither is any content. `OAK_NO_OVERLAP_CHECK=1` turns it off.
+
+For files that can't be merged, a folder can be limited to [one branch at a time](path-permissions.md#one-branch-at-a-time).
+
 ## Ready
 
 A branch can be marked ready: its author says the work is done and it can be merged. `oak finish` marks it once everything is published.

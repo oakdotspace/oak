@@ -192,6 +192,7 @@ const EXEMPT: &[&str] = &[
     "hash",
     "login",
     "logout",
+    "refresh-others",
     "skill show",
     "upgrade",
 ];

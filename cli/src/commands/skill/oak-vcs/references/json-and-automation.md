@@ -64,7 +64,7 @@ All carry `schema_version`, `kind`, operation fields, and `recommended_next_comm
 oak status --json --compact
 ```
 
-Branch, bounded changes, progress state, and `recommended_next_commands` (first choice first; absent when there is nothing to do). It reads local state only: run `oak pull` to pick up `main`. On an empty undescribed branch it recommends `oak start "<summary>"`.
+Branch, bounded changes, progress state, and `recommended_next_commands` (first choice first; absent when there is nothing to do). It reads local state only: run `oak pull` to pick up `main`. `others`, when present, names other open branches changing the same files. On an empty undescribed branch it recommends `oak start "<summary>"`.
 
 ## Non-interactive discipline
 
@@ -99,6 +99,7 @@ Prefer `oak environment --json` for the live binary registry (secrets as presenc
 - `OAK_DIFF_TOOL` — blocking external diff tool over two temp trees (e.g. `"code --wait --diff"`).
 - `OAK_BROWSER` — `$OAK_BROWSER <url>` for `oak login`; failure (e.g. `false`) falls back to manual `username:token` paste.
 - `OAK_NO_UPDATE_CHECK` — disables the once-per-24h post-success update check (`<OAK_URL or https://oak.space>/api/releases/latest`, 2s timeout; never runs on `--json`; never auto-installs).
+- `OAK_NO_OVERLAP_CHECK` — stops `oak status` and `oak push` asking the server, in a background process at most once a minute, which other branches change the same files (sends tracked file names only).
 - `OAK_PROBE_TIMEOUT_SECS` — per-request bound (`1..=300`) for diagnostics (default `20`) and main-head checks (default `5`).
 - `OAK_UPLOAD_CONCURRENCY`, `OAK_DOWNLOAD_CONCURRENCY`, `OAK_PRELOAD_CONCURRENCY` (default `3`).
 - `OAK_ALLOW_PARTIAL_CLONE` — recovery only: skip missing blobs on a broken server.

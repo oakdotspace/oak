@@ -52,7 +52,7 @@ Creates a sibling worktree on a new branch off `main`, sets the description, and
 | Command | Use |
 |---|---|
 | `oak start "<summary>" --json` | Begin a task (`worktree`, `branch`, `pushed`, `push_error`). |
-| `oak status --json --compact` | Branch, bounded working-tree changes, `recommended_next_commands`. |
+| `oak status --json --compact` | Branch, bounded working-tree changes, `recommended_next_commands`, and `others`: open branches [changing the same files](branches.md#who-else-is-in-a-file). |
 | `oak diff --json --hunks --max-bytes N` | Diff with a byte budget. |
 | `oak commit --json`, `oak push --json`, `oak pull --json` | Receipts with next commands. |
 | `oak finish --desc-file <file> --json` | Describe, checkpoint, and publish in one step. |

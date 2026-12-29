@@ -128,6 +128,7 @@ page show	json
 pull	json	
 push	json	
 ready	json	
+refresh-others	exempt-hidden	the background process `oak status` starts; it prints nothing, and its answer is in the next status
 repo access	json	
 repo access grant	json	
 repo access list	json	

@@ -118,6 +118,12 @@ Outside the JSON API, `https://oak.space/{owner}/{name}/docs/llms.txt` is the sa
 | `GET` | `/{owner}/{name}/owners?path=P` | The rule that covers a path. |
 | `GET` | `/{owner}/{name}/encrypted-paths` | [Encrypted paths](encrypted-paths.md), with their key lists. |
 
+## Who else is changing a file
+
+| Method | Path | Description |
+|---|---|---|
+| `POST` | `/{owner}/{name}/touching` | Open branches that change any of these files. Send `{"paths": [...], "branch"?}`, at most 1,000 paths, with your own branch to leave it out. Answers with `branches` (`name`, `paths`, `path_count`; at most 20, most recently active first) and `folders` that [one branch at a time](path-permissions.md#one-branch-at-a-time) may change and another has (`path`, `branch`, null when you can't see it). A read-only key can ask. |
+
 ## Organizations
 
 | Method | Path | Description |

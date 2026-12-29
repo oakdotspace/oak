@@ -342,6 +342,18 @@ pub(super) fn sent_path<'a>(path: &str, mut sent: impl Iterator<Item = &'a str>)
 /// The scopes a key can lack, as the server names them.
 const SCOPES: [&str; 5] = ["read", "write", "merge", "admin", "release"];
 
+/// What to say of a folder another branch has. The branch is named only if
+/// what the server sent reads as a branch's name.
+pub(crate) fn folder_taken(folder: &str, branch: Option<&str>) -> String {
+    let holder = branch
+        .filter(|name| crate::commands::others::plain_branch_name(name))
+        .map_or("another branch".to_string(), |name| format!("'{name}'"));
+    format!(
+        "Only one open branch at a time can change {folder}, and {holder} has it. \
+         It is free again once that branch is merged or closed"
+    )
+}
+
 /// The reason in a refusal's body, if it is one Oak knows. A path is repeated
 /// only if this push sent it.
 pub(crate) fn known_refusal<'a>(
@@ -368,6 +380,14 @@ pub(crate) fn known_refusal<'a>(
                 "a path"
             };
             format!("This merge changes {named} that a path rule keeps you from writing")
+        }
+        PushRefusal::FolderTaken { path, branch } => {
+            let folder = if path == "/" {
+                "this repository".to_string()
+            } else {
+                sent_path(&path, sent_paths)
+            };
+            folder_taken(&folder, branch.as_deref())
         }
         PushRefusal::GrantedKey { .. } | PushRefusal::OrgAgentKey { .. } => {
             "This key can read and push, and no more. This takes a person's sign-in".to_string()

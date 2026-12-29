@@ -101,6 +101,7 @@ On `event: conflicts` (exit `5`), run `recommended_next_commands` (reopen a work
 ## Groups, path rules, encrypted paths, and views
 
 - **Access & ownership:** `oak access --json` lists visible path rules; `oak owners PATH --json` and `oak owners --branch --json` show owning groups. Unreadable directories are omitted. Peek without cloning: `oak ls|cat --remote`.
+- **`others` in `oak status --json`:** another open branch is changing the same files, or has a folder only one branch at a time may change.
 - **`path_outside_view`:** run `recommended_next_commands` (`oak sparse add DIR`); never recreate missing files by hand.
 - **Encrypted paths (`oak crypt status --json`):** never copy their contents or file names into public paths, branch names, or public descriptions (use `oak desc --private PATH`).
 

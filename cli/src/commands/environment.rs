@@ -101,6 +101,13 @@ pub(crate) const REGISTRY: &[EnvVar] = &[
     },
     EnvVar {
         read_by: "oak",
+        name: super::others::DISABLED_BY,
+        category: "network",
+        policy: ValuePolicy::Shown,
+        description: "Any value stops `oak status` and `oak push` asking the server which other branches change the same files (see background_network).",
+    },
+    EnvVar {
+        read_by: "oak",
         name: "OAK_URL",
         category: "network",
         policy: ValuePolicy::NormalizedUrl,
@@ -481,9 +488,35 @@ struct ExportedReport {
     description: &'static str,
 }
 
+/// Asking which other branches change the same files, for `oak status`.
+#[derive(Serialize)]
+struct OverlapCheck {
+    enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    disabled_by: Option<&'static str>,
+    endpoint: &'static str,
+    interval_secs: u64,
+    timeout_secs: u64,
+    /// What leaves this machine.
+    sends: &'static str,
+}
+
+fn overlap_check() -> OverlapCheck {
+    let disabled = super::others::disabled();
+    OverlapCheck {
+        enabled: !disabled,
+        disabled_by: disabled.then_some(super::others::DISABLED_BY),
+        endpoint: "<the checkout's server>/api/OWNER/NAME/touching",
+        interval_secs: super::others::INTERVAL_SECS,
+        timeout_secs: super::others::TIMEOUT_SECS,
+        sends: "names of the tracked files the branch changes; never content, new uncommitted files or encrypted paths",
+    }
+}
+
 #[derive(Serialize)]
 struct BackgroundNetwork {
     update_check: UpdateCheck,
+    overlap_check: OverlapCheck,
     /// Every other network request is made only by commands whose function
     /// requires the remote (clone, fetch, pull, push, merge, ci, ...).
     other: &'static str,
@@ -596,6 +629,7 @@ pub fn run(json: bool) -> Result<()> {
             .collect(),
         background_network: BackgroundNetwork {
             update_check: update_check(),
+            overlap_check: overlap_check(),
             other: "none",
         },
         recommended_next_commands: vec!["oak auth status --json"],
@@ -625,6 +659,17 @@ pub fn run(json: bool) -> Result<()> {
         check.interval_secs / 3600,
         check.timeout_secs,
         check.endpoint
+    ));
+    let overlap = &report.background_network.overlap_check;
+    crate::output::print_line(&format!(
+        "Same-file check: {}, at most once a minute from `oak status` and `oak push`, {} s timeout, sends {}",
+        if overlap.enabled {
+            "enabled"
+        } else {
+            "disabled (OAK_NO_OVERLAP_CHECK)"
+        },
+        overlap.timeout_secs,
+        overlap.sends,
     ));
     crate::output::print_line("No other background network activity.");
     Ok(())

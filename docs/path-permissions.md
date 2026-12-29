@@ -15,6 +15,7 @@ A rule (also called a boundary) is a path in one repository, a directory or a si
 | **Owner group** | The group that owns the path. It can always read and write it, as far as the rules above let it. |
 | **Readers** | Who can read the path. Blank means everyone who can read the repo. |
 | **Writers** | Who can change it. Blank means everyone who can read it. |
+| **Branches** | How many open branches can change it at once: any number, or one at a time. |
 
 Readers and writers are lists of:
 
@@ -43,6 +44,25 @@ A path belongs to its deepest rule.
 A rule on a directory covers it and everything in it. A rule on a file covers just that file: one on `config/prod.yaml` doesn't cover `config/prod.yaml.bak`. Rules are exact paths, not patterns; `*.pem` or `secrets/**` is refused.
 
 A rule can also be [encrypted](encrypted-paths.md): its files are encrypted before they leave your machine.
+
+## One branch at a time
+
+Some files can't be merged, such as art or models. A rule can let only one open branch at a time change its path:
+
+```bash
+oak access set art --one-branch
+oak access set art --any-branches   # any number again
+```
+
+In Settings → Access, it's **Branches** when you edit the rule.
+
+The first branch pushed with a change there has the whole folder. Pushing or merging another branch that changes it is refused, and the refusal names the branch that has it, or says "another branch" if you can't see that one. Nothing has to be unlocked: the folder is free again once that branch is merged or closed, or no longer changes it.
+
+- It counts pushed work. Two people can edit the same file on their own machines, and the second to push finds out then. `oak status` says so earlier, once the first has pushed.
+- It applies to everyone, owners and admins included. To let another branch through, close the one that has the folder, or change the rule.
+- A branch from before the rule was set takes the folder on its next push that changes it, or when it merges.
+- A branch from an outside contributor, someone without write access to the repository, doesn't take the folder by being pushed, only when it merges.
+- Changes that arrive on `main` from GitHub sync aren't held back.
 
 ## Who can change rules
 
@@ -119,8 +139,8 @@ Outsiders can read a published directory on the web (the file tree and the files
 | Request | Does |
 |---|---|
 | `GET /api/{owner}/{repo}/boundaries` | The rules whose paths you can read, plus `view_required` and `hidden_directories`. Signed out, `owner_group` is empty and `readers` and `writers` keep only `*` and `@public`: no group or person is named |
-| `POST /api/{owner}/{repo}/boundaries` | Add one: `{"path", "owner_group", "readers"?, "writers"?}` |
-| `PATCH /api/{owner}/{repo}/boundaries/{id}` | Change one; `readers`/`writers` take `null` for the default. `history` takes `"from_now"`, or a list of `{"from"?, "to"?, "readers"?}` spans (`[]` removes them; `readers` left out keeps the rule's readers before the change) |
+| `POST /api/{owner}/{repo}/boundaries` | Add one: `{"path", "owner_group", "readers"?, "writers"?, "one_branch"?}` |
+| `PATCH /api/{owner}/{repo}/boundaries/{id}` | Change one; `readers`/`writers` take `null` for the default. `one_branch` takes `true` or `false`. `history` takes `"from_now"`, or a list of `{"from"?, "to"?, "readers"?}` spans (`[]` removes them; `readers` left out keeps the rule's readers before the change) |
 | `DELETE /api/{owner}/{repo}/boundaries/{id}` | Delete one |
 | `GET /api/{owner}/{repo}/owners?path=P` | The rule that owns `P`, told the same way |
 | `GET /api/orgs/{org}/groups` | Every group, with members and maintainers |

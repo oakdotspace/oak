@@ -875,6 +875,22 @@ pub(super) fn server_merge_conflict_error(
         return OakError::Server("Merge failed: HTTP 409 Conflict".to_string());
     };
 
+    if let Some(PushRefusal::FolderTaken { path, branch }) =
+        PushRefusal::from_message(&parsed.error)
+    {
+        let folder = if path == "/" {
+            "this repository".to_string()
+        } else if known(&path) {
+            format!("'{path}'")
+        } else {
+            "a folder in this branch".to_string()
+        };
+        return OakError::Server(format!(
+            "Not merged. {}",
+            crate::commands::push::folder_taken(&folder, branch.as_deref())
+        ));
+    }
+
     let paths = if parsed.conflict_paths.is_empty() {
         parsed
             .error

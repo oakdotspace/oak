@@ -45,6 +45,7 @@ Clone from the server (bare `repo` defaults to personal org; omitting repo opens
 - Full JSON separates `working_changes` (uncommitted vs HEAD) from `branch_changes` (committed contribution, fork base to head).
 - Paths that can't be read are in `unreadable` (`path`, `reason`; compact: `unreadable_count`), never in the changes; `oak commit` refuses while there are any, unless given other paths.
 - `recommended_next_commands` (both forms): what to run next, first choice first, from local state only; absent when there is nothing to do.
+- `others` (both forms): other open branches the server last said change the same files (`branches`: `name`, `paths`, `path_count`) and folders limited to one open branch at a time that another branch has (`folders`). Up to 15 minutes old (`checked_at`, Unix seconds), refreshed in the background; absent means none known. Expect conflicts in those files: look with `oak diff BRANCH -- PATH`, keep edits there small, and tell the user.
 
 ### oak diff [REVS] [PATHS]
 Up to two leading revision args (branch or unique ≥4-hex prefix); remaining args (or after `--`) filter paths.
@@ -227,12 +228,12 @@ oak group agent add|remove GROUP AGENT          # org agents reach only their gr
 oak access [--repo OWNER/NAME] --json     # visible path_rules
 oak owners PATH --json                    # deepest path_rule
 oak owners --branch --json                # touched_boundaries ({path, owner_team, changed_files})
-oak access add DIR --owner GROUP [--read WHO]... [--write WHO]...   # org owners/admins
-oak access set DIR [--owner G] [--read WHO|--read-default] [--write WHO|--write-default] [--history from-now|shown | --history-span "FROM..TO WHO"]...
+oak access add DIR --owner GROUP [--read WHO]... [--write WHO]... [--one-branch]   # org owners/admins
+oak access set DIR [--owner G] [--read WHO|--read-default] [--write WHO|--write-default] [--one-branch|--any-branches] [--history from-now|shown | --history-span "FROM..TO WHO"]...
 oak access rm DIR
 ```
 
-Widening readers with `--history from-now` keeps every commit so far with the old readers (`oak access set DIR --read @public --history from-now`). `rm` exposes the folder's whole history.
+Widening readers with `--history from-now` keeps every commit so far with the old readers (`oak access set DIR --read @public --history from-now`). `rm` exposes the folder's whole history. `--one-branch` lets only one open branch at a time change the folder (art, models): a push or merge that changes it while another open branch has it is refused, naming that branch, until it merges or closes. Don't work around the refusal; wait, or ask whoever has it.
 
 `oak finish --json` and `oak merge --json` include the same `impact` block when boundaries exist.
 

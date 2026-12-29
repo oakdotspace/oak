@@ -57,9 +57,9 @@ use transport::{
     staged_protocol_required, staged_required_unavailable_error, validate_blob_check_missing,
     validate_push_operation_caps, PushOperationTotals, ServerPushCapability, BOOTSTRAP_BATCH_SIZE,
 };
-pub(crate) use wire::known_refusal;
 #[cfg(test)]
 use wire::{admit_local_blob_descriptor, commit_to_wire};
+pub(crate) use wire::{folder_taken, known_refusal};
 
 pub const DEFAULT_REMOTE: &str = "https://oak.space";
 pub const PUSH_REPO_PLACEHOLDER_COMMAND: &str = "oak push --repo <org>/<repo>";

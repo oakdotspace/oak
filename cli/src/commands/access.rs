@@ -48,6 +48,9 @@ pub struct Boundary {
     pub encrypted: bool,
     #[serde(default)]
     pub can_edit: bool,
+    /// Only one open branch at a time may change what it covers.
+    #[serde(default)]
+    pub one_branch: bool,
     /// Spans of the path's history read by their own readers, not the
     /// rule's: `{from, to, readers}`, each end `{commit?, at}`. Empty when
     /// every commit is read by `readers`.
@@ -465,6 +468,9 @@ pub async fn access(target: RepoTarget, json: bool) -> Result<()> {
             },
             b.access_label(&b.writers, "everyone who can read it"),
         ));
+        if b.one_branch {
+            output::print_line(&format!("{:<32} one branch at a time", ""));
+        }
         for span in &b.history {
             output::print_line(&format!("{:<32} history {}", "", span.label(b)));
         }
@@ -524,6 +530,8 @@ pub struct RuleAccess {
     /// `Some(None)`: back to the default. `Some(Some(list))`: exactly these.
     pub readers: Option<Option<Vec<String>>>,
     pub writers: Option<Option<Vec<String>>>,
+    /// Whether only one open branch at a time may change the folder.
+    pub one_branch: Option<bool>,
     /// The `history` to send (`oak access set` only), from [`history_change`].
     pub history: Option<Value>,
 }
@@ -582,12 +590,17 @@ fn print_rule_result(target: &RepoTarget, action: &str, rule: &Boundary, json: b
         }));
     }
     output::success(&format!(
-        "{} the path rule on {}: owned by @group/{}, read: {}, write: {}",
+        "{} the path rule on {}: owned by @group/{}, read: {}, write: {}{}",
         action_verb(action),
         display_path(&rule.path),
         rule.owner_team,
         access_label(&rule.readers, "everyone who can read the repo"),
         access_label(&rule.writers, "everyone who can read it"),
+        if rule.one_branch {
+            ", one branch at a time"
+        } else {
+            ""
+        },
     ));
     Ok(())
 }
@@ -616,6 +629,9 @@ pub async fn add_rule(
     }
     if let Some(Some(writers)) = &access.writers {
         body["writers"] = serde_json::json!(principals(writers));
+    }
+    if let Some(one_branch) = access.one_branch {
+        body["one_branch"] = one_branch.into();
     }
     let api = target.api();
     let value = api
@@ -657,13 +673,16 @@ pub async fn set_rule(
             }
         }
     }
+    if let Some(one_branch) = access.one_branch {
+        body.insert("one_branch".into(), one_branch.into());
+    }
     if let Some(history) = access.history {
         body.insert("history".into(), history);
     }
     if body.is_empty() {
         return Err(OakError::InvalidArgument(
             "nothing to change: pass --owner, --read, --write, --read-default, --write-default, \
-             --history or --history-span"
+             --one-branch, --any-branches, --history or --history-span"
                 .to_string(),
         ));
     }
@@ -795,12 +814,15 @@ pub fn merge_changed_paths(
     if repo.get_current_branch_name()?.as_deref() == Some(branch) {
         return branch_changed_paths(repo, work_tree);
     }
-    let Some(head) = repo.get_branch_head(branch)? else {
-        return Ok(Vec::new());
-    };
-    Ok(committed_branch_paths(repo, branch, &head)?
-        .into_iter()
-        .collect())
+    Ok(committed_paths_of(repo, branch)?.into_iter().collect())
+}
+
+/// The paths `branch` changed in its commits; none for one that isn't here.
+pub(super) fn committed_paths_of(repo: &dyn Repository, branch: &str) -> Result<BTreeSet<String>> {
+    match repo.get_branch_head(branch)? {
+        Some(head) => committed_branch_paths(repo, branch, &head),
+        None => Ok(BTreeSet::new()),
+    }
 }
 
 /// The paths `branch_name` changed between its fork point and `head`.
@@ -892,6 +914,7 @@ mod tests {
             readers: None,
             writers: None,
             can_edit: false,
+            one_branch: false,
             encrypted: false,
             history: Vec::new(),
         }
