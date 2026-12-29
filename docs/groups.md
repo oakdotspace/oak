@@ -35,7 +35,7 @@ Organization owners and admins manage every group. A group's **maintainers** man
 
 A group can sit under another: `oak group create billing --parent eng`. Someone in `billing` counts as a member of `eng` too, so anything given to `eng` reaches everyone in `billing`. Maintainers go the other way: a maintainer of `eng` also maintains `billing`.
 
-A top-level group takes an owner or admin to create; a sub-group takes a maintainer of the group above it.
+A top-level group takes an owner or admin to create; a sub-group takes a maintainer of the group above it. A name that a [path rule](path-permissions.md) already uses, such as a deleted group's, takes an owner or admin again.
 
 ## Giving a group access to a repo
 
