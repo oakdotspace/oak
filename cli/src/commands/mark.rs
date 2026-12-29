@@ -154,6 +154,48 @@ pub(crate) async fn send(target: &RepoTarget, req: reqwest::RequestBuilder) -> R
         .map_err(|e| OakError::Server(format!("unreadable marks response: {e}")))
 }
 
+/// A move a follower asked for: it happened, or the mark had been moved or
+/// paused since, and why.
+enum FollowerMove {
+    Moved(Value),
+    Overtaken(String),
+}
+
+/// `move` or `rollback` (`tail`) for a follower, refused when the mark isn't
+/// where the follower last saw it.
+async fn follower_move(
+    target: &RepoTarget,
+    mark: &str,
+    tail: &str,
+    body: &Value,
+) -> Result<FollowerMove> {
+    let response = target
+        .request(
+            reqwest::Method::POST,
+            target.url(&mark_path(mark, tail)),
+            REQUEST_TIMEOUT,
+        )
+        .json(body)
+        .send()
+        .await
+        .map_err(|e| OakError::Http(format!("marks on {}: {e}", target.slug())))?;
+    let status = response.status();
+    let bytes = bounded_body(response).await?;
+    let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    if status.is_success() {
+        return Ok(FollowerMove::Moved(value));
+    }
+    match value["code"].as_str() {
+        Some("mark_moved" | "mark_paused") => Ok(FollowerMove::Overtaken(
+            value["error"]
+                .as_str()
+                .unwrap_or("the mark moved")
+                .to_string(),
+        )),
+        _ => Err(error_for(target, status, &bytes)),
+    }
+}
+
 fn mark_path(mark: &str, tail: &str) -> String {
     let base = format!("marks/{}", oak_core::urlencoding::encode(mark));
     if tail.is_empty() {
@@ -800,6 +842,9 @@ pub struct FollowWire {
     pub mv: Option<MoveWire>,
     #[serde(default)]
     pub timed_out: bool,
+    /// The mark's newest move when the server answered.
+    #[serde(default)]
+    pub current_move_id: Option<i64>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     #[serde(default)]
@@ -1363,24 +1408,43 @@ async fn handle_change(
     }
     let mut deploy: Option<i64> = None;
     let ok = if ok {
-        // It passed: move the mark here.
-        let moved = send(
+        // It passed: move the mark here, unless someone moved or paused it
+        // while the check ran.
+        let moved = match follower_move(
             f.target,
-            f.target
-                .request(
-                    reqwest::Method::POST,
-                    f.target.url(&mark_path(&wire.mark, "move")),
-                    REQUEST_TIMEOUT,
-                )
-                .json(&json!({
-                    "commit": commit,
-                    "note": format!("checks passed at {}", short(&commit)),
-                })),
+            &wire.mark,
+            "move",
+            &json!({
+                "commit": commit,
+                "note": format!("checks passed at {}", short(&commit)),
+                "expected_move_id": wire.current_move_id,
+                "unless_paused": true,
+            }),
         )
         .await
-        .and_then(|v| parse::<MoveWire>(v["move"].clone(), "move"));
+        {
+            Ok(FollowerMove::Moved(v)) => parse::<MoveWire>(v["move"].clone(), "move").map(Ok),
+            Ok(FollowerMove::Overtaken(why)) => Ok(Err(why)),
+            Err(e) => Err(e),
+        };
         match moved {
-            Ok(mv) => {
+            Ok(Err(why)) => {
+                let body = format!("passed (change), not moved\n\n{why}\n\n{}", tail.trim_end());
+                if let Err(e) = post_log(f.target, &report(body, None, "passed")).await {
+                    output::warning(&format!("couldn't write the mark log (passed): {e}"));
+                }
+                output::warning(&format!(
+                    "the check passed at {}, but {} was left alone: {why}",
+                    short(&commit),
+                    wire.mark
+                ));
+                // Not handled: the server brings the change again if the mark
+                // still needs it.
+                state.running_change = None;
+                save(state)?;
+                return Ok(true);
+            }
+            Ok(Ok(mv)) => {
                 let body = if f.args.moves() {
                     // The deploy reports on the move itself.
                     deploy = Some(mv.id);
@@ -1602,19 +1666,19 @@ async fn handle_move(
 async fn undo_own_move(f: &Follower<'_>, mark: &str, mv: &MoveWire) {
     let note = format!("deploy of {} failed (move #{})", short(&mv.to), mv.id);
     if let Some(from) = mv.from.as_deref().filter(|c| *c != mv.to) {
-        let rolled = send(
+        let rolled = follower_move(
             f.target,
-            f.target
-                .request(
-                    reqwest::Method::POST,
-                    f.target.url(&mark_path(mark, "rollback")),
-                    REQUEST_TIMEOUT,
-                )
-                .json(&json!({ "commit": from, "note": note })),
+            mark,
+            "rollback",
+            &json!({ "commit": from, "note": note, "expected_move_id": mv.id }),
         )
         .await;
         match rolled {
-            Ok(_) => {
+            Ok(FollowerMove::Overtaken(why)) => {
+                output::warning(&format!("left {mark} where it is: {why}"));
+                return;
+            }
+            Ok(FollowerMove::Moved(_)) => {
                 output::warning(&format!(
                     "rolled {mark} back to {} and paused it; resume it once the deploy is fixed",
                     short(from)
