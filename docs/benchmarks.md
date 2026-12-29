@@ -1,190 +1,252 @@
 # Benchmarks
 
-Figures from our latest round, on 2026-11-30, with the fixes from that round merged. Oak is compared with git 2.54.0, jj 0.47.1 and Sapling 0.2.20261103 on the same machine, and with github.com over the same connection. Rows where Oak is behind are left in.
+Figures from 2026-12-24, with Oak 0.140.0 on the command line and on oak.space. Oak is compared with git 2.54.0, jj 0.47.1, Sapling 0.2.20261103 and Mercurial 7.2.4 on the same machine, and with github.com over the same connection. Rows where Oak is behind are left in.
 
 Times are medians in milliseconds unless marked. A ratio is Oak ÷ the other tool, so below 1 means Oak took less time.
 
 ## How we measured
 
 - **Machine:** Mac Studio, Apple M5 Max, 18 cores, 36 GB, APFS, macOS 27.2. Release builds of the CLI and server.
-- **Repositories:** ripgrep (231 files), rust-lang/rust (65k files), 1M generated files, and 20 random 50 MB binaries.
+- **Repositories:** ripgrep (231 files), rust-lang/rust (65k files), 1M generated files, and random binary files.
 - **git:** plain, and "tuned" with `core.fsmonitor`, `core.untrackedCache` and `feature.manyFiles` where marked.
-- **Local CLI:** hyperfine, with warm-ups. Oak and git were run interleaved, so both saw the same machine load.
-- **Hosting:** the real CLIs against oak.space and github.com over Wi-Fi. 5 runs on small repositories, 3 on large ones.
-- **Server at scale:** a local release server on its own Postgres, with 3,000 filler repositories so query plans look like a real server's.
+- **Local CLI:** the tools take turns, so all of them see the same machine load. 2–9 runs a row, and one for importing 1M files. Other work was running on the machine at times.
+- **Hosting:** the real CLIs against oak.space and github.com over Wi-Fi, taking turns. 3–7 runs a row, and one for the first push of 65k files. Treat gaps under about 20% as ties.
+- **Server at scale:** a local release server with its own Postgres and its files on disk, so network and object storage time are missing.
 
 ## Local CLI
 
 ### 65k files (rust-lang/rust)
 
-| | git | Oak | Ratio |
-|---|---|---|---|
-| status, clean | 191 | 73 | 0.38 |
-| status, cold stat cache | 10,937 | 851 | 0.08 |
-| diff, clean | 55 | 73 | 1.33 |
-| commit 1 file | 254 | 86 | 0.34 |
-| commit 1,000 files | 1,259 | 221 | 0.18 |
-| switch, 1,000 files differ | 327 | 278 | 0.85 |
-| create branch | 11 | 10 | 0.91 |
-| log -n 100 | 15 | 9 | 0.6 |
-| blame | 25 | 11 | 0.44 |
-| restore 1 file | 209 | 181 | 0.87 |
-| restore 1,000 files | 367 | 262 | 0.71 |
-| restore 10,000 files | 1,654 | 1,141 | 0.69 |
-
-Against git with fsmonitor, a clean status takes 19–33 ms, about a third of Oak's.
+| | git | git tuned | Oak | Oak ÷ git |
+|---|---|---|---|---|
+| status, clean | 224 | 21 | 60 | 0.27 |
+| status, 1 change | 226 | 21 | 58 | 0.26 |
+| diff, clean | 56 | 14 | 57 | 1.02 |
+| diff, 10,000 changes | 2,004 | 1,968 | 226 | 0.11 |
+| commit 1 file | 343 | 220 | 94 | 0.27 |
+| commit 1,000 files | 1,115 | 1,026 | 209 | 0.19 |
+| switch, 1,000 files differ | 527 | 479 | 362 | 0.69 |
+| restore 1 file | 206 | 149 | 175 | 0.85 |
+| restore 1,000 files | 502 | 441 | 341 | 0.68 |
+| restore 10,000 files | 1,650 | 1,886 | 1,231 | 0.75 |
+| log -n 100 | 20 | 24 | 14 | 0.70 |
+| log of one file | 19 | 21 | 19 | 1.00 |
+| blame | 26 | 33 | 9 | 0.35 |
 
 ### 65k files, other tools
 
-Run with other work on the machine, so absolute times are higher than above.
+Six checkouts taking turns. Together they hold more files than macOS keeps in its cache, so reading times are higher than above for every tool.
 
-| | git | git tuned | jj | Sapling | Oak |
-|---|---|---|---|---|---|
-| import | 39.1 s | 43.0 s | 21.6 s | 95.7 s | 1.3 s |
-| status, clean | 166 | 33 | 108 | 1,048 | 81 |
-| diff, 10k changes | 1,925 | 2,275 | 1,312 | 12.8 s | 333 |
-| new worktree | 11.6 s | 27.4 s | 48.2 s | – | 4.5 s |
-| remove worktree | 4.1 s | 8.3 s | 7.9 s | – | 37 ms |
-| store size | 90 MB | 90 MB | 236 MB | 173 MB | 147 MB |
+| | git | git tuned | jj | Sapling | Mercurial | Oak |
+|---|---|---|---|---|---|---|
+| import | 25.8 s | | 10.5 s | 31.6 s | 16.1 s | 1.2 s |
+| status, clean | 160 | 28 | 97 | 664 | 417 | 99 |
+| diff, clean | 59 | 26 | 108 | 665 | 268 | 97 |
+| diff, 10,000 changes | 3,290 | 3,288 | 3,266 | 4,765 | 3,786 | 367 |
+| commit 1 file | 247 | 163 | 162 | 1,384 | 571 | 116 |
+| commit 1,000 files | 1,379 | 1,128 | 563 | 2,463 | 1,288 | 318 |
+| switch, 1,000 files differ | 778 | 644 | 565 | 1,273 | 816 | 377 |
+| restore 1,000 files | 583 | 635 | 764 | 1,138 | 835 | 377 |
+| log -n 100 | 14 | 16 | 99 | 105 | 94 | 12 |
+| blame | 20 | 47 | 99 | 117 | 103 | 9 |
+| first status after copying the checkout | 9.6 s | 9.5 s | 277 | 1,344 | 855 | 859 |
+| store size | 83 MB | 85 MB | 178 MB | 149 MB | 101 MB | 133 MB |
+
+### 231 files (ripgrep)
+
+| | git | git tuned | jj | Sapling | Mercurial | Oak |
+|---|---|---|---|---|---|---|
+| import | 160 | | 172 | 426 | 253 | 26 |
+| status, clean | 10 | 12 | 10 | 25 | 92 | 9 |
+| commit 1 file | 23 | 26 | 68 | 155 | 106 | 11 |
+| switch, 113 files differ | 29 | 41 | 55 | 149 | 128 | 28 |
+| store size | 5 MB | 7 MB | 11 MB | 8 MB | 1 MB | 7 MB |
+
+### Eight agents at once
+
+Each makes its own worktree, edits three files, checks status and commits. Time until the last one is done.
+
+| | git | jj | Oak |
+|---|---|---|---|
+| 231 files | 226 | 1,112 | 249 |
+| 65k files | 43.3 s | 43.9 s | 10.8 s |
+| removing the eight worktrees, 65k files | 23.3 s | 25.6 s | 278 |
+
+### 5,000 imported commits
+
+| | git | jj | Oak |
+|---|---|---|---|
+| import from git | | 602 | 851 |
+| log of one file | 15 | 22 | 74 |
+| blame, busy file | 87 | 240 | 73 |
+| log -n 100 | 9 | 12 | 6 |
+| store size | 20 MB | 20 MB | 67 MB |
 
 ### 1M generated files
 
 Seconds.
 
-| | git | git tuned | Oak |
-|---|---|---|---|
-| import | 1,149 | | 28.8 |
-| status, clean | 15.7–18.4 | 0.65–0.99 | 1.06–1.31 |
-| diff, 1 change | 7.3–7.6 | | 1.03–1.06 |
-| commit 1 file | 13.3–27.6 | | 1.39–1.65 |
-| restore 100 files | 27.6–31.9 | | 3.7 |
-| full clone from a local server | 41.6–42.2 | | 22.8 |
-| log -n 100 | 0.017 | | 0.041 |
-| store size | 146 MB | | 659 MB |
+| | git | git tuned | jj | Oak |
+|---|---|---|---|---|
+| import | 469 | | 177 | 20.1 |
+| status, clean | 5.2 | 0.18 | 4.4 | 1.2 |
+| diff, 1 change | 4.3 | 0.16 | 4.3 | 1.2 |
+| commit 1 file | 9.6 | 2.8 | 4.4 | 2.0 |
+| restore 100 files | 15.8 | 18.0 | 4.6 | 2.1 |
+| store size | 146 MB | 146 MB | 100 MB | 659 MB |
 
-### 20 × 50 MB binaries
+`log -n 100` was too noisy here to give a median. The best runs were 17 ms for Oak, 16 for git and 4.4 s for jj.
+
+### One 100 MB binary file
+
+Seconds.
 
 | | git | Oak |
 |---|---|---|
-| import 1 GB | 22.5 s | 5.25 s |
-| commit 1 changed binary | 0.93–1.30 s | 0.39–0.48 s |
-| switch, 5 binaries differ | 0.27–0.68 s | 0.15 s |
-| status, 1 binary changed | 85–204 | 34–36 |
-| store size | 1,573 MB | 1,575 MB |
+| commit the new file | 1.46 | 0.26 |
+| commit a 1 MB edit to it | 1.47 | 0.29 |
 
-Large files need no setup: they're [split into chunks](internals.md#chunks) and stored once.
+Large files need no setup: they're [split into chunks](internals.md#chunks) for upload and download. Oak 0.140.0 can't commit a file of 1 GB or more.
 
 ## oak.space and github.com
 
-Measured on oak.space before that day's fixes were deployed there. Where a fix has a local figure, it's in the notes column.
+### ripgrep (231 files, 100 commits)
 
-### ripgrep (226 files, 100 commits)
-
-| | GitHub | Oak | Ratio | Notes |
-|---|---|---|---|---|
-| first push, fresh repo | 2,308 | 1,939 | 0.84 | |
-| clone | 853 | 831 | 0.97 | GitHub with `--single-branch` |
-| clone shallow | 706 | 473 | 0.67 | |
-| clone one folder | 1,346 | 679 | 0.50 | |
-| clone one folder with history | 2,142 | 841 | 0.39 | |
-| push 1 to 200 new files | 1,421–1,637 | 858–883 | 0.53–0.61 | |
-| push 5 MB | 2,171 | 1,767 | 0.81 | |
-| push 100 MB | 13.1–13.4 s | 15.7–16.9 s | 1.2 | |
-| push / fetch / pull, nothing new | 349–383 | 71–165 | 0.19–0.47 | |
-| pull 1 commit, 3 files | 674 | 491 | 0.73 | |
-| fetch 1 commit | 698 | 358 | 0.51 | |
-| pull 1 commit, 150 files | 636 | 944 | 1.48 | local server: 316 → 204 after the fix |
+| | GitHub | Oak | Ratio |
+|---|---|---|---|
+| first push, fresh repo | 1,736 | 1,510 | 0.87 |
+| clone | 890 | 790 | 0.89 |
+| clone shallow | 554 | 426 | 0.77 |
+| clone one folder | 1,320 | 447 | 0.34 |
+| clone one folder with history | 1,259 | 446 | 0.35 |
+| push 1 file | 1,222 | 829 | 0.68 |
+| push 109 files | 1,311 | 870 | 0.66 |
+| push 200 new files | 1,388 | 781 | 0.56 |
+| push / pull, nothing new | 381 / 358 | 168 / 143 | 0.44 / 0.40 |
+| pull 1 commit, 3 files | 540 | 324 | 0.60 |
+| pull 1 commit, 150 files | 597 | 612 | 1.03 |
+| fetch 1 commit | 465 | 281 | 0.60 |
 
 ### rust-lang/rust (65k files)
 
-| | GitHub | Oak | Ratio | Notes |
+| | GitHub | Oak | Ratio |
+|---|---|---|---|
+| first push | 12.7 s | 8.8 s | 0.69 |
+| clone | 6.7 s | 6.2 s | 0.93 |
+| clone shallow | 6.3 s | 5.6 s | 0.89 |
+| clone one folder | 2,289 | 420 | 0.18 |
+| clone one folder with history | 1,862 | 385 | 0.21 |
+| push 1 file | 1,171 | 732 | 0.63 |
+| push 1,000 files | 2,381 | 1,789 | 0.75 |
+| push 200 new files | 1,262 | 662 | 0.52 |
+| push / pull, nothing new | 494 / 479 | 176 / 344 | 0.36 / 0.72 |
+| pull 1 commit, 3 files | 591 | 536 | 0.91 |
+| pull 1 commit, 150 files | 669 | 969 | 1.45 |
+| fetch 1 commit | 489 | 411 | 0.84 |
+
+### One agent task
+
+Start a worktree on a new branch, edit three files, check status, commit, push, open for review, merge and clean up. On GitHub that is git, `gh pr create` and `gh pr merge --squash`.
+
+| | ripgrep, GitHub | ripgrep, Oak | rust, GitHub | rust, Oak |
 |---|---|---|---|---|
-| first push | 11.7 s | 13.6 s | 1.16 | |
-| clone | 13.9 s | 11.3 s | 0.81 | |
-| clone shallow | 11.1 s | 8.2 s | 0.74 | |
-| clone one folder / with history | 2,146 / 1,993 | 385 / 413 | ~0.2 | |
-| push 1 to 200 new files | 1,503–1,547 | 811–936 | 0.53–0.62 | |
-| push 1,000 files | 2,462 | 3,270 | 1.33 | local, 40 Mbit/s uplink: 2,627 → 1,655 after the fix |
-| push 5 MB | 2,653 | 1,969 | 0.74 | |
-| pull 1 commit, 3 files | 688 | 1,148 | 1.67 | local server: 618 → 337 after the fix |
-| fetch 1 commit | 551 | 664 | 1.21 | same fix as above |
-| pull 1 commit, 150 files | 762 | 2,107 | 2.77 | same fix as the ripgrep row |
+| start | 592 | 595 | 4,345 | 2,485 |
+| edit to open for review | 3,204 | 936 | 3,722 | 1,133 |
+| merge | 3,190 | 226 | 3,243 | 424 |
+| clean up | 41 | 33 | 2,419 | 25 |
+| whole task | 7,184 | 1,837 | 13,855 | 4,066 |
+
+### One 100 MB binary file
+
+Seconds, 4 runs each. The file is random data, and git pushes it without LFS.
+
+| | GitHub | Oak | Ratio |
+|---|---|---|---|
+| first upload | 8.5 | 11.6 | 1.36 |
+| clone | 3.7 | 4.3 | 1.16 |
+| clone shallow | 8.2 | 3.8 | 0.46 |
+| upload after a 1 MB edit | 6.9 | 3.9 | 0.57 |
+| pull that edit | 2.3 | 1.3 | 0.57 |
+
+GitHub refuses plain git files over 100 MiB.
 
 ### API calls
 
-A new TLS connection per call, median of 5.
+Signed out, with a new TLS connection per call. GitHub keeps signed-out answers at its edge for a minute, so these are times for a repository people are already asking about. For repositories we hadn't asked for before, its first answers took 190–456.
 
 | | GitHub REST | Oak |
 |---|---|---|
-| repository info | 385 | 74 |
-| branch list | 274 | 83 |
-| log, 20 commits | 422 | 57 |
-| file read | 216 | 81 |
+| repository info | 45 | 61 |
+| branch list | 49 | 88 |
+| log, 20 commits | 71 | 839 |
+| file read | 58 | 74 |
+
+Oak's log call is slow for signed-out readers of a repository with path rules, because the server checks one commit at a time. `oak log --remote -n 20` takes about 160 ms.
 
 ### Web pages
 
-Headless Chromium, no throttling, 7 loads per page. Oak first, GitHub second. "Cold" is a first visit and "warm" a second visit in the same browser.
+Headless Chromium, signed out, no throttling. Largest contentful paint. "Cold" is a first visit and "warm" a second visit in the same browser. GitHub keeps popular pages at its edge, so a first visit is shown both ways: when the page isn't there yet and when it is. Oak renders every page at its server.
 
-| Page | Visit | Time to first byte | Largest paint | Transfer |
-|---|---|---|---|---|
-| Overview | cold | 82 / 544 | 168 / 888 | 189k / 2,547k |
-| | warm | 50 / 18 | 68 / 84 | 21k / 34k |
-| Files, deep folder | cold | 112 / 416 | 172 / 912 | 161k / 1,922k |
-| | warm | 52 / 17 | 64 / 168 | 20k / 15k |
-| History | cold | 163 / 678 | 240 / 1,060 | 170k / 4,137k |
-| | warm | 131 / 16 | 152 / 100 | 29k / 16k |
-| File, 1.2 MB | cold | 282 / 1,332 | 532 / 1,940 | 427k / 2,051k |
-| | warm | 263 / 18 | 1,380 / 432 | 273k / 20k |
+| Page | Cold, GitHub | Cold, GitHub from its edge | Cold, Oak | Warm, GitHub | Warm, Oak |
+|---|---|---|---|---|---|
+| Overview | 628 | 242 | 168 | 116 | 88 |
+| Files | 600 | 338 | 192 | 108 | 88 |
+| A folder | 764 | 366 | 168 | 180 | 96 |
+| File, 57 KB | 652 | 194 | 388 | 112 | 124 |
+| File, 250 KB on Oak, 100 KB on GitHub | 724 | 212 | 248 | 116 | 184 |
+| History | 660 | 272 | 260 | 136 | 196 |
+| A large commit | 968 | 246 | 320 | 128 | 280 |
 
-GitHub answers repeat visits from its edge. Oak renders every page at its server, so repeat visits are slower. Since this round, repeat visits get a 304 when nothing changed, and long files paint their first lines before the rest are highlighted.
+Oak's pages transfer 176–290 KB on a first visit, and GitHub's 1.8–4.6 MB.
 
 ## Server at scale
 
-A local release server, with load from many writers at once.
-
 ### Merges into one `main`
 
-Each merge is a one-file branch.
+Each merge is a one-file branch, in runs of 15 seconds.
 
 | Writers | Merges/s | p99 |
 |---|---|---|
-| 1 | 253 | 8 ms |
-| 4 | 547 | 14 ms |
-| 16, for 90 s | 796 (1,101 falling to 620 as the repository grows) | 50 ms |
-| 64 | 1,254 | 65 ms |
+| 1 | 310 | 4 ms |
+| 16 | 1,339–1,368 | 16–17 ms |
+| 64 | 1,722–1,834 | 43–47 ms |
+| 256 | 1,511 | 562 ms |
+| 64, each merging a task of three commits | 814–828 | 90 ms |
 
-For comparison, git writers pushing to one branch on `git daemon`, retrying with `pull --rebase`, landed 5.5–6.4 pushes a second at 1 to 16 writers. That isn't like for like: each git push includes client processes, while Oak's load calls the API.
+The rate falls as folders fill up. With 64 writers and a new file per merge, it was about 1,100 a second after 20 seconds, 700 after 50 and 520 after 90, when 75,000 merges had landed in 200 folders. A database that hadn't gathered statistics yet managed only 430 with 16 writers and 600 with 64.
 
 ### Branches, files and path rules
 
 | | Result |
 |---|---|
-| New-branch pushes, 10k to 100k open branches, 16 at once | 500–720/s |
-| Branch list API / Branches page / `oak branch list --remote`, 100k open branches | 4 ms / 12 ms / 0.09 s |
-| Full clone, 100k open branches | 1.0 s |
-| Clone one folder with history, 100k open branches | 1.29 s |
-| Clone one folder, shallow, 100k open branches | 0.19 s |
-| 1M files: push (one blob per folder) | 2.7 s (git 0.2 s) |
-| 1M files: clone one folder | 0.13–0.22 s (git sparse 1.9 s) |
-| 1M files: Files page | 300–370 ms |
-| Path rules (1k users, 100 groups, 500 rules): member clone of a folder / pull / Files page | 0.13 s / 0.03 s / 218 ms, about the same as without rules |
-| Path rules: member push / owner push / create a rule | 44 ms / 14 ms / 10 ms |
+| New-branch pushes, up to 100k open branches, 16 at once | 1,940–2,020/s |
+| Branch list API / Branches page / `oak branch list --remote`, 100k open branches | 1 ms / 3 ms / 0.08 s |
+| Full clone, 10k / 100k open branches | 0.17 s / 0.64 s |
+| Clone one folder, shallow, 100k open branches | 0.07 s |
+| 1M files: push (one blob per folder) | 1.5 s |
+| 1M files: clone one folder | 0.09–0.12 s |
+| 1M files: full clone | 25.5 s |
+| 1M files: Files page | 290 ms |
+| Path rules (1k users, 100 groups, 500 rules): member clone of a folder / pull / Files page | 0.09 s / 0.03 s / 246 ms, about the same as without rules |
+
+An earlier round, on 2026-12-09, held 1M open branches in one repository: 937 new branches a second, a full clone in 13.8 s and a shallow clone of one folder in 0.18 s.
 
 ### On oak.space
 
-A run against oak.space on 2026-11-22, before the round above:
+From 2026-11-22, on an older version:
 
 - Merges into one `main`: 141/s with 150 offered a second, p99 2.3 s, none refused.
 - A repository with 10M files on a branch: a one-folder clone in 1.0 s shallow, 9.4 s with history.
-- A repository with 45,100 open branches: full clone 1.85 s.
 - 5,010 path rules on one repository.
 
 ## Where Oak is behind
 
-- **Status against git with fsmonitor:** about 3× on 65k files. Closing it needs a file watcher.
-- **Repeat web visits:** time to first byte is 2–15× GitHub's, and very large file views paint about 3× later.
-- **Store size:** 1.6–4.5× git's. Oak stores no deltas.
-- **First push of 65k files to oak.space:** 1.16× GitHub.
-- **Blame on long imported histories:** about 1.3× git.
-- **`log -n 100` on 1M files:** 41 ms against git's 17.
-- **Diff on a clean 65k checkout:** 1.33×. Oak also lists untracked files there and git doesn't.
+- **Status and diff against git with fsmonitor:** about 3–4× on 65k files, 7× on 1M. Closing it needs a file watcher.
+- **Pulling a commit of 150 files into 65k files:** 1.45× GitHub.
+- **First upload of a 100 MB file:** 1.36× GitHub.
+- **API calls GitHub has at its edge:** 1.3–1.8×, and 12× for the signed-out log call above.
+- **Repeat visits to files, History and large commits:** they paint 1.1–2.2× later than on GitHub.
+- **`log` of one file on 5,000 imported commits:** 74 ms against git's 15.
+- **Store size:** 1.6× git's on 65k files, 3.4× on 5,000 imported commits and 4.5× on 1M files. Oak stores no deltas.
+- **First status in a copied checkout:** 3× jj's, though git takes over 9 seconds.
+- **Files of 1 GB or more:** 0.140.0 can't commit them.
