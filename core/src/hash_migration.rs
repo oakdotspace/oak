@@ -14,6 +14,7 @@ use std::collections::{HashMap, HashSet};
 use rusqlite::{params, Connection};
 
 use crate::hash_format::{hash_blob, hash_chunk, hash_tree, HashFormat};
+use crate::sqlite::large_blobs::{CHUNKED_CONTENT, CODEC_CHUNKS};
 use crate::sqlite::{decode_blob_bytes, encode_blob_bytes, SqliteRepository};
 use crate::{
     ChangeType, Commit, FileChange, FileMode, Hash, MetadataKey, OakError, Result, Tree, TreeEntry,
@@ -96,7 +97,7 @@ pub fn migrate_sqlite_repo_to_v2(repo: &SqliteRepository) -> Result<HashMigratio
 
         {
             let mut stmt = tx
-                .prepare("INSERT OR IGNORE INTO chunks (hash, content, size) VALUES (?1, ?2, ?3)")
+                .prepare("INSERT OR IGNORE INTO chunks (hash, content, size, codec) VALUES (?1, ?2, ?3, 0)")
                 .map_err(|e| OakError::Database(e.to_string()))?;
             for (hash, content, size) in &new_chunks {
                 stmt.execute(params![hash.as_str(), content.as_slice(), *size])
@@ -111,7 +112,13 @@ pub fn migrate_sqlite_repo_to_v2(repo: &SqliteRepository) -> Result<HashMigratio
                 )
                 .map_err(|e| OakError::Database(e.to_string()))?;
             for (hash, encoded, size, codec) in &new_blobs {
-                stmt.execute(params![hash.as_str(), encoded.as_slice(), *size, *codec])
+                // Content in chunks is a text marker, which stays one.
+                let content: &dyn rusqlite::ToSql = if *codec == CODEC_CHUNKS {
+                    &CHUNKED_CONTENT
+                } else {
+                    encoded
+                };
+                stmt.execute(params![hash.as_str(), content, *size, *codec])
                     .map_err(|e| OakError::Database(e.to_string()))?;
             }
         }
@@ -235,17 +242,18 @@ type RemappedTree = (Tree, Vec<u8>);
 
 fn load_and_remap_chunks(conn: &Connection) -> Result<(HashMap<String, Hash>, Vec<RemappedChunk>)> {
     let mut stmt = conn
-        .prepare("SELECT hash, content, size FROM chunks")
+        .prepare("SELECT hash, content, size, codec FROM chunks")
         .map_err(|e| OakError::Database(e.to_string()))?;
-    let rows: Vec<(String, Vec<u8>, i64)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+    let rows: Vec<(String, Vec<u8>, i64, i64)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
         .map_err(|e| OakError::Database(e.to_string()))?
         .collect::<rusqlite::Result<_>>()
         .map_err(|e| OakError::Database(e.to_string()))?;
 
     let mut chunk_map = HashMap::with_capacity(rows.len());
     let mut new_chunks = Vec::with_capacity(rows.len());
-    for (old_hash, raw, size) in rows {
+    for (old_hash, stored, size, codec) in rows {
+        let raw = decode_blob_bytes(stored, codec)?;
         let new_hash = hash_chunk(HashFormat::V2, &raw);
         chunk_map.insert(old_hash, new_hash.clone());
         new_chunks.push((new_hash, raw, size));
@@ -297,11 +305,11 @@ fn load_and_remap_blobs(
 
     // Read chunk raw bytes when needed to re-hash chunked blobs.
     let mut chunk_stmt = conn
-        .prepare("SELECT content FROM chunks WHERE hash = ?1")
+        .prepare("SELECT content, codec FROM chunks WHERE hash = ?1")
         .map_err(|e| OakError::Database(e.to_string()))?;
 
     let mut stmt = conn
-        .prepare("SELECT hash, content, size, codec FROM blobs")
+        .prepare("SELECT hash, CAST(content AS BLOB), size, codec FROM blobs")
         .map_err(|e| OakError::Database(e.to_string()))?;
     let rows: Vec<(String, Vec<u8>, i64, i64)> = stmt
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
@@ -318,14 +326,14 @@ fn load_and_remap_blobs(
             let mut hasher = blake3::Hasher::new();
             hasher.update(b"oak-blob\0");
             for (_, old_ch, _, _) in &chunk_refs {
-                let raw: Vec<u8> = chunk_stmt
-                    .query_row(params![old_ch], |r| r.get(0))
+                let (stored, codec): (Vec<u8>, i64) = chunk_stmt
+                    .query_row(params![old_ch], |r| Ok((r.get(0)?, r.get(1)?)))
                     .map_err(|e| {
                         OakError::Database(format!(
                             "chunk {old_ch} missing for blob {old_hash}: {e}"
                         ))
                     })?;
-                hasher.update(&raw);
+                hasher.update(&decode_blob_bytes(stored, codec)?);
             }
             let new_blob_hash = Hash(hasher.finalize().to_hex().to_string());
             blob_map.insert(old_hash.clone(), new_blob_hash.clone());
@@ -352,12 +360,12 @@ fn load_and_remap_blobs(
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"oak-blob\0");
         for (_, old_ch, _, _) in &chunk_refs {
-            let raw: Vec<u8> = chunk_stmt
-                .query_row(params![old_ch], |r| r.get(0))
+            let (stored, codec): (Vec<u8>, i64) = chunk_stmt
+                .query_row(params![old_ch], |r| Ok((r.get(0)?, r.get(1)?)))
                 .map_err(|e| {
                     OakError::Database(format!("chunk {old_ch} missing for blob {old_hash}: {e}"))
                 })?;
-            hasher.update(&raw);
+            hasher.update(&decode_blob_bytes(stored, codec)?);
         }
         let new_blob_hash = Hash(hasher.finalize().to_hex().to_string());
         blob_map.insert(old_hash.clone(), new_blob_hash.clone());

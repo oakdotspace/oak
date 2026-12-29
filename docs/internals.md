@@ -24,7 +24,7 @@ On the server, each repository stores its own chunks, and nothing is shared betw
 
 ## Your checkout
 
-A checkout is your files plus `.oak/`, which holds one SQLite database (`.oak/oak.db`) with commits, trees, branch state and file content.
+A checkout is your files plus `.oak/`, which holds one SQLite database (`.oak/oak.db`) with commits, trees, branch state and file content. Files of 10 MiB and up are kept there as chunks too, so another version of one adds only the chunks that changed.
 
 For parallel work, `oak start` and `oak worktree add` make another checkout of the same repository on its own branch, copying what's already local instead of downloading it again. One branch is checked out in at most one place. See [agents](agents.md).
 

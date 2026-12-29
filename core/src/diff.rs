@@ -9,6 +9,11 @@ pub const DEFAULT_CONTEXT_LINES: usize = 3;
 /// the spirit of git's `core.bigFileThreshold`.
 pub const MAX_TEXT_DIFF_BYTES: usize = 16 * 1024 * 1024;
 
+/// The largest file merged by line. Two changes to a larger one conflict, as
+/// they do for a binary file, so that a merge's memory is bounded on the
+/// server and in the CLI alike.
+pub const MAX_MERGE_BYTES: usize = 64 * 1024 * 1024;
+
 /// A file is treated as binary if it contains a NUL byte — the same heuristic
 /// git uses to decide whether to print a textual diff or "Binary files differ".
 pub fn is_binary(bytes: &[u8]) -> bool {
@@ -16,11 +21,11 @@ pub fn is_binary(bytes: &[u8]) -> bool {
 }
 
 /// A file's content for a line merge, or `None` if it must not be merged by
-/// line: binary, or not UTF-8. The merge prediction and the server decide with
+/// line: binary, over [`MAX_MERGE_BYTES`], or not UTF-8. The merge prediction and the server decide with
 /// this for the base and for both sides, as `oak pull` does, so they agree on
 /// which files merge.
 pub fn mergeable_text(bytes: Vec<u8>) -> Option<String> {
-    if is_binary(&bytes) {
+    if bytes.len() > MAX_MERGE_BYTES || is_binary(&bytes) {
         return None;
     }
     String::from_utf8(bytes).ok()
@@ -47,14 +52,29 @@ pub fn binary_or_oversize_notice(
     new_bytes: &[u8],
     max_text_bytes: Option<usize>,
 ) -> Option<String> {
-    if is_binary(old_bytes) || is_binary(new_bytes) {
+    notice_for(
+        path,
+        is_binary(old_bytes) || is_binary(new_bytes),
+        old_bytes.len() as u64,
+        new_bytes.len() as u64,
+        max_text_bytes,
+    )
+}
+
+/// [`binary_or_oversize_notice`] of files whose content is not at hand.
+pub fn notice_for(
+    path: &str,
+    binary: bool,
+    old_size: u64,
+    new_size: u64,
+    max_text_bytes: Option<usize>,
+) -> Option<String> {
+    if binary {
         return Some(format!("Binary files a/{path} and b/{path} differ"));
     }
-    if max_text_bytes.is_some_and(|limit| old_bytes.len() > limit || new_bytes.len() > limit) {
+    if max_text_bytes.is_some_and(|limit| old_size.max(new_size) > limit as u64) {
         return Some(format!(
-            "Binary files a/{path} and b/{path} differ ({} -> {} bytes; text diff omitted, use --text to force)",
-            old_bytes.len(),
-            new_bytes.len()
+            "Binary files a/{path} and b/{path} differ ({old_size} -> {new_size} bytes; text diff omitted, use --text to force)"
         ));
     }
     None

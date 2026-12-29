@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use dialoguer::Confirm;
 use oak_core::{
-    BlobSource, BranchStatus, ChangeType, CommitPhaseError, FileChange, FileMode, Hash,
-    IgnorePatterns, Manifest, ManifestEntry, MetadataKey, OakError, RenameConfig, Result,
+    BlobContent, BlobSource, BranchStatus, ChangeType, CommitPhaseError, FileChange, FileMode,
+    Hash, IgnorePatterns, Manifest, ManifestEntry, MetadataKey, OakError, RenameConfig, Result,
 };
 use oak_core::{Repository, StatCacheEntry, StatCacheRow, StatCacheRows};
 use rayon::prelude::*;
@@ -674,7 +674,52 @@ fn scan_working_dir_inner(
             let expected_ctime_ns = f.stable_ctime_ns;
             let verify_stable = policy.verify_stable;
             let failures = failures.clone();
-            BlobSource::new(Some(f.size.max(0) as u64), move || {
+            let size = f.size.max(0) as u64;
+            // A scan that stores nothing keeps what a diff could show.
+            let large = if policy.store_misses {
+                oak_core::LARGE_FILE_THRESHOLD
+            } else {
+                oak_core::MAX_TEXT_DIFF_BYTES as u64 + 1
+            };
+            if size >= large && !is_symlink {
+                return BlobSource::from_reader(size, move || {
+                    let verify = move |abs_path: &Path, rel_path: &str| {
+                        if !verify_stable {
+                            return Ok(());
+                        }
+                        verify_capture_file_metadata(
+                            abs_path,
+                            rel_path,
+                            false,
+                            expected_size,
+                            expected_mtime,
+                            expected_ctime_ns,
+                        )
+                    };
+                    verify(&abs_path, &rel_path)?;
+                    let file = match fs::File::open(&abs_path) {
+                        Ok(file) => file,
+                        Err(error)
+                            if verify_stable && error.kind() == std::io::ErrorKind::NotFound =>
+                        {
+                            return Err(OakError::WorktreeCaptureRaced {
+                                detail: format!(
+                                    "{rel_path:?} could not be read consistently: IO error: {error}"
+                                ),
+                            });
+                        }
+                        Err(error) => {
+                            failures.note(&rel_path, &error);
+                            return Ok(Box::new(std::io::empty()));
+                        }
+                    };
+                    Ok(Box::new(ScannedFile {
+                        file,
+                        at_end: Some(Box::new(move || verify(&abs_path, &rel_path))),
+                    }))
+                });
+            }
+            BlobSource::new(Some(size), move || {
                 if verify_stable {
                     verify_capture_file_metadata(
                         &abs_path,
@@ -741,15 +786,24 @@ fn scan_working_dir_inner(
     } else {
         sources
             .into_par_iter()
-            .map(|source| -> Result<(Hash, Vec<u8>)> {
-                let content = (source.read)()?;
+            .map(|source| -> Result<(Hash, Option<Vec<u8>>)> {
+                let content = match source.content {
+                    BlobContent::Bytes(read) => read()?,
+                    // Nothing shows a file this large, so only its hash is
+                    // kept.
+                    BlobContent::Reader(open) => {
+                        return Ok((oak_core::hash_reader(&mut *open()?)?.0, None));
+                    }
+                };
                 let hash = repo.hash_blob_content(&content);
-                Ok((hash, content))
+                Ok((hash, Some(content)))
             })
             .collect::<Result<Vec<_>>>()?
             .into_iter()
             .map(|(hash, content)| {
-                ephemeral_blobs.entry(hash.clone()).or_insert(content);
+                if let Some(content) = content {
+                    ephemeral_blobs.entry(hash.clone()).or_insert(content);
+                }
                 hash
             })
             .collect()
@@ -933,7 +987,7 @@ fn seal_encrypted_sources<'a>(
             continue;
         }
         let plain = std::mem::replace(source, BlobSource::from_content(Vec::new()));
-        let content = (plain.read)()?;
+        let content = plain.read()?;
         let sealed = repo.worktree_blob(path, content.clone())?;
         if let Some(retain) = retain.as_deref_mut() {
             retain.insert(repo.hash_blob_content(&sealed), content);
@@ -941,6 +995,25 @@ fn seal_encrypted_sources<'a>(
         *source = BlobSource::from_content(sealed);
     }
     Ok(())
+}
+
+/// A large file being scanned, which checks at its end that it is still the
+/// file the walk saw.
+struct ScannedFile {
+    file: fs::File,
+    at_end: Option<Box<dyn FnOnce() -> Result<()>>>,
+}
+
+impl std::io::Read for ScannedFile {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.file.read(buf)?;
+        if read == 0 && !buf.is_empty() {
+            if let Some(check) = self.at_end.take() {
+                check().map_err(std::io::Error::other)?;
+            }
+        }
+        Ok(read)
+    }
 }
 
 fn verify_capture_file_metadata(
@@ -1385,15 +1458,14 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
     // Compute file changes. The manifest-level diff catches exact-hash
     // renames (pure moves with no edit); content-similarity promotes any
     // rename-with-edit pairs in the same pass.
-    let load = |h: &Hash| repo.readable_content(h);
+    let renames = RenameConfig::default();
+    let load = |h: &Hash| repo.readable_start(h, renames.max_file_bytes);
     let mut changes = match cone.as_ref() {
-        None => {
-            old_manifest.diff_with_content_renames(&new_manifest, load, &RenameConfig::default())?
-        }
+        None => old_manifest.diff_with_content_renames(&new_manifest, load, &renames)?,
         Some(cone) => manifest_in_cone(&old_manifest, Some(cone)).diff_with_content_renames(
             &manifest_in_cone(&new_manifest, Some(cone)),
             load,
-            &RenameConfig::default(),
+            &renames,
         )?,
     };
     output::vlog(&format!(
@@ -3128,6 +3200,7 @@ fn changes_vs_manifest(
     };
     let (old_side, new_side) = differing_entries(old_side, old_index, new_side);
     free_entries(std::mem::take(&mut scan.entries));
+    let renames = RenameConfig::default();
     let mut changes = old_side.diff_entries_with_content_renames(
         &new_side,
         |h| {
@@ -3137,10 +3210,10 @@ fn changes_vs_manifest(
             if let Some(content) = scan.ephemeral_blobs.get(h) {
                 Ok(Some(content.clone()))
             } else {
-                repo.readable_content(h)
+                repo.readable_start(h, renames.max_file_bytes)
             }
         },
-        &RenameConfig::default(),
+        &renames,
     )?;
 
     // Sparse checkout: out-of-cone files aren't on disk, so the scan reports

@@ -13,7 +13,7 @@ use super::planning::PlannedBlob;
 use super::transport::wire_size;
 use super::transport::{
     FRAMED_PUBLICATION_BYTES, STAGED_CLIENT_BLOB_BATCH_BYTES, STAGED_MAX_BLOBS,
-    STAGED_MAX_BLOB_BYTES, STAGED_MAX_METADATA_BYTES, STAGED_MAX_TREES, STAGED_MAX_TREE_ENTRIES,
+    STAGED_MAX_METADATA_BYTES, STAGED_MAX_TREES, STAGED_MAX_TREE_ENTRIES,
 };
 use super::wire::admit_local_blob;
 use crate::transfer;
@@ -278,14 +278,6 @@ pub(super) fn prepare_staged_mapping_proofs(
 ) -> Result<()> {
     for blob in blobs.iter_mut() {
         if is_deferred(blob) {
-            if blob.size > oak_core::protocol::MAPPING_PROOF_MAX_BLOB_BYTES {
-                return Err(OakError::InvalidArgument(format!(
-                    "push admission phase rejected blob {}: declared size {} exceeds async_v1 per-blob limit {}; no remote state was mutated",
-                    blob.hash,
-                    blob.size,
-                    oak_core::protocol::MAPPING_PROOF_MAX_BLOB_BYTES
-                )));
-            }
             blob.chunks = local_blob_mapping(repo, &Hash::from_hex(&blob.hash)?, blob.size)
                 .map_err(|error| match error {
                     OakError::InvalidArgument(detail) => OakError::InvalidArgument(
@@ -299,9 +291,9 @@ pub(super) fn prepare_staged_mapping_proofs(
             continue;
         }
         // The one chunk mapping keeps every chunk far below these limits
-        // for any blob async_v1 admits; a mapping outside them is refused,
+        // unless the file is over about 800 GB; a mapping outside them is refused,
         // never re-cut into a transport-specific shape.
-        if blob.chunks.len() > oak_core::protocol::MAPPING_PROOF_MAX_BLOB_CHUNK_REFS
+        if blob.chunks.len() > oak_core::protocol::MAX_BLOB_CHUNK_REFS
             || blob
                 .chunks
                 .iter()
@@ -342,10 +334,7 @@ pub(super) fn split_staged_blob_batches(blobs: Vec<PlannedBlob>) -> Result<Vec<V
             .len()
             .saturating_add(16)
             .saturating_add(blob.chunk_refs.saturating_mul(64 + 16));
-        if blob.size > STAGED_MAX_BLOB_BYTES
-            || metadata > STAGED_MAX_METADATA_BYTES
-            || blob.chunk_refs > oak_core::protocol::STAGED_MAX_CHUNK_REFS
-        {
+        if blob.chunk_refs > oak_core::protocol::MAX_BLOB_CHUNK_REFS {
             return Err(OakError::InvalidArgument(format!(
                 "push admission phase rejected blob {} because it exceeds one staged-v1 admission envelope; no remote state was mutated",
                 blob.hash
@@ -353,8 +342,7 @@ pub(super) fn split_staged_blob_batches(blobs: Vec<PlannedBlob>) -> Result<Vec<V
         }
         if !current.is_empty()
             && (current.len() == STAGED_MAX_BLOBS.min(oak_core::protocol::MAPPING_PROOF_MAX_BLOBS)
-                || current_bytes.saturating_add(blob.size)
-                    > STAGED_CLIENT_BLOB_BATCH_BYTES.min(STAGED_MAX_BLOB_BYTES)
+                || current_bytes.saturating_add(blob.size) > STAGED_CLIENT_BLOB_BATCH_BYTES
                 || current_metadata.saturating_add(metadata) > STAGED_MAX_METADATA_BYTES
                 || current_chunk_refs.saturating_add(blob.chunk_refs)
                     > oak_core::protocol::MAPPING_PROOF_MAX_SET_CHUNK_REFS)

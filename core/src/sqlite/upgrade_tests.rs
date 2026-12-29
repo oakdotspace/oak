@@ -101,10 +101,16 @@ fn dump(conn: &Connection) -> BTreeMap<String, Vec<String>> {
         rows("SELECT name, tbl_name FROM sqlite_master WHERE type = 'index' ORDER BY name"),
     );
     for name in names {
+        // Left for older versions to fail on, whatever is asked of it.
+        if name == "schema_migrations" && all.contains_key("migrations") {
+            continue;
+        }
         let mut about = rows(&format!("PRAGMA table_info({name})"));
         about.extend(rows(&format!("PRAGMA foreign_key_list({name})")));
-        about.extend(if name == "schema_migrations" {
-            rows("SELECT version, succeeded FROM schema_migrations ORDER BY version")
+        about.extend(if name.ends_with("migrations") {
+            rows(&format!(
+                "SELECT version, succeeded FROM {name} ORDER BY version"
+            ))
         } else {
             rows(&format!("SELECT * FROM {name}"))
         });
@@ -128,7 +134,7 @@ fn upgraded(level: usize) -> BTreeMap<String, Vec<String>> {
         .iter()
         .map(|m| format!("[Text({:?}), Integer(1)]", m.version))
         .collect();
-    assert!(result["schema_migrations"].ends_with(&versions));
+    assert!(result["migrations"].ends_with(&versions));
     result
 }
 
@@ -149,11 +155,11 @@ fn an_upgrade_that_stops_partway_changes_nothing() {
             })
             .collect();
         migrations.push(Migration {
-            version: "0019_stops",
+            version: "0021_stops",
             sql: "CREATE TABLE half_done (x); INSERT INTO no_such_table VALUES (1);",
         });
         let error = apply_migrations(&conn, &migrations).unwrap_err();
-        assert!(error.to_string().contains("0019_stops"), "{error}");
+        assert!(error.to_string().contains("0021_stops"), "{error}");
         assert_eq!(dump(&conn), before, "from {}", last.version);
         let enforced: bool = conn
             .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
@@ -169,7 +175,7 @@ fn an_upgrade_that_stops_partway_changes_nothing() {
 fn a_migration_an_older_version_left_half_done_is_finished() {
     for (level, m) in MIGRATIONS.iter().enumerate().skip(1) {
         // These were one transaction each.
-        if ["0001", "0002", "0009", "0018"].contains(&&m.version[..4]) {
+        if ["0001", "0002", "0009", "0018", "0020"].contains(&&m.version[..4]) {
             continue;
         }
         let sql: String = m
@@ -227,7 +233,7 @@ fn a_repository_from_a_newer_version_is_refused_untouched() {
     // A journal mode and permissions `open` would otherwise change.
     conn.execute_batch(
         "PRAGMA journal_mode = DELETE;
-         INSERT INTO schema_migrations (version) VALUES ('9999_from_the_future');",
+         INSERT INTO migrations (version) VALUES ('9999_from_the_future');",
     )
     .unwrap();
     drop(conn);
@@ -271,4 +277,49 @@ fn a_repository_from_before_the_squashed_baseline_opens() {
     assert!(repo.get_branch("work").unwrap().is_some());
     drop(repo);
     SqliteRepository::open_read_only(&path).unwrap();
+}
+
+/// Versions before 0.140 don't check for a newer schema, and would take a
+/// file stored as chunks for a damaged one. What they read first fails, with
+/// words that say what to do, and nothing is written.
+#[test]
+fn versions_that_dont_know_chunked_files_stop_at_the_door() {
+    for level in [None, Some(0), Some(19)] {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("oak.db");
+        if let Some(level) = level {
+            drop(store_at(&path, level));
+        }
+        drop(SqliteRepository::open(&path).unwrap());
+
+        let conn = Connection::open(&path).unwrap();
+        let before = dump(&conn);
+        for (sql, why) in [
+            // What they ask on every open.
+            (
+                "SELECT version FROM schema_migrations WHERE succeeded = 1",
+                "run oak upgrade",
+            ),
+            (
+                "SELECT 1 FROM schema_migrations WHERE version = '0019_x' AND succeeded = 1",
+                "run oak upgrade",
+            ),
+        ] {
+            let error = conn
+                .query_row(sql, [], |row| row.get::<_, rusqlite::types::Value>(0))
+                .unwrap_err();
+            assert!(error.to_string().contains(why), "{level:?}: {error}");
+        }
+        conn.execute(
+            "INSERT INTO schema_migrations (version) VALUES ('0020_x')",
+            [],
+        )
+        .unwrap_err();
+        assert_eq!(dump(&conn), before);
+        // And doesn't stop this one, or a compaction.
+        conn.execute_batch("VACUUM").unwrap();
+        drop(conn);
+        SqliteRepository::open(&path).unwrap();
+        SqliteRepository::open_read_only(&path).unwrap();
+    }
 }

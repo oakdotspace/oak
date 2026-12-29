@@ -6,6 +6,7 @@ pub mod agent_action;
 pub mod atomic_file;
 pub mod commands;
 pub mod config_dir;
+mod content;
 pub mod contract;
 pub mod crypt_state;
 mod dir_listing;

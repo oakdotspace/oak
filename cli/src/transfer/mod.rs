@@ -49,10 +49,9 @@ fn max_concurrent_transfers() -> usize {
 /// The size-aware ceiling for transferring `declared_bytes`.
 pub(crate) fn size_aware_timeout(declared_bytes: u64) -> std::time::Duration {
     // One MiB/s is deliberately conservative enough for a congested agent or
-    // busy server, while the 23-hour ceiling leaves an hour to abort or
-    // finalize before the staged session's 24-hour expiry.
+    // busy server.
     let transfer_seconds = declared_bytes.div_ceil(1024 * 1024);
-    std::time::Duration::from_secs((15 * 60 + transfer_seconds).clamp(60 * 60, 23 * 60 * 60))
+    std::time::Duration::from_secs((15 * 60 + transfer_seconds).max(60 * 60))
 }
 
 fn chunk_ref(info: &oak_core::ChunkInfo) -> ChunkRefData {
@@ -492,7 +491,10 @@ mod tests {
         }
         let mut in_reexport = false;
         for (path, line, code) in source_lines(&manifest.join("../core/src")) {
-            if path == "chunking.rs" {
+            // The local store cuts large files as the wire does, so a push
+            // finds the chunks it sends already there; see
+            // `every_transport_sends_the_one_chunk_mapping_for_the_same_bytes`.
+            if path == "chunking.rs" || path == "sqlite/large_blobs.rs" {
                 continue;
             }
             // The one place the names may appear: `pub use chunking::{…};`.

@@ -548,20 +548,37 @@ fn ordinary_preload_batches_stay_inside_the_ordinary_envelope() {
     assert_eq!(sizes(&batches), [1, 1, 1]);
     assert_eq!(batches[1][0].size, 200 * 1024 * 1024);
 
-    // Chunk references are bounded per request, and one blob that alone
-    // exceeds a request's chunk-reference page is not preloadable.
+    // Chunk references are bounded per request too, and one blob over that
+    // travels alone: 50 GB here.
     let batches = super::split_ordinary_preload_batches(
         vec![planned_blob(0, 1, 6_000), planned_blob(1, 1, 6_000)],
         false,
     )
     .unwrap();
     assert_eq!(sizes(&batches), [1, 1]);
-    let refusal =
-        super::split_ordinary_preload_batches(vec![planned_blob(0, 1, 10_001)], false).unwrap_err();
-    assert!(
-        refusal.contains("10001 chunk references > 10000"),
-        "{refusal}"
-    );
+    let batches = super::split_ordinary_preload_batches(
+        vec![
+            planned_blob(0, 1, 1),
+            planned_blob(1, 50_000_000_000, 50_000),
+            planned_blob(2, 1, 1),
+        ],
+        false,
+    )
+    .unwrap();
+    assert_eq!(sizes(&batches), [1, 1, 1]);
+}
+
+/// A push's size is never a reason to refuse it.
+#[test]
+fn a_push_may_carry_any_number_of_bytes() {
+    validate_push_operation_caps(PushOperationTotals {
+        commits: 1,
+        blobs: 40,
+        declared_blob_bytes: 40_000_000_000_000,
+        chunk_refs: 40_000_000,
+        ..PushOperationTotals::default()
+    })
+    .unwrap();
 }
 
 #[test]
@@ -648,20 +665,6 @@ fn whole_operation_caps_reject_every_dimension_before_protocol_selection() {
             PushOperationTotals {
                 canonical_metadata_bytes: oak_core::protocol::STAGED_MAX_CANONICAL_METADATA_BYTES
                     + 1,
-                ..PushOperationTotals::default()
-            },
-        ),
-        (
-            "chunk references",
-            PushOperationTotals {
-                chunk_refs: oak_core::protocol::STAGED_MAX_CHUNK_REFS + 1,
-                ..PushOperationTotals::default()
-            },
-        ),
-        (
-            "declared blob bytes",
-            PushOperationTotals {
-                declared_blob_bytes: oak_core::protocol::STAGED_MAX_DECLARED_BLOB_BYTES + 1,
                 ..PushOperationTotals::default()
             },
         ),
@@ -1115,12 +1118,12 @@ fn every_transport_sends_the_one_chunk_mapping_for_the_same_bytes() {
     prepare_staged_mapping_proofs(&staged_repo, &mut bootstrap.blobs).unwrap();
     assert_eq!(wire_mapping(&bootstrap.blobs[0]), expected, "staged");
     for (name, repo) in [("preload", &preload_repo), ("staged", &staged_repo)] {
-        assert!(
-            repo.get_blob_chunks(&hash)
-                .unwrap()
-                .is_none_or(|mapping| mapping.is_empty()),
-            "{name} must not write a second copy into the local store"
-        );
+        let stored = repo.get_blob_chunks(&hash).unwrap().unwrap();
+        let stored: Vec<_> = stored
+            .into_iter()
+            .map(|chunk| (chunk.hash.to_string(), chunk.offset, chunk.length))
+            .collect();
+        assert_eq!(stored, expected, "{name} sends the chunks as stored");
     }
 
     // A blob held locally in the legacy whole-blob shape (what older
@@ -1251,6 +1254,9 @@ fn a_corrupt_large_blob_is_rejected_by_the_stream_without_loading_it() {
         rusqlite::params![pseudo_random(size, 10), hash.as_str()],
     )
     .unwrap();
+    // Stored whole, as versions before 0.141 did.
+    conn.execute_batch("DELETE FROM blob_chunks; DELETE FROM chunks;")
+        .unwrap();
     drop(conn);
 
     for error in [
@@ -1262,6 +1268,30 @@ fn a_corrupt_large_blob_is_rejected_by_the_stream_without_loading_it() {
         assert!(
             message.contains("push admission phase rejected local blob")
                 && message.contains("hash mismatch"),
+            "got: {message}"
+        );
+    }
+}
+
+#[test]
+fn a_corrupt_chunk_of_a_large_blob_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("oak.db");
+    let repo = SqliteRepository::open(&db_path).unwrap();
+    let size = oak_core::LARGE_FILE_THRESHOLD as usize + 4096;
+    let hash = repo.put_blob(pseudo_random(size, 9)).unwrap();
+    rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .execute_batch("UPDATE chunks SET content = zeroblob(size), codec = 0;")
+        .unwrap();
+    for error in [
+        admit_local_blob_descriptor(&repo, &hash).unwrap_err(),
+        admit_outgoing_blob(&repo, &hash, false).err().unwrap(),
+        local_blob_mapping(&repo, &hash, size as u64).err().unwrap(),
+    ] {
+        let message = error.to_string();
+        assert!(
+            message.contains("push admission phase rejected local blob"),
             "got: {message}"
         );
     }

@@ -1,5 +1,5 @@
+use crate::content::{large_change_notice, Version};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs;
 use std::path::Path;
 
 use oak_core::{
@@ -1222,20 +1222,38 @@ fn render_change_lines_from_store_with_overlay(
     context: usize,
     force_text: bool,
 ) -> Result<Option<Vec<String>>> {
+    let path = change.old_path.as_deref().unwrap_or(&change.path);
+    let notice_lines = |notice| vec![format!("diff --oak a/{path} b/{}", change.path), notice];
+    let old_hash = (change.change_type != ChangeType::Added)
+        .then(|| {
+            change
+                .old_blob_hash
+                .as_ref()
+                .or_else(|| base_files.get(path).map(|entry| &entry.blob_hash))
+        })
+        .flatten();
+    let new_hash = change
+        .new_blob_hash
+        .as_ref()
+        .filter(|_| change.change_type != ChangeType::Deleted);
+    let new = match new_hash.and_then(|hash| merged_blobs.get(hash)) {
+        Some(content) => Version::Bytes(content),
+        None => Version::of(new_hash),
+    };
+    if let Some(notice) = large_change_notice(repo, path, &Version::of(old_hash), &new, force_text)?
+    {
+        return Ok(Some(notice_lines(notice)));
+    }
     let Some((old_bytes, new_bytes)) =
         change_bytes_from_store_with_overlay(repo, base_files, change, merged_blobs)?
     else {
         return Ok(None);
     };
-    let path = change.old_path.as_deref().unwrap_or(&change.path);
     let max_text_bytes = (!force_text).then_some(oak_core::MAX_TEXT_DIFF_BYTES);
     if let Some(notice) =
         oak_core::binary_or_oversize_notice(path, &old_bytes, &new_bytes, max_text_bytes)
     {
-        return Ok(Some(vec![
-            format!("diff --oak a/{path} b/{}", change.path),
-            notice,
-        ]));
+        return Ok(Some(notice_lines(notice)));
     }
     let old_text = String::from_utf8_lossy(&old_bytes);
     let new_text = String::from_utf8_lossy(&new_bytes);
@@ -3829,7 +3847,12 @@ pub(crate) fn diff_manifests_with_content_renames(
     old: &Manifest,
     new: &Manifest,
 ) -> Result<Vec<FileChange>> {
-    old.diff_with_content_renames(new, |h| repo.readable_content(h), &RenameConfig::default())
+    let config = RenameConfig::default();
+    old.diff_with_content_renames(
+        new,
+        |h| repo.readable_start(h, config.max_file_bytes),
+        &config,
+    )
 }
 
 /// [`diff_manifests_with_content_renames`] between two stored trees, walking
@@ -3848,7 +3871,11 @@ pub(crate) fn diff_roots_with_content_renames(
     };
     let mut changes = oak_core::diff_trees(Some(old_root), Some(new_root), &mut fetch, &config)?;
     changes = repo.decode_changes(changes)?;
-    oak_core::detect_renames_by_content(&mut changes, |h| repo.readable_content(h), &config)?;
+    oak_core::detect_renames_by_content(
+        &mut changes,
+        |h| repo.readable_start(h, config.max_file_bytes),
+        &config,
+    )?;
     Ok(changes)
 }
 
@@ -3861,15 +3888,16 @@ fn diff_manifests_with_merged_blobs(
     new: &Manifest,
     merged_blobs: &HashMap<Hash, Vec<u8>>,
 ) -> Result<Vec<FileChange>> {
+    let config = RenameConfig::default();
     old.diff_with_content_renames(
         new,
         |h| {
             if let Some(content) = merged_blobs.get(h) {
                 return Ok(Some(content.clone()));
             }
-            repo.readable_content(h)
+            repo.readable_start(h, config.max_file_bytes)
         },
-        &RenameConfig::default(),
+        &config,
     )
 }
 
@@ -3933,7 +3961,10 @@ fn summarize_worktree_changes(
             let old_bytes = bytes_for_hash(repo, change.old_blob_hash.as_ref())?;
             let new_bytes = match change.change_type {
                 ChangeType::Deleted => None,
-                _ => Some(fs::read(work_tree.join(&change.path)).unwrap_or_default()),
+                _ => Some(
+                    crate::content::file_start(&work_tree.join(&change.path), MAX_STAT_BYTES)
+                        .unwrap_or_default(),
+                ),
             };
             Ok(file_summary(
                 change,
@@ -3944,11 +3975,13 @@ fn summarize_worktree_changes(
         .collect()
 }
 
+/// A blob for [`file_summary`], which only looks at the start of one too long
+/// to compare by line.
 fn bytes_for_hash(repo: &dyn Repository, hash: Option<&Hash>) -> Result<Option<Vec<u8>>> {
     let Some(hash) = hash else {
         return Ok(None);
     };
-    repo.readable_content(hash)
+    repo.readable_start(hash, MAX_STAT_BYTES)
 }
 
 fn file_summary(
@@ -4308,7 +4341,8 @@ fn overlay_bytes(
 ) -> Result<Option<Vec<u8>>> {
     match blobs.get(hash) {
         Some(bytes) => super::merge::open_stored(repo, bytes).map(Some),
-        None => bytes_for_hash(repo, Some(hash)),
+        // The start of a file too large to merge by line.
+        None => repo.readable_start(hash, oak_core::diff::MAX_MERGE_BYTES),
     }
 }
 
@@ -4367,6 +4401,10 @@ fn conflict_reverts_target(
             let Some(parent_bytes) = overlay_bytes(repo, blobs, &parent_entry.blob_hash)? else {
                 return Ok(None);
             };
+
+            if branch_bytes.len().max(parent_bytes.len()) > oak_core::diff::MAX_MERGE_BYTES {
+                return Ok(Some(true));
+            }
 
             let (Ok(branch_text), Ok(parent_text)) = (
                 String::from_utf8(branch_bytes.clone()),

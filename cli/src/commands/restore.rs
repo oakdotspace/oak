@@ -196,7 +196,7 @@ pub fn run_reporting(
             let on_disk = root.join(&entry.path);
             let differs = source.is_some()
                 && on_disk.is_file()
-                && repo.worktree_hash(&entry.path, &fs::read(&on_disk)?)? != entry.blob_hash;
+                && crate::content::hash_file(&*repo, &entry.path, &on_disk)? != entry.blob_hash;
             if !on_disk.exists() || differs {
                 withheld_skipped.push(entry.path.clone());
             }
@@ -624,7 +624,7 @@ fn listed_difference(
         {
             row.blob_hash.clone()
         }
-        _ => repo.worktree_hash(&entry.path, &fs::read(root.join(&entry.path))?)?,
+        _ => crate::content::hash_file(repo, &entry.path, &root.join(&entry.path))?,
     };
     Ok((hash != entry.blob_hash).then_some(Difference::Changed))
 }
@@ -669,7 +669,7 @@ fn lstat_difference(
             {
                 row.blob_hash.clone()
             }
-            _ => repo.worktree_hash(&entry.path, &fs::read(&path)?)?,
+            _ => crate::content::hash_file(repo, &entry.path, &path)?,
         }
     };
     Ok((hash != entry.blob_hash).then_some(Difference::Changed))

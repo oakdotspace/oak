@@ -26,6 +26,7 @@
 //! blob that isn't stored locally (sparse or restricted) fails the export
 //! with the path that needs it.
 
+use crate::content::Content;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{BufWriter, Write};
@@ -665,14 +666,14 @@ fn write_commit(
         if marks.blobs.contains_key(hash) {
             continue;
         }
-        let content = repo.worktree_content(path, hash)?.ok_or_else(|| {
+        let content = Content::of_entry(repo, path, hash)?.ok_or_else(|| {
             OakError::BlobNotFound(format!(
                 "the content of '{path}' (commit {}) isn't stored locally, so it can't be exported. Widen a sparse checkout with `oak sparse add`, or export from a full clone.",
                 commit.hash.short()
             ))
         })?;
         writeln!(w, "blob\nmark :{}\ndata {}", marks.next, content.len())?;
-        w.write_all(&content)?;
+        content.write_to(w)?;
         w.write_all(b"\n")?;
         marks.blobs.insert(hash.clone(), marks.next);
         marks.next += 1;

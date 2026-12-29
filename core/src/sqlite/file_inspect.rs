@@ -1,4 +1,5 @@
 //! Bounded local object evidence. No checkout reads, hydration, or database writes.
+use super::large_blobs::{read_chunk_row, read_mapping, ChunkReader, CODEC_CHUNKS};
 use super::SqliteRepository;
 use crate::{hash_bytes, Commit, FileMode, Hash, OakError, Result, Tree, TreeEntryKind};
 use rusqlite::{Connection, OptionalExtension, MAIN_DB};
@@ -646,7 +647,7 @@ pub(super) fn verify_blob_into(
         )
         .optional()
         .map_err(database)?;
-    let Some((rowid, size, codec, stored)) = row else {
+    let Some((rowid, size, codec, mut stored)) = row else {
         if hash == &hash_bytes(&[]) {
             *declared_size = Some(0);
             return Ok(VerifiedBlob {
@@ -667,25 +668,50 @@ pub(super) fn verify_blob_into(
     };
     let size = u64::try_from(size).map_err(corrupt)?;
     *declared_size = Some(size);
+    if codec == CODEC_CHUNKS {
+        stored = conn
+            .query_row(
+                "SELECT COALESCE(SUM(length(content)), 0) FROM chunks WHERE hash IN
+                     (SELECT chunk_hash FROM blob_chunks WHERE blob_hash = ?1)",
+                [hash.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(database)?;
+    }
     if size > max_bytes || stored > max_bytes + 1024 * 1024 {
         return Err(budget(
             "blob exceeds logical or stored-byte verification budget",
         ));
     }
     let storage = StorageRepresentation {
-        representation: "sqlite_blob_row",
+        representation: if codec == CODEC_CHUNKS {
+            "sqlite_chunks"
+        } else {
+            "sqlite_blob_row"
+        },
         codec: match codec {
             0 => "none",
             1 => "zstd",
+            CODEC_CHUNKS => "chunks",
             _ => "unknown",
         },
         codec_id: Some(codec),
         stored_bytes: stored,
     };
-    let blob = conn
-        .blob_open(MAIN_DB, "blobs", "content", rowid, true)
-        .map_err(database)?;
-    let mut reader = decode_reader(blob, codec)?;
+    let mut reader = if codec == CODEC_CHUNKS {
+        let chunks = read_mapping(conn, hash).map_err(corrupt)?;
+        LogicalReader {
+            reader: Box::new(ChunkReader::new(chunks, |chunk| {
+                read_chunk_row(conn, chunk)
+            })),
+            storage_failed: Rc::new(Cell::new(false)),
+        }
+    } else {
+        let blob = conn
+            .blob_open(MAIN_DB, "blobs", "content", rowid, true)
+            .map_err(database)?;
+        decode_reader(blob, codec)?
+    };
     let mut digest = blake3::Hasher::new();
     let mut sha = sha2::Sha256::new();
     let mut count = 0u64;

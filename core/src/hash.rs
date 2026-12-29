@@ -93,6 +93,22 @@ impl<'de> serde::Deserialize<'de> for Hash {
     }
 }
 
+/// [`hash_bytes`] of everything `reader` yields, and how many bytes that was,
+/// without holding it in memory.
+pub fn hash_reader(reader: &mut dyn std::io::Read) -> std::io::Result<(Hash, u64)> {
+    let mut hasher = blake3::Hasher::new();
+    let mut buffer = vec![0; 1024 * 1024];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => hasher.update(&buffer[..read]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+    }
+    Ok((Hash(hasher.finalize().to_hex().to_string()), hasher.count()))
+}
+
 /// Hash arbitrary bytes using BLAKE3
 pub fn hash_bytes(data: &[u8]) -> Hash {
     let hash = blake3::hash(data);

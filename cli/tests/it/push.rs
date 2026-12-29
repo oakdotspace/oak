@@ -589,6 +589,9 @@ async fn push_rejects_corrupt_large_blob_before_chunk_probe_or_upload() {
         rusqlite::params![vec![b'b'; size], blob_hash.as_str()],
     )
     .unwrap();
+    // Stored whole, as versions before 0.141 did.
+    conn.execute_batch("DELETE FROM blob_chunks; DELETE FROM chunks;")
+        .unwrap();
     drop(conn);
 
     let server = MockServer::start().await;

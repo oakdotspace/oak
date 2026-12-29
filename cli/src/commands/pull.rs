@@ -104,6 +104,89 @@ const MAX_CONCURRENT_BATCHES: usize = 24;
 const DOWNLOAD_PAGE_HASHES: usize = 10_000;
 const DOWNLOAD_PAGES_AT_ONCE: usize = 4;
 
+/// Bytes to ask the server for in the first round, while it isn't known
+/// whether it answers with URLs or with the content itself.
+const FIRST_ROUND_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Bytes in each later round when it answers with URLs, few enough that a slow
+/// connection fetches them all before the URLs expire.
+const URL_ROUND_BYTES: u64 = 512 * 1024 * 1024;
+
+/// What is left of a download, handed out in rounds: each is asked for only
+/// once the one before it is stored, so a download of any size neither
+/// outlives its URLs nor has to fit in memory.
+pub(crate) struct DownloadRounds<'a> {
+    left: &'a [String],
+    sizes: &'a std::collections::HashMap<String, u32>,
+    limit: u64,
+}
+
+impl<'a> DownloadRounds<'a> {
+    pub(crate) fn new(
+        hashes: &'a [String],
+        sizes: &'a std::collections::HashMap<String, u32>,
+    ) -> Self {
+        Self {
+            left: hashes,
+            sizes,
+            limit: FIRST_ROUND_BYTES,
+        }
+    }
+
+    /// The next hashes to ask for: at least one, whatever its size.
+    pub(crate) fn next_round(&mut self) -> Option<&'a [String]> {
+        let mut bytes = 0;
+        let fits = self
+            .left
+            .iter()
+            .take_while(|hash| {
+                bytes += u64::from(*self.sizes.get(*hash).unwrap_or(&0));
+                bytes <= self.limit
+            })
+            .count();
+        let (round, left) = self.left.split_at(fits.max(1).min(self.left.len()));
+        self.left = left;
+        (!round.is_empty()).then_some(round)
+    }
+
+    /// Size later rounds by whether this one's answer carried content.
+    pub(crate) fn answered(&mut self, with_content: bool) {
+        self.limit = if with_content {
+            FIRST_ROUND_BYTES
+        } else {
+            URL_ROUND_BYTES
+        };
+    }
+}
+
+#[cfg(test)]
+mod download_round_tests {
+    use super::*;
+
+    #[test]
+    fn rounds_cover_everything_in_order_within_their_limit() {
+        let names = |count: usize| (0..count).map(|i| i.to_string()).collect::<Vec<_>>();
+        let hashes = names(10);
+        let chunk = (FIRST_ROUND_BYTES / 4) as u32;
+        let mut sizes: std::collections::HashMap<String, u32> =
+            hashes.iter().map(|hash| (hash.clone(), chunk)).collect();
+
+        let mut rounds = DownloadRounds::new(&hashes, &sizes);
+        assert_eq!(rounds.next_round().unwrap(), &hashes[..4]);
+        rounds.answered(true);
+        assert_eq!(rounds.next_round().unwrap(), &hashes[4..8]);
+        rounds.answered(false);
+        assert_eq!(rounds.next_round().unwrap(), &hashes[8..]);
+        assert!(rounds.next_round().is_none());
+
+        // One larger than a round still goes, alone.
+        sizes.insert("0".into(), u32::MAX);
+        let mut rounds = DownloadRounds::new(&hashes, &sizes);
+        assert_eq!(rounds.next_round().unwrap(), &hashes[..1]);
+        assert_eq!(rounds.next_round().unwrap(), &hashes[1..5]);
+    }
+}
+
 /// A decoded chunk batch: `(hash, bytes)` pairs.
 pub(crate) type ChunkBatch = Vec<(String, Vec<u8>)>;
 
@@ -677,82 +760,8 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
     let mut bytes_since_flush: u64 = 0;
 
     if !all_missing_hashes.is_empty() {
-        // Other commands may write to this checkout's database while this one
-        // waits for the server.
-        bulk.pause()?;
-        let mut dl_result = ChunkDownloadResponse {
-            chunks: Vec::new(),
-            batch_url: None,
-            restricted: Vec::new(),
-            pack_ranges: Vec::new(),
-            pack_batch_url: None,
-        };
-        // The pages are independent, and each is a wait on the server.
-        let pages: Vec<_> = all_missing_hashes
-            .chunks(DOWNLOAD_PAGE_HASHES)
-            .map(|page| {
-                let request = with_auth(
-                    client
-                        .post(format!("{remote}/api/{owner}/{name}/chunks/download"))
-                        .json(&serde_json::json!({
-                            "hashes": page,
-                            "chunk_batch_protocol": oak_core::protocol::CHUNK_BATCH_PROTOCOL,
-                            "pack_ranges": oak_core::protocol::PACK_RANGES_PROTOCOL,
-                        })),
-                    api_key,
-                );
-                async move {
-                    let dl_resp = crate::http::send_idempotent_with_retry_until(
-                        request,
-                        "chunk download metadata",
-                        tokio::time::Instant::now() + std::time::Duration::from_secs(60),
-                    )
-                    .await?;
-                    if !dl_resp.status().is_success() {
-                        return Err(OakError::Server(format!(
-                            "Failed to get chunk download info: {}",
-                            crate::http::error_text(dl_resp).await
-                        )));
-                    }
-                    dl_resp
-                        .json::<ChunkDownloadResponse>()
-                        .await
-                        .map_err(|e| OakError::Http(e.to_string()))
-                }
-            })
-            .collect();
-        let pages: Vec<ChunkDownloadResponse> = {
-            use futures_util::stream::{StreamExt, TryStreamExt};
-            futures_util::stream::iter(pages)
-                .buffered(DOWNLOAD_PAGES_AT_ONCE)
-                .try_collect()
-                .await?
-        };
-        for page in pages {
-            if dl_result.batch_url.is_none() {
-                dl_result.batch_url = page.batch_url;
-            }
-            if dl_result.pack_batch_url.is_none() {
-                dl_result.pack_batch_url = page.pack_batch_url;
-            }
-            dl_result.chunks.extend(page.chunks);
-            dl_result.restricted.extend(page.restricted);
-            dl_result.pack_ranges.extend(page.pack_ranges);
-        }
-
-        let total_bytes: u64 = dl_result
-            .chunks
-            .iter()
-            .map(|c| c.hash.as_str())
-            .chain(
-                dl_result
-                    .pack_ranges
-                    .iter()
-                    .flat_map(|range| range.files.iter().map(|file| file.hash.as_str())),
-            )
-            .map(|hash| *all_missing_sizes.get(hash).unwrap_or(&0) as u64)
-            .sum();
-
+        let all_missing_sizes = Arc::new(all_missing_sizes);
+        let total_bytes: u64 = all_missing_sizes.values().copied().map(u64::from).sum();
         let pb = indicatif::ProgressBar::new(total_bytes);
         pb.set_style(
             indicatif::ProgressStyle::default_bar()
@@ -769,357 +778,431 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
         // connection instead of being multiplexed (and throttled) onto one
         // shared HTTP/2 connection — see `download_client`.
         let dl_client = download_client(concurrency);
-        let mut join_set: JoinSet<Result<(Vec<Arrived>, tokio::sync::OwnedSemaphorePermit)>> =
-            JoinSet::new();
-        let chunk_count = dl_result.chunks.len();
-        let inline_count = dl_result
-            .chunks
-            .iter()
-            .filter(|c| c.content.is_some())
-            .count();
-
-        // When the server advertises a batch endpoint (chunk CDN configured),
-        // route small chunks through it: one request per `BATCH_DOWNLOAD_SIZE`
-        // chunks instead of one cold ~per-request-latency GET each. Large CDC
-        // chunks keep their own cache-fronted GET (the RTT amortizes over MBs).
-        let batch_url = dl_result.batch_url.clone();
-        let all_missing_sizes = Arc::new(all_missing_sizes);
-        let mut batch_hashes: Vec<String> = Vec::new();
-        // Per-chunk single-GET URLs for the hashes routed to the batch, kept so
-        // a failed batch request can fall back to fetching them individually.
-        let mut batch_urls: std::collections::HashMap<String, String> =
-            std::collections::HashMap::new();
-
-        output::vlog(&format!(
-            "pull: downloading {chunk_count} chunk(s) ({inline_count} inline), concurrency={concurrency}, batch_endpoint={}",
-            batch_url.is_some()
-        ));
-
-        // Files the server keeps packed together come down a range at a
-        // time, each range cut into its files (`pack_ranges`).
         let arrivals = Arc::new(Arrivals {
             files: whole_files,
             early: early.cloned(),
         });
-        let mut range_set: JoinSet<Result<(Vec<Arrived>, u64, tokio::sync::OwnedSemaphorePermit)>> =
-            JoinSet::new();
-        if !dl_result.pack_ranges.is_empty() {
+        let mut rounds = DownloadRounds::new(&all_missing_hashes, &all_missing_sizes);
+        while let Some(round) = rounds.next_round() {
+            // Other commands may write to this checkout's database while this one
+            // waits for the server.
+            bulk.pause()?;
+            let mut dl_result = ChunkDownloadResponse {
+                chunks: Vec::new(),
+                batch_url: None,
+                restricted: Vec::new(),
+                pack_ranges: Vec::new(),
+                pack_batch_url: None,
+            };
+            // The pages are independent, and each is a wait on the server.
+            let pages: Vec<_> = round
+                .chunks(DOWNLOAD_PAGE_HASHES)
+                .map(|page| {
+                    let request = with_auth(
+                        client
+                            .post(format!("{remote}/api/{owner}/{name}/chunks/download"))
+                            .json(&serde_json::json!({
+                                "hashes": page,
+                                "chunk_batch_protocol": oak_core::protocol::CHUNK_BATCH_PROTOCOL,
+                                "pack_ranges": oak_core::protocol::PACK_RANGES_PROTOCOL,
+                            })),
+                        api_key,
+                    );
+                    async move {
+                        let dl_resp = crate::http::send_idempotent_with_retry_until(
+                            request,
+                            "chunk download metadata",
+                            tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+                        )
+                        .await?;
+                        if !dl_resp.status().is_success() {
+                            return Err(OakError::Server(format!(
+                                "Failed to get chunk download info: {}",
+                                crate::http::error_text(dl_resp).await
+                            )));
+                        }
+                        dl_resp
+                            .json::<ChunkDownloadResponse>()
+                            .await
+                            .map_err(|e| OakError::Http(e.to_string()))
+                    }
+                })
+                .collect();
+            let pages: Vec<ChunkDownloadResponse> = {
+                use futures_util::stream::{StreamExt, TryStreamExt};
+                futures_util::stream::iter(pages)
+                    .buffered(DOWNLOAD_PAGES_AT_ONCE)
+                    .try_collect()
+                    .await?
+            };
+            for page in pages {
+                if dl_result.batch_url.is_none() {
+                    dl_result.batch_url = page.batch_url;
+                }
+                if dl_result.pack_batch_url.is_none() {
+                    dl_result.pack_batch_url = page.pack_batch_url;
+                }
+                dl_result.chunks.extend(page.chunks);
+                dl_result.restricted.extend(page.restricted);
+                dl_result.pack_ranges.extend(page.pack_ranges);
+            }
+
+            let mut join_set: JoinSet<Result<(Vec<Arrived>, tokio::sync::OwnedSemaphorePermit)>> =
+                JoinSet::new();
+            let chunk_count = dl_result.chunks.len();
+            let inline_count = dl_result
+                .chunks
+                .iter()
+                .filter(|c| {
+                    c.content
+                        .as_ref()
+                        .is_some_and(|content| !content.is_empty())
+                })
+                .count();
+            rounds.answered(inline_count > 0);
+
+            // When the server advertises a batch endpoint (chunk CDN configured),
+            // route small chunks through it: one request per `BATCH_DOWNLOAD_SIZE`
+            // chunks instead of one cold ~per-request-latency GET each. Large CDC
+            // chunks keep their own cache-fronted GET (the RTT amortizes over MBs).
+            let batch_url = dl_result.batch_url.clone();
+            let mut batch_hashes: Vec<String> = Vec::new();
+            // Per-chunk single-GET URLs for the hashes routed to the batch, kept so
+            // a failed batch request can fall back to fetching them individually.
+            let mut batch_urls: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+
             output::vlog(&format!(
-                "pull: {} packed file(s) in {} range(s)",
-                dl_result
-                    .pack_ranges
-                    .iter()
-                    .map(|range| range.files.len())
-                    .sum::<usize>(),
-                dl_result.pack_ranges.len()
-            ));
-        }
-        let pack_batch_url = dl_result.pack_batch_url.take().map(Arc::<str>::from);
-        let range_client = crate::pack_ranges::client_for(
-            &dl_result.pack_ranges,
-            pack_batch_url.as_deref(),
-            remote,
-            &dl_client,
-        );
-        let groups = crate::pack_ranges::plan(
-            std::mem::take(&mut dl_result.pack_ranges),
-            pack_batch_url.as_deref(),
-        );
-        for group in groups {
-            let client = range_client.clone();
-            let sem = semaphore.clone();
-            let batch_url = pack_batch_url.clone();
-            let arrivals = arrivals.clone();
-            let sizes = all_missing_sizes.clone();
-            range_set.spawn(async move {
-                // Kept until the files are stored, like a batch's.
-                let permit = sem
-                    .acquire_owned()
-                    .await
-                    .map_err(|e| OakError::Http(e.to_string()))?;
-                let files =
-                    crate::pack_ranges::fetch_group(&client, group, batch_url.as_deref()).await?;
-                let bytes = files
-                    .iter()
-                    .map(|(hash, _)| u64::from(*sizes.get(hash).unwrap_or(&0)))
-                    .sum();
-                Ok((arrivals.check_all(files).await?, bytes, permit))
-            });
-        }
+            "pull: downloading {chunk_count} chunk(s) ({inline_count} inline), concurrency={concurrency}, batch_endpoint={}",
+            batch_url.is_some()
+        ));
 
-        bulk.resume()?;
-        for chunk_info in dl_result.chunks {
-            let chunk_size = *all_missing_sizes.get(&chunk_info.hash).unwrap_or(&0) as u64;
-
-            if let Some(content) = chunk_info.content {
-                // R2 chunks may be stored zstd-compressed; decoding (raw passes
-                // through) is part of checking them.
-                let arrived = arrivals.check(chunk_info.hash, content)?;
-                bytes_since_flush += store_arrived(repo, vec![arrived])?;
-                pb.inc(chunk_size);
-                if bytes_since_flush >= BULK_FLUSH_BYTES {
-                    bulk.flush()?;
-                    bytes_since_flush = 0;
-                }
-            } else if batch_url.is_some() && chunk_size < SMALL_CHUNK_THRESHOLD {
-                // Keep the chunk's own GET URL for the per-chunk fallback path.
-                if let Some(durl) = chunk_info.download_url {
-                    batch_urls.insert(chunk_info.hash.clone(), durl);
-                }
-                batch_hashes.push(chunk_info.hash);
-            } else if let Some(download_url) = chunk_info.download_url {
-                let client = dl_client.clone();
-                let pb = pb.clone();
+            // Files the server keeps packed together come down a range at a
+            // time, each range cut into its files (`pack_ranges`).
+            let mut range_set: JoinSet<
+                Result<(Vec<Arrived>, u64, tokio::sync::OwnedSemaphorePermit)>,
+            > = JoinSet::new();
+            if !dl_result.pack_ranges.is_empty() {
+                output::vlog(&format!(
+                    "pull: {} packed file(s) in {} range(s)",
+                    dl_result
+                        .pack_ranges
+                        .iter()
+                        .map(|range| range.files.len())
+                        .sum::<usize>(),
+                    dl_result.pack_ranges.len()
+                ));
+            }
+            let pack_batch_url = dl_result.pack_batch_url.take().map(Arc::<str>::from);
+            let range_client = crate::pack_ranges::client_for(
+                &dl_result.pack_ranges,
+                pack_batch_url.as_deref(),
+                remote,
+                &dl_client,
+            );
+            let groups = crate::pack_ranges::plan(
+                std::mem::take(&mut dl_result.pack_ranges),
+                pack_batch_url.as_deref(),
+            );
+            for group in groups {
+                let client = range_client.clone();
                 let sem = semaphore.clone();
-                let hash = chunk_info.hash;
+                let batch_url = pack_batch_url.clone();
                 let arrivals = arrivals.clone();
-
-                join_set.spawn(async move {
+                let sizes = all_missing_sizes.clone();
+                range_set.spawn(async move {
+                    // Kept until the files are stored, like a batch's.
                     let permit = sem
                         .acquire_owned()
                         .await
                         .map_err(|e| OakError::Http(e.to_string()))?;
-
-                    let t_chunk = std::time::Instant::now();
-                    let chunk_resp = client
-                        .get(&download_url)
-                        .send()
-                        .await
-                        .map_err(|e| OakError::Http(e.to_string()))?;
-
-                    if !chunk_resp.status().is_success() {
-                        return Err(OakError::Server(format!(
-                            "Failed to download chunk from R2: {}",
-                            crate::http::error_text(chunk_resp).await
-                        )));
-                    }
-
-                    // The CDN sets cf-cache-status (HIT/MISS/…) — surfacing it
-                    // tells us whether a slow clone is paying cold edge→R2
-                    // fetches per chunk (the case the batch endpoint fixes).
-                    let cache_status = chunk_resp
-                        .headers()
-                        .get("cf-cache-status")
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("-")
-                        .to_string();
-                    let chunk_bytes = crate::http::bytes_capped(
-                        chunk_resp,
-                        crate::http::chunk_download_cap(chunk_size),
-                        "chunk",
-                    )
-                    .await?;
-                    let dt = t_chunk.elapsed().as_secs_f64();
-                    output::vlog(&format!(
-                        "pull: chunk {} ({} B) cf-cache={} in {:.3}s ({:.0} KiB/s)",
-                        &hash[..hash.len().min(8)],
-                        chunk_bytes.len(),
-                        cache_status,
-                        dt,
-                        (chunk_bytes.len() as f64 / 1024.0) / dt.max(0.001),
-                    ));
-                    pb.inc(chunk_size);
-                    Ok((arrivals.check_all(vec![(hash, chunk_bytes)]).await?, permit))
+                    let files =
+                        crate::pack_ranges::fetch_group(&client, group, batch_url.as_deref())
+                            .await?;
+                    let bytes = files
+                        .iter()
+                        .map(|(hash, _)| u64::from(*sizes.get(hash).unwrap_or(&0)))
+                        .sum();
+                    Ok((arrivals.check_all(files).await?, bytes, permit))
                 });
-            } else {
-                pb.finish_and_clear();
-                return Err(OakError::Server(format!(
-                    "No download URL or content for chunk: {}",
-                    chunk_info.hash
-                )));
             }
-        }
 
-        bulk.pause()?;
+            bulk.resume()?;
+            for chunk_info in dl_result.chunks {
+                let chunk_size = *all_missing_sizes.get(&chunk_info.hash).unwrap_or(&0) as u64;
 
-        // Spawn the small-chunk batch requests now, BEFORE draining the
-        // per-chunk GETs: the two pipelines are independent (disjoint chunk
-        // sets, separate semaphores), and running them as sequential phases
-        // added the whole batch phase — connection setup to the CDN host
-        // included — onto the tail of the slowest per-chunk GET.
-        // Each batch keeps its permit until it is stored, so when the local
-        // store is the slower side, no more than that many wait in memory.
-        let mut batch_set: JoinSet<Result<(Vec<Arrived>, tokio::sync::OwnedSemaphorePermit)>> =
-            JoinSet::new();
-        if let Some(batch_url) = batch_url {
-            if !batch_hashes.is_empty() {
-                output::vlog(&format!(
-                    "pull: batching {} small chunk(s), {} per request",
-                    batch_hashes.len(),
-                    BATCH_DOWNLOAD_SIZE
-                ));
-                // Small files make a batch of a few hundred KB, so a handful at
-                // once leaves most of the link idle between round trips.
-                let batch_sem = Arc::new(Semaphore::new(concurrency.min(MAX_CONCURRENT_BATCHES)));
-                let batch_urls = Arc::new(batch_urls);
-                for group in batch_hashes.chunks(BATCH_DOWNLOAD_SIZE) {
-                    let group: Vec<String> = group.to_vec();
+                if let Some(content) = chunk_info.content {
+                    // R2 chunks may be stored zstd-compressed; decoding (raw passes
+                    // through) is part of checking them.
+                    let arrived = arrivals.check(chunk_info.hash, content)?;
+                    bytes_since_flush += store_arrived(repo, vec![arrived])?;
+                    pb.inc(chunk_size);
+                    if bytes_since_flush >= BULK_FLUSH_BYTES {
+                        bulk.flush()?;
+                        bytes_since_flush = 0;
+                    }
+                } else if batch_url.is_some() && chunk_size < SMALL_CHUNK_THRESHOLD {
+                    // Keep the chunk's own GET URL for the per-chunk fallback path.
+                    if let Some(durl) = chunk_info.download_url {
+                        batch_urls.insert(chunk_info.hash.clone(), durl);
+                    }
+                    batch_hashes.push(chunk_info.hash);
+                } else if let Some(download_url) = chunk_info.download_url {
                     let client = dl_client.clone();
                     let pb = pb.clone();
-                    let sem = batch_sem.clone();
-                    let url = batch_url.clone();
-                    let sizes = all_missing_sizes.clone();
-                    let urls = batch_urls.clone();
+                    let sem = semaphore.clone();
+                    let hash = chunk_info.hash;
                     let arrivals = arrivals.clone();
-                    batch_set.spawn(async move {
+
+                    join_set.spawn(async move {
                         let permit = sem
                             .acquire_owned()
                             .await
                             .map_err(|e| OakError::Http(e.to_string()))?;
-                        // The Worker authorizes on capability tokens, no API
-                        // key: per-chunk tokens in the body when every chunk's
-                        // own URL carries one, else the batch URL's `?t=`.
-                        let t = std::time::Instant::now();
-                        let body = chunk_batch_body(&group, &urls);
-                        let batch_result = async {
-                            let resp = client
-                                .post(&url)
-                                .json(&body)
-                                .send()
-                                .await
-                                .map_err(|e| OakError::Http(e.to_string()))?;
-                            if !resp.status().is_success() {
-                                return Err(OakError::Server(format!(
-                                    "Failed to download chunk batch: {}",
-                                    crate::http::error_text(resp).await
-                                )));
-                            }
-                            // Each frame: two length prefixes, the hash, the data.
-                            let cap = group
-                                .iter()
-                                .map(|h| {
-                                    crate::http::chunk_download_cap(u64::from(
-                                        *sizes.get(h).unwrap_or(&0),
-                                    )) + 8
-                                        + h.len() as u64
-                                })
-                                .sum();
-                            let body = crate::http::bytes_capped(resp, cap, "chunk batch").await?;
-                            decode_chunk_batch(&body)
-                        }
-                        .await;
 
-                        // The batch endpoint can return HTTP 200 with only a
-                        // SUBSET of the requested hashes: each chunk is one R2
-                        // read inside the Worker, and a read that throws or
-                        // transiently fails is silently omitted from the framed
-                        // body (the Worker tolerates it by design). A whole-batch
-                        // failure (e.g. the CDN Worker threw — Cloudflare error
-                        // 1101) yields no chunks at all. Either way, recover every
-                        // hash the batch didn't return via its own cache-fronted
-                        // single-chunk GET — the same path the Worker serves one
-                        // R2 read at a time. Without this, omitted chunks slip
-                        // through to blob reassembly and surface as the misleading
-                        // "Missing chunk after download".
-                        let mut decoded = match batch_result {
-                            Ok(decoded) => {
-                                output::vlog(&format!(
-                                    "pull: batch of {} chunk(s) -> {} returned in {:.3}s",
-                                    group.len(),
-                                    decoded.len(),
-                                    t.elapsed().as_secs_f64(),
-                                ));
-                                decoded
-                            }
-                            Err(e) => {
-                                output::vlog(&format!(
-                                    "pull: batch of {} chunk(s) failed ({e}); \
-                                     falling back to per-chunk GETs",
-                                    group.len(),
-                                ));
-                                ChunkBatch::new()
-                            }
-                        };
+                        let t_chunk = std::time::Instant::now();
+                        let chunk_resp = client
+                            .get(&download_url)
+                            .send()
+                            .await
+                            .map_err(|e| OakError::Http(e.to_string()))?;
 
-                        // Account progress for what the batch actually delivered,
-                        // then refetch the rest one GET at a time.
-                        let got: std::collections::HashSet<&str> =
-                            decoded.iter().map(|(h, _)| h.as_str()).collect();
-                        pb.inc(
-                            group
-                                .iter()
-                                .filter(|h| got.contains(h.as_str()))
-                                .map(|h| *sizes.get(h).unwrap_or(&0) as u64)
-                                .sum::<u64>(),
-                        );
-                        let missing: Vec<&String> =
-                            group.iter().filter(|h| !got.contains(h.as_str())).collect();
-                        if !missing.is_empty() {
-                            output::vlog(&format!(
-                                "pull: batch omitted {} of {} chunk(s); \
-                                 recovering via per-chunk GETs",
-                                missing.len(),
-                                group.len(),
-                            ));
-                            for hash in missing {
-                                let Some(durl) = urls.get(hash) else {
-                                    output::vlog(&format!(
-                                        "pull: no single-chunk URL for {}, skipping",
-                                        &hash[..hash.len().min(8)]
-                                    ));
-                                    continue;
-                                };
-                                match fetch_chunk_via_url(&client, durl).await {
-                                    Ok(bytes) => {
-                                        pb.inc(*sizes.get(hash).unwrap_or(&0) as u64);
-                                        decoded.push((hash.clone(), bytes));
-                                    }
-                                    Err(e) => output::vlog(&format!(
-                                        "pull: fallback GET for {} failed: {e}",
-                                        &hash[..hash.len().min(8)]
-                                    )),
-                                }
-                            }
+                        if !chunk_resp.status().is_success() {
+                            return Err(OakError::Server(format!(
+                                "Failed to download chunk from R2: {}",
+                                crate::http::error_text(chunk_resp).await
+                            )));
                         }
-                        Ok((arrivals.check_all(decoded).await?, permit))
+
+                        // The CDN sets cf-cache-status (HIT/MISS/…) — surfacing it
+                        // tells us whether a slow clone is paying cold edge→R2
+                        // fetches per chunk (the case the batch endpoint fixes).
+                        let cache_status = chunk_resp
+                            .headers()
+                            .get("cf-cache-status")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("-")
+                            .to_string();
+                        let chunk_bytes = crate::http::bytes_capped(
+                            chunk_resp,
+                            crate::http::chunk_download_cap(chunk_size),
+                            "chunk",
+                        )
+                        .await?;
+                        let dt = t_chunk.elapsed().as_secs_f64();
+                        output::vlog(&format!(
+                            "pull: chunk {} ({} B) cf-cache={} in {:.3}s ({:.0} KiB/s)",
+                            &hash[..hash.len().min(8)],
+                            chunk_bytes.len(),
+                            cache_status,
+                            dt,
+                            (chunk_bytes.len() as f64 / 1024.0) / dt.max(0.001),
+                        ));
+                        pb.inc(chunk_size);
+                        Ok((arrivals.check_all(vec![(hash, chunk_bytes)]).await?, permit))
                     });
+                } else {
+                    pb.finish_and_clear();
+                    return Err(OakError::Server(format!(
+                        "No download URL or content for chunk: {}",
+                        chunk_info.hash
+                    )));
                 }
             }
-        }
 
-        // Drain both pipelines concurrently, storing each chunk as it
-        // lands, in a batch of its own. Stores stay on this task (SQLite is
-        // single-writer here).
-        // `tokio::join!` waits for BOTH drains even when one errors — the
-        // errors are checked afterwards so no spawned task is left running
-        // against a rolled-back transaction.
-        let store_batch = |arrived: Vec<Arrived>| -> Result<()> {
+            bulk.pause()?;
+
+            // Spawn the small-chunk batch requests now, BEFORE draining the
+            // per-chunk GETs: the two pipelines are independent (disjoint chunk
+            // sets, separate semaphores), and running them as sequential phases
+            // added the whole batch phase — connection setup to the CDN host
+            // included — onto the tail of the slowest per-chunk GET.
+            // Each batch keeps its permit until it is stored, so when the local
+            // store is the slower side, no more than that many wait in memory.
+            let mut batch_set: JoinSet<Result<(Vec<Arrived>, tokio::sync::OwnedSemaphorePermit)>> =
+                JoinSet::new();
+            if let Some(batch_url) = batch_url {
+                if !batch_hashes.is_empty() {
+                    output::vlog(&format!(
+                        "pull: batching {} small chunk(s), {} per request",
+                        batch_hashes.len(),
+                        BATCH_DOWNLOAD_SIZE
+                    ));
+                    // Small files make a batch of a few hundred KB, so a handful at
+                    // once leaves most of the link idle between round trips.
+                    let batch_sem =
+                        Arc::new(Semaphore::new(concurrency.min(MAX_CONCURRENT_BATCHES)));
+                    let batch_urls = Arc::new(batch_urls);
+                    for group in batch_hashes.chunks(BATCH_DOWNLOAD_SIZE) {
+                        let group: Vec<String> = group.to_vec();
+                        let client = dl_client.clone();
+                        let pb = pb.clone();
+                        let sem = batch_sem.clone();
+                        let url = batch_url.clone();
+                        let sizes = all_missing_sizes.clone();
+                        let urls = batch_urls.clone();
+                        let arrivals = arrivals.clone();
+                        batch_set.spawn(async move {
+                            let permit = sem
+                                .acquire_owned()
+                                .await
+                                .map_err(|e| OakError::Http(e.to_string()))?;
+                            // The Worker authorizes on capability tokens, no API
+                            // key: per-chunk tokens in the body when every chunk's
+                            // own URL carries one, else the batch URL's `?t=`.
+                            let t = std::time::Instant::now();
+                            let body = chunk_batch_body(&group, &urls);
+                            let batch_result = async {
+                                let resp = client
+                                    .post(&url)
+                                    .json(&body)
+                                    .send()
+                                    .await
+                                    .map_err(|e| OakError::Http(e.to_string()))?;
+                                if !resp.status().is_success() {
+                                    return Err(OakError::Server(format!(
+                                        "Failed to download chunk batch: {}",
+                                        crate::http::error_text(resp).await
+                                    )));
+                                }
+                                // Each frame: two length prefixes, the hash, the data.
+                                let cap = group
+                                    .iter()
+                                    .map(|h| {
+                                        crate::http::chunk_download_cap(u64::from(
+                                            *sizes.get(h).unwrap_or(&0),
+                                        )) + 8
+                                            + h.len() as u64
+                                    })
+                                    .sum();
+                                let body =
+                                    crate::http::bytes_capped(resp, cap, "chunk batch").await?;
+                                decode_chunk_batch(&body)
+                            }
+                            .await;
+
+                            // The batch endpoint can return HTTP 200 with only a
+                            // SUBSET of the requested hashes: each chunk is one R2
+                            // read inside the Worker, and a read that throws or
+                            // transiently fails is silently omitted from the framed
+                            // body (the Worker tolerates it by design). A whole-batch
+                            // failure (e.g. the CDN Worker threw — Cloudflare error
+                            // 1101) yields no chunks at all. Either way, recover every
+                            // hash the batch didn't return via its own cache-fronted
+                            // single-chunk GET — the same path the Worker serves one
+                            // R2 read at a time. Without this, omitted chunks slip
+                            // through to blob reassembly and surface as the misleading
+                            // "Missing chunk after download".
+                            let mut decoded = match batch_result {
+                                Ok(decoded) => {
+                                    output::vlog(&format!(
+                                        "pull: batch of {} chunk(s) -> {} returned in {:.3}s",
+                                        group.len(),
+                                        decoded.len(),
+                                        t.elapsed().as_secs_f64(),
+                                    ));
+                                    decoded
+                                }
+                                Err(e) => {
+                                    output::vlog(&format!(
+                                        "pull: batch of {} chunk(s) failed ({e}); \
+                                     falling back to per-chunk GETs",
+                                        group.len(),
+                                    ));
+                                    ChunkBatch::new()
+                                }
+                            };
+
+                            // Account progress for what the batch actually delivered,
+                            // then refetch the rest one GET at a time.
+                            let got: std::collections::HashSet<&str> =
+                                decoded.iter().map(|(h, _)| h.as_str()).collect();
+                            pb.inc(
+                                group
+                                    .iter()
+                                    .filter(|h| got.contains(h.as_str()))
+                                    .map(|h| *sizes.get(h).unwrap_or(&0) as u64)
+                                    .sum::<u64>(),
+                            );
+                            let missing: Vec<&String> =
+                                group.iter().filter(|h| !got.contains(h.as_str())).collect();
+                            if !missing.is_empty() {
+                                output::vlog(&format!(
+                                    "pull: batch omitted {} of {} chunk(s); \
+                                 recovering via per-chunk GETs",
+                                    missing.len(),
+                                    group.len(),
+                                ));
+                                for hash in missing {
+                                    let Some(durl) = urls.get(hash) else {
+                                        output::vlog(&format!(
+                                            "pull: no single-chunk URL for {}, skipping",
+                                            &hash[..hash.len().min(8)]
+                                        ));
+                                        continue;
+                                    };
+                                    match fetch_chunk_via_url(&client, durl).await {
+                                        Ok(bytes) => {
+                                            pb.inc(*sizes.get(hash).unwrap_or(&0) as u64);
+                                            decoded.push((hash.clone(), bytes));
+                                        }
+                                        Err(e) => output::vlog(&format!(
+                                            "pull: fallback GET for {} failed: {e}",
+                                            &hash[..hash.len().min(8)]
+                                        )),
+                                    }
+                                }
+                            }
+                            Ok((arrivals.check_all(decoded).await?, permit))
+                        });
+                    }
+                }
+            }
+
+            // Drain both pipelines concurrently, storing each chunk as it
+            // lands, in a batch of its own. Stores stay on this task (SQLite is
+            // single-writer here).
+            // `tokio::join!` waits for BOTH drains even when one errors — the
+            // errors are checked afterwards so no spawned task is left running
+            // against a rolled-back transaction.
+            let store_batch = |arrived: Vec<Arrived>| -> Result<()> {
+                bulk.resume()?;
+                store_arrived(repo, arrived)?;
+                bulk.pause()
+            };
+            let drain_large = async {
+                while let Some(result) = join_set.join_next().await {
+                    let (arrived, _permit) = result
+                        .map_err(|e| OakError::Http(format!("Download task panicked: {e}")))??;
+                    store_batch(arrived)?;
+                }
+                Ok::<(), OakError>(())
+            };
+            let drain_batches = async {
+                while let Some(res) = batch_set.join_next().await {
+                    let (arrived, _permit) =
+                        res.map_err(|e| OakError::Http(format!("Batch task panicked: {e}")))??;
+                    store_batch(arrived)?;
+                }
+                Ok::<(), OakError>(())
+            };
+            let drain_ranges = async {
+                while let Some(res) = range_set.join_next().await {
+                    let (arrived, bytes, _permit) =
+                        res.map_err(|e| OakError::Http(format!("Range task panicked: {e}")))??;
+                    pb.inc(bytes);
+                    store_batch(arrived)?;
+                }
+                Ok::<(), OakError>(())
+            };
+            let (large_res, batch_res, range_res) =
+                tokio::join!(drain_large, drain_batches, drain_ranges);
+            large_res?;
+            batch_res?;
+            range_res?;
             bulk.resume()?;
-            store_arrived(repo, arrived)?;
-            bulk.pause()
-        };
-        let drain_large = async {
-            while let Some(result) = join_set.join_next().await {
-                let (arrived, _permit) = result
-                    .map_err(|e| OakError::Http(format!("Download task panicked: {e}")))??;
-                store_batch(arrived)?;
-            }
-            Ok::<(), OakError>(())
-        };
-        let drain_batches = async {
-            while let Some(res) = batch_set.join_next().await {
-                let (arrived, _permit) =
-                    res.map_err(|e| OakError::Http(format!("Batch task panicked: {e}")))??;
-                store_batch(arrived)?;
-            }
-            Ok::<(), OakError>(())
-        };
-        let drain_ranges = async {
-            while let Some(res) = range_set.join_next().await {
-                let (arrived, bytes, _permit) =
-                    res.map_err(|e| OakError::Http(format!("Range task panicked: {e}")))??;
-                pb.inc(bytes);
-                store_batch(arrived)?;
-            }
-            Ok::<(), OakError>(())
-        };
-        let (large_res, batch_res, range_res) =
-            tokio::join!(drain_large, drain_batches, drain_ranges);
-        large_res?;
-        batch_res?;
-        range_res?;
-        bulk.resume()?;
-        bytes_since_flush = 0;
+            bytes_since_flush = 0;
+        }
 
         // Integrity gate: every chunk we set out to download must now be in
         // local storage before we reassemble blobs from it. The batch endpoint
@@ -1178,6 +1261,9 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
             continue;
         }
         if mapping.len() == 1 && mapping[0].hash == *expected && repo.has_blob(expected)? {
+            continue;
+        }
+        if store_large_from_chunks(repo, expected, mapping)? {
             continue;
         }
         let mut chunk_data_vec: Vec<Vec<u8>> = Vec::new();
@@ -1260,11 +1346,45 @@ pub(crate) fn verify_blob_content(content: Vec<u8>, expected: &Hash) -> Result<V
             repaired: true,
         });
     }
-    Err(OakError::Server(format!(
+    Err(corrupt_download(expected))
+}
+
+/// Record a large file as the chunks just stored for it, after checking that
+/// together they hash to it, one in memory at a time. `false` leaves it to
+/// the caller: it is small, or [`verify_blob_content`] may repair it.
+pub(crate) fn store_large_from_chunks(
+    repo: &SqliteRepository,
+    expected: &Hash,
+    mapping: &[ChunkInfo],
+) -> Result<bool> {
+    let size: u64 = mapping.iter().map(|chunk| u64::from(chunk.length)).sum();
+    if size < oak_core::LARGE_FILE_THRESHOLD {
+        return Ok(false);
+    }
+    let mut hasher = blake3::Hasher::new();
+    for chunk in mapping {
+        let data = repo.get_chunk(&chunk.hash)?.ok_or_else(|| {
+            OakError::Server(format!("Missing chunk after download: {}", chunk.hash))
+        })?;
+        validate_fetched_chunk(expected, chunk, &data)?;
+        hasher.update(&data);
+    }
+    if hasher.finalize().to_hex().as_str() == expected.as_str() {
+        repo.store_chunked_blob(expected, size, mapping)?;
+        return Ok(true);
+    }
+    if size > MAX_REPAIRED_BLOB_BYTES as u64 {
+        return Err(corrupt_download(expected));
+    }
+    Ok(false)
+}
+
+fn corrupt_download(expected: &Hash) -> OakError {
+    OakError::Server(format!(
         "downloaded blob {expected} does not match its hash; refusing to store \
          corrupt content. Retry the command; if this persists, the server's \
          chunk data for this blob is corrupt.",
-    )))
+    ))
 }
 
 /// Return whether a local chunk row exists and still matches its content hash.

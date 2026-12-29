@@ -1,5 +1,6 @@
 use rusqlite::{params, Connection, OptionalExtension};
 pub mod file_inspect;
+pub(crate) mod large_blobs;
 #[cfg(test)]
 mod upgrade_tests;
 use std::collections::{HashMap, HashSet};
@@ -14,9 +15,14 @@ use crate::{
     Blob, Branch, BranchStatus, ChangeType, ChunkInfo, CloseReason, Commit, FileChange, FileMode,
     Hash, Manifest, ManifestEntry, MetadataKey, OakError, Result, Tree, TreeEntry, TreeEntryKind,
 };
+use large_blobs::{
+    encode_chunks, insert_chunked_blob, insert_chunks, read_chunk_row, read_mapping, write_mapping,
+    StoredChunk, CODEC_CHUNKS,
+};
 
 use crate::traits::{
-    BlobSource, CommitLinks, Repository, StatCacheEntry, StatCacheRow, StatCacheRows,
+    BlobContent, BlobReader, BlobSource, CommitLinks, Repository, StatCacheEntry, StatCacheRow,
+    StatCacheRows,
 };
 
 /// Decode one stored `branches` row. A column that cannot be decoded yields
@@ -258,12 +264,19 @@ const MIGRATIONS: &[Migration] = &[
         version: "0019_drop_change_captures",
         sql: include_str!("migrations/sqlite/0019_drop_change_captures.sql"),
     },
+    Migration {
+        version: CHUNK_CODEC_MIGRATION,
+        sql: include_str!("migrations/sqlite/0020_chunk_codec.sql"),
+    },
 ];
 
 /// The last migration that added something reads use. A read-only connection
-/// can't migrate, so it refuses a repository without these; later ones only
-/// concern tags and tables nothing reads.
+/// can't migrate, so it refuses a repository without these. Later ones only
+/// concern tags and tables nothing reads, and `chunks.codec`, which it can do
+/// without (see [`SqliteRepository::open_read_only_with`]).
 const LAST_MIGRATION_READS_NEED: &str = "0013_branch_description_generation";
+
+const CHUNK_CODEC_MIGRATION: &str = "0020_chunk_codec";
 
 /// zstd level for at-rest compression. 3 is the default — fast, and tree
 /// content / source blobs are highly compressible, so a higher level buys
@@ -1044,6 +1057,7 @@ fn migration_already_applied(version: &str, conn: &Connection) -> Result<bool> {
         "0007_blobs_codec" => column_exists(conn, "blobs", "codec"),
         "0008_trees_content" => column_exists(conn, "trees", "content"),
         "0010_branch_close_reason" => column_exists(conn, "branches", "close_reason"),
+        CHUNK_CODEC_MIGRATION => column_exists(conn, "chunks", "codec"),
         _ => Ok(false),
     }
 }
@@ -1086,14 +1100,57 @@ fn undo_partial_migration(version: &str, conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// The table that records which migrations ran. Before 0.141 it was
+/// `schema_migrations`; see [`move_migration_record`].
+fn migration_record(conn: &Connection) -> Result<Option<&'static str>> {
+    for table in ["migrations", "schema_migrations"] {
+        if table_exists(conn, table).map_err(|e| OakError::Database(e.to_string()))? {
+            return Ok(Some(table));
+        }
+    }
+    Ok(None)
+}
+
+/// Record migrations in `migrations`, and leave a `schema_migrations` that
+/// can't be read.
+///
+/// Versions before 0.140 open a repository whatever newer migrations it
+/// records, and would take a file stored as chunks for a damaged one. Every
+/// version reads `schema_migrations` before anything else, so its `version`
+/// is computed by an expression that fails, with a message that says what to
+/// do. SQLite computes it on reading only, but also on inserting, which is
+/// why the column is added after the row.
+fn move_migration_record(conn: &Connection) -> Result<()> {
+    let record = match migration_record(conn)? {
+        Some("migrations") => return Ok(()),
+        Some(_) => "ALTER TABLE schema_migrations RENAME TO migrations;",
+        None => {
+            "CREATE TABLE migrations (
+                version TEXT PRIMARY KEY,
+                applied_at TEXT NOT NULL DEFAULT (datetime('now')),
+                succeeded INTEGER NOT NULL DEFAULT 1
+            );"
+        }
+    };
+    conn.execute_batch(&format!(
+        "{record}
+         CREATE TABLE schema_migrations (succeeded INTEGER NOT NULL);
+         INSERT INTO schema_migrations VALUES (1);
+         ALTER TABLE schema_migrations ADD COLUMN version TEXT GENERATED ALWAYS AS (
+             json_extract('{{}}', 'this repository was upgraded by a newer version of Oak; run oak upgrade')
+         ) VIRTUAL;"
+    ))
+    .map_err(|e| OakError::Database(e.to_string()))
+}
+
 /// The migrations `conn` records as applied. Reads only.
 fn recorded_migrations(conn: &Connection) -> Result<HashSet<String>> {
     let db = |e: rusqlite::Error| OakError::Database(e.to_string());
-    if !table_exists(conn, "schema_migrations").map_err(db)? {
+    let Some(table) = migration_record(conn)? else {
         return Ok(HashSet::new());
-    }
+    };
     let mut stmt = conn
-        .prepare("SELECT version FROM schema_migrations WHERE succeeded = 1")
+        .prepare(&format!("SELECT version FROM {table} WHERE succeeded = 1"))
         .map_err(db)?;
     let rows = stmt.query_map([], |row| row.get(0)).map_err(db)?;
     rows.collect::<rusqlite::Result<_>>().map_err(db)
@@ -1164,17 +1221,10 @@ fn apply_migrations(conn: &Connection, migrations: &[Migration]) -> Result<()> {
 
 fn apply_missing_migrations(conn: &Connection, migrations: &[Migration]) -> Result<()> {
     let db = |e: rusqlite::Error| OakError::Database(e.to_string());
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS schema_migrations (
-            version TEXT PRIMARY KEY,
-            applied_at TEXT NOT NULL DEFAULT (datetime('now')),
-            succeeded INTEGER NOT NULL DEFAULT 1
-        )",
-    )
-    .map_err(db)?;
     // Another process may have got here first; read again under the lock.
     let applied = recorded_migrations(conn)?;
     refuse_newer_schema(&applied)?;
+    move_migration_record(conn)?;
     for m in migrations {
         if applied.contains(m.version) {
             continue;
@@ -1190,7 +1240,7 @@ fn apply_missing_migrations(conn: &Connection, migrations: &[Migration]) -> Resu
             })?;
         }
         conn.execute(
-            "INSERT INTO schema_migrations (version, succeeded) VALUES (?1, 1)
+            "INSERT INTO migrations (version, succeeded) VALUES (?1, 1)
              ON CONFLICT(version) DO UPDATE SET succeeded = 1",
             params![m.version],
         )
@@ -1437,11 +1487,8 @@ impl SqliteRepository {
         })
     }
 
-    /// `(size, chunk reference count)` of each stored blob, in order, without
-    /// reading blob bytes; `None` for a blob not stored locally. One read
-    /// transaction and two cached statements for the whole batch.
-    /// Delete the stored content rows of `hashes` (whole-content `blobs`
-    /// rows only). For a scratch store whose content the server already
+    /// Delete the stored content of `hashes`, with the chunks no other blob
+    /// uses. For a scratch store whose content the server already
     /// holds, such as a direct git import between windows; never for a
     /// working repository, where trees still name these blobs.
     pub fn delete_blob_rows(&self, hashes: &[Hash]) -> Result<usize> {
@@ -1449,13 +1496,32 @@ impl SqliteRepository {
         let tx = begin_write(&mut conn)?;
         let mut deleted = 0usize;
         {
-            let mut stmt = tx
+            let db = |e: rusqlite::Error| OakError::Database(e.to_string());
+            let mut chunks = HashSet::new();
+            let mut blob = tx
                 .prepare_cached("DELETE FROM blobs WHERE hash = ?1")
-                .map_err(|e| OakError::Database(e.to_string()))?;
+                .map_err(db)?;
+            let mut mapping = tx
+                .prepare_cached("DELETE FROM blob_chunks WHERE blob_hash = ?1")
+                .map_err(db)?;
             for hash in hashes {
-                deleted += stmt
-                    .execute(params![hash.as_str()])
-                    .map_err(|e| OakError::Database(e.to_string()))?;
+                deleted += blob.execute(params![hash.as_str()]).map_err(db)?;
+                chunks.extend(read_mapping(&tx, hash)?.into_iter().map(|chunk| chunk.hash));
+                mapping.execute(params![hash.as_str()]).map_err(db)?;
+            }
+            if !chunks.is_empty() {
+                let mut used = tx
+                    .prepare("SELECT DISTINCT chunk_hash FROM blob_chunks")
+                    .map_err(db)?;
+                for hash in used.query_map([], |row| row.get(0)).map_err(db)? {
+                    chunks.remove(&Hash(hash.map_err(db)?));
+                }
+                let mut chunk = tx
+                    .prepare_cached("DELETE FROM chunks WHERE hash = ?1")
+                    .map_err(db)?;
+                for hash in chunks {
+                    chunk.execute(params![hash.as_str()]).map_err(db)?;
+                }
             }
         }
         tx.commit()?;
@@ -1492,6 +1558,9 @@ impl SqliteRepository {
             .map_err(|e| OakError::Database(e.to_string()))
     }
 
+    /// `(size, chunk reference count)` of each stored blob, in order, without
+    /// reading blob bytes; `None` for a blob not stored locally. One read
+    /// transaction and two cached statements for the whole batch.
     pub fn blob_descriptors(&self, hashes: &[&Hash]) -> Result<Vec<Option<(u64, usize)>>> {
         let conn = self.conn.lock().unwrap();
         Self::with_read_txn(&conn, |conn| {
@@ -1580,8 +1649,11 @@ impl SqliteRepository {
         // Pin the read snapshot now. Refuse an unknown/partial schema rather
         // than migrating it or interpreting missing columns as empty state.
         {
+            let table = migration_record(&conn)?.unwrap_or("migrations");
             let mut stmt = conn
-                .prepare("SELECT version, succeeded FROM schema_migrations LIMIT 1000")
+                .prepare(&format!(
+                    "SELECT version, succeeded FROM {table} LIMIT 1000"
+                ))
                 .map_err(|e| OakError::Database(e.to_string()))?;
             let rows = stmt
                 .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)))
@@ -1602,6 +1674,14 @@ impl SqliteRepository {
                      Run `oak status` to upgrade it, then try again"
                         .into(),
                 ));
+            }
+            // A repository not upgraded yet has no compressed chunks. Give
+            // its table the column the queries name.
+            if !recorded(CHUNK_CODEC_MIGRATION) {
+                conn.execute_batch(
+                    "CREATE TEMP VIEW chunks AS SELECT hash, content, size, 0 AS codec FROM main.chunks",
+                )
+                .map_err(|e| OakError::Database(e.to_string()))?;
             }
         }
         Ok(Self {
@@ -1656,7 +1736,9 @@ impl SqliteRepository {
     /// connection is not locked while the stream is open) and zstd rows are
     /// decoded as a stream. It reads committed state. Returns the blob's
     /// declared size with the reader, or `None` when the blob has no
-    /// content row. The caller verifies the bytes against the hash.
+    /// content of its own: it isn't stored, or is stored as chunks
+    /// ([`Repository::blob_reader`] reads either). The caller verifies the
+    /// bytes against the hash.
     pub fn stored_blob_reader(&self, hash: &Hash) -> Result<Option<(u64, StoredBlobReader)>> {
         let row: Option<(i64, i64, i64)> = {
             let conn = self.conn.lock().unwrap();
@@ -1668,7 +1750,7 @@ impl SqliteRepository {
             .optional()
             .map_err(|e| OakError::Database(e.to_string()))?
         };
-        let Some((rowid, size, codec)) = row else {
+        let Some((rowid, size, codec)) = row.filter(|(_, _, codec)| *codec != CODEC_CHUNKS) else {
             return Ok(None);
         };
         let rows = std::io::BufReader::with_capacity(
@@ -2109,26 +2191,20 @@ impl SqliteRepository {
     pub fn replace_blob_chunks(&self, blob_hash: &Hash, chunks: &[ChunkInfo]) -> Result<()> {
         let mut conn = self.conn.lock().unwrap();
         let tx = begin_write(&mut conn)?;
-        tx.execute(
-            "DELETE FROM blob_chunks WHERE blob_hash = ?1",
-            params![blob_hash.as_str()],
-        )
-        .map_err(|e| OakError::Database(e.to_string()))?;
-        for (index, chunk) in chunks.iter().enumerate() {
-            tx.execute(
-                "INSERT INTO blob_chunks (blob_hash, chunk_hash, chunk_index, offset, size) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    blob_hash.as_str(),
-                    chunk.hash.as_str(),
-                    index as i64,
-                    chunk.offset as i64,
-                    chunk.length as i64,
-                ],
+        let chunked: Option<i64> = tx
+            .query_row(
+                "SELECT size FROM blobs WHERE hash = ?1 AND codec = ?2",
+                params![blob_hash.as_str(), CODEC_CHUNKS],
+                |row| row.get(0),
             )
+            .optional()
             .map_err(|e| OakError::Database(e.to_string()))?;
+        match chunked {
+            // The mapping is the file: every chunk of a new one must be here.
+            Some(size) => insert_chunked_blob(&tx, blob_hash, size as u64, chunks)?,
+            None => write_mapping(&tx, blob_hash, chunks)?,
         }
-        tx.commit()?;
-        Ok(())
+        tx.commit()
     }
 
     /// Remove a cached chunk by content hash.
@@ -2146,7 +2222,7 @@ impl SqliteRepository {
 
     /// Insert encoded blobs in one transaction; nothing to do for none.
     fn insert_blob_rows(&self, rows: &[EncodedRow]) -> Result<()> {
-        if rows.is_empty() {
+        if rows.iter().all(|row| row.codec == CODEC_CHUNKS) {
             return Ok(());
         }
         let mut conn = self.conn.lock().unwrap();
@@ -2155,7 +2231,8 @@ impl SqliteRepository {
             let mut stmt = tx
                 .prepare(BLOB_INSERT_SQL)
                 .map_err(|e| OakError::Database(e.to_string()))?;
-            for row in rows {
+            // Those stored as chunks are in already.
+            for row in rows.iter().filter(|row| row.codec != CODEC_CHUNKS) {
                 stmt.execute(params![row.hash.as_str(), row.stored, row.size, row.codec])
                     .map_err(|e| OakError::Database(e.to_string()))?;
             }
@@ -2288,8 +2365,12 @@ pub struct CompactStats {
 pub struct PreparedBlob {
     pub hash: Hash,
     pub size: u64,
-    stored: Vec<u8>,
-    codec: i64,
+    stored: PreparedContent,
+}
+
+enum PreparedContent {
+    Whole(Vec<u8>, i64),
+    Chunks(Vec<StoredChunk>),
 }
 
 impl PreparedBlob {
@@ -2298,19 +2379,22 @@ impl PreparedBlob {
     /// (for a short-lived store, where compression is wasted work).
     pub fn new(content: Vec<u8>, compress: bool) -> Result<Self> {
         let blob = Blob::new(content);
-        let (stored, codec) = if compress {
+        let stored = if blob.size >= crate::LARGE_FILE_THRESHOLD {
+            PreparedContent::Chunks(encode_chunks(&blob.content, compress)?)
+        } else if compress {
             match encode_blob(&blob.content)? {
-                (std::borrow::Cow::Owned(stored), codec) => (stored, codec),
-                (std::borrow::Cow::Borrowed(_), codec) => (blob.content, codec),
+                (std::borrow::Cow::Owned(stored), codec) => PreparedContent::Whole(stored, codec),
+                (std::borrow::Cow::Borrowed(_), codec) => {
+                    PreparedContent::Whole(blob.content, codec)
+                }
             }
         } else {
-            (blob.content, CODEC_RAW)
+            PreparedContent::Whole(blob.content, CODEC_RAW)
         };
         Ok(PreparedBlob {
             hash: blob.hash,
             size: blob.size,
             stored,
-            codec,
         })
     }
 }
@@ -2360,18 +2444,23 @@ impl BulkImporter {
     /// Insert a blob already hashed and encoded by [`PreparedBlob::new`],
     /// typically on another thread, into the open batch.
     pub fn put_prepared_blob(&mut self, blob: &PreparedBlob) -> Result<()> {
-        self.conn
-            .execute(
-                "INSERT OR IGNORE INTO blobs (hash, content, size, codec) VALUES (?1, ?2, ?3, ?4)",
-                params![
-                    blob.hash.as_str(),
-                    blob.stored,
-                    blob.size as i64,
-                    blob.codec
-                ],
-            )
-            .map_err(|e| OakError::Database(e.to_string()))?;
-        Ok(())
+        match &blob.stored {
+            PreparedContent::Whole(stored, codec) => {
+                self.conn
+                    .prepare_cached(BLOB_INSERT_SQL)
+                    .and_then(|mut insert| {
+                        insert.execute(params![blob.hash.as_str(), stored, blob.size as i64, codec])
+                    })
+                    .map_err(|e| OakError::Database(e.to_string()))?;
+                Ok(())
+            }
+            PreparedContent::Chunks(chunks) => {
+                insert_chunks(&self.conn, chunks)?;
+                let mapping: Vec<ChunkInfo> =
+                    chunks.iter().map(|chunk| chunk.info.clone()).collect();
+                insert_chunked_blob(&self.conn, &blob.hash, blob.size, &mapping)
+            }
+        }
     }
 
     /// Skip fsync on this connection's commits, for a disposable scratch store
@@ -2404,14 +2493,8 @@ impl BulkImporter {
 
     /// Hash and insert a blob's content into the open batch.
     pub fn put_blob(&mut self, content: Vec<u8>) -> Result<Hash> {
-        let blob = Blob::new(content);
-        let (stored, codec) = encode_blob(&blob.content)?;
-        self.conn
-            .execute(
-                "INSERT OR IGNORE INTO blobs (hash, content, size, codec) VALUES (?1, ?2, ?3, ?4)",
-                params![blob.hash.as_str(), stored.as_ref(), blob.size as i64, codec],
-            )
-            .map_err(|e| OakError::Database(e.to_string()))?;
+        let blob = PreparedBlob::new(content, true)?;
+        self.put_prepared_blob(&blob)?;
         Ok(blob.hash)
     }
 
@@ -2586,7 +2669,8 @@ pub struct EncodedBlob {
 const BLOB_INSERT_SQL: &str =
     "INSERT OR IGNORE INTO blobs (hash, content, size, codec) VALUES (?1, ?2, ?3, ?4)";
 
-/// A file read, hashed and encoded, ready to insert into `blobs`.
+/// A file read, hashed and encoded, ready to insert into `blobs`. One stored
+/// as chunks is in already, and its row carries no content.
 struct EncodedRow {
     hash: Hash,
     stored: Vec<u8>,
@@ -2595,8 +2679,23 @@ struct EncodedRow {
 }
 
 impl EncodedRow {
-    fn read(source: BlobSource) -> Result<Self> {
-        let blob = Blob::new((source.read)()?);
+    fn read(source: BlobSource, repo: &SqliteRepository) -> Result<Self> {
+        let in_chunks = |hash| EncodedRow {
+            hash,
+            stored: Vec::new(),
+            size: 0,
+            codec: CODEC_CHUNKS,
+        };
+        let content = match source.content {
+            BlobContent::Reader(open) => {
+                return Ok(in_chunks(repo.put_from_reader(&mut *open()?)?));
+            }
+            BlobContent::Bytes(read) => read()?,
+        };
+        if content.len() as u64 >= crate::LARGE_FILE_THRESHOLD {
+            return Ok(in_chunks(repo.put_from_reader(&mut &content[..])?));
+        }
+        let blob = Blob::new(content);
         let size = blob.size as i64;
         let (encoded, codec) = encode_blob(&blob.content)?;
         let stored = match encoded {
@@ -2668,7 +2767,48 @@ impl Repository for SqliteRepository {
         Some(self)
     }
 
+    fn put_blob_reader(&self, reader: &mut dyn std::io::Read) -> Result<Hash> {
+        self.put_from_reader(reader)
+    }
+
+    fn blob_reader(&self, hash: &Hash) -> Result<Option<BlobReader<'_>>> {
+        let row: Option<(i64, i64)> = self.read_object(|conn| {
+            conn.prepare_cached("SELECT size, codec FROM blobs WHERE hash = ?1")
+                .and_then(|mut stmt| {
+                    stmt.query_row(params![hash.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
+                        .optional()
+                })
+                .map_err(|e| OakError::Database(e.to_string()))
+        })?;
+        let Some((size, codec)) = row else {
+            return Ok(None);
+        };
+        let size = size as u64;
+        if codec == CODEC_CHUNKS {
+            return Ok(Some((size, Box::new(self.chunked_blob_reader(hash)?))));
+        }
+        if size >= crate::LARGE_FILE_THRESHOLD {
+            // Stored whole by a version before 0.141.
+            if let Some((size, reader)) = self.stored_blob_reader(hash)? {
+                return Ok(Some((size, Box::new(reader))));
+            }
+        }
+        Ok(self
+            .get_blob(hash)?
+            .map(|blob| (blob.size, Box::new(std::io::Cursor::new(blob.content)) as _)))
+    }
+
     fn store_blob(&self, blob: &Blob) -> Result<()> {
+        if blob.content.len() as u64 >= crate::LARGE_FILE_THRESHOLD {
+            let stored = self.put_from_reader(&mut &blob.content[..])?;
+            if stored != blob.hash {
+                return Err(OakError::InvalidHash(format!(
+                    "blob {} does not match content hash {stored}",
+                    blob.hash
+                )));
+            }
+            return Ok(());
+        }
         let conn = self.conn.lock().unwrap();
         let (stored, codec) = encode_blob(&blob.content)?;
         conn.execute(
@@ -2686,8 +2826,11 @@ impl Repository for SqliteRepository {
         if sources.len() == 1 {
             // A one-blob batch gains nothing from an explicit transaction;
             // keep it a single autocommit insert like `put_blob`.
-            let content = (sources.into_iter().next().unwrap().read)()?;
-            return Ok(vec![self.put_blob(content)?]);
+            let hash = match sources.into_iter().next().unwrap().content {
+                BlobContent::Bytes(read) => self.put_blob(read()?)?,
+                BlobContent::Reader(open) => self.put_from_reader(&mut *open()?)?,
+            };
+            return Ok(vec![hash]);
         }
 
         use rayon::prelude::*;
@@ -2705,7 +2848,7 @@ impl Repository for SqliteRepository {
         if total_hinted <= BLOB_STREAMING_THRESHOLD_BYTES {
             let rows = sources
                 .into_par_iter()
-                .map(EncodedRow::read)
+                .map(|source| EncodedRow::read(source, self))
                 .collect::<Result<Vec<_>>>()?;
             self.insert_blob_rows(&rows)?;
             return Ok(rows.into_iter().map(|row| row.hash).collect());
@@ -2740,7 +2883,7 @@ impl Repository for SqliteRepository {
                     .try_for_each(|(idx, source)| -> Result<()> {
                         let charge = source_charge(&source);
                         budget_ref.acquire(charge);
-                        let row = EncodedRow::read(source)?;
+                        let row = EncodedRow::read(source, self)?;
                         sender.send((idx, row, charge)).map_err(|_| {
                             OakError::Database("blob batch insert aborted".to_string())
                         })
@@ -2805,7 +2948,13 @@ impl Repository for SqliteRepository {
             conn.prepare_cached("SELECT content, size, codec FROM blobs WHERE hash = ?1")
                 .and_then(|mut stmt| {
                     stmt.query_row(params![hash.as_str()], |row| {
-                        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                        let codec = row.get(2)?;
+                        let content = if codec == CODEC_CHUNKS {
+                            Vec::new()
+                        } else {
+                            row.get(0)?
+                        };
+                        Ok((content, row.get(1)?, codec))
                     })
                     .optional()
                 })
@@ -2813,6 +2962,15 @@ impl Repository for SqliteRepository {
         })?;
         match row {
             None => Ok(None),
+            Some((_, size, CODEC_CHUNKS)) => {
+                let mut content = Vec::with_capacity(size as usize);
+                std::io::Read::read_to_end(&mut self.chunked_blob_reader(hash)?, &mut content)?;
+                Ok(Some(Blob {
+                    hash: hash.clone(),
+                    content,
+                    size: size as u64,
+                }))
+            }
             Some((content, size, codec)) => Ok(Some(Blob {
                 hash: hash.clone(),
                 content: decode_stored_blob(content, size as u64, codec)?,
@@ -4010,26 +4168,18 @@ impl Repository for SqliteRepository {
                 hash, actual
             )));
         }
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT OR IGNORE INTO chunks (hash, content, size) VALUES (?1, ?2, ?3)",
-            params![hash.as_str(), content, content.len() as i64],
-        )
-        .map_err(|e| OakError::Database(e.to_string()))?;
-        Ok(())
+        let info = ChunkInfo {
+            hash: hash.clone(),
+            offset: 0,
+            length: u32::try_from(content.len())
+                .map_err(|_| OakError::InvalidArgument(format!("chunk {hash} is too large")))?,
+        };
+        let chunk = StoredChunk::new(info, content.to_vec(), true)?;
+        insert_chunks(&self.conn.lock().unwrap(), &[chunk])
     }
 
     fn get_chunk(&self, hash: &Hash) -> Result<Option<Vec<u8>>> {
-        let conn = self.conn.lock().unwrap();
-        let result: Option<Vec<u8>> = conn
-            .query_row(
-                "SELECT content FROM chunks WHERE hash = ?1",
-                params![hash.as_str()],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| OakError::Database(e.to_string()))?;
-        Ok(result)
+        self.read_object(|conn| read_chunk_row(conn, hash))
     }
 
     fn has_chunk(&self, hash: &Hash) -> Result<bool> {
@@ -4045,51 +4195,12 @@ impl Repository for SqliteRepository {
     }
 
     fn store_blob_chunks(&self, blob_hash: &Hash, chunks: &[ChunkInfo]) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        for (index, chunk) in chunks.iter().enumerate() {
-            conn.execute(
-                "INSERT OR IGNORE INTO blob_chunks (blob_hash, chunk_hash, chunk_index, offset, size) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    blob_hash.as_str(),
-                    chunk.hash.as_str(),
-                    index as i64,
-                    chunk.offset as i64,
-                    chunk.length as i64,
-                ],
-            )
-            .map_err(|e| OakError::Database(e.to_string()))?;
-        }
-        Ok(())
+        self.replace_blob_chunks(blob_hash, chunks)
     }
 
     fn get_blob_chunks(&self, blob_hash: &Hash) -> Result<Option<Vec<ChunkInfo>>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn
-            .prepare(
-                "SELECT chunk_hash, offset, size FROM blob_chunks WHERE blob_hash = ?1 ORDER BY chunk_index",
-            )
-            .map_err(|e| OakError::Database(e.to_string()))?;
-
-        let rows: Vec<ChunkInfo> = stmt
-            .query_map(params![blob_hash.as_str()], |row| {
-                let hash_str: String = row.get(0)?;
-                let offset: i64 = row.get(1)?;
-                let size: i64 = row.get(2)?;
-                Ok(ChunkInfo {
-                    hash: Hash(hash_str),
-                    offset: offset as u64,
-                    length: size as u32,
-                })
-            })
-            .map_err(|e| OakError::Database(e.to_string()))?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|e| OakError::Database(e.to_string()))?;
-
-        if rows.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(rows))
-        }
+        let chunks = self.read_object(|conn| read_mapping(conn, blob_hash).map(Some))?;
+        Ok(chunks.filter(|chunks| !chunks.is_empty()))
     }
 
     fn put_commit_and_advance_refs(
@@ -4219,7 +4330,7 @@ mod tests {
     fn delete_migration_row(db_path: &Path, version: &str) {
         let conn = Connection::open(db_path).unwrap();
         conn.execute(
-            "DELETE FROM schema_migrations WHERE version = ?1",
+            "DELETE FROM migrations WHERE version = ?1",
             params![version],
         )
         .unwrap();
@@ -4228,7 +4339,7 @@ mod tests {
     fn migration_succeeded(db_path: &Path, version: &str) -> bool {
         let conn = Connection::open(db_path).unwrap();
         conn.query_row(
-            "SELECT succeeded FROM schema_migrations WHERE version = ?1",
+            "SELECT succeeded FROM migrations WHERE version = ?1",
             params![version],
             |row| row.get::<_, i64>(0),
         )
@@ -5714,7 +5825,7 @@ mod tests {
              INSERT INTO change_captures VALUES ('capture-1', 'c', 1, 'acme', 'web', NULL,
                  'main', NULL, '2026-11-01T00:00:00+00:00');
              INSERT INTO branches (name, parent_branch) VALUES ('kept', NULL);
-             DELETE FROM schema_migrations WHERE version = '0019_drop_change_captures';",
+             DELETE FROM migrations WHERE version = '0019_drop_change_captures';",
         )
         .unwrap();
         drop(conn);
@@ -5756,7 +5867,7 @@ mod tests {
              );
              INSERT INTO tags VALUES ('v1.0', '{commit}', '2026-11-01T00:00:00+00:00',
                  'Title', 'Notes', 1, 1, '2026-11-02T00:00:00+00:00', 'bot', 7, 1);
-             DELETE FROM schema_migrations WHERE version = '0018_drop_tags_commit_fk';"
+             DELETE FROM migrations WHERE version = '0018_drop_tags_commit_fk';"
         ))
         .unwrap();
         drop(conn);
@@ -5841,7 +5952,7 @@ mod tests {
                 .unwrap()
                 .execute_batch(
                     "ALTER TABLE branches DROP COLUMN description_pending;
-                 DELETE FROM schema_migrations WHERE version = '0012_pending_branch_description';",
+                 DELETE FROM migrations WHERE version = '0012_pending_branch_description';",
                 )
                 .unwrap();
         }

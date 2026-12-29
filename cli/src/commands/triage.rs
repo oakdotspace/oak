@@ -441,6 +441,12 @@ fn text_hunk_included(
     branch_blob: &oak_core::Hash,
     against_blob: &oak_core::Hash,
 ) -> Result<bool> {
+    // Files too large to diff are only compared whole.
+    for hash in [branch_blob, against_blob] {
+        if repo.get_blob_size(hash)? > Some(oak_core::MAX_TEXT_DIFF_BYTES as u64) {
+            return Ok(branch_blob == against_blob);
+        }
+    }
     let Some(branch_bytes) = repo.readable_content(branch_blob)? else {
         return Ok(false);
     };

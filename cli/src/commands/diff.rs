@@ -1,3 +1,4 @@
+use crate::content::{large_change_notice, Version};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
@@ -252,18 +253,30 @@ fn run_external_difftool(
     fs::create_dir_all(&old_root)?;
     fs::create_dir_all(&new_root)?;
 
-    let write_side = |root: &Path, rel: &str, bytes: &[u8]| -> Result<()> {
+    let write_side = |root: &Path, rel: &str, version: &Version<'_>| -> Result<()> {
         let dest = root.join(rel);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(dest, bytes)?;
+        match version {
+            Version::Empty => fs::write(dest, [])?,
+            Version::Bytes(bytes) => fs::write(dest, bytes)?,
+            Version::Stored(hash) if repo.codec()?.is_none() && repo.has_blob(hash)? => {
+                if let Some((_, mut reader)) = repo.blob_reader(hash)? {
+                    std::io::copy(&mut reader, &mut fs::File::create(dest)?)?;
+                }
+            }
+            Version::Stored(hash) => fs::write(dest, read_blob_bytes(repo, hash)?)?,
+            Version::File(path) => {
+                fs::copy(path, dest)?;
+            }
+        }
         Ok(())
     };
 
     for change in changes {
         let (old_bytes, new_bytes) =
-            change_bytes(repo, work_tree, head_files, change, worktree_blobs)?;
+            change_versions(repo, work_tree, head_files, change, worktree_blobs)?;
         let old_path = change.old_path.as_deref().unwrap_or(&change.path);
         match change.change_type {
             ChangeType::Added => write_side(&new_root, &change.path, &new_bytes)?,
@@ -590,20 +603,21 @@ fn run_check(
         if change.change_type == ChangeType::Deleted {
             continue;
         }
-        let (old_bytes, new_bytes) = change_bytes(
+        let content = change_content(
             repo,
             work_tree,
             &base_files,
             change,
             BlobSource::Snapshot(&source.worktree_blobs),
+            false,
         )?;
-        if oak_core::binary_or_large_notice(&change.path, &old_bytes, &new_bytes).is_some() {
+        let ChangeContent::Shown((old_bytes, new_bytes)) = content else {
             skipped.push(CheckSkippedJson {
                 path: change.path.clone(),
                 reason: "binary_or_large",
             });
             continue;
-        }
+        };
         files_checked += 1;
         problems.extend(check_file(
             &change.path,
@@ -1492,21 +1506,15 @@ fn stat_counts_for_change(
     change: &FileChange,
     worktree_blobs: BlobSource<'_>,
 ) -> Result<StatCounts> {
-    let (old_bytes, new_bytes) = change_bytes(repo, work_tree, head_files, change, worktree_blobs)?;
-    if oak_core::binary_or_oversize_notice(
-        &change.path,
-        &old_bytes,
-        &new_bytes,
-        Some(oak_core::MAX_TEXT_DIFF_BYTES),
-    )
-    .is_some()
-    {
+    let ChangeContent::Shown((old_bytes, new_bytes)) =
+        change_content(repo, work_tree, head_files, change, worktree_blobs, false)?
+    else {
         return Ok(StatCounts {
             added: 0,
             removed: 0,
             binary: true,
         });
-    }
+    };
 
     let old_str = String::from_utf8_lossy(&old_bytes);
     let new_str = String::from_utf8_lossy(&new_bytes);
@@ -1541,79 +1549,96 @@ enum BlobSource<'a> {
     Worktree,
 }
 
-fn change_bytes<'a>(
+/// Both versions of a changed file.
+fn change_versions<'a>(
     repo: &dyn Repository,
     work_tree: &Path,
-    head_files: &HashMap<&str, &ManifestEntry>,
-    change: &FileChange,
+    head_files: &HashMap<&str, &'a ManifestEntry>,
+    change: &'a FileChange,
     worktree_blobs: BlobSource<'a>,
-) -> Result<DiffBytes<'a>> {
+) -> Result<(Version<'a>, Version<'a>)> {
     let path = &change.path;
-    let current_bytes = || -> Result<Cow<'a, [u8]>> {
-        let BlobSource::Snapshot(worktree_blobs) = worktree_blobs else {
-            return Ok(Cow::Owned(read_worktree_bytes(work_tree, path)?));
-        };
-        if let Some(hash) = &change.new_blob_hash {
-            if let Some(bytes) = worktree_blobs.get(hash) {
-                return Ok(Cow::Borrowed(bytes.as_slice()));
-            }
-            // A recorded post-image must not be replaced with unrelated checkout
-            // bytes. Worktree callers explicitly supply their scanned bytes.
-            return Ok(Cow::Owned(read_blob_bytes(repo, hash)?));
+    let old = match change.change_type {
+        ChangeType::Added => Version::Empty,
+        _ => {
+            let old_path = change.old_path.as_deref().unwrap_or(path);
+            Version::of(
+                change
+                    .old_blob_hash
+                    .as_ref()
+                    .or_else(|| head_files.get(old_path).map(|entry| &entry.blob_hash)),
+            )
         }
-        Err(OakError::IncompleteBlobData {
+    };
+    if change.change_type == ChangeType::Deleted {
+        return Ok((old, Version::Empty));
+    }
+    let file = || work_tree.join(path);
+    let BlobSource::Snapshot(worktree_blobs) = worktree_blobs else {
+        let file = file();
+        let new = if file.exists() {
+            Version::File(file)
+        } else {
+            Version::Empty
+        };
+        return Ok((old, new));
+    };
+    let Some(hash) = &change.new_blob_hash else {
+        return Err(OakError::IncompleteBlobData {
             context: format!("diff post-image for {path}"),
             missing: "recorded blob hash".to_string(),
-        })
+        });
     };
-    match change.change_type {
-        ChangeType::Added => Ok((Cow::Borrowed(&[]), current_bytes()?)),
-        ChangeType::Deleted => Ok((
-            Cow::Owned(old_bytes_for(
-                repo,
-                head_files,
-                path,
-                &change.old_blob_hash,
-            )?),
-            Cow::Borrowed(&[]),
-        )),
-        ChangeType::Modified => Ok((
-            Cow::Owned(old_bytes_for(
-                repo,
-                head_files,
-                path,
-                &change.old_blob_hash,
-            )?),
-            current_bytes()?,
-        )),
-        ChangeType::Renamed => {
-            let old_path = change.old_path.as_deref().unwrap_or(path);
-            Ok((
-                Cow::Owned(old_bytes_for(
-                    repo,
-                    head_files,
-                    old_path,
-                    &change.old_blob_hash,
-                )?),
-                current_bytes()?,
-            ))
-        }
-    }
+    let new = if let Some(bytes) = worktree_blobs.get(hash) {
+        Version::Bytes(bytes)
+    } else if repo.has_blob(hash)? {
+        Version::Stored(hash)
+    } else if crate::content::hash_file(repo, path, &file()).is_ok_and(|found| found == *hash) {
+        // A scan doesn't keep a large file's content. A recorded post-image
+        // must not be replaced with unrelated checkout bytes, hence the hash.
+        Version::File(file())
+    } else {
+        Version::Stored(hash)
+    };
+    Ok((old, new))
 }
 
-fn old_bytes_for(
+fn version_bytes<'a>(repo: &dyn Repository, version: Version<'a>) -> Result<Cow<'a, [u8]>> {
+    Ok(match version {
+        Version::Empty => Cow::Borrowed(&[]),
+        Version::Bytes(bytes) => Cow::Borrowed(bytes),
+        Version::Stored(hash) => Cow::Owned(read_blob_bytes(repo, hash)?),
+        Version::File(path) => Cow::Owned(fs::read(path)?),
+    })
+}
+
+/// Both sides of a change, or the notice shown in place of its diff.
+enum ChangeContent<'a> {
+    Shown(DiffBytes<'a>),
+    Notice(String),
+}
+
+fn change_content<'a>(
     repo: &dyn Repository,
-    head_files: &HashMap<&str, &ManifestEntry>,
-    path: &str,
-    recorded: &Option<Hash>,
-) -> Result<Vec<u8>> {
-    if let Some(hash) = recorded {
-        read_blob_bytes(repo, hash)
-    } else if let Some(entry) = head_files.get(path) {
-        read_blob_bytes(repo, &entry.blob_hash)
-    } else {
-        Ok(Vec::new())
+    work_tree: &Path,
+    head_files: &HashMap<&str, &'a ManifestEntry>,
+    change: &'a FileChange,
+    worktree_blobs: BlobSource<'a>,
+    force_text: bool,
+) -> Result<ChangeContent<'a>> {
+    let (old, new) = change_versions(repo, work_tree, head_files, change, worktree_blobs)?;
+    let path = &change.path;
+    if let Some(notice) = large_change_notice(repo, path, &old, &new, force_text)? {
+        return Ok(ChangeContent::Notice(notice));
     }
+    let bytes = (version_bytes(repo, old)?, version_bytes(repo, new)?);
+    let max_text_bytes = (!force_text).then_some(oak_core::MAX_TEXT_DIFF_BYTES);
+    Ok(
+        match oak_core::binary_or_oversize_notice(path, &bytes.0, &bytes.1, max_text_bytes) {
+            Some(notice) => ChangeContent::Notice(notice),
+            None => ChangeContent::Shown(bytes),
+        },
+    )
 }
 
 pub(crate) fn read_blob_bytes(repo: &dyn Repository, hash: &Hash) -> Result<Vec<u8>> {
@@ -1636,15 +1661,6 @@ pub(crate) fn read_blob_bytes(repo: &dyn Repository, hash: &Hash) -> Result<Vec<
             context: "diff content".to_string(),
             missing: hash.to_string(),
         }),
-    }
-}
-
-fn read_worktree_bytes(work_tree: &Path, rel: &str) -> Result<Vec<u8>> {
-    let path = work_tree.join(rel);
-    if path.exists() {
-        Ok(fs::read(path)?)
-    } else {
-        Ok(Vec::new())
     }
 }
 
@@ -1711,7 +1727,14 @@ fn render_change_lines_with_options(
     options: RenderOptions,
 ) -> Result<Vec<String>> {
     let path = &change.path;
-    let (old_bytes, new_bytes) = change_bytes(repo, work_tree, head_files, change, worktree_blobs)?;
+    let content = change_content(
+        repo,
+        work_tree,
+        head_files,
+        change,
+        worktree_blobs,
+        options.force_text,
+    )?;
     let rename_header = match change.change_type {
         ChangeType::Renamed => {
             let old_path = change.old_path.as_deref().unwrap_or(path);
@@ -1757,17 +1780,17 @@ fn render_change_lines_with_options(
     // Binary or very large content can't be shown usefully as an inline text
     // diff. Emit a notice so the path still appears — status and commit count
     // it, so diff must too.
-    let max_text_bytes = (!options.force_text).then_some(oak_core::MAX_TEXT_DIFF_BYTES);
-    if let Some(notice) =
-        oak_core::binary_or_oversize_notice(path, &old_bytes, &new_bytes, max_text_bytes)
-    {
-        lines.push(format!("diff --oak a/{path} b/{path}"));
-        for h in &extended_headers {
-            lines.extend(h.lines().map(str::to_string));
+    let (old_bytes, new_bytes) = match content {
+        ChangeContent::Shown(bytes) => bytes,
+        ChangeContent::Notice(notice) => {
+            lines.push(format!("diff --oak a/{path} b/{path}"));
+            for h in &extended_headers {
+                lines.extend(h.lines().map(str::to_string));
+            }
+            lines.push(notice);
+            return Ok(lines);
         }
-        lines.push(notice);
-        return Ok(lines);
-    }
+    };
 
     let old_str = String::from_utf8_lossy(&old_bytes);
     let new_str = String::from_utf8_lossy(&new_bytes);
@@ -2727,7 +2750,7 @@ mod tests {
             change.new_blob_hash =
                 (change_type != ChangeType::Deleted).then(|| oak_core::hash_bytes(&[]));
             let blobs = HashMap::new();
-            let (old, new) = change_bytes(
+            let (old, new) = change_versions(
                 &repo,
                 temp.path(),
                 &HashMap::new(),
@@ -2735,7 +2758,8 @@ mod tests {
                 BlobSource::Snapshot(&blobs),
             )
             .unwrap();
-            assert!(old.is_empty() && new.is_empty());
+            assert!(version_bytes(&repo, old).unwrap().is_empty());
+            assert!(version_bytes(&repo, new).unwrap().is_empty());
         }
     }
 

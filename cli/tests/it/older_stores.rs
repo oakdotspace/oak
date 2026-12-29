@@ -225,7 +225,7 @@ fn write_store(from: &Path, to: &Path, level: usize) {
     let tables: Vec<String> = conn
         .prepare(
             "SELECT name FROM main.sqlite_master WHERE type = 'table'
-             AND name NOT IN ('schema_migrations', 'sqlite_sequence', 'stat_cache')
+             AND name NOT IN ('migrations', 'schema_migrations', 'sqlite_sequence', 'stat_cache')
              AND name IN (SELECT name FROM today.sqlite_master)",
         )
         .unwrap()
@@ -375,7 +375,7 @@ fn a_repository_from_a_newer_version_says_to_upgrade_and_keeps_its_work() {
     let db = repo.join(".oak/oak.db");
     let conn = Connection::open(&db).unwrap();
     conn.execute_batch(
-        "INSERT INTO schema_migrations (version) VALUES ('9999_from_the_future');
+        "INSERT INTO migrations (version) VALUES ('9999_from_the_future');
          PRAGMA wal_checkpoint(TRUNCATE);",
     )
     .unwrap();

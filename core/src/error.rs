@@ -336,7 +336,7 @@ pub enum OakError {
     FeedbackFailed { message: String },
 
     #[error("IO error: {0}")]
-    Io(#[from] std::io::Error),
+    Io(#[source] std::io::Error),
 
     #[error("Database error: {0}")]
     Database(String),
@@ -864,6 +864,17 @@ closed_vocabulary! {
         LeavesEncryptedPath => "LeavesEncryptedPath",
         EncryptedPath => "EncryptedPath",
         LocalChangesWouldBeOverwritten => "LocalChangesWouldBeOverwritten",
+    }
+}
+
+/// An error that crossed a reader as an I/O error comes back as itself.
+impl From<std::io::Error> for OakError {
+    fn from(error: std::io::Error) -> Self {
+        if !error.get_ref().is_some_and(|inner| inner.is::<OakError>()) {
+            return OakError::Io(error);
+        }
+        let inner = error.into_inner().expect("just looked at");
+        *inner.downcast().expect("just checked its type")
     }
 }
 

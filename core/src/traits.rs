@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::io::Read;
 
 use crate::blame::PathRecord;
 use crate::{
@@ -159,9 +160,18 @@ pub struct BlobSource {
     /// flight at once. `None` is treated as "could be huge" and admitted with
     /// the most conservative charge.
     pub size_hint: Option<u64>,
-    /// Produces the content. Invoked exactly once.
-    pub read: Box<dyn FnOnce() -> Result<Vec<u8>> + Send>,
+    pub content: BlobContent,
 }
+
+/// How a [`BlobSource`] produces its content. Invoked exactly once.
+pub enum BlobContent {
+    Bytes(Box<dyn FnOnce() -> Result<Vec<u8>> + Send>),
+    /// Opens a reader, for a file that may be larger than memory.
+    Reader(Box<dyn FnOnce() -> Result<Box<dyn Read>> + Send>),
+}
+
+/// A stored blob's size and a reader over its content.
+pub type BlobReader<'a> = (u64, Box<dyn Read + Send + 'a>);
 
 impl BlobSource {
     pub fn new(
@@ -170,7 +180,18 @@ impl BlobSource {
     ) -> Self {
         Self {
             size_hint,
-            read: Box::new(read),
+            content: BlobContent::Bytes(Box::new(read)),
+        }
+    }
+
+    /// Content of about `size` bytes, read a piece at a time.
+    pub fn from_reader(
+        size: u64,
+        open: impl FnOnce() -> Result<Box<dyn Read>> + Send + 'static,
+    ) -> Self {
+        Self {
+            size_hint: Some(size),
+            content: BlobContent::Reader(Box::new(open)),
         }
     }
 
@@ -178,6 +199,18 @@ impl BlobSource {
     pub fn from_content(content: Vec<u8>) -> Self {
         let size = content.len() as u64;
         Self::new(Some(size), move || Ok(content))
+    }
+
+    /// All of the content, in memory.
+    pub fn read(self) -> Result<Vec<u8>> {
+        match self.content {
+            BlobContent::Bytes(read) => read(),
+            BlobContent::Reader(open) => {
+                let mut content = Vec::new();
+                open()?.read_to_end(&mut content)?;
+                Ok(content)
+            }
+        }
     }
 }
 
@@ -199,6 +232,14 @@ pub trait Repository: Send + Sync {
         crate::hash_bytes(content)
     }
     fn get_blob(&self, hash: &Hash) -> Result<Option<Blob>>;
+    /// A stored blob's content a piece at a time, for files that may not fit
+    /// in memory. Reading fails if the content is damaged in a way the store
+    /// notices; it is not checked against the hash.
+    fn blob_reader(&self, hash: &Hash) -> Result<Option<BlobReader<'_>>> {
+        Ok(self
+            .get_blob(hash)?
+            .map(|blob| (blob.size, Box::new(std::io::Cursor::new(blob.content)) as _)))
+    }
     fn has_blob(&self, hash: &Hash) -> Result<bool>;
     /// [`Repository::has_blob`] for many hashes, in order. Backends override
     /// it to answer a whole manifest's presence check with one prepared
@@ -524,6 +565,47 @@ pub trait Repository: Send + Sync {
         self.put_blob(self.worktree_blob(path, content)?)
     }
 
+    /// Whether the file at working-tree path `path` is encrypted when stored.
+    /// Those are sealed and opened whole, in memory.
+    fn encrypts(&self, path: &str) -> Result<bool> {
+        Ok(self
+            .codec()?
+            .is_some_and(|codec| codec.covering(path).is_some()))
+    }
+
+    /// [`Self::worktree_hash`] of a file read a piece at a time.
+    fn worktree_reader_hash(&self, path: &str, reader: &mut dyn Read) -> Result<Hash> {
+        if self.encrypts(path)? {
+            let mut content = Vec::new();
+            reader.read_to_end(&mut content)?;
+            return self.worktree_hash(path, &content);
+        }
+        Ok(crate::hash_reader(reader)?.0)
+    }
+
+    /// [`Self::put_worktree_blob`] of a file read a piece at a time.
+    fn put_worktree_reader(&self, path: &str, reader: &mut dyn Read) -> Result<Hash> {
+        if self.encrypts(path)? {
+            let mut content = Vec::new();
+            reader.read_to_end(&mut content)?;
+            return self.put_worktree_blob(path, content);
+        }
+        self.put_blob_reader(reader)
+    }
+
+    /// [`Self::worktree_content`] a piece at a time.
+    fn worktree_content_reader(&self, path: &str, hash: &Hash) -> Result<Option<BlobReader<'_>>> {
+        if self.encrypts(path)? {
+            return Ok(self.worktree_content(path, hash)?.map(|content| {
+                (
+                    content.len() as u64,
+                    Box::new(std::io::Cursor::new(content)) as _,
+                )
+            }));
+        }
+        self.blob_reader(hash)
+    }
+
     /// A stored blob as the working tree holds it at `path`: decrypted when
     /// the path is encrypted.
     fn worktree_content(&self, path: &str, hash: &Hash) -> Result<Option<Vec<u8>>> {
@@ -555,6 +637,24 @@ pub trait Repository: Send + Sync {
             }
         }
         Ok(Some(blob.content))
+    }
+
+    /// [`Self::readable_content`] when that is at most `max` bytes, and
+    /// otherwise only its first `max + 1`: enough to see that it is longer.
+    fn readable_start(&self, hash: &Hash, max: usize) -> Result<Option<Vec<u8>>> {
+        let max = max as u64;
+        if self.get_blob_size(hash)?.is_none_or(|size| size <= max) {
+            return self.readable_content(hash);
+        }
+        let Some((_, reader)) = self.blob_reader(hash)? else {
+            return Ok(None);
+        };
+        let mut start = Vec::new();
+        reader.take(max + 1).read_to_end(&mut start)?;
+        if crate::crypt::BlobHeader::parse(&start).is_some() {
+            return self.readable_content(hash);
+        }
+        Ok(Some(start))
     }
 
     // Branch operations
@@ -887,6 +987,14 @@ pub trait Repository: Send + Sync {
         Ok(hash)
     }
 
+    /// [`Repository::put_blob`] of content read a piece at a time, for files
+    /// that may not fit in memory.
+    fn put_blob_reader(&self, reader: &mut dyn Read) -> Result<Hash> {
+        let mut content = Vec::new();
+        reader.read_to_end(&mut content)?;
+        self.put_blob(content)
+    }
+
     /// Hash and store many blobs, returning each source's canonical hash in
     /// input order. Each source's `read` is invoked exactly once, possibly on
     /// a worker thread, to obtain the bytes to store. Semantically identical
@@ -898,7 +1006,7 @@ pub trait Repository: Send + Sync {
     fn put_blob_sources(&self, sources: Vec<BlobSource>) -> Result<Vec<Hash>> {
         sources
             .into_iter()
-            .map(|source| self.put_blob((source.read)()?))
+            .map(|source| self.put_blob(source.read()?))
             .collect()
     }
 

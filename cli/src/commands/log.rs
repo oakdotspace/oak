@@ -1,3 +1,4 @@
+use crate::content::{large_change_notice, Version};
 use std::collections::HashSet;
 use std::io::{self, IsTerminal};
 use std::path::Path;
@@ -972,7 +973,8 @@ impl<'a> Pickaxe<'a> {
     }
 }
 
-/// The content of the blob `path` points at within an indexed manifest.
+/// The content of the blob `path` points at within an indexed manifest, or
+/// the start of one too large to compare.
 ///
 /// Distinguishes two very different absences: a path missing from the
 /// manifest is a *real* empty side (the added/deleted half of a change) and
@@ -988,7 +990,7 @@ fn blob_bytes(
     let Some(blob_hash) = index.get(path) else {
         return Ok(Some(Vec::new()));
     };
-    repo.readable_content(blob_hash)
+    repo.readable_start(blob_hash, oak_core::MAX_TEXT_DIFF_BYTES)
 }
 
 fn resolve_effective_head(repo: &dyn Repository, name: &str) -> Result<Option<Hash>> {
@@ -1304,6 +1306,19 @@ fn compute_diff_lines(ctx: &RepoContext, commit: &Commit) -> Result<Vec<Line<'st
         let old_hash = old_entries.get(path).map(|e| &e.blob_hash);
         let new_hash = new_entries.get(path).map(|e| &e.blob_hash);
         if old_hash == new_hash {
+            continue;
+        }
+        if let Some(notice) = large_change_notice(
+            &*repo,
+            path,
+            &Version::of(old_hash),
+            &Version::of(new_hash),
+            false,
+        )? {
+            blocks.push(FileBlock::Notice {
+                path: path.to_string(),
+                notice,
+            });
             continue;
         }
         let old_bytes = read_bytes(old_hash)?;

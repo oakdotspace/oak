@@ -1,3 +1,4 @@
+use crate::content::Content;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -2444,9 +2445,10 @@ fn write_working_directory(
     const WRITE_BATCH_BYTES: u64 = 64 * 1024 * 1024;
     let mut pending = entries_to_write.iter().chain(&entries_alone).peekable();
     while pending.peek().is_some() {
-        let mut batch: Vec<(&ManifestEntry, Vec<u8>)> = Vec::new();
+        let mut batch: Vec<(&ManifestEntry, Content<'_>)> = Vec::new();
         let mut batch_bytes = 0u64;
-        while batch.len() < WRITE_BATCH_FILES && batch_bytes < WRITE_BATCH_BYTES {
+        let mut batch_held = 0u64;
+        while batch.len() < WRITE_BATCH_FILES && batch_held < WRITE_BATCH_BYTES {
             let Some(next) = pending.peek() else {
                 break;
             };
@@ -2464,7 +2466,7 @@ fn write_working_directory(
             // a missing blob here is a real corruption / wire-format
             // mismatch that the user needs to see. (Permission-withheld blobs
             // are the deliberate exception, split out above.)
-            let content = match repo.worktree_content(&entry.path, &entry.blob_hash)? {
+            let content = match Content::of_entry(repo, &entry.path, &entry.blob_hash)? {
                 Some(content) => content,
                 None if restricted.contains(&entry.path) => {
                     restricted_skipped.push(entry.path.clone());
@@ -2495,7 +2497,8 @@ fn write_working_directory(
                     )));
                 }
             };
-            batch_bytes = batch_bytes.saturating_add(content.len() as u64);
+            batch_bytes = batch_bytes.saturating_add(content.len());
+            batch_held += content.held() as u64;
             batch.push((entry, content));
             if is_alone {
                 // Its folders are looked at now: an entry before it may have

@@ -299,7 +299,11 @@ impl CloneSeedSource {
                 // its plaintext: slice the server-advertised ranges and keep
                 // only slices whose hash matches. Compressed-frame chunk refs
                 // simply fail the check and are downloaded instead.
-                let (verified_blob, blob_unusable) = match source.get_blob(&blob_hash) {
+                // One stored as chunks has no other copy of a missing one.
+                let whole = source
+                    .stored_blob_reader(&blob_hash)
+                    .and_then(|row| row.map_or(Ok(None), |_| source.get_blob(&blob_hash)));
+                let (verified_blob, blob_unusable) = match whole {
                     Ok(Some(b)) if oak_core::hash_bytes(&b.content) == blob_hash => {
                         (Some(b), false)
                     }
@@ -410,14 +414,13 @@ impl CloneSeedSource {
             if dest.has_blob(&hash)? {
                 continue;
             }
-            let blob = source.get_blob(&hash)?.ok_or_else(|| {
+            let (size, mut content) = source.blob_reader(&hash)?.ok_or_else(|| {
                 OakError::Server(format!(
                     "the checkout being replaced doesn't hold blob {}",
                     hash.short()
                 ))
             })?;
-            let size = blob.content.len() as u64;
-            let stored = dest.put_blob(blob.content)?;
+            let stored = dest.put_blob_reader(&mut content)?;
             if stored != hash {
                 return Err(OakError::Server(format!(
                     "blob {} in the checkout being replaced hashes to {}",

@@ -1,5 +1,7 @@
 //! Conflict resolution, conflict markers, and undoing a paused sync.
 
+use crate::content::Content;
+use oak_core::diff::MAX_MERGE_BYTES;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
@@ -120,12 +122,13 @@ pub(crate) fn resolve_conflicts_with_markers(
                     None => Vec::new(),
                 };
 
-                // NUL-containing bytes are binary even when valid UTF-8.
+                // A file too large to merge by line is kept whole, as a binary
+                // one is. NUL-containing bytes are binary even when valid UTF-8.
                 // The merge base is also an input: invalid base bytes must
                 // not silently become an empty text ancestor.
                 if [&base_bytes, &bb.content, &pb.content]
                     .iter()
-                    .any(|bytes| oak_core::diff::is_binary(bytes))
+                    .any(|bytes| bytes.len() > MAX_MERGE_BYTES || oak_core::diff::is_binary(bytes))
                 {
                     entries.push(be);
                     unmarked.insert(path.clone(), Unmarked::Binary);
@@ -206,12 +209,18 @@ pub(crate) fn resolve_conflicts_with_markers(
     })
 }
 
-/// A blob a conflict resolution reads. The empty blob is implied by its hash,
+/// A blob a conflict resolution reads, or the start of one too large to merge
+/// by line. The empty blob is implied by its hash,
 /// so it is materialized rather than reported missing (a server once shipped
 /// manifests without it).
 fn conflict_blob(repo: &dyn Repository, path: &str, hash: &Hash) -> Result<oak_core::Blob> {
     oak_core::ensure_empty_blob(repo, hash)?;
-    if let Some(content) = repo.worktree_content(path, hash)? {
+    let content = if repo.encrypts(path)? {
+        repo.worktree_content(path, hash)?
+    } else {
+        repo.readable_start(hash, MAX_MERGE_BYTES)?
+    };
+    if let Some(content) = content {
         return Ok(oak_core::Blob {
             hash: hash.clone(),
             size: content.len() as u64,
@@ -522,19 +531,17 @@ fn abort_incomplete(
         let Ok(metadata) = fs::symlink_metadata(&path) else {
             return false;
         };
-        let on_disk = if metadata.is_symlink() {
-            fs::read_link(&path)
-                .ok()
-                .map(|link| link.to_string_lossy().into_owned().into_bytes())
-        } else {
-            fs::read(&path).ok()
+        let holds = |content: Content<'_>| {
+            if metadata.is_symlink() {
+                let link = fs::read_link(&path)?;
+                return Ok(*content.bytes()? == *link.to_string_lossy().as_bytes());
+            }
+            content.matches(&mut fs::File::open(&path)?)
         };
         let mode = crate::commands::restore::mode_of(&metadata);
-        on_disk.is_some()
-            && mode.is_none_or(|mode| mode == entry.mode)
-            && repo
-                .worktree_content(&entry.path, &entry.blob_hash)
-                .is_ok_and(|content| content == on_disk)
+        mode.is_none_or(|mode| mode == entry.mode)
+            && Content::of_entry(repo, &entry.path, &entry.blob_hash)
+                .is_ok_and(|content| content.is_some_and(|content| holds(content).unwrap_or(false)))
     };
     let mut left: Vec<&str> = target
         .entries

@@ -345,10 +345,15 @@ pub async fn inspect_remote(
         Some(entry) => {
             inspection.blob = Some(entry.blob_hash.to_string());
             inspection.mode = Some(entry.mode);
+            let too_large = repo
+                .get_blob_size(&entry.blob_hash)?
+                .filter(|size| *size > max_bytes);
             let cached = if oak_core::ensure_empty_blob(repo, &entry.blob_hash)? {
-                Some(Vec::new())
+                Some(Ok(Vec::new()))
+            } else if let Some(size) = too_large {
+                Some(Err(size))
             } else {
-                repo.worktree_content(path, &entry.blob_hash)?
+                repo.worktree_content(path, &entry.blob_hash)?.map(Ok)
             };
             let marked = crate::commands::restricted::load_restricted_blobs(repo)
                 .contains(entry.blob_hash.as_str())
@@ -363,17 +368,16 @@ pub async fn inspect_remote(
                             .to_string(),
                     );
                 }
-                Some(content) if content.len() as u64 <= max_bytes => {
+                Some(Ok(content)) => {
                     inspection.content_source = Some("local_cache");
                     content_budget.record_reused_objects(1);
                     bytes = Some(content);
                 }
-                Some(content) => {
-                    known_size = Some(content.len() as u64);
+                Some(Err(size)) => {
+                    known_size = Some(size);
                     inspection.status = RemoteFileStatus::BudgetExceeded;
                     inspection.reason = Some(format!(
-                        "file is {} bytes, over --max-bytes {max_bytes}",
-                        content.len()
+                        "file is {size} bytes, over --max-bytes {max_bytes}"
                     ));
                 }
                 None => {

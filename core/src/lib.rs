@@ -50,7 +50,7 @@ pub use error::{
     CommitPhaseError, DescriptionStaleState, ErrorCode, ExitCode, FinishBlocker, FinishPhaseError,
     FinishPreflightError, MergeRefusal, OakError, OakErrorKind, Result, WorktreeTransition,
 };
-pub use hash::{hash_bytes, hash_string, Hash, HashKind};
+pub use hash::{hash_bytes, hash_reader, hash_string, Hash, HashKind};
 pub use hash_format::HashFormat;
 pub use ignore::{
     is_system_metadata_path, root_dirs, IgnorePatterns, ROOT_DIRS_FILE, ROOT_STATE_FILE,
@@ -82,7 +82,8 @@ pub use sqlite::{
 };
 #[cfg(feature = "local-repo")]
 pub use traits::{
-    BlobSource, CommitLinks, Repository, StatCacheEntry, StatCacheRow, StatCacheRows,
+    BlobContent, BlobReader, BlobSource, CommitLinks, Repository, StatCacheEntry, StatCacheRow,
+    StatCacheRows,
 };
 
 use chrono::{DateTime, Utc};

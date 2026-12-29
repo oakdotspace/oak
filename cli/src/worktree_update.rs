@@ -462,9 +462,7 @@ pub(crate) fn classify(repo: &dyn Repository, root: &Path, plan: &Plan<'_>) -> R
         .filter_map(|entry| {
             let full = root.join(&entry.path);
             let mode = entry_mode(&fs::symlink_metadata(&full).ok()?)?;
-            let hash = repo
-                .worktree_hash(&entry.path, &read_entry(&full, mode).ok()?)
-                .ok()?;
+            let hash = entry_hash(repo, &entry.path, &full, mode).ok()?;
             Some((entry.path.as_str(), (hash, mode)))
         })
         .collect();
@@ -518,10 +516,8 @@ pub(crate) fn classify(repo: &dyn Repository, root: &Path, plan: &Plan<'_>) -> R
                                 // Stored, so a rollback puts back the edit
                                 // and not the committed file.
                                 let mode = entry_mode(&md).unwrap_or(entry.mode);
-                                let hash = repo.put_worktree_blob(
-                                    &entry.path,
-                                    read_entry(&root.join(&entry.path), mode)?,
-                                )?;
+                                let hash =
+                                    put_entry(repo, &entry.path, &root.join(&entry.path), mode)?;
                                 Side::File { hash, mode }
                             } else {
                                 committed
@@ -554,8 +550,8 @@ pub(crate) fn classify(repo: &dyn Repository, root: &Path, plan: &Plan<'_>) -> R
                             overlap = Some(OverlapKind::CaseTwin);
                             let side = match (capture, entry_mode(&md)) {
                                 (true, Some(mode)) => {
-                                    let bytes = read_entry(&root.join(&entry.path), mode)?;
-                                    let hash = repo.put_worktree_blob(&actual, bytes)?;
+                                    let hash =
+                                        put_entry(repo, &actual, &root.join(&entry.path), mode)?;
                                     Side::File { hash, mode }
                                 }
                                 _ => Side::Unknown,
@@ -576,10 +572,7 @@ pub(crate) fn classify(repo: &dyn Repository, root: &Path, plan: &Plan<'_>) -> R
                             OverlapKind::Untracked
                         });
                         if capture {
-                            repo.put_worktree_blob(
-                                &entry.path,
-                                read_entry(&root.join(&entry.path), mode)?,
-                            )?;
+                            put_entry(repo, &entry.path, &root.join(&entry.path), mode)?;
                             Side::File { hash, mode }
                         } else {
                             Side::Unknown
@@ -971,12 +964,20 @@ fn entry_mode(md: &fs::Metadata) -> Option<FileMode> {
     Some(FileMode::Regular)
 }
 
-fn read_entry(full: &Path, mode: FileMode) -> Result<Vec<u8>> {
-    Ok(if mode == FileMode::Symlink {
-        crate::commands::commit::symlink_target_bytes(full)?
-    } else {
-        fs::read(full)?
-    })
+/// The hash of the file or symlink at `full`, as it would be stored at `path`.
+fn entry_hash(repo: &dyn Repository, path: &str, full: &Path, mode: FileMode) -> Result<Hash> {
+    if mode == FileMode::Symlink {
+        return repo.worktree_hash(path, &crate::commands::commit::symlink_target_bytes(full)?);
+    }
+    crate::content::hash_file(repo, path, full)
+}
+
+/// Store the file or symlink at `full` as `path`.
+fn put_entry(repo: &dyn Repository, path: &str, full: &Path, mode: FileMode) -> Result<Hash> {
+    if mode == FileMode::Symlink {
+        return repo.put_worktree_blob(path, crate::commands::commit::symlink_target_bytes(full)?);
+    }
+    repo.put_worktree_reader(path, &mut fs::File::open(full)?)
 }
 
 /// One record per update, written before any file of it, and atomically: a
@@ -1444,11 +1445,8 @@ impl<'a> Disk<'a> {
         let Some(mode) = entry_mode(&md) else {
             return Probe::Other;
         };
-        match read_entry(&full, mode) {
-            Ok(bytes) => match self.repo.worktree_hash(path, &bytes) {
-                Ok(hash) => Probe::File { hash, mode },
-                Err(_) => Probe::Other,
-            },
+        match entry_hash(self.repo, path, &full, mode) {
+            Ok(hash) => Probe::File { hash, mode },
             Err(_) => Probe::Other,
         }
     }

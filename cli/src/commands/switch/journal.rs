@@ -63,11 +63,19 @@ pub(crate) fn ensure_no_pending(oak_dir: &Path) -> Result<()> {
 }
 
 fn state(root: &Path, path: &str, repo: &dyn Repository, store: bool) -> Result<State> {
-    let (state, bytes) = observe(root, path, repo)?;
-    if store {
-        if let Some(bytes) = bytes {
-            repo.put_blob(bytes)?;
+    let (state, content) = observe(root, path, repo)?;
+    match (&state, content) {
+        (State::File { hash, .. }, Some(content)) if store => {
+            let stored = match content {
+                Observed::Bytes(bytes) => repo.put_blob(bytes)?,
+                Observed::Large(mut file) => {
+                    std::io::Seek::rewind(&mut file)?;
+                    repo.put_blob_reader(&mut file)?
+                }
+            };
+            unchanged_since(path, hash, &stored)?;
         }
+        _ => {}
     }
     Ok(state)
 }
@@ -96,19 +104,53 @@ fn stored_states(
             })
             .collect::<Result<Vec<_>>>()?;
         let mut missing = Vec::new();
-        for (state, bytes) in observed {
+        let mut expected = Vec::new();
+        for ((path, _), (state, content)) in batch.iter().zip(observed) {
+            if let (State::File { hash, .. }, Some(content)) = (&state, content) {
+                expected.push((path, hash.clone()));
+                missing.push(match content {
+                    Observed::Bytes(bytes) => BlobSource::from_content(bytes),
+                    Observed::Large(mut file) => {
+                        BlobSource::from_reader(file.metadata()?.len(), move || {
+                            std::io::Seek::rewind(&mut file)?;
+                            Ok(Box::new(file))
+                        })
+                    }
+                });
+            }
             states.push(state);
-            missing.extend(bytes.map(BlobSource::from_content));
         }
         if !missing.is_empty() {
-            repo.put_blob_sources(missing)?;
+            let stored = repo.put_blob_sources(missing)?;
+            for ((path, hash), stored) in expected.iter().zip(&stored) {
+                unchanged_since(path, hash, stored)?;
+            }
         }
     }
     Ok(states)
 }
 
+/// What an observed file held.
+enum Observed {
+    /// As the store would hold it.
+    Bytes(Vec<u8>),
+    /// Too large to hold in memory; read again to store it.
+    Large(fs::File),
+}
+
+/// Refuse a file whose stored content isn't what was observed: it was
+/// written to in between.
+fn unchanged_since(path: &str, observed: &Hash, stored: &Hash) -> Result<()> {
+    if observed == stored {
+        return Ok(());
+    }
+    Err(OakError::DirtyWorkingTree(format!(
+        "'{path}' changed while preparing switch recovery"
+    )))
+}
+
 /// What is at `path`, with a file's (or symlink's) content.
-fn observe(root: &Path, path: &str, repo: &dyn Repository) -> Result<(State, Option<Vec<u8>>)> {
+fn observe(root: &Path, path: &str, repo: &dyn Repository) -> Result<(State, Option<Observed>)> {
     // These internal directories can be ancestors of tracked attribute files
     // (and of `.oak/workflows/` files older commits hold). They are observed
     // only; never materialized as entries.
@@ -170,6 +212,10 @@ fn observe(root: &Path, path: &str, repo: &dyn Repository) -> Result<(State, Opt
                 "'{path}' changed while preparing switch recovery"
             )));
         }
+        if file.metadata()?.len() >= oak_core::LARGE_FILE_THRESHOLD && !repo.encrypts(path)? {
+            let hash = oak_core::hash_reader(&mut file)?.0;
+            return Ok((State::File { hash, mode }, Some(Observed::Large(file))));
+        }
         let mut bytes = Vec::new();
         std::io::Read::read_to_end(&mut file, &mut bytes)?;
         (bytes, mode)
@@ -181,7 +227,7 @@ fn observe(root: &Path, path: &str, repo: &dyn Repository) -> Result<(State, Opt
     // What the store would hold: the encrypted blob, in an encrypted path.
     let bytes = repo.worktree_blob(path, bytes)?;
     let hash = repo.hash_blob_content(&bytes);
-    Ok((State::File { hash, mode }, Some(bytes)))
+    Ok((State::File { hash, mode }, Some(Observed::Bytes(bytes))))
 }
 
 // Flush inode data without issuing a whole-device cache flush per path on

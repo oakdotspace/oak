@@ -51,10 +51,10 @@ pub(super) fn snapshot_content_verified(
     }
     for hash in snapshot_requirements(comparison).keys() {
         oak_core::ensure_empty_blob(repo, &Hash(hash.clone()))?;
-        if repo
-            .get_blob(&Hash(hash.clone()))?
-            .is_none_or(|blob| oak_core::hash_bytes(&blob.content).as_str() != hash)
-        {
+        let Some((_, mut reader)) = repo.blob_reader(&Hash(hash.clone()))? else {
+            return Ok(false);
+        };
+        if !oak_core::hash_reader(&mut reader).is_ok_and(|(found, _)| found.as_str() == hash) {
             return Ok(false);
         }
     }

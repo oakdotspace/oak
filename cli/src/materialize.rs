@@ -8,6 +8,7 @@
 //! behavior differences between callers are expressed as [`ApplyOpts`], not
 //! forks.
 
+use crate::content::Content;
 use crate::entry_identity::{same_directory, same_file, single_file, EntryId};
 use crate::output;
 use crate::workdir_lock::WorkdirLock;
@@ -246,7 +247,7 @@ pub(crate) fn apply_manifest_unrecorded(
             continue;
         }
         let file_path = root.join(&entry.path);
-        let content = match repo.worktree_content(&entry.path, &entry.blob_hash)? {
+        let content = match Content::of_entry(repo, &entry.path, &entry.blob_hash)? {
             Some(content) => content,
             None => match opts.missing_blobs {
                 MissingBlobs::Skip => {
@@ -475,7 +476,7 @@ impl<'a> Spellings<'a> {
 /// order the files land in can't be observed.
 #[derive(Default)]
 struct WriteBatch<'a> {
-    files: Vec<(&'a ManifestEntry, std::path::PathBuf, Vec<u8>)>,
+    files: Vec<(&'a ManifestEntry, std::path::PathBuf, Content<'a>)>,
     bytes: usize,
     /// Directories this run has made, or found to be real directories.
     dirs: HashSet<&'a str>,
@@ -493,7 +494,7 @@ impl<'a> WriteBatch<'a> {
         root: &Path,
         entry: &'a ManifestEntry,
         file_path: std::path::PathBuf,
-        content: Vec<u8>,
+        content: Content<'a>,
     ) -> Result<()> {
         // Check every ancestor before even reading for preservation. Opening
         // only the final component with O_NOFOLLOW still follows a stale
@@ -507,7 +508,7 @@ impl<'a> WriteBatch<'a> {
             create_parent_dirs(root, &entry.path)?;
             self.dirs.insert(parent);
         }
-        self.bytes += content.len();
+        self.bytes += content.held();
         self.files.push((entry, file_path, content));
         Ok(())
     }
@@ -540,17 +541,18 @@ impl<'a> WriteBatch<'a> {
                 })
                 .flatten()
         };
-        let write = |(entry, path, content): &(&'a ManifestEntry, std::path::PathBuf, Vec<u8>)| {
-            if let Some(md) = matching_regular_file(path, entry.mode, content) {
-                return Ok(Written::Kept(md));
-            }
-            if fs::symlink_metadata(path).is_ok_and(|md| md.is_dir()) {
-                return Ok(Written::Blocked);
-            }
-            materialize_path_inner(path, entry.mode, content, None, Some(staging))
-                .map_err(|error| naming("write", &entry.path, error))?;
-            Ok(Written::Wrote(cache_row(entry, path)))
-        };
+        let write =
+            |(entry, path, content): &(&'a ManifestEntry, std::path::PathBuf, Content<'a>)| {
+                if let Some(md) = matching_regular_file(path, entry.mode, content) {
+                    return Ok(Written::Kept(md));
+                }
+                if fs::symlink_metadata(path).is_ok_and(|md| md.is_dir()) {
+                    return Ok(Written::Blocked);
+                }
+                materialize_path_inner(path, entry.mode, content, None, Some(staging))
+                    .map_err(|error| naming("write", &entry.path, error))?;
+                Ok(Written::Wrote(cache_row(entry, path)))
+            };
         let outcomes: Vec<Result<Written>> = if files.len() < Self::MIN_PARALLEL {
             files.iter().map(write).collect()
         } else {
@@ -727,7 +729,11 @@ pub(crate) fn create_parent_dirs(root: &Path, rel_path: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn materialize_path(file_path: &Path, mode: FileMode, content: &[u8]) -> Result<()> {
+pub(crate) fn materialize_path(
+    file_path: &Path,
+    mode: FileMode,
+    content: &Content<'_>,
+) -> Result<()> {
     materialize_path_inner(file_path, mode, content, None, None)
 }
 
@@ -735,8 +741,11 @@ pub(crate) fn materialize_path(file_path: &Path, mode: FileMode, content: &[u8])
 /// uncertainty) retains the existing replacement behavior. This is deliberately
 /// scoped to manifest application, not the generic atomic writer.
 #[cfg(unix)]
-fn matching_regular_file(file_path: &Path, mode: FileMode, content: &[u8]) -> Option<fs::Metadata> {
-    use std::io::Read;
+fn matching_regular_file(
+    file_path: &Path,
+    mode: FileMode,
+    content: &Content<'_>,
+) -> Option<fs::Metadata> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
     let expected_mode = match mode {
@@ -748,7 +757,7 @@ fn matching_regular_file(file_path: &Path, mode: FileMode, content: &[u8]) -> Op
     if !before.is_file()
         || before.nlink() != 1
         || before.mode() & 0o7777 != expected_mode
-        || before.len() != content.len() as u64
+        || before.len() != content.len()
     {
         return None;
     }
@@ -774,14 +783,7 @@ fn matching_regular_file(file_path: &Path, mode: FileMode, content: &[u8]) -> Op
     if !observed.is_file() || !same(&before, &observed) {
         return None;
     }
-    let mut buffer = [0u8; 64 * 1024];
-    for expected in content.chunks(buffer.len()) {
-        file.read_exact(&mut buffer[..expected.len()]).ok()?;
-        if buffer[..expected.len()] != *expected {
-            return None;
-        }
-    }
-    if file.read(&mut buffer[..1]).ok()? != 0 {
+    if !content.matches(&mut file).ok()? {
         return None;
     }
     if !same(&observed, &file.metadata().ok()?)
@@ -799,7 +801,7 @@ fn matching_regular_file(file_path: &Path, mode: FileMode, content: &[u8]) -> Op
 fn matching_regular_file(
     _file_path: &Path,
     _mode: FileMode,
-    _content: &[u8],
+    _content: &Content<'_>,
 ) -> Option<fs::Metadata> {
     // No portable no-follow descriptor proof: retain the existing safe path.
     None
@@ -810,7 +812,7 @@ fn materialize_path_for_apply(
     staging: &crate::worktree_update::Staging<'_>,
     file_path: &Path,
     mode: FileMode,
-    content: &[u8],
+    content: &Content<'_>,
     replaceable_paths: &ReplaceablePaths<'_>,
 ) -> Result<()> {
     materialize_path_inner(
@@ -825,7 +827,7 @@ fn materialize_path_for_apply(
 fn materialize_path_inner(
     file_path: &Path,
     mode: FileMode,
-    content: &[u8],
+    content: &Content<'_>,
     replaceable_dir_context: Option<(&Path, &ReplaceablePaths<'_>)>,
     staging: Option<&crate::worktree_update::Staging<'_>>,
 ) -> Result<()> {
@@ -864,7 +866,8 @@ fn materialize_path_inner(
         #[cfg(unix)]
         {
             use std::os::unix::ffi::OsStrExt;
-            let target = std::ffi::OsStr::from_bytes(content);
+            let target = content.bytes()?;
+            let target = std::ffi::OsStr::from_bytes(&target);
             let link_then_rename = |tmp_path: &Path| -> Result<()> {
                 let result = (|| -> Result<()> {
                     std::os::unix::fs::symlink(target, tmp_path)?;
@@ -903,7 +906,7 @@ fn materialize_path_inner(
             // No portable symlink-to-anything on Windows; preserve the data as a
             // regular file holding the target path rather than failing the
             // checkout.
-            crate::atomic_file::write_atomic(file_path, content)?;
+            crate::atomic_file::write_atomic(file_path, content.bytes()?)?;
         }
     } else {
         let perm = match mode {
@@ -999,11 +1002,10 @@ impl<'a> ReplaceablePaths<'a> {
     // Path membership alone cannot authorize removing a tracked obstruction:
     // its bytes or executable bit may contain unsaved local work.
     fn unchanged(&self, root: &Path, path: &str) -> Result<bool> {
-        use std::io::Read;
         let Some(entry) = self.entry(path)? else {
             return Ok(false);
         };
-        let Some(expected) = self.repo.worktree_content(path, &entry.blob_hash)? else {
+        let Some(expected) = Content::of_entry(self.repo, path, &entry.blob_hash)? else {
             return Ok(false);
         };
         let path = root.join(path);
@@ -1014,7 +1016,7 @@ impl<'a> ReplaceablePaths<'a> {
         };
         if md.file_type().is_symlink() {
             return Ok(entry.mode == FileMode::Symlink
-                && crate::commands::commit::symlink_target_bytes(&path)? == expected);
+                && crate::commands::commit::symlink_target_bytes(&path)? == *expected.bytes()?);
         }
         // Off unix a symlink is checked out as a file holding its target.
         if !md.is_file() || (entry.mode == FileMode::Symlink && cfg!(unix)) {
@@ -1038,9 +1040,7 @@ impl<'a> ReplaceablePaths<'a> {
         if !file.metadata()?.is_file() {
             return Ok(false);
         }
-        let mut content = Vec::new();
-        file.read_to_end(&mut content)?;
-        Ok(content == expected)
+        expected.matches(&mut file)
     }
 
     /// The replaceable paths at or under `dir` (repo-relative).
@@ -1917,7 +1917,7 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let path = temp.path().join("x".repeat(255));
         for mode in [FileMode::Regular, FileMode::Executable, FileMode::Symlink] {
-            materialize_path(&path, mode, b"target").unwrap();
+            materialize_path(&path, mode, &b"target"[..].into()).unwrap();
             if mode == FileMode::Symlink {
                 assert_eq!(fs::read_link(&path).unwrap(), Path::new("target"));
             } else {
@@ -2269,7 +2269,7 @@ mod tests {
         fs::create_dir(&tracked_path).unwrap();
         fs::write(tracked_path.join("scratch.txt"), b"keep me").unwrap();
 
-        let err = materialize_path(&tracked_path, FileMode::Regular, b"new content")
+        let err = materialize_path(&tracked_path, FileMode::Regular, &b"new content"[..].into())
             .expect_err("non-empty directory replacement must be refused");
 
         let msg = err.to_string();

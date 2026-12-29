@@ -2,6 +2,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use crate::content::Content;
 use oak_core::{OakError, Result};
 
 /// Atomically replace `path` with `contents`.
@@ -29,7 +30,7 @@ pub fn write_atomic_private(path: &Path, contents: impl AsRef<[u8]>) -> Result<(
 /// then sees a size/mtime mismatch and the next scan rehashes the path. On
 /// macOS `sync_all` is `F_FULLFSYNC` (a drive-cache flush), and two of them per
 /// file made a 200-file clone take ~2 s.
-pub fn write_worktree_file(path: &Path, contents: &[u8], perm: u32) -> Result<()> {
+pub(crate) fn write_worktree_file(path: &Path, contents: &Content<'_>, perm: u32) -> Result<()> {
     write_then_rename(&temp_sibling(path)?, path, contents, perm, None)
 }
 
@@ -41,7 +42,7 @@ pub fn write_worktree_file(path: &Path, contents: &[u8], perm: u32) -> Result<()
 pub(crate) fn write_worktree_file_staged(
     staging: &crate::worktree_update::Staging<'_>,
     path: &Path,
-    contents: &[u8],
+    contents: &Content<'_>,
     perm: u32,
 ) -> Result<()> {
     if let Some(staged) = staging.staged() {
@@ -57,7 +58,7 @@ pub(crate) fn write_worktree_file_staged(
 fn write_then_rename(
     tmp_path: &Path,
     path: &Path,
-    contents: &[u8],
+    contents: &Content<'_>,
     perm: u32,
     staging: Option<&crate::worktree_update::Staging<'_>>,
 ) -> Result<()> {
@@ -81,7 +82,7 @@ fn write_then_rename(
         }
         #[cfg(not(unix))]
         let _ = perm;
-        file.write_all(contents)?;
+        contents.write_to(&mut file)?;
         drop(file);
         crate::worktree_update::CrashPoint::from_env().reached("write:staged");
         if let Some(staging) = staging {

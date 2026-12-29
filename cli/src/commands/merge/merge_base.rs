@@ -1,5 +1,6 @@
 //! Merge-base resolution, ancestry certification, and virtual merge bases.
 
+use oak_core::diff::MAX_MERGE_BYTES;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use oak_core::{
@@ -721,16 +722,23 @@ fn merge_virtual_bases(
                         if let Some(bytes) = blobs.get(&entry.blob_hash) {
                             return open_stored(repo, bytes);
                         }
-                        repo.worktree_content(&entry.path, &entry.blob_hash)?
-                            .ok_or_else(|| {
-                                incomplete_blob_error(
-                                    "virtual merge base",
-                                    std::slice::from_ref(&entry.blob_hash),
-                                )
-                            })
+                        let content = if repo.encrypts(&entry.path)? {
+                            repo.worktree_content(&entry.path, &entry.blob_hash)?
+                        } else {
+                            repo.readable_start(&entry.blob_hash, MAX_MERGE_BYTES)?
+                        };
+                        content.ok_or_else(|| {
+                            incomplete_blob_error(
+                                "virtual merge base",
+                                std::slice::from_ref(&entry.blob_hash),
+                            )
+                        })
                     };
                     let (a, b, c) = (bytes(ancestor)?, bytes(Some(ours))?, bytes(Some(theirs))?);
-                    if ![&a, &b, &c].iter().any(|b| oak_core::diff::is_binary(b)) {
+                    if ![&a, &b, &c]
+                        .iter()
+                        .any(|b| b.len() > MAX_MERGE_BYTES || oak_core::diff::is_binary(b))
+                    {
                         if let (Ok(a), Ok(b), Ok(c)) = (
                             std::str::from_utf8(&a),
                             std::str::from_utf8(&b),

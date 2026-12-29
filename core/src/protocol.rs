@@ -36,9 +36,10 @@ pub const STAGED_MAX_TREE_OBJECTS: usize = 100_000;
 pub const STAGED_MAX_DIRECT_TREE_ENTRIES: usize = 1_000_000;
 pub const STAGED_MAX_FILE_CHANGES: usize = 250_000;
 pub const STAGED_MAX_CANONICAL_METADATA_BYTES: usize = 64 * 1024 * 1024;
-pub const STAGED_MAX_CHUNK_REFS: usize = 1_000_000;
+/// The chunks one file may have, as the request that publishes it lists them
+/// all: about 800 GB. Not a limit on what a push carries.
+pub const MAX_BLOB_CHUNK_REFS: usize = 800_000;
 pub const STAGED_MAX_BLOBS: usize = 50_000;
-pub const STAGED_MAX_DECLARED_BLOB_BYTES: u64 = 25 * 1024 * 1024 * 1024;
 pub const STAGED_ABORT_PROTOCOL: &str = "v1";
 pub const KNOWN_LOSS_PROTOCOL: &str = "report_v1";
 /// `retention_protocol=expired_v1`: the client accepts `missing_content`
@@ -58,8 +59,6 @@ pub const RETENTION_EXPIRED_REASON: &str = "retention_expired";
 pub const ORDINARY_BOOTSTRAP_PROTOCOL: &str = "headless_preload_v1";
 pub const MAPPING_PROOF_MAX_BLOBS: usize = 128;
 pub const MAPPING_PROOF_MAX_SET_CHUNK_REFS: usize = 131_072;
-pub const MAPPING_PROOF_MAX_BLOB_CHUNK_REFS: usize = 131_072;
-pub const MAPPING_PROOF_MAX_BLOB_BYTES: u64 = 25 * 1024 * 1024 * 1024;
 pub const MAPPING_PROOF_MAX_CHUNK_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAPPING_PROOF_PAGE_CHUNK_REFS: usize = 10_000;
 

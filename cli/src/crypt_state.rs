@@ -559,7 +559,7 @@ pub fn leaving(repo: &dyn Repository, changes: &[FileChange]) -> Result<Vec<Stri
         return Ok(Vec::new());
     };
     let mut out = BTreeSet::new();
-    let mut removed: BTreeSet<[u8; 32]> = BTreeSet::new();
+    let mut removed: BTreeSet<String> = BTreeSet::new();
     for change in changes {
         let from = change.old_path.as_deref().unwrap_or(&change.path);
         if codec.covering(from).is_none() || codec.covering(&change.path).is_some() {
@@ -567,9 +567,11 @@ pub fn leaving(repo: &dyn Repository, changes: &[FileChange]) -> Result<Vec<Stri
                 && codec.covering(&change.path).is_some()
             {
                 if let Some(hash) = &change.old_blob_hash {
-                    if let Some(content) = repo.worktree_content(&change.path, hash)? {
-                        if !content.is_empty() {
-                            removed.insert(*blake3::hash(&content).as_bytes());
+                    if let Some((size, mut content)) =
+                        repo.worktree_content_reader(&change.path, hash)?
+                    {
+                        if size > 0 {
+                            removed.insert(oak_core::hash_reader(&mut content)?.0 .0);
                         }
                     }
                 }
@@ -584,8 +586,8 @@ pub fn leaving(repo: &dyn Repository, changes: &[FileChange]) -> Result<Vec<Stri
                 continue;
             }
             if let Some(hash) = &change.new_blob_hash {
-                if let Some(content) = repo.worktree_content(&change.path, hash)? {
-                    if removed.contains(blake3::hash(&content).as_bytes()) {
+                if let Some((_, mut content)) = repo.worktree_content_reader(&change.path, hash)? {
+                    if removed.contains(&oak_core::hash_reader(&mut content)?.0 .0) {
                         out.insert(change.path.clone());
                     }
                 }

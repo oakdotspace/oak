@@ -106,8 +106,8 @@ pub(super) fn totals_for_remote_missing_blobs(
     totals
 }
 
-/// What one push may carry in all. New blobs aren't counted: they go up ahead
-/// of the publication in requests of their own, each bounded by
+/// What one push may carry in all. New files aren't counted, nor how large
+/// they are: they go up ahead of the publication in requests of their own, by
 /// [`split_ordinary_preload_batches`]. Nor are the files every commit's
 /// snapshot resolves to: a commit sends only the trees it changes, so fifty
 /// commits to a large repository cost no more than fifty to a small one.
@@ -138,11 +138,6 @@ pub(super) fn validate_push_operation_caps(totals: PushOperationTotals) -> Resul
             totals.canonical_metadata_bytes,
             oak_core::protocol::STAGED_MAX_CANONICAL_METADATA_BYTES,
         ),
-        (
-            "chunk references",
-            totals.chunk_refs,
-            oak_core::protocol::STAGED_MAX_CHUNK_REFS,
-        ),
     ];
     for (dimension, actual, limit) in checks {
         if actual > limit {
@@ -150,13 +145,6 @@ pub(super) fn validate_push_operation_caps(totals: PushOperationTotals) -> Resul
                 "push admission phase rejected the whole operation: {dimension} total {actual} exceeds limit {limit}; split the work into smaller commits or pushes so each fits. No remote state was mutated"
             )));
         }
-    }
-    if totals.declared_blob_bytes > oak_core::protocol::STAGED_MAX_DECLARED_BLOB_BYTES {
-        return Err(OakError::InvalidArgument(format!(
-            "push admission phase rejected the whole operation: declared blob bytes total {} exceeds limit {}; reduce the outgoing content to fit this cumulative limit. No remote state was mutated",
-            totals.declared_blob_bytes,
-            oak_core::protocol::STAGED_MAX_DECLARED_BLOB_BYTES
-        )));
     }
     Ok(())
 }
@@ -457,8 +445,8 @@ pub(super) fn order_for_packs(
 /// Split remote-missing blobs into headless preload requests that each stay
 /// inside the ordinary publication envelope: at most 128 blobs, 64 MiB of
 /// declared content and 10,000 chunk references. A `framed` request takes
-/// more, smaller files (4,096, 16 MiB), which the server keeps as one pack. A single blob larger than
-/// 64 MiB travels alone; its bytes go through the chunk endpoints and the
+/// more, smaller files (4,096, 16 MiB), which the server keeps as one pack. A single blob over
+/// either of the last two travels alone; its bytes go through the chunk endpoints and the
 /// request carries only its chunk references, exactly as an ordinary push of
 /// one large file does.
 pub(super) fn split_ordinary_preload_batches(
@@ -473,15 +461,16 @@ pub(super) fn split_ordinary_preload_batches(
             STAGED_CLIENT_BLOB_BATCH_BYTES,
         )
     };
+    use oak_core::protocol::MAX_BLOB_CHUNK_REFS;
     let max_chunk_refs = oak_core::protocol::MAPPING_PROOF_PAGE_CHUNK_REFS;
     let mut batches = Vec::new();
     let mut current: Vec<PlannedBlob> = Vec::new();
     let mut current_bytes = 0u64;
     let mut current_chunk_refs = 0usize;
     for blob in blobs {
-        if blob.chunk_refs > max_chunk_refs {
+        if blob.chunk_refs > MAX_BLOB_CHUNK_REFS {
             return Err(format!(
-                "blob {} alone carries {} chunk references > {max_chunk_refs}",
+                "blob {} alone carries {} chunk references > {MAX_BLOB_CHUNK_REFS}",
                 blob.hash, blob.chunk_refs
             ));
         }
@@ -741,7 +730,6 @@ pub(super) const STAGED_MAX_TREES: usize = oak_core::protocol::STAGED_MAX_TREE_O
 pub(super) const STAGED_MAX_TREE_ENTRIES: usize =
     oak_core::protocol::STAGED_MAX_DIRECT_TREE_ENTRIES;
 pub(super) const STAGED_MAX_BLOBS: usize = oak_core::protocol::STAGED_MAX_BLOBS;
-pub(super) const STAGED_MAX_BLOB_BYTES: u64 = oak_core::protocol::STAGED_MAX_DECLARED_BLOB_BYTES;
 pub(super) const STAGED_CLIENT_BLOB_BATCH_BYTES: u64 = 64 * 1024 * 1024;
 pub(super) const STAGED_MAX_METADATA_BYTES: usize =
     oak_core::protocol::STAGED_MAX_CANONICAL_METADATA_BYTES;

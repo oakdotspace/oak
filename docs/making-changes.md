@@ -148,7 +148,7 @@ cargo clippy --workspace -- -D warnings
 
 ## Large files
 
-There's nothing to set up. Files are split into chunks and stored once, so pushes and pulls move only the chunks that changed. One push can carry up to 25 GiB; see [limits](limits.md). To keep a file from everyone without its key, the server included, put it in an [encrypted path](encrypted-paths.md).
+There's nothing to set up. Files are split into chunks and stored once, so pushes and pulls move only the chunks that changed. Files can be any size, and so can a push, up to your organization's [storage](limits.md). Two changes to the same text file merge line by line up to 64 MiB; past that, as with a binary file, you pick a side. To keep a file from everyone without its key, the server included, put it in an [encrypted path](encrypted-paths.md).
 
 ## Exit codes
 
