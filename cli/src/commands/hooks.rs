@@ -90,22 +90,19 @@ fn git_for_windows_sh() -> Option<PathBuf> {
         .find(|sh| sh.is_file())
 }
 
-/// Whether `path`, inside a work tree that also has a `.git`, is tracked by
-/// git. A native Oak repo can sit beside a `.git` (`oak init` in a git repo),
-/// and a hostile git repository can commit a whole `.oak/` — database and
-/// hooks — that a plain `git clone` checks out, so a hook git tracks came
-/// from the repository, whether git names it as is, spells it another way
-/// (`.OAK/hooks`) or tracks `.oak` as a symlink. When git can't answer, the
-/// hook is treated as tracked (not run). Paths outside the work tree are never
-/// tracked.
-fn tracked_by_git(work_tree: &Path, path: &Path) -> bool {
+/// Whether `path`, inside a work tree in or beside a git repository, is tracked
+/// by git. A native Oak repo can sit beside a `.git` (`oak init` in a git
+/// repo), and a hostile git repository can commit a whole `.oak/` (database and
+/// hooks, at its root or in any folder) that a plain `git clone` checks out, so
+/// a hook git tracks came from the repository, whether git names it as is,
+/// spells it another way (`.OAK/hooks`) or tracks `.oak` as a symlink. When git
+/// can't answer, the hook is treated as tracked (not run). Paths outside the
+/// work tree are never tracked.
+pub(crate) fn tracked_by_git(work_tree: &Path, path: &Path) -> bool {
     let Ok(relative) = path.strip_prefix(work_tree) else {
         return false;
     };
-    if !work_tree.join(".git").exists() {
-        return false;
-    }
-    crate::git_index::tracked(work_tree, &crate::pathutil::tree_path_lossy(relative))
+    crate::git_index::tracked_around(work_tree, &crate::pathutil::tree_path_lossy(relative))
         .unwrap_or(true)
 }
 

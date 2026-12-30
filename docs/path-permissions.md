@@ -26,7 +26,7 @@ Readers and writers are lists of:
 | `@group/members` | Everyone in the organization. |
 | `*` | Everyone who can already read the repo. |
 | `@public` | Everyone, including people with no access to the repo at all. As a writer it opens reading too. |
-| *(an empty list)* | Nobody besides the owner group, and organization owners and admins. |
+| *(an empty list)* | Nobody besides the owner group, and organization owners and admins. In Settings → Access, write `none`. |
 
 Organization owners and admins always have full access. A repository with no rules has no restrictions.
 
@@ -39,7 +39,7 @@ A path belongs to its deepest rule.
 - **Ownership** comes from that rule alone.
 - **Access only narrows going down.** You can read a path only if every rule above it lets you. A nested rule can close its path further, but can't reopen what an enclosing rule closed.
 - `@public` is the exception: a rule that names it opens its path to everyone, whatever encloses it. Only organization owners and admins can set it.
-- The same goes for any other change that lets people who aren't signed in read a folder they couldn't before: in a public repository, going back to the default readers, deleting the rule, or showing hidden history takes an organization owner or admin.
+- The same goes for any other change that lets people who aren't signed in read a folder they couldn't before: in a public repository, or a folder that a public [folder repository](folder-repos.md) shows, going back to the default readers, deleting the rule, or showing hidden history takes an organization owner or admin.
 
 A rule on a directory covers it and everything in it. A rule on a file covers just that file: one on `config/prod.yaml` doesn't cover `config/prod.yaml.bak`. Rules are exact paths, not patterns; `*.pem` or `secrets/**` is refused.
 
@@ -132,7 +132,7 @@ What it covers: file views, trees, raw files and diffs at a commit, content aske
 
 ## Publishing paths with @public
 
-`@public` works the other way, for people with no access to the repository: for them a path is hidden unless a rule grants it to `@public`. That's how a private repository can hold an open-source directory. Forgetting a rule publishes too little, never too much.
+`@public` works the other way, for people with no access to the repository: for them a path is hidden unless a rule grants it to `@public`, even if another rule still names them or their group. That's how a private repository can hold an open-source directory. Forgetting a rule publishes too little, never too much.
 
 Outsiders can read a published directory on the web (the file tree and the files) and on its Docs tab if it is the docs folder. Branches, commits and diffs stay private. A private repository with public paths isn't listed anywhere; people reach it by link.
 

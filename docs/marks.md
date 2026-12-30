@@ -153,9 +153,10 @@ For them the repository ends at the mark, everywhere: web pages, the API, clones
 - **Outside contributors** branch from the commit the mark is at. A conflict with something newer shows only to the team, so tell the contributor when you move the mark. A branch name the team is using is refused as taken.
 - **Webhooks** hear only what the public sees, unless **Who reads it** is a group ([Webhooks](webhooks.md#who-reads-it)).
 - **GitHub sync** sends `main` up to the mark and no branches, and Oak has to be the one that makes `main`.
-- **[Sites](pages.md)** are deployed from the mark's commit, again each time it moves.
+- **[Sites](pages.md)** are deployed from the mark's commit, again each time it moves. A site whose folder isn't there at the mark stops serving until the public sees a commit that has it.
 - **Moving the mark publishes.** Give it an owner group of the people who may. Rolling it back hides the later commits again, but not from anyone who already has them, nor on GitHub.
 - The mark can't be deleted while the public sees the repository up to it.
+- **Making the repository private** keeps the mark, for what a private repository can still publish: its sites, GitHub sync, [folders open to everyone](path-permissions.md) and public [folder repositories](folder-repos.md) end there. Settings → Access still shows it.
 
 It covers whole commits. To keep a folder from some readers for good, use a [path rule](path-permissions.md).
 

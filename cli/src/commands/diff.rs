@@ -1475,7 +1475,7 @@ pub(crate) fn print_formatted(formatted: &str) {
         {
             if let Some(ref mut stdin) = child.stdin {
                 // Ignore broken pipe (user quit pager early)
-                let _ = stdin.write_all(formatted.as_bytes());
+                let _ = stdin.write_all(crate::visible::visible(formatted).as_bytes());
             }
             let _ = child.wait();
             return;

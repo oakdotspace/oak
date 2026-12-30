@@ -168,16 +168,16 @@ impl ViewSpec {
     pub fn parse(text: &str) -> Result<ViewSpec> {
         let (mut include, mut exclude, mut spine) = (Vec::new(), Vec::new(), Vec::new());
         for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-            let (sigil, rest) = line.split_at(1);
-            match sigil {
-                "+" => include.push(rest),
-                "-" => exclude.push(rest),
-                "=" => spine.push(rest),
-                _ => {
-                    return Err(OakError::InvalidPath(format!(
-                        "view line {line:?} must start with +, - or ="
-                    )))
-                }
+            if let Some(rest) = line.strip_prefix('+') {
+                include.push(rest);
+            } else if let Some(rest) = line.strip_prefix('-') {
+                exclude.push(rest);
+            } else if let Some(rest) = line.strip_prefix('=') {
+                spine.push(rest);
+            } else {
+                return Err(OakError::InvalidPath(format!(
+                    "view line {line:?} must start with +, - or ="
+                )));
             }
         }
         ViewSpec::new(include, exclude, spine)
@@ -623,6 +623,11 @@ mod tests {
         assert!(ViewSpec::new([""], ["/"], [] as [&str; 0]).is_err());
         assert!(ViewSpec::new(["a"], [] as [&str; 0], ["a/b"]).is_err());
         assert!(ViewSpec::new(["a/../b"], [] as [&str; 0], [] as [&str; 0]).is_err());
+    }
+
+    #[test]
+    fn a_line_starting_with_a_wide_character_is_refused() {
+        assert!(ViewSpec::parse("+src\n\u{e9}").is_err());
     }
 
     #[test]

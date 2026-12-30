@@ -207,11 +207,6 @@ pub(crate) fn clone(cwd: &Path, rt: &Runtime, args: CloneArgs) -> oak_core::Resu
             }
             if !server_is_chosen(&url_remote, &configured, cwd) {
                 commands::credentials::withhold_environment_key(&url_remote);
-                if commands::credentials::environment_key_withheld(&url_remote) {
-                    output::warning(&format!(
-                        "OAK_API_KEY isn't sent to {url_remote}, which only this address names. If the key is for that server, set OAK_REMOTE={url_remote} too."
-                    ));
-                }
             }
             (url_remote, Some(spec))
         }
@@ -555,7 +550,9 @@ fn server_is_chosen(server: &str, configured: &str, cwd: &Path) -> bool {
     use commands::credentials::same_remote_origin;
     let of_checkout = || -> Option<String> {
         let repo = oak_cli::resolve::resolve(cwd).ok()?.open().ok()?;
-        repo.get_metadata(oak_core::MetadataKey::RemoteUrl).ok()?
+        repo.get_metadata(oak_core::MetadataKey::RemoteUrl)
+            .ok()?
+            .filter(|own| !commands::credentials::is_unchosen_server(repo.as_ref(), own))
     };
     same_remote_origin(server, commands::push::DEFAULT_REMOTE)
         || same_remote_origin(server, configured)

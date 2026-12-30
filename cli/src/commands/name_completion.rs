@@ -97,12 +97,14 @@ pub fn repo_candidates(current: &str, repos: &[RepoName]) -> Vec<Candidate> {
         Some((org, partial)) => {
             let mut out: Vec<Candidate> = repos
                 .iter()
+                .filter(|repo| plain(&repo.owner) && plain(&repo.name))
                 .filter(|repo| repo.owner.eq_ignore_ascii_case(org))
                 .filter(|repo| starts_with_ignore_case(&repo.name, partial))
                 .map(|repo| Candidate {
                     // Keep the org as typed so the shell's prefix match holds.
                     value: format!("{org}/{}", repo.name),
-                    help: (!repo.description.is_empty()).then(|| repo.description.clone()),
+                    help: (!repo.description.is_empty())
+                        .then(|| crate::visible::visible(&repo.description).into_owned()),
                 })
                 .collect();
             out.sort_by(|a, b| a.value.cmp(&b.value));
@@ -122,9 +124,20 @@ pub fn org_candidates(current: &str, repos: &[RepoName]) -> Vec<Candidate> {
         .collect()
 }
 
+/// Whether a name can go on a command line as it is. The names are the
+/// server's, and bash inserts them unquoted: `x/$(command)` would run with the
+/// next Enter.
+fn plain(name: &str) -> bool {
+    name.starts_with(char::is_alphanumeric)
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || "._-".contains(c))
+}
+
 fn org_names(current: &str, repos: &[RepoName]) -> Vec<String> {
     let mut orgs: Vec<String> = repos
         .iter()
+        .filter(|repo| plain(&repo.owner))
         .filter(|repo| starts_with_ignore_case(&repo.owner, current))
         .map(|repo| repo.owner.clone())
         .collect();
@@ -316,6 +329,23 @@ mod tests {
         assert_eq!(values(repo_candidates("ZACH/s", &sample())), ["ZACH/site"]);
         assert!(repo_candidates("zach/x", &sample()).is_empty());
         assert!(repo_candidates("zac/", &sample()).is_empty());
+    }
+
+    #[test]
+    fn names_a_shell_would_act_on_are_not_offered() {
+        let repos = [
+            repo("zach", "$(touch${IFS}ran)", ""),
+            repo("zach", "a;b", ""),
+            repo("zach", "--server=x", ""),
+            repo("`id`", "site", ""),
+            repo("zach", "site", "\u{1b}[2Jmine"),
+        ];
+        let got = repo_candidates("zach/", &repos);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].value, "zach/site");
+        assert_eq!(got[0].help.as_deref(), Some("^[[2Jmine"));
+        assert_eq!(values(org_candidates("", &repos)), ["zach"]);
+        assert_eq!(values(repo_candidates("", &repos)), ["zach/"]);
     }
 
     #[test]

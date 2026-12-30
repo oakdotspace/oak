@@ -1237,6 +1237,7 @@ async fn get_single_repo(
 
     // Save remote URL, owner, and repo name
     super::credentials::set_repository_remote(&repo, remote)?;
+    super::credentials::remember_withheld_server(&repo, remote)?;
     repo.set_metadata(MetadataKey::RepoOwner, owner)?;
     repo.set_metadata(MetadataKey::RepoName, name)?;
 

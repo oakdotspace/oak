@@ -104,7 +104,7 @@ fn credential_source(
             .map(|token| token.trim().to_string())
             .filter(|token| !token.is_empty())
     };
-    if let Some(token) = non_blank(std::env::var("OAK_API_KEY").ok()) {
+    if let Some(token) = super::credentials::environment_key_for(remote) {
         return ("env", Some(token));
     }
     let login = non_blank(super::credentials::get_token_for_server(remote));

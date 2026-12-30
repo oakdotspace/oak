@@ -18,6 +18,9 @@ pub const ATTRIBUTES_FILE: &str = ".oak/attributes";
 /// A longer file has no effect: every merge conflict reads it.
 const MAX_ATTRIBUTES_BYTES: usize = 64 * 1024;
 
+/// The most conflict markers may add to a merge while it is worked out.
+const MAX_MARKER_BYTES: usize = 256 * 1024 * 1024;
+
 /// The files `.oak/attributes` marks `merge=union`.
 #[derive(Debug, Clone, Default)]
 pub struct MergeRules {
@@ -80,7 +83,7 @@ fn split_pattern(line: &str) -> (&str, &str) {
 /// changed or removed lines the other side's edit touches, or there is no base
 /// to tell what was added (a file both sides created).
 pub fn keep_both_sides(base: &str, branch: &str, parent: &str) -> Option<String> {
-    if base.is_empty() {
+    if base.is_empty() || !crate::merge::can_merge_lines(base, branch, parent) {
         return None;
     }
     // A last line without a newline differs from the same line with one, which
@@ -99,6 +102,12 @@ pub fn keep_both_sides(base: &str, branch: &str, parent: &str) -> Option<String>
     // Markers longer than any run of marker characters in the files can't be
     // mistaken for their content.
     let marker = sides.iter().map(|s| longest_marker_run(s)).max()? + 1;
+    // Every conflict gets four of them: a file with one very long run and
+    // very many conflicts would need far more memory than it is long.
+    let most = sides.iter().map(|s| s.lines().count()).max()?;
+    if marker.saturating_mul(most).saturating_mul(4) > MAX_MARKER_BYTES {
+        return None;
+    }
     let mut options = diffy::MergeOptions::new();
     options
         .set_conflict_style(diffy::ConflictStyle::Diff3)
@@ -242,6 +251,23 @@ mod tests {
             keep_both_sides("a\nb\nc\n", "A1\nb\nc\nx\n", "A2\nb\nc\ny\n"),
             None
         );
+    }
+
+    #[test]
+    fn a_long_marker_run_cannot_multiply_into_memory() {
+        // 1 MB of `=` and 2,000 conflicts: 8 GB of markers.
+        let run = "=".repeat(1024 * 1024);
+        let side = |word: &str| -> String {
+            (0..2_000)
+                .map(|i| format!("line {i}\n{word} {i}\n"))
+                .chain([format!("{run}\n")])
+                .collect()
+        };
+        let base: String = (0..2_000)
+            .map(|i| format!("line {i}\n"))
+            .chain([format!("{run}\n")])
+            .collect();
+        assert_eq!(keep_both_sides(&base, &side("mine"), &side("theirs")), None);
     }
 
     #[test]

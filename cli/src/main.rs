@@ -412,6 +412,20 @@ fn positionals_after_double_dash() -> Option<usize> {
     seen.then_some(count)
 }
 
+/// The `--server` this command line gives, at whatever level.
+fn named_servers(matches: &clap::ArgMatches) -> Vec<String> {
+    let mut servers = Vec::new();
+    let mut level = Some(matches);
+    while let Some(matches) = level {
+        // Not every command has one, and in some `remote` is a switch.
+        if let Ok(Some(server)) = matches.try_get_one::<String>("remote") {
+            servers.push(server.clone());
+        }
+        level = matches.subcommand().map(|(_, matches)| matches);
+    }
+    servers
+}
+
 /// Best-effort, strictly read-only open of the native repo at `cwd`, for
 /// diagnostics that must never create or migrate `.oak/oak.db`.
 fn open_repo_read_only(cwd: &std::path::Path) -> Option<oak_core::SqliteRepository> {
@@ -606,6 +620,15 @@ fn main() {
         Err(_) if runs_without_a_folder(&cli.command) => PathBuf::from("/"),
         Err(e) => exit_without_a_folder(&e, json_mode),
     };
+
+    // In a clone of a server nobody chose, `OAK_API_KEY` stays here too.
+    if commands::credentials::environment_key().is_some() {
+        if let Some(repo) = open_repo_read_only(&cwd) {
+            let mut named = named_servers(&matches);
+            named.extend(commands::push::env_remote_override().ok().flatten());
+            commands::credentials::withhold_from_unchosen_server(&repo, &named);
+        }
+    }
 
     // One tokio runtime for all async commands, started (a thread per core)
     // when the first one needs it.

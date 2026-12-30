@@ -92,10 +92,10 @@ fn notify(headline: &str, current: &str, latest: &str) {
     let yellow = colors::YELLOW.for_stderr();
     let reset = colors::RESET.for_stderr();
     eprintln!();
-    eprintln!(
+    crate::output::diagnostic(&format!(
         "{yellow}{bold}{headline}:{reset} \
          {dim}{current}{reset} → {green}{bold}{latest}{reset}"
-    );
+    ));
     eprintln!("Run {bold}oak upgrade{reset} to update.");
 }
 

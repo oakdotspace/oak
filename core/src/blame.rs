@@ -921,7 +921,12 @@ impl<'a> Walk<'a> {
         let Some(parent) = self.repo.get_commit_header(parent)? else {
             return Ok(());
         };
-        let extension = |path: &str| Path::new(path).extension().map(ToOwned::to_owned);
+        // By the names in the working tree: the stored names of an encrypted
+        // path have no extension.
+        let extension = |path: &str| {
+            let path = self.repo.decode_path(path).ok()?;
+            Path::new(&path).extension().map(ToOwned::to_owned)
+        };
         let mut changes = self.changes(&item.commit, &parent)?;
         changes.retain(|change| {
             let old_path = change.old_path.as_ref().unwrap_or(&change.path);

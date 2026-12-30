@@ -103,16 +103,7 @@ pub fn resolve(path: &Path) -> Result<RepoContext> {
             if !oak_dir.join("oak.db").is_file() {
                 return Err(OakError::RepoNotFound);
             }
-            if oak_db_tracked_by_git(current) {
-                return Err(OakError::Refused(format!(
-                    "{} is tracked by git in {}, so it came from the repository, not from \
-                     `oak clone` or `oak init`. Oak won't open it: it names the server that \
-                     commands send your credentials to. Remove it from the repository \
-                     (`git rm -r --cached .oak`) or delete the folder and run `oak init`.",
-                    oak_dir.join("oak.db").display(),
-                    current.display()
-                )));
-            }
+            refuse_state_from_git(current)?;
             return Ok(RepoContext {
                 oak_dir,
                 work_tree: current.to_path_buf(),
@@ -147,21 +138,27 @@ pub fn git_checkout_root(path: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Whether a sibling git repository tracks `<dir>/.oak/oak.db`. A hostile git
-/// repository can commit a whole `.oak/` (database included) that a plain
-/// `git clone` checks out; opening it would trust its remote URL, so `oak
-/// push` would send the user's key to the repository author's server. Only
-/// asks git when `.git` sits beside `.oak/`, which is rare (`oak init` inside
-/// a git checkout). The index file answers in the plain cases
-/// ([`crate::git_index`]); otherwise git is asked. A `.oak` that git tracks as
-/// a symlink, or under another spelling (`.OAK`), counts too. When git can't answer, the
-/// database is treated as not tracked, so a missing git never locks anyone
+/// Refuse a `<dir>/.oak` with anything in it that is Oak's own and that the
+/// git repository around `dir` tracks. A hostile git repository can commit
+/// one, at its root or in any folder, and a plain `git clone` checks it out.
+/// Its database names the server that `oak push` sends the user's key to; a
+/// journal, or a symlink in place of the folder for temporary files, has the
+/// next command delete files anywhere. The index file answers in the plain
+/// cases ([`crate::git_index`]); otherwise git is asked. A `.oak` that git
+/// tracks as a symlink, or under another spelling (`.OAK`), counts too. When
+/// git can't answer, nothing is refused, so a missing git never locks anyone
 /// out of a real Oak repo.
-fn oak_db_tracked_by_git(dir: &Path) -> bool {
-    if !dir.join(".git").exists() {
-        return false;
-    }
-    crate::git_index::tracked(dir, ".oak/oak.db").unwrap_or(false)
+pub(crate) fn refuse_state_from_git(dir: &Path) -> Result<()> {
+    let Some(found) = crate::git_index::tracked_state(dir) else {
+        return Ok(());
+    };
+    Err(OakError::Refused(format!(
+        "{found} is tracked by git around {}, so it came from the repository, not from \
+         `oak clone` or `oak init`. Oak won't use it: what is in .oak says which files \
+         commands change and which server they send your credentials to. Remove it from the \
+         repository (`git rm -r --cached .oak`) or delete the folder and run `oak init`.",
+        dir.display()
+    )))
 }
 
 /// The nearest ancestor of `path` (inclusive) whose `.oak/` exists but has

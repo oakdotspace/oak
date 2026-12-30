@@ -934,8 +934,9 @@ impl RestoreScope {
         };
         match targets.iter().find(|t| !cone.intersects(t)) {
             Some(target) => Err(OakError::InvalidArgument(format!(
-                "'{target}' is outside the sparse cone ({}), so it isn't checked out and there is nothing to {command}. Widen the cone with `oak sparse add {target}` first",
-                cone.prefixes().join(", ")
+                "'{target}' is outside the sparse cone ({}), so it isn't checked out and there is nothing to {command}. Widen the cone with `oak sparse add {}` first",
+                cone.prefixes().join(", "),
+                crate::output::shell_quote(target)
             ))),
             None => Ok(()),
         }

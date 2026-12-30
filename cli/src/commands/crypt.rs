@@ -109,6 +109,7 @@ pub async fn add(
         return Err(crate::http::server_error(response).await);
     }
     let listed = crypt_state::fetch_listed(&target).await?;
+    crypt_state::check_created(&listed, &path, &folder.to_hex(), &entry)?;
     crypt_state::store(&repo, listed.iter().map(|l| l.path.clone()).collect())?;
     let offered = listed
         .iter()
@@ -430,17 +431,17 @@ pub async fn grant(cwd: &Path, path: &str, options: GrantOptions, json: bool) ->
         }
     }
     if add.is_empty() {
-        let needs: Vec<String> = left
-            .iter()
-            .map(|w| {
-                format!(
-                    "oak crypt grant {} --fingerprint {}",
-                    output::shell_quote(&before.listed.path.path),
-                    w.fingerprint
-                )
-            })
-            .collect();
+        let grant = |fingerprint: &str| {
+            format!(
+                "oak crypt grant {} --fingerprint {fingerprint}",
+                output::shell_quote(&before.listed.path.path)
+            )
+        };
         if json {
+            // Not with the fingerprints filled in: they are the server's, and
+            // a program that runs what is recommended would grant them without
+            // anyone having asked their owners.
+            let needs = left.first().map(|_| grant("FINGERPRINT"));
             return output::print_json(&GrantJson {
                 schema_version: SCHEMA_VERSION,
                 path: before.listed.path.path,
@@ -448,7 +449,7 @@ pub async fn grant(cwd: &Path, path: &str, options: GrantOptions, json: bool) ->
                 waiting: left,
                 key_version: before.list.key_version,
                 key_holders: before.list.people(),
-                recommended_next_commands: needs,
+                recommended_next_commands: needs.into_iter().collect(),
             });
         }
         if left.is_empty() {
@@ -467,8 +468,8 @@ pub async fn grant(cwd: &Path, path: &str, options: GrantOptions, json: bool) ->
                 ));
             }
             output::info("Nothing granted. Check a fingerprint with its owner, then grant it:");
-            for command in needs {
-                output::print_line(&format!("  {command}"));
+            for waiting in &left {
+                output::print_line(&format!("  {}", grant(&waiting.fingerprint)));
             }
         }
         return Ok(());
@@ -545,8 +546,10 @@ fn recovery_holder(key: &Recovery) -> Result<Holder> {
 fn recovery_warning(path: &str, holder: &Holder) -> String {
     format!(
         "The organization's recovery key ({}) doesn't hold the key to {path}. Check its \
-         fingerprint, then `oak crypt grant {path} --recovery --fingerprint {}`",
-        holder.name, holder.id
+         fingerprint, then `oak crypt grant {} --recovery --fingerprint {}`",
+        holder.name,
+        output::shell_quote(path),
+        output::shell_quote(&holder.id)
     )
 }
 
@@ -1013,7 +1016,8 @@ pub fn before_pull(rt: &tokio::runtime::Runtime, cwd: &Path, learn: bool) -> Res
         for path in &leave_out {
             output::warning(&format!(
                 "{path} is encrypted and locked, so it was left out. Ask someone who holds its \
-                 key to run `oak crypt grant {path}`"
+                 key to run `oak crypt grant {}`",
+                output::shell_quote(path)
             ));
         }
         for path in &bring_in {
@@ -1071,8 +1075,11 @@ async fn see_to_waiting(cwd: &Path, target: &RepoTarget, listed: &[Listed]) -> R
         }
         for waiting in &path.waiting {
             output::info(&format!(
-                "@{} ({}) is waiting for the key to {name}: `oak crypt grant {name} @{}`",
-                waiting.user, waiting.name, waiting.user
+                "@{} ({}) is waiting for the key to {name}: `oak crypt grant {} {}`",
+                waiting.user,
+                waiting.name,
+                output::shell_quote(name),
+                output::shell_quote(&format!("@{}", waiting.user))
             ));
         }
     }
@@ -1158,11 +1165,12 @@ pub async fn status(cwd: &Path, json: bool) -> Result<()> {
         }
         for stale in &listed.stale {
             warnings.push(format!(
-                "{} still holds the key to {}, but {}: `oak crypt revoke {path} {}`",
+                "{} still holds the key to {}, but {}: `oak crypt revoke {} {}`",
                 stale.name,
                 listed.path.path,
                 stale.describe(),
-                &stale.fingerprint[..16.min(stale.fingerprint.len())],
+                path,
+                output::shell_quote(&stale.fingerprint.chars().take(16).collect::<String>()),
             ));
         }
     }
@@ -1218,7 +1226,7 @@ pub async fn status(cwd: &Path, json: bool) -> Result<()> {
         if !path.unlocked {
             output::print_line(&format!(
                 "  ask someone who holds its key to run `oak crypt grant {}`",
-                path.path
+                output::shell_quote(&path.path)
             ));
         }
         for holder in &described.holders {

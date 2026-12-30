@@ -49,29 +49,76 @@ pub fn environment_key() -> Option<String> {
         .filter(|key| !key.is_empty())
 }
 
-/// The server `OAK_API_KEY` is kept from in this run.
-static WITHHELD_FROM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+/// The servers `OAK_API_KEY` is kept from in this run.
+static WITHHELD_FROM: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 /// Keep `OAK_API_KEY` from `remote` for the rest of this run. For a server
 /// that only an address pasted to `oak clone` names: the key may belong to
 /// another one.
 pub fn withhold_environment_key(remote: &str) {
     if let Some(origin) = remote_origin(remote) {
-        let _ = WITHHELD_FROM.set(origin);
+        WITHHELD_FROM
+            .lock()
+            .expect("withheld servers poisoned")
+            .push(origin);
+    }
+}
+
+fn withheld_from(remote: &str) -> bool {
+    let withheld = WITHHELD_FROM.lock().expect("withheld servers poisoned");
+    remote_origin(remote).is_some_and(|origin| withheld.contains(&origin))
+}
+
+/// Remember in a new clone that its server is one [`withhold_environment_key`]
+/// ruled out, for the commands run in it.
+pub fn remember_withheld_server(repo: &dyn Repository, remote: &str) -> Result<()> {
+    match remote_origin(remote).filter(|_| withheld_from(remote)) {
+        Some(origin) => repo.set_metadata(MetadataKey::UnchosenServer, &origin),
+        None => Ok(()),
+    }
+}
+
+/// Whether nobody chose `remote`, the server of this checkout: only the
+/// address it was cloned by names it.
+pub fn is_unchosen_server(repo: &dyn Repository, remote: &str) -> bool {
+    repo.get_metadata(MetadataKey::UnchosenServer)
+        .ok()
+        .flatten()
+        .is_some_and(|unchosen| same_remote_origin(&unchosen, remote))
+}
+
+/// Keep `OAK_API_KEY` from the server of the checkout `repo` when nobody chose
+/// it, unless this command does (`named`: its `--server` and `OAK_REMOTE`) or
+/// they have logged in to it since.
+pub fn withhold_from_unchosen_server(repo: &dyn Repository, named: &[String]) {
+    let unchosen = repo.get_metadata(MetadataKey::UnchosenServer);
+    if let Some(server) = unchosen.ok().flatten() {
+        let chosen = named.iter().any(|named| same_remote_origin(named, &server));
+        if !chosen && get_token_for_server(&server).is_none() {
+            withhold_environment_key(&server);
+        }
     }
 }
 
 /// Whether `OAK_API_KEY` is set but kept from `remote`.
 pub fn environment_key_withheld(remote: &str) -> bool {
-    environment_key().is_some()
-        && WITHHELD_FROM
-            .get()
-            .is_some_and(|origin| remote_origin(remote).as_ref() == Some(origin))
+    environment_key().is_some() && withheld_from(remote)
 }
 
-/// The key in `OAK_API_KEY`, if `remote` may have it.
+/// The key in `OAK_API_KEY`, if `remote` may have it. Says so once if not.
 pub fn environment_key_for(remote: &str) -> Option<String> {
-    environment_key().filter(|_| !environment_key_withheld(remote))
+    static SAID: std::sync::Once = std::sync::Once::new();
+    let key = environment_key()?;
+    if !withheld_from(remote) {
+        return Some(key);
+    }
+    SAID.call_once(|| {
+        let server = remote_origin(remote).unwrap_or_default();
+        crate::output::warning(&format!(
+            "OAK_API_KEY isn't sent to {server}, which only the address given to `oak clone` names. If the key is for that server, set OAK_REMOTE={server} too."
+        ));
+    });
+    None
 }
 
 /// Whether `token` has the shape of an `oak login` token, which is 64 letters

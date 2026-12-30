@@ -443,9 +443,9 @@ pub async fn run(remote: &str, org: Option<&str>, action: OrgAction, json_out: b
                 );
             }
             // Narration on stderr: stdout is the secret alone.
-            eprintln!(
+            output::diagnostic(&format!(
                 "Made key {key_name} for {name} ({scopes}). This is the only time it is shown:"
-            );
+            ));
             output::print_line(str_of(&key, "key"));
             Ok(())
         }

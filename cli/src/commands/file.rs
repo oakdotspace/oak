@@ -461,13 +461,13 @@ pub async fn inspect_remote(
             }
             _ => {}
         }
-        eprintln!(
+        crate::output::diagnostic(&format!(
             "oak: {path} at {commit} ({head_source}), blob {} verified",
             inspection.blob.as_deref().unwrap_or("")
-        );
+        ));
     } else {
         let status = serde_json::to_value(inspection.status)?;
-        eprintln!(
+        crate::output::diagnostic(&format!(
             "oak: {}: {path} at {commit}{}",
             status.as_str().unwrap_or("unavailable"),
             inspection
@@ -475,7 +475,7 @@ pub async fn inspect_remote(
                 .as_deref()
                 .map(|reason| format!(" ({reason})"))
                 .unwrap_or_default()
-        );
+        ));
     }
     Ok(verified)
 }

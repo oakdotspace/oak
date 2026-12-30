@@ -3643,7 +3643,8 @@ pub(crate) async fn pull_async_with_stats(
     if let Some(orphan) = published.orphaned_branch {
         if emit_human_output {
             output::info(&format!(
-                "Parked local commits as '{orphan}' (recover with `oak switch {orphan}`)"
+                "Parked local commits as '{orphan}' (recover with `oak switch {}`)",
+                output::shell_quote(&orphan)
             ));
         }
         acquisition.local_commits = Some(LocalCommitsOutcome::Parked);

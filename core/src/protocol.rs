@@ -28,7 +28,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ChangeType, Commit, FileChange, FileMode, Hash, Tree, TreeEntry, TreeEntryKind};
+use crate::{
+    ChangeType, Commit, FileChange, FileMode, Hash, Listing, ListingLimit, Tree, TreeEntry,
+    TreeEntryKind,
+};
 
 pub const STAGED_ENVELOPE_MAX_COMMITS: usize = 500;
 pub const STAGED_OPERATION_MAX_COMMITS: usize = 100_000;
@@ -431,12 +434,15 @@ pub struct PullResponse {
 
 /// Every file of the tree `root`, as added, in path order: the file list of
 /// a commit that starts from nothing. `None` when a tree under `root` isn't
-/// in `trees`.
+/// in `trees`, or when it lists more than [`ListingLimit::WHOLE_TREE`]: the
+/// trees aren't checked yet, and a few that name each other could list more
+/// files than memory holds.
 pub fn files_added_from_trees(root: &str, trees: &[TreeData]) -> Option<Vec<FileChangeData>> {
     let by_hash: std::collections::HashMap<&str, &TreeData> = trees
         .iter()
         .map(|tree| (tree.hash.as_str(), tree))
         .collect();
+    let mut listing = Listing::new(ListingLimit::WHOLE_TREE);
     let mut files = Vec::new();
     let mut stack = vec![(by_hash.get(root)?, String::new())];
     while let Some((tree, prefix)) = stack.pop() {
@@ -446,6 +452,7 @@ pub fn files_added_from_trees(root: &str, trees: &[TreeData]) -> Option<Vec<File
             } else {
                 format!("{prefix}/{}", entry.name)
             };
+            listing.add(&path).ok()?;
             if entry.kind == "tree" {
                 stack.push((by_hash.get(entry.hash.as_str())?, path));
             } else {
@@ -516,7 +523,7 @@ pub fn expand_compact_pull(response: &mut PullResponse) -> Result<(), String> {
         commit.files =
             files_added_from_trees(&commit.manifest_hash, &response.trees).ok_or_else(|| {
                 format!(
-                    "the trees of commit {} needed to rebuild its file list are missing",
+                    "the trees of commit {} needed to rebuild its file list are missing or too large",
                     commit.hash
                 )
             })?;
@@ -1062,6 +1069,14 @@ mod tests {
         let mut trees = compact_trees();
         trees.pop();
         assert!(files_added_from_trees("root", &trees).is_none());
+        // A tree that names itself has no end.
+        let mut trees = compact_trees();
+        let mut own = trees[0].entries[0].clone();
+        own.kind = "tree".to_string();
+        own.hash = trees[0].hash.clone();
+        trees[0].entries = vec![own];
+        let root = trees[0].hash.clone();
+        assert!(files_added_from_trees(&root, &trees).is_none());
     }
 
     /// A list that differs anywhere from the one the trees give has to be

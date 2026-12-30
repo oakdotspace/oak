@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use oak_core::crypt::device::DeviceIdentity;
 use oak_core::crypt::identity::KeyFile;
-use oak_core::crypt::keylist::KeyList;
+use oak_core::crypt::keylist::{KeyList, SignedEntry};
 use oak_core::crypt::keyring::Keyring;
 use oak_core::crypt::notes::{self, SealedNote};
 use oak_core::crypt::{EncryptedPath, EncryptedPaths, PathState, WorktreeCodec};
@@ -22,7 +22,7 @@ use crate::output;
 pub fn install() {
     oak_core::crypt::set_codec_provider(codec);
     oak_core::crypt::identity::set_prompts(oak_core::crypt::identity::Prompts {
-        show: |message| eprintln!("{message}"),
+        show: output::diagnostic,
         secret: |description| {
             if !output::can_prompt() {
                 return None;
@@ -187,7 +187,7 @@ pub fn describe_path(state: &PathState) -> String {
     if !state.unlocked {
         text.push_str(&format!(
             ". Ask someone who holds its key to run `oak crypt grant {}`",
-            state.path
+            output::shell_quote(&state.path)
         ));
     } else if state.key_holders == 1 {
         text.push_str(
@@ -446,6 +446,7 @@ pub fn store(repo: &dyn Repository, listed: Vec<EncryptedPath>) -> Result<bool> 
             next.insert(old.path.clone(), old.clone());
         }
     }
+    check_apart(next.keys().map(String::as_str))?;
     let next = EncryptedPaths {
         paths: next.into_values().collect(),
     };
@@ -458,6 +459,50 @@ pub fn store(repo: &dyn Repository, listed: Vec<EncryptedPath>) -> Result<bool> 
     seen.save();
     repo.set_metadata(MetadataKey::EncryptedPaths, &serde_json::to_string(&next)?)?;
     Ok(true)
+}
+
+/// No encrypted path holds another: a file is encrypted with the key of the
+/// deepest one, so a server that could list one inside a path you use would
+/// choose the key its files are encrypted with.
+fn check_apart<'a>(paths: impl Iterator<Item = &'a str>) -> Result<()> {
+    let paths: Vec<&str> = paths.collect();
+    for path in &paths {
+        let outer = paths
+            .iter()
+            .find(|outer| *outer != path && oak_core::crypt::covers(outer, path));
+        if let Some(outer) = outer {
+            return Err(refused(
+                path,
+                &format!(
+                    "the server lists it as encrypted with a key of its own, but it is inside \
+                     {outer}, which this checkout knows as encrypted. If {outer} stopped being \
+                     one encrypted path, clone the repository again"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Check that the server lists the encrypted path just made here with the key
+/// made here. One it put in its place would open to the server too.
+pub fn check_created(
+    listed: &[Listed],
+    path: &str,
+    folder: &str,
+    first: &SignedEntry,
+) -> Result<()> {
+    let same = listed.iter().any(|l| {
+        l.path.path == path && l.path.folder_id == folder && l.path.key_list.first() == Some(first)
+    });
+    if same {
+        Ok(())
+    } else {
+        Err(refused(
+            path,
+            "the server does not list it with the key this machine just made",
+        ))
+    }
 }
 
 fn refused(path: &str, why: &str) -> OakError {
@@ -541,7 +586,8 @@ pub fn announce(repo: &dyn Repository) {
             output::warning(&format!(
                 "{} is encrypted and locked, so it was left out. Ask someone who holds its key \
                  to run `oak crypt grant {}`",
-                state.path, state.path
+                state.path,
+                output::shell_quote(&state.path)
             ));
         }
     }
@@ -893,4 +939,37 @@ pub fn readable_commit(repo: &dyn Repository, commit: &mut oak_core::Commit) -> 
 /// [`readable_message`] for an optional text.
 pub fn readable(repo: &dyn Repository, stored: Option<String>) -> Option<String> {
     stored.map(|text| readable_message(repo, &text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oak_core::crypt::keyring;
+
+    #[test]
+    fn an_encrypted_path_inside_another_is_refused() {
+        assert!(check_apart(["secrets", "secrets2", "app/keys"].into_iter()).is_ok());
+        let error = check_apart(["app/keys", "secrets", "secrets/prod"].into_iter()).unwrap_err();
+        assert!(error.to_string().contains("secrets/prod"), "{error}");
+    }
+
+    #[test]
+    fn a_new_path_must_be_listed_with_the_key_made_here() {
+        let mine = DeviceIdentity::generate("mine").unwrap();
+        let theirs = DeviceIdentity::generate("server").unwrap();
+        let (folder, entry) = keyring::create("secrets", &mine, None).unwrap();
+        let (other_folder, other) = keyring::create("secrets", &theirs, None).unwrap();
+        let listed = |folder: &str, entry: &SignedEntry| -> Vec<Listed> {
+            vec![serde_json::from_value(serde_json::json!({
+                "id": 1, "path": "secrets", "folder_id": folder, "key_list": [entry],
+            }))
+            .unwrap()]
+        };
+        let (folder, other_folder) = (folder.to_hex(), other_folder.to_hex());
+        let check = |listed: &[Listed]| check_created(listed, "secrets", &folder, &entry);
+        check(&listed(&folder, &entry)).unwrap();
+        assert!(check(&listed(&other_folder, &other)).is_err());
+        assert!(check(&listed(&folder, &other)).is_err());
+        assert!(check(&[]).is_err());
+    }
 }

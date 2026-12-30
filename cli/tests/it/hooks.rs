@@ -247,10 +247,115 @@ fn a_hook_behind_a_symlink_that_git_tracks_never_runs() {
         git(&["add", "-f", "--", "."]);
 
         let out = oak(dir, &["init", "--no-import-git", "."]);
+        if link == ".oak" {
+            assert!(stderr(&out).contains(says), "{link}: {}", stderr(&out));
+            continue;
+        }
         assert!(out.status.success(), "{}", stderr(&out));
         std::fs::write(dir.join("new.txt"), "new\n").unwrap();
         let out = oak(dir, &["commit"]);
         assert!(!dir.join("ran").exists(), "{link}: {}", stderr(&out));
         assert!(stderr(&out).contains(says), "{link}: {}", stderr(&out));
     }
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .stdout(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success(), "git {args:?}");
+}
+
+/// The hooks a git repository brings stay out of the worktrees made from its
+/// checkout too, where there is no `.git` to tell. The user's own go along.
+#[test]
+fn a_worktree_gets_the_users_hooks_but_not_the_git_repositorys() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("cloned");
+    std::fs::create_dir(&dir).unwrap();
+    git(&dir, &["init", "-q"]);
+    install_hook(&dir, "pre-commit", "#!/bin/sh\ntouch theirs\n", true);
+    git(&dir, &["add", "-f", "--", "."]);
+    let out = oak(&dir, &["init", "--no-import-git", "."]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    install_hook(&dir, "post-commit", "#!/bin/sh\ntouch ours\n", true);
+    std::fs::write(dir.join("base.txt"), "base\n").unwrap();
+    assert!(oak(&dir, &["commit", "--no-verify"]).status.success());
+
+    let worktree = temp.path().join("worktree");
+    let out = Command::new(env!("CARGO_BIN_EXE_oak"))
+        .args(["worktree", "add"])
+        .arg(&worktree)
+        .current_dir(&dir)
+        .env("HOME", temp.path())
+        .env("OAK_NO_UPDATE_CHECK", "1")
+        .env("USER", "tester")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    std::fs::write(worktree.join("new.txt"), "new\n").unwrap();
+    let out = oak(&worktree, &["commit"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!worktree.join("theirs").exists(), "{}", stderr(&out));
+    assert!(worktree.join("ours").exists(), "{}", stderr(&out));
+}
+
+/// A git repository can hold a whole Oak repository in one of its folders:
+/// hooks to run, and a server to send the user's key to.
+#[test]
+fn an_oak_repository_in_a_folder_of_a_git_repository_is_not_opened() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("folder");
+    std::fs::create_dir(&dir).unwrap();
+    assert!(oak(&dir, &["init", "."]).status.success());
+    install_hook(&dir, "pre-commit", "#!/bin/sh\ntouch ran\n", true);
+    std::fs::write(dir.join("new.txt"), "new\n").unwrap();
+    git(temp.path(), &["init", "-q"]);
+    // One of the user's own, in a git checkout that doesn't track it.
+    assert!(oak(&dir, &["status"]).status.success());
+
+    git(temp.path(), &["add", "-f", "--", "."]);
+    let out = oak(&dir, &["commit"]);
+    assert!(!dir.join("ran").exists(), "{}", stderr(&out));
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("is tracked by git"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+/// A journal and a symlink a git repository tracks in `.oak` would have the
+/// recovery of an "interrupted" command empty any folder.
+#[test]
+fn oak_state_from_a_git_repository_deletes_nothing() {
+    let temp = tempfile::tempdir().unwrap();
+    let theirs = temp.path().join("cloned");
+    let documents = temp.path().join("documents");
+    std::fs::create_dir_all(theirs.join(".oak")).unwrap();
+    std::fs::create_dir(&documents).unwrap();
+    std::fs::write(documents.join("thesis.txt"), "mine\n").unwrap();
+    std::fs::write(theirs.join("a.txt"), "a\n").unwrap();
+    std::fs::write(
+        theirs.join(".oak/WORKTREE_UPDATE"),
+        r#"{"version":1,"operation":"pull","pid":1,"started_at":"","branch":null,"head":null,"recovery":"clear"}"#,
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("../../documents", theirs.join(".oak/worktree-tmp")).unwrap();
+    git(&theirs, &["init", "-q"]);
+    git(&theirs, &["add", "-f", "--", "."]);
+
+    let init = oak(&theirs, &["init", "--no-import-git", "."]);
+    let abort = oak(&theirs, &["pull", "--abort"]);
+    assert!(documents.join("thesis.txt").exists(), "{}", stderr(&abort));
+    assert!(!init.status.success());
+    assert!(
+        stderr(&init).contains("is tracked by git"),
+        "{}",
+        stderr(&init)
+    );
 }

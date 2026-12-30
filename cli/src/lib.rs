@@ -33,6 +33,7 @@ mod test_waits;
 pub(crate) mod transfer;
 mod undo;
 mod unmarked_conflicts;
+mod visible;
 pub mod work_state;
 pub mod workdir_lock;
 pub(crate) mod worktree_seed;

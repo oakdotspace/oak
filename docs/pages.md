@@ -90,7 +90,7 @@ Each site is its own origin, so root-relative links like `/assets/app.js` work w
 
 Responses are cached for up to a minute (`Cache-Control: public, max-age=60`), so a new deploy can take that long to show everywhere. Every file has an `ETag`, so a browser that already has the current version gets a `304` instead of the file again.
 
-A file whose name includes the start of its own content hash is cached for a year and marked `immutable`, since that address can never serve anything else. The hash is the file's BLAKE3 hash in lowercase hex, at least 8 characters of it, as its own dot-separated part between the name and the extension:
+A file whose name includes the start of its own content hash is cached by browsers for a year and marked `immutable`, since that address can never serve anything else. The hash is the file's BLAKE3 hash in lowercase hex, at least 8 characters of it, as its own dot-separated part between the name and the extension:
 
 ```text
 assets/app.3f9a1c0b7e2d4a61.js      # b3sum app.js starts with 3f9a1c0b7e2d4a61

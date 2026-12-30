@@ -112,6 +112,10 @@ pub fn run_reporting(
         }
         None => {}
     }
+    if fs::symlink_metadata(&oak_dir).is_ok() {
+        // Discovery would refuse what this made.
+        crate::resolve::refuse_state_from_git(&crate::pathutil::canonicalize(path)?)?;
+    }
     if oak_dir_holds_repository(&oak_dir) {
         return Err(OakError::RepoAlreadyExists);
     }

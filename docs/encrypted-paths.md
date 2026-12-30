@@ -29,7 +29,7 @@ oak crypt grant secrets --fingerprint 91c2-…   # no prompt: the fingerprint yo
 oak crypt grant secrets --recipient age1… --name "printed key"   # an offline recovery key
 ```
 
-Check the fingerprint with its owner (`oak whoami` shows it to them) before you confirm: it is what stops a server from handing you a key of its own. A repository's **Keys** setting (Settings → Access) can grant new readers automatically instead, for teams that accept trusting the server on who is in a group.
+Check the fingerprint with its owner (`oak whoami` shows it to them) before you confirm: it is what stops a server from handing you a key of its own. A repository's **Keys** setting (Settings → Access) can grant new readers automatically instead, for teams that accept trusting the server on who is in a group. That setting is the server's too: a key holder's `oak pull` grants whoever the server lists while it says the setting is on.
 
 Until they're granted, a reader's checkout leaves the folder out, and `oak status` says it is locked. The next `oak pull` after the grant brings it in. Work elsewhere in the repository isn't affected.
 
@@ -41,14 +41,14 @@ oak crypt rotate secrets --rewrite # and every file committed again under it
 
 After a revoke or a rotation, new writes use the new key and files move to it as they next change. The person revoked keeps every file they already had, so change any credentials in there too. Revoking someone who may still read the path takes a maintainer of its owner group, and they go on being served its encrypted files until the rule or their group changes.
 
-Key lists are signed and chained. A machine that has seen a path's key list refuses an older or different one.
+Key lists are signed and chained. A machine that has seen a path's key list refuses an older or changed one, and a checkout refuses a list that starts over with another key. What a machine can't check is a path it has never seen: the first time, it takes the server's word for who holds the key, and a new clone takes its word for which paths are encrypted. `oak crypt status` shows the holders and their fingerprints, to check with them.
 
 ## What is encrypted
 
 | | |
 |---|---|
 | Contents | Encrypted, and padded so a file's exact size doesn't show. The same content under the same key gives the same ciphertext, so unchanged files don't show as changed. |
-| Large files | A file of 2 MB or more is encrypted in pieces, so an edit sends only what is around it. Which pieces two versions have in common can be seen, and roughly how large each is. |
+| Large files | A file of 2 MB or more is encrypted in pieces, so an edit sends only what is around it. Which pieces two versions have in common can be seen, and roughly how large each is. An encrypted file can be at most 1 GB. |
 | Names | Every file and folder name below the path. Names are padded too. |
 | Symlink targets | Encrypted. |
 | Descriptions | A branch that changes only one encrypted path keeps its whole description as that path's encrypted note. |

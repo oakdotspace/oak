@@ -255,8 +255,9 @@ fn unreadable_conflict_error(repo: &dyn Repository, path: &str, hash: &Hash) -> 
 pub(crate) fn sparse_conflict_error(paths: &[&str]) -> OakError {
     let first = paths.first().copied().unwrap_or_default();
     OakError::MergeFailed(format!(
-        "merge conflict outside the active sparse cone: {}. Widen the cone with `oak sparse add {first}` and retry so the conflict can be materialized and resolved",
-        paths.join(", ")
+        "merge conflict outside the active sparse cone: {}. Widen the cone with `oak sparse add {}` and retry so the conflict can be materialized and resolved",
+        paths.join(", "),
+        crate::output::shell_quote(first)
     ))
 }
 

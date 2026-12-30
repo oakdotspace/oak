@@ -193,7 +193,7 @@ When it's done, get a checkout with `oak clone acme/linux --shallow`. The same t
 - **Signatures, time zones, and a committer who isn't the author.** `oak clone <git-url>` and `oak init --import-git` keep them on your machine for [`oak export`](#export-back-to-git), but they don't go to the server.
 - **Git LFS content.** Files tracked by LFS come across as their pointer files, and the import lists them. To bring the current content, clone with Git with `git-lfs` installed, run `oak init --import-git` there, and `oak commit`: the real files differ from the pointers, so the commit stores them. Older versions stay pointers.
 
-`oak clone <git-url>` refuses a repository whose tip tracks files under `.oak/hooks` (or anything else under `.oak/` besides what Oak tracks), because Oak runs `.oak/hooks` on commit.
+`oak clone <git-url>` refuses a repository whose tip tracks files under `.oak/hooks` (or anything else under `.oak/` besides what Oak tracks), because Oak runs `.oak/hooks` on commit. In a checkout made with `git clone`, Oak doesn't run hooks that git tracks, and it won't open or create a repository in a folder where git tracks Oak's own files, such as `.oak/oak.db`.
 
 Your `.gitignore` keeps working: Oak reads it when there's no `.oakignore`.
 

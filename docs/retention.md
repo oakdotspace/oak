@@ -53,7 +53,7 @@ What it doesn't do:
 - **The hash stays in the history.** Someone who guesses a short or predictable content can check the guess against the hash.
 - **A linked git repository keeps its copy.** [Syncing](git.md) stops when it needs the forgotten content, since git needs every version.
 
-Oak stops serving the content right away. A small file's stored bytes are deleted within a few hours, and a large file's within about a day. A download link handed out just before can work for up to an hour, and backups keep a copy for a limited time.
+Oak stops serving the content right away. A small file's stored bytes are deleted within a few hours, and a large file's within about a day. A download link handed out just before can work for up to an hour, a public repository's page or file someone opened just before can be served from a cache for as long, and backups keep a copy for a limited time.
 
 Only organization owners and admins can forget a file, and each time is in the organization's audit log.
 

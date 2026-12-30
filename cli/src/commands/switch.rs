@@ -934,7 +934,7 @@ fn select_branch_interactive(repo: &dyn Repository) -> Result<String> {
         if let Some(ref desc) = br.description {
             line.push_str(&format!(" - {desc}"));
         }
-        items.push(line);
+        items.push(crate::visible::visible(&line).into_owned());
     }
 
     let idx = Select::new()

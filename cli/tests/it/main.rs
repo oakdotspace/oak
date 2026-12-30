@@ -82,6 +82,8 @@ mod sparse;
 mod sparse_restricted;
 mod stalled_server;
 mod subdirectory;
+#[cfg(unix)]
+mod terminal_output;
 mod tree_merge;
 mod undo;
 mod unmarked_conflicts;

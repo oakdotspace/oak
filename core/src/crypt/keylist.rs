@@ -391,6 +391,9 @@ impl KeyList {
 
     /// Verify `entry` as the next one after `self`.
     pub fn extended(&self, entry: &SignedEntry) -> Result<KeyList> {
+        if self.history.len() >= MAX_ENTRIES {
+            return Err(bad("it is too long"));
+        }
         Self::step(Some(self.clone()), entry)
     }
 

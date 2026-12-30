@@ -33,7 +33,9 @@ A push that would go over either allowance is refused, and nothing it carried is
 
 ## Request rates
 
-Pushes, pulls, merges and page views have no rate limit. Changes to settings and access have one of 20 a second, after a burst of 600, and making, deleting, moving or archiving repositories and organizations has one of 2 a second, after a burst of 200. One account can have 4,096 requests running at once. Past any of these the answer is `429` with a `Retry-After` header.
+Pushes, pulls, merges and page views have no rate limit. Changes to settings and access have one of 20 a second, after a burst of 600, and making, deleting, moving or archiving repositories and organizations has one of 2 a second, after a burst of 200. Signed out, the lookups that `oak clone` makes for file contents have one of 50 a second for each address, after a burst of 3,000. One account can have 4,096 requests running at once. Past any of these the answer is `429` with a `Retry-After` header.
+
+Two versions of a text file with tens of thousands of differing lines on each side are not merged line by line: the file is a conflict. A diff that would show more than 50,000 lines of a file is not shown on the site.
 
 ## New accounts
 

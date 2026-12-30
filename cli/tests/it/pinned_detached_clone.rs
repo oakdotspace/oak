@@ -596,3 +596,79 @@ fn parser_refuses_bad_pin_shapes_before_any_network_or_destination() {
     let output = parse_args(&["clone", "--expected-head", &full]);
     assert!(String::from_utf8_lossy(&output.stderr).contains("--branch NAME or --detached"));
 }
+
+/// `OAK_API_KEY` isn't sent to a server only the address given to `oak clone`
+/// names, and the clone remembers it: a command in there doesn't send the key
+/// either, until one names the server.
+#[tokio::test]
+async fn a_clone_by_address_keeps_the_environment_key_to_itself_later_too() {
+    const KEY: &str = "oak_key_for_another_server";
+    let fixture = Fixture::new();
+    let server = healthy_server(&fixture).await;
+    let uri = server.uri();
+    let home = tempfile::tempdir().unwrap();
+    let clone = home.path().join("repo");
+    let oak = |cwd: &std::path::Path, args: &[&str], oak_remote: Option<&str>| {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_oak"));
+        command
+            .args(args)
+            .current_dir(cwd)
+            .env("HOME", home.path())
+            .env("OAK_API_KEY", KEY)
+            .env("OAK_NO_UPDATE_CHECK", "1")
+            .env_remove("OAK_REMOTE");
+        if let Some(server) = oak_remote {
+            command.env("OAK_REMOTE", server);
+        }
+        let server = &server;
+        async move {
+            let before = server.received_requests().await.unwrap().len();
+            let output = command.output().await.unwrap();
+            let requests = server.received_requests().await.unwrap().split_off(before);
+            assert!(!requests.is_empty(), "{}", stderr(&output));
+            let sent = requests
+                .iter()
+                .any(|request| request.headers.contains_key("authorization"));
+            (sent, output)
+        }
+    };
+
+    let address = format!("{uri}/oak/repo");
+    let args = [
+        "clone",
+        "--json",
+        "--detached",
+        "--expected-head",
+        fixture.head(),
+        &address,
+        clone.to_str().unwrap(),
+    ];
+    let (sent, output) = oak(home.path(), &args, None).await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(!sent, "clone sent the key");
+
+    // It says so, but not in every command's way: only where it matters.
+    let (sent, output) = oak(&clone, &["fetch"], None).await;
+    assert!(!sent, "fetch sent the key");
+    assert!(
+        stderr(&output).contains(&format!("set OAK_REMOTE={uri}")),
+        "{}",
+        stderr(&output)
+    );
+    let (sent, _) = oak(&clone, &["mark", "list", "--json"], None).await;
+    assert!(!sent, "mark list sent the key");
+    let (sent, output) = oak(&clone, &["auth", "status", "--json"], None).await;
+    assert!(!sent, "auth status sent the key: {}", stderr(&output));
+    // Nor is a checkout like that a reason to send it when cloning again.
+    let again = home.path().join("again");
+    let mut again_args = args;
+    again_args[6] = again.to_str().unwrap();
+    let (sent, _) = oak(&clone, &again_args, None).await;
+    assert!(!sent, "a clone from the clone sent the key");
+
+    let (sent, output) = oak(&clone, &["fetch"], Some(&uri)).await;
+    assert!(sent, "OAK_REMOTE names it: {}", stderr(&output));
+    let args = ["mark", "list", "--repo", "oak/repo", "--server", &uri];
+    let (sent, output) = oak(&clone, &args, None).await;
+    assert!(sent, "--server names it: {}", stderr(&output));
+}

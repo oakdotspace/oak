@@ -1467,6 +1467,11 @@ pub enum MetadataKey {
     /// stored `RemoteUrl`, and the CLI pins it here before any rewrite of
     /// `RemoteUrl`.
     ApiKeyOrigin,
+    /// Normalized origin of the server this checkout was cloned from, when
+    /// only the address given to `oak clone` named it. `OAK_API_KEY` may
+    /// belong to another server, so it isn't sent to this one unless a command
+    /// names it. Absent otherwise.
+    UnchosenServer,
     LastRenameId,
     MainLastCheckedAt,
     /// The last verified observation of the remote `main` head:
@@ -1540,6 +1545,7 @@ impl MetadataKey {
             MetadataKey::CurrentBranch => "current_branch",
             MetadataKey::ApiKey => "api_key",
             MetadataKey::ApiKeyOrigin => "api_key_origin",
+            MetadataKey::UnchosenServer => "unchosen_server",
             MetadataKey::LastRenameId => "last_rename_id",
             MetadataKey::MainLastCheckedAt => "main_last_checked_at",
             MetadataKey::MainLastObservedHead => "main_last_observed_head",

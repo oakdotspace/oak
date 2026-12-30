@@ -215,7 +215,12 @@ fn an_empty_or_overlong_list_is_refused() {
     refused(&[], "it is empty");
     let a = alice();
     let e0 = a.sign(&create_body(&a));
-    refused(&vec![e0; MAX_ENTRIES + 1], "it is too long");
+    refused(&vec![e0.clone(); MAX_ENTRIES + 1], "it is too long");
+    // Nor can one be made overlong: nobody could read the path after that.
+    let mut full = KeyList::verify(std::slice::from_ref(&e0)).unwrap();
+    full.history = vec![full.head.clone(); MAX_ENTRIES];
+    let error = full.extended(&e0).unwrap_err();
+    assert!(error.to_string().contains("it is too long"), "{error}");
 }
 
 #[test]

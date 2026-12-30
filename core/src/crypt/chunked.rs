@@ -42,7 +42,8 @@ pub const CHUNKED_MIN: usize = 2 * 1024 * 1024;
 
 const MIN_CHUNK: usize = 64 * 1024;
 const MAX_CHUNK: usize = 1024 * 1024;
-/// Maximum cumulative decoded bytes accepted by `ChunkKeys::open` (1 GiB) so a
+/// Maximum cumulative decoded bytes accepted by `ChunkKeys::open` (1 GiB), and
+/// so the largest content `ChunkKeys::seal` takes, so a
 /// crafted blob repeating many valid compressed chunks cannot OOM the client
 /// before `file_id` verification runs.
 const MAX_CHUNKED_DECODED_BYTES: usize = 1024 * 1024 * 1024;
@@ -153,6 +154,7 @@ impl ChunkKeys {
 
     /// Encrypt `content`. Deterministic.
     pub fn seal(&self, content: &[u8]) -> Result<Vec<u8>> {
+        check_size(content.len())?;
         let associated = self.associated();
         let mut out = vec![0u8; BLOB_HEADER_LEN];
         let mut ids = Vec::new();
@@ -223,6 +225,18 @@ impl ChunkKeys {
     }
 }
 
+/// Refuse content that [`ChunkKeys::open`] would refuse to give back.
+fn check_size(len: usize) -> Result<()> {
+    if len > MAX_CHUNKED_DECODED_BYTES {
+        return Err(OakError::EncryptedPath(format!(
+            "a file in an encrypted path can be at most {} MB, and one here is {} MB",
+            MAX_CHUNKED_DECODED_BYTES >> 20,
+            len.div_ceil(1 << 20)
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,6 +269,14 @@ mod tests {
             assert_eq!(keys.open(&blob).unwrap(), content);
             assert_eq!(keys.seal(&content).unwrap(), blob, "deterministic");
         }
+    }
+
+    /// A larger one used to be stored and could then never be read.
+    #[test]
+    fn content_too_large_to_open_is_not_sealed() {
+        assert!(check_size(MAX_CHUNKED_DECODED_BYTES).is_ok());
+        let error = check_size(MAX_CHUNKED_DECODED_BYTES + 1).unwrap_err();
+        assert!(error.to_string().contains("at most 1024 MB"), "{error}");
     }
 
     /// The records of a blob, header left out.

@@ -535,8 +535,10 @@ pub(super) async fn plan_target_with_remote_proofs(
         return Err(match unpushed_base(repo, &external, &error)? {
             Some(base) => OakError::InvalidArgument(format!(
                 "branch '{branch_name}' builds on commits of '{base}' that aren't on the server. \
-                 Run `oak switch {base}` and `oak push`, then `oak switch {branch_name}` and push \
-                 again; no remote state was mutated"
+                 Run `oak switch {}` and `oak push`, then `oak switch {}` and push \
+                 again; no remote state was mutated",
+                crate::output::shell_quote(&base),
+                crate::output::shell_quote(branch_name)
             )),
             None => error,
         });

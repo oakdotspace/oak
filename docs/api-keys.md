@@ -101,9 +101,9 @@ As with any agent's key, this protects the other folders only where the agent ca
 
 ## Organization agents
 
-An organization agent is an account an organization owns for a program: a deploy machine, a build machine, a coding agent that runs on its own. Its actions show under its own name in the audit log.
+An organization agent is an account an organization owns for a program: a deploy machine, a build machine, a coding agent that runs on its own. Its actions show under its own name in the audit log, in branch events and in `GET /api/whoami`. A commit it pushes is recorded as pushed by the person who issued the key.
 
-It reaches what its [groups](groups.md) reach, like a person, and never borrows the access of whoever created it or issued its keys. A new agent is on no group, so it reaches only public repositories.
+It reaches what its [groups](groups.md) reach, like a person, and never borrows the access of whoever created it or issued its keys. A new agent is on no group, so it reaches only public repositories. A key also stops at what the person who issued it can reach: when they lose a repository, leave the organization or delete their account, issue a new key.
 
 Organization owners and admins create agents and issue their keys under the organization's Settings → Agents, with `oak org agent`, or over the API. Whoever manages a group adds agents to it from a repository's Settings → Access. An agent made there (or created with `"repo": "<name>"`) works only in that repository, whatever its groups reach, and is deleted with it.
 
@@ -145,7 +145,7 @@ oak auth status       # confirms which credential is in use and who it resolves 
 
 The CLI picks its credential in this order:
 
-1. `OAK_API_KEY`, if set. `oak clone https://HOST/ORG/REPO` sends it only if HOST is oak.space, the server in `OAK_REMOTE` or `--server`, or the server of the checkout you're in.
+1. `OAK_API_KEY`, if set. `oak clone https://HOST/ORG/REPO` sends it only if HOST is oak.space, the server in `OAK_REMOTE` or `--server`, or the server of the checkout you're in. The clone it makes from any other address remembers that: the key isn't sent from there either, unless `OAK_REMOTE` or `--server` names the server or you are logged in to it.
 2. An API key stored in the checkout itself: `oak clone` keeps the `OAK_API_KEY` it ran with, for the server it came from only.
 3. Your `oak login` session for that server, from `~/.config/oak/credentials`.
 

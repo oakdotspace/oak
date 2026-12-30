@@ -87,11 +87,11 @@ pub async fn remote_endpoint_diff(
         output::print_line(patch);
     }
     if !omitted.is_empty() {
-        eprintln!(
+        output::diagnostic(&format!(
             "oak: patch omitted for {} file(s): {}",
             omitted.len(),
             omitted.join(", ")
-        );
+        ));
     }
     Ok(differs)
 }

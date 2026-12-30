@@ -53,14 +53,14 @@ pub async fn run(remote: &str, json: bool) -> Result<()> {
             output::info(&username);
             // Not on stdout, which is the username alone for scripts.
             if let Some(grant) = grant {
-                eprintln!("{}", grant.describe());
+                output::diagnostic(&grant.describe());
             }
             if let Some(device) = device {
-                eprintln!(
+                output::diagnostic(&format!(
                     "device {} ({})",
                     display_fingerprint(&device.fingerprint()),
                     device.name
-                );
+                ));
             }
             Ok(())
         }

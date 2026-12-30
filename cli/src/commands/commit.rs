@@ -1410,8 +1410,9 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
     if let Some(c) = &cone {
         if let Some(outside) = filters.iter().find(|f| !c.intersects(f)) {
             return Err(OakError::InvalidArgument(format!(
-                "'{outside}' is outside the sparse cone ({}); sparse commits carry out-of-cone paths forward unchanged, so changes there can't be committed. Widen the cone with `oak sparse add {outside}` first",
-                c.prefixes().join(", ")
+                "'{outside}' is outside the sparse cone ({}); sparse commits carry out-of-cone paths forward unchanged, so changes there can't be committed. Widen the cone with `oak sparse add {}` first",
+                c.prefixes().join(", "),
+                output::shell_quote(outside)
             )));
         }
     }

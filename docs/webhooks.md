@@ -42,7 +42,7 @@ curl -X POST https://oak.space/api/acme/web/webhooks \
 
 Leave `events` out (or empty) to get every event. Names Oak doesn't send are dropped, and a list naming none it sends is refused with a 400 that lists them, so a typo never subscribes you to everything.
 
-List them with `GET /api/{owner}/{name}/webhooks` and remove one with `DELETE /api/{owner}/{name}/webhooks/{id}`.
+List them with `GET /api/{owner}/{name}/webhooks` and remove one with `DELETE /api/{owner}/{name}/webhooks/{id}`. The organization's [audit log](organizations.md#audit-log) records who added, changed and removed each one.
 
 ## Who reads it
 
@@ -56,7 +56,7 @@ curl -X PATCH https://oak.space/api/acme/web/webhooks/12 \
   -d '{"audience": "internal"}'
 ```
 
-Send `"audience": null` to go back to every reader. Deleting the group does the same.
+Send `"audience": null` to go back to every reader. Deleting the group, or transferring the repo to another organization, does the same: the webhook keeps posting, but only what every reader can see, which is never more than it posted for the group.
 
 ## Payload
 
@@ -131,6 +131,7 @@ Paste a Slack incoming webhook URL (`https://hooks.slack.com/services/…`) and 
 
 - Deliveries are sent shortly after the event. One that fails is retried after 10 seconds, then at doubling waits up to an hour, until it succeeds or the webhook is deleted, so the same `X-Oak-Delivery-Id` can arrive more than once.
 - Events can arrive out of order.
+- A repo can have up to 50 webhooks. A URL can have up to 2048 characters, and a secret up to 1024.
 - Oak checks before every delivery that the URL resolves to a public address, and sends nothing if it doesn't, so a webhook can't be pointed at internal networks.
 - Respond with any `2xx` within 20 seconds; do slow work after responding. Anything else counts as a failure, including a redirect, which Oak doesn't follow.
 

@@ -55,7 +55,7 @@ pub(crate) fn ensure_no_pending(oak_dir: &Path) -> Result<()> {
             let target = if journal.target_name.is_empty() {
                 journal.target_head.as_ref().map(Hash::as_str).unwrap_or("TARGET")
             } else { &journal.target_name };
-            format!("Run `oak switch {target}` again to recover before modifying or recording this working tree.")
+            format!("Run `oak switch {}` again to recover before modifying or recording this working tree.", crate::output::shell_quote(target))
         }
         Err(_) => "The recovery journal could not be read; preserve it and the working tree for inspection.".into(),
     };
@@ -551,7 +551,7 @@ impl Journal {
                 && current != State::Missing
                 && !is_renamed_alias
             {
-                return Err(OakError::DirtyWorkingTree(format!("switch recovery stopped: '{}' was edited after the switch began. Move that edited path outside the checkout, then rerun `oak switch {}`. No recovery files were changed.", path.path, self.target_name)));
+                return Err(OakError::DirtyWorkingTree(format!("switch recovery stopped: '{}' was edited after the switch began. Move that edited path outside the checkout, then rerun `oak switch {}`. No recovery files were changed.", path.path, crate::output::shell_quote(&self.target_name))));
             }
         }
         Ok(())
@@ -576,7 +576,7 @@ pub(super) fn resume(
         Some(journal.target_name.as_str())
     };
     if name != requested {
-        return Err(OakError::DirtyWorkingTree(format!("An interrupted switch is pending. Resume it with `oak switch {}` before switching elsewhere.", requested.unwrap_or("TARGET"))));
+        return Err(OakError::DirtyWorkingTree(format!("An interrupted switch is pending. Resume it with `oak switch {}` before switching elsewhere.", crate::output::shell_quote(requested.unwrap_or("TARGET")))));
     }
     journal.verify(ctx, repo)?;
     let applied =

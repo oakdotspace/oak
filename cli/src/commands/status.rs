@@ -84,7 +84,7 @@ pub fn run(path: &Path, reconcile: bool) -> Result<()> {
             if terminal {
                 output::info(&line);
             } else {
-                eprintln!("oak: {line}");
+                output::diagnostic(&format!("oak: {line}"));
             }
         }
     }
@@ -356,7 +356,7 @@ fn print_status_porcelain(
     }
     // Notes stay off the porcelain rows.
     for output::UnreadablePathJson { path, reason } in unreadable {
-        eprintln!("oak: cannot read {path}: {reason}");
+        output::diagnostic(&format!("oak: cannot read {path}: {reason}"));
     }
 }
 
@@ -384,7 +384,10 @@ fn print_status(
         }
         print_status_porcelain(changes, unreadable);
         for path in crate::crypt_state::paths(repo)? {
-            eprintln!("oak: {}", crate::crypt_state::describe_path(&path));
+            output::diagnostic(&format!(
+                "oak: {}",
+                crate::crypt_state::describe_path(&path)
+            ));
         }
         return Ok(());
     }

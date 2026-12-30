@@ -553,7 +553,7 @@ pub struct WatchArgs {
 /// One thing `oak mark watch` saw.
 fn event(json: bool, value: Value, text: &str) {
     if json {
-        eprintln!("{value}");
+        output::diagnostic(&value.to_string());
     } else if !text.is_empty() {
         output::print_line(text);
     }
@@ -684,7 +684,11 @@ pub async fn watch(target: RepoTarget, args: WatchArgs, json: bool) -> Result<()
                 let fresh = new_lines(&log_lines, &lines);
                 if !fresh.is_empty() {
                     if json {
-                        eprintln!("{}", json!({"event": "log", "mark": mark, "lines": fresh}));
+                        event(
+                            true,
+                            json!({"event": "log", "mark": mark, "lines": fresh}),
+                            "",
+                        );
                     } else {
                         for l in fresh {
                             output::print_line(l);

@@ -125,11 +125,11 @@ pub async fn create(remote: &str, new: NewKey, json_out: bool) -> Result<()> {
         }));
     }
     // The narration goes to stderr: stdout is the secret alone.
-    eprintln!(
+    output::diagnostic(&format!(
         "Made API key {} ({}). This is the only time it is shown:",
         str_of(&key, "name"),
         reach(&key)
-    );
+    ));
     output::print_line(str_of(&key, "key"));
     Ok(())
 }

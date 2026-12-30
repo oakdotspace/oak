@@ -67,7 +67,7 @@ export OAK_API_KEY=oak_...
 
 ### Other servers
 
-`oak login`, `oak clone` and a first `oak push` take `--server <URL>` (default `https://oak.space`), or you can set `OAK_REMOTE`. Both need the `http://` or `https://`. With `OAK_API_KEY` set, name the server one of these ways even when `oak clone` is given a full address, or the key isn't sent to it. Once a checkout is linked to a server, it remembers which one.
+`oak login`, `oak clone` and a first `oak push` take `--server <URL>` (default `https://oak.space`), or you can set `OAK_REMOTE`. Both need the `http://` or `https://`. With `OAK_API_KEY` set, name the server one of these ways even when `oak clone` is given a full address, or the key isn't sent to it, now or from that clone. Once a checkout is linked to a server, it remembers which one.
 
 ## Keep it up to date
 

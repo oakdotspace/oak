@@ -154,49 +154,65 @@ pub fn three_way_merge_manifests(
         folders
     };
     let (branch_folders, parent_folders) = (folders(&branch_map), folders(&parent_map));
-    for (files, others) in [
+    let clashes: HashSet<&str> = [
         (&branch_map, &parent_folders),
         (&parent_map, &branch_folders),
-    ] {
-        for path in files.keys().filter(|path| others.contains(**path)) {
-            let entry = |map: &HashMap<&str, &ManifestEntry>| map.get(path).map(|e| (*e).clone());
-            collapse_file_or_folder(&mut outcome, path, entry(&branch_map), entry(&parent_map));
-        }
+    ]
+    .into_iter()
+    .flat_map(|(files, folders)| files.keys().filter(|path| folders.contains(**path)))
+    .copied()
+    .collect();
+    let entry = |map: &HashMap<&str, &ManifestEntry>, path| map.get(path).map(|e| (*e).clone());
+    for path in collapse_files_or_folders(&mut outcome, &clashes) {
+        outcome.conflicts.push(MergeConflict {
+            path: path.to_string(),
+            branch_entry: entry(&branch_map, path),
+            parent_entry: entry(&parent_map, path),
+            file_or_folder: true,
+        });
     }
     outcome
 }
 
-/// `path` is a file on one side and a folder on the other. If the per-path
-/// rules would keep both, or found a conflict there, make all of it one
-/// conflict: a tree can't hold a file and a folder under one name, and
-/// settling the files one at a time could ask for that.
-fn collapse_file_or_folder(
+/// Each of `clashes` is a file on one side and a folder on the other. Where the
+/// per-path rules would keep both, or found a conflict there, take all of it
+/// out of `outcome` and return it, to be made one conflict: a tree can't hold a
+/// file and a folder under one name, and settling the files one at a time could
+/// ask for that.
+///
+/// One pass over the outcome, however many clashes there are. No clash is under
+/// another: the side with a file at the first has nothing beneath it.
+fn collapse_files_or_folders<'a>(
     outcome: &mut MergeOutcome,
-    path: &str,
-    branch_entry: Option<ManifestEntry>,
-    parent_entry: Option<ManifestEntry>,
-) {
-    let under = |other: &str| {
-        other
-            .strip_prefix(path)
-            .is_some_and(|rest| rest.starts_with('/'))
-    };
-    let clean = &outcome.clean_entries;
-    let clash = clean.iter().any(|e| e.path == path) && clean.iter().any(|e| under(&e.path));
-    let conflicted = |c: &MergeConflict| c.path == path || under(&c.path);
-    if !clash && !outcome.conflicts.iter().any(conflicted) {
-        return;
+    clashes: &HashSet<&'a str>,
+) -> Vec<&'a str> {
+    if clashes.is_empty() {
+        return Vec::new();
     }
-    outcome
-        .clean_entries
-        .retain(|e| e.path != path && !under(&e.path));
-    outcome.conflicts.retain(|c| !conflicted(c));
-    outcome.conflicts.push(MergeConflict {
-        path: path.to_string(),
-        branch_entry,
-        parent_entry,
-        file_or_folder: true,
-    });
+    // The clash that `path` is at or under.
+    let clash_of = |path: &str| {
+        path.match_indices('/')
+            .map(|(at, _)| at)
+            .chain([path.len()])
+            .find_map(|at| clashes.get(&path[..at]).copied())
+    };
+    let (mut files, mut folders) = (HashSet::new(), HashSet::new());
+    for entry in &outcome.clean_entries {
+        if let Some(clash) = clash_of(&entry.path) {
+            let kept = if clash == entry.path {
+                &mut files
+            } else {
+                &mut folders
+            };
+            kept.insert(clash);
+        }
+    }
+    let mut collapsed: HashSet<&str> = files.intersection(&folders).copied().collect();
+    collapsed.extend(outcome.conflicts.iter().filter_map(|c| clash_of(&c.path)));
+    let stays = |path: &str| clash_of(path).is_none_or(|clash| !collapsed.contains(clash));
+    outcome.clean_entries.retain(|e| stays(&e.path));
+    outcome.conflicts.retain(|c| stays(&c.path));
+    collapsed.into_iter().collect()
 }
 
 /// Result of [`three_way_merge_trees`].
@@ -472,7 +488,20 @@ pub enum TextMerge {
 /// conflicting content ends in an unterminated last line; that line gains a
 /// newline inside the conflict block. A clean merge keeps the winning side's
 /// missing trailing newline exactly.
+///
+/// Versions too different to compare within [`MAX_MERGE_STEPS`] are one
+/// conflict over the whole file. The limit counts steps, not time, so every
+/// server and CLI answers alike.
 pub fn three_way_merge_text(base: &str, branch: &str, parent: &str) -> TextMerge {
+    // The answer needs no comparing by line where one side is untouched.
+    for (side, other) in [(branch, parent), (parent, branch)] {
+        if side == other || other == base {
+            return TextMerge::Clean(side.to_string());
+        }
+    }
+    if !can_merge_lines(base, branch, parent) {
+        return TextMerge::Conflicted(whole_file_conflict(base, branch, parent));
+    }
     // diffy writes each marker straight after the preceding section, so an
     // unterminated last line inside a conflict comes out as `…css=======` /
     // `…css>>>>>>> theirs`: the markers land mid-line, where editors, people
@@ -512,13 +541,121 @@ pub fn three_way_merge_text(base: &str, branch: &str, parent: &str) -> TextMerge
 }
 
 /// A marker string that occurs in none of `texts`, used by
-/// [`three_way_merge_text`] to tag unterminated last lines.
+/// [`three_way_merge_text`] to tag unterminated last lines: it ends in a
+/// longer run of `\u{1}` than any of them has.
 fn unterminated_line_sentinel(texts: &[&str]) -> String {
-    let mut sentinel = String::from("\u{1}oak:no-newline-at-eof\u{1}");
-    while texts.iter().any(|text| text.contains(&sentinel)) {
-        sentinel.push('\u{1}');
+    let longest = texts
+        .iter()
+        .flat_map(|text| text.as_bytes().split(|byte| *byte != 1))
+        .map(<[u8]>::len)
+        .max()
+        .unwrap_or(0);
+    format!("\u{1}oak:no-newline-at-eof{}", "\u{1}".repeat(longest + 1))
+}
+
+/// The most lines a version may have to be merged by line: each takes a few
+/// dozen bytes of memory, however short it is.
+const MAX_MERGE_LINES: usize = 4_000_000;
+
+/// The most work spent comparing the base with both sides, in steps of the
+/// line differ. Its cost grows with the square of the lines that differ: two
+/// files of 80,000 short lines with little in common take minutes, and one of
+/// [`crate::diff::MAX_MERGE_BYTES`] would take days. This allows some 16,000
+/// differing lines a side, in a second or so.
+const MAX_MERGE_STEPS: u64 = 1 << 28;
+
+/// Can these be merged by line within [`MAX_MERGE_LINES`] and
+/// [`MAX_MERGE_STEPS`]?
+pub(crate) fn can_merge_lines(base: &str, branch: &str, parent: &str) -> bool {
+    let sides = [base, branch, parent];
+    // No file this small can reach either limit.
+    if sides.iter().map(|text| text.len()).sum::<usize>() <= 8 * 1024 {
+        return true;
     }
-    sentinel
+    let lines = |text: &str| text.bytes().filter(|byte| *byte == b'\n').count();
+    if sides.iter().any(|text| lines(text) > MAX_MERGE_LINES) {
+        return false;
+    }
+    let mut ids = std::collections::HashMap::new();
+    let [base, branch, parent] = sides.map(|text| {
+        text.split_inclusive('\n')
+            .map(|line| {
+                let next = ids.len() as u32;
+                *ids.entry(line).or_insert(next)
+            })
+            .collect::<Vec<u32>>()
+    });
+    let mut steps = MAX_MERGE_STEPS;
+    spend_comparing(&base, &branch, &mut steps) && spend_comparing(&base, &parent, &mut steps)
+}
+
+/// Take what comparing `old` with `new` costs from `steps`, or answer false
+/// if it costs more. This is the greedy search of Myers' algorithm, which
+/// finds how much differs without keeping how.
+fn spend_comparing(old: &[u32], new: &[u32], steps: &mut u64) -> bool {
+    let same = |a: &[u32], b: &[u32]| a.iter().zip(b).take_while(|(a, b)| a == b).count();
+    let start = same(old, new);
+    let (old, new) = (&old[start..], &new[start..]);
+    let end = (old.iter().rev().zip(new.iter().rev()))
+        .take_while(|(a, b)| a == b)
+        .count();
+    let (old, new) = (&old[..old.len() - end], &new[..new.len() - end]);
+    if old.is_empty() || new.is_empty() {
+        return true;
+    }
+    let most = old.len() + new.len();
+    // `reach[k]` is how far into `old` the search is on the diagonal
+    // `k - offset`; it grows with the distance, which `steps` bounds.
+    let (mut offset, mut reach) = (1usize, vec![0usize; 3]);
+    for distance in 0..=most {
+        if reach.len() < 2 * distance + 3 {
+            let grown = (2 * distance + 3).max(reach.len() * 2) | 1;
+            let shift = grown / 2 - offset;
+            let mut wider = vec![0usize; grown];
+            wider[shift..shift + reach.len()].copy_from_slice(&reach);
+            (offset, reach) = (grown / 2, wider);
+        }
+        let mut spent = 0u64;
+        for k in (offset - distance..=offset + distance).step_by(2) {
+            let down =
+                k == offset - distance || (k != offset + distance && reach[k - 1] < reach[k + 1]);
+            let x = if down { reach[k + 1] } else { reach[k - 1] + 1 };
+            // Past an edge there is nothing left to match.
+            let y = (x + offset).saturating_sub(k);
+            let run = match (old.get(x..), new.get(y..)) {
+                (Some(old), Some(new)) => same(old, new),
+                _ => 0,
+            };
+            reach[k] = x + run;
+            spent += 1 + run as u64;
+            if x + run >= old.len() && y + run >= new.len() {
+                return true;
+            }
+        }
+        match steps.checked_sub(spent) {
+            Some(left) => *steps = left,
+            None => return false,
+        }
+    }
+    true
+}
+
+/// The whole of each version as one conflict, marked as `diffy` marks them.
+fn whole_file_conflict(base: &str, branch: &str, parent: &str) -> String {
+    let mut out = String::with_capacity(base.len() + branch.len() + parent.len() + 64);
+    for (marker, text) in [
+        ("<<<<<<< ours\n", branch),
+        ("||||||| original\n", base),
+        ("=======\n", parent),
+    ] {
+        out.push_str(marker);
+        out.push_str(text);
+        if !text.is_empty() && !text.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out.push_str(">>>>>>> theirs\n");
+    out
 }
 
 #[cfg(test)]
@@ -527,6 +664,87 @@ mod tests {
     use crate::{hash_string, FileMode};
 
     // --- line-level text merge ---
+
+    /// `lines` one-letter lines that follow no pattern.
+    fn noise(mut seed: u64, lines: usize) -> String {
+        let mut text = String::new();
+        for _ in 0..lines {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            text.push((b'a' + (seed % 20) as u8) as char);
+            text.push('\n');
+        }
+        text
+    }
+
+    #[test]
+    fn versions_with_little_in_common_conflict_without_being_compared() {
+        // 600 KB each: compared line by line, hours of work.
+        let [base, branch, parent] = [1, 2, 3].map(|seed| noise(seed, 300_000));
+        let began = std::time::Instant::now();
+        let TextMerge::Conflicted(merged) = three_way_merge_text(&base, &branch, &parent) else {
+            panic!("expected a conflict");
+        };
+        assert_eq!(
+            merged,
+            format!(
+                "<<<<<<< ours\n{branch}||||||| original\n{base}=======\n{parent}>>>>>>> theirs\n"
+            )
+        );
+        assert_eq!(crate::keep_both_sides(&base, &branch, &parent), None);
+        assert!(began.elapsed().as_secs() < 300, "{:?}", began.elapsed());
+    }
+
+    #[test]
+    fn long_runs_of_equal_lines_count_as_work() {
+        // Two edits with a long match between them.
+        let equal = [0; 1_000_000];
+        let old = [&[1], &equal[..], &[2]].concat();
+        let new = [&[3], &equal[..], &[4]].concat();
+        let mut steps = 2_000_000;
+        assert!(spend_comparing(&old, &new, &mut steps));
+        let mut steps = 500_000;
+        assert!(!spend_comparing(&old, &new, &mut steps));
+    }
+
+    #[test]
+    fn large_files_with_few_or_plain_edits_still_merge() {
+        let base = noise(1, 300_000);
+        let branch = format!("top\n{base}");
+        let parent = format!("{base}{}", noise(2, 100_000));
+        match three_way_merge_text(&base, &branch, &parent) {
+            TextMerge::Clean(merged) => assert_eq!(merged, format!("top\n{parent}")),
+            TextMerge::Conflicted(_) => panic!("expected a clean merge"),
+        }
+        // 2,000 lines of 100,000 replaced on one side, the first on the other.
+        let lines = |changed: &dyn Fn(usize) -> bool| -> String {
+            (0..100_000)
+                .map(|i| match changed(i) {
+                    true => format!("new {i}\n"),
+                    false => format!("line {i}\n"),
+                })
+                .collect()
+        };
+        let merged = three_way_merge_text(
+            &lines(&|_| false),
+            &lines(&|i| i % 50 == 25),
+            &lines(&|i| i == 0),
+        );
+        assert!(
+            matches!(merged, TextMerge::Clean(text) if text == lines(&|i| i == 0 || i % 50 == 25))
+        );
+    }
+
+    #[test]
+    fn a_file_full_of_sentinels_still_merges() {
+        let base = format!("\u{1}oak:no-newline-at-eof{}", "\u{1}".repeat(200_000));
+        let (branch, parent) = (format!("top\n{base}"), base.clone());
+        match three_way_merge_text(&base, &branch, &parent) {
+            TextMerge::Clean(merged) => assert_eq!(merged, branch),
+            TextMerge::Conflicted(_) => panic!("expected a clean merge"),
+        }
+    }
 
     #[test]
     fn text_merge_non_overlapping_edits_are_clean() {
@@ -1100,5 +1318,35 @@ mod tests {
             three_way_merge_text("x\n", "", "x\n"),
             TextMerge::Clean(m) if m.is_empty()
         ));
+    }
+
+    /// Files on one side where the other has folders used to be compared with
+    /// every other file, so a tree of a few kilobytes could keep a server busy
+    /// for an hour.
+    #[test]
+    fn many_files_that_are_folders_on_the_other_side_merge_quickly() {
+        const FILES: usize = 60_000;
+        let hash = hash_string("x");
+        let side = |end: &str| {
+            let mut side = Manifest::empty();
+            side.entries = (0..FILES)
+                .map(|n| ManifestEntry {
+                    path: format!("d/{n}{end}"),
+                    blob_hash: hash.clone(),
+                    mode: FileMode::Regular,
+                })
+                .collect();
+            side
+        };
+        let started = std::time::Instant::now();
+        let out = three_way_merge_manifests(&Manifest::empty(), &side(""), &side("/f"));
+        assert!(out.clean_entries.is_empty());
+        assert_eq!(out.conflicts.len(), FILES);
+        assert!(out
+            .conflicts
+            .iter()
+            .all(|c| c.file_or_folder && c.branch_entry.is_some() && c.parent_entry.is_none()));
+        let took = started.elapsed();
+        assert!(took.as_secs() < 20, "took {took:?}");
     }
 }

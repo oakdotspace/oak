@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::io::{IsTerminal, Write};
@@ -7,6 +8,8 @@ use std::time::{Duration, Instant};
 
 use oak_core::{ChangeType, Commit, FileChange};
 use serde::Serialize;
+
+use crate::visible::{visible, visible_json};
 
 pub const COMPACT_CHANGE_LIMIT: usize = 20;
 
@@ -87,13 +90,13 @@ pub fn vlog(msg: &str) {
         return;
     }
     let elapsed = START.get_or_init(Instant::now).elapsed();
-    eprintln!(
+    diagnostic(&format!(
         "{}[+{:>7.3}s]{} {}",
         colors::DIM.for_stderr(),
         elapsed.as_secs_f64(),
         colors::RESET.for_stderr(),
         msg
-    );
+    ));
 }
 
 // ---------------------------------------------------------------------------
@@ -122,7 +125,7 @@ pub struct Activity {
 impl Activity {
     pub fn set_message(&self, message: impl Into<String>) {
         if let Some(bar) = &self.bar {
-            bar.set_message(message.into());
+            bar.set_message(visible(&message.into()).into_owned());
         }
     }
 
@@ -150,7 +153,7 @@ pub fn activity(message: impl Into<String>) -> Activity {
     let bar = indicatif::ProgressBar::new_spinner();
     bar.set_draw_target(indicatif::ProgressDrawTarget::stderr());
     bar.set_style(activity_style());
-    bar.set_message(message.into());
+    bar.set_message(visible(&message.into()).into_owned());
     bar.enable_steady_tick(Duration::from_millis(100));
     Activity { bar: Some(bar) }
 }
@@ -401,11 +404,33 @@ pub fn can_prompt() -> bool {
         && !STDOUT_GONE.load(Ordering::Relaxed)
 }
 
+/// `text` as stdout may have it: exact, unless it goes to a terminal (see
+/// [`crate::visible`]).
+pub(crate) fn for_stdout(text: &str) -> Cow<'_, str> {
+    static TERMINAL: OnceLock<bool> = OnceLock::new();
+    if *TERMINAL.get_or_init(|| std::io::stdout().is_terminal()) {
+        visible(text)
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+/// Write a line to stderr, whatever is being captured or routed: a note beside
+/// a command's own output. On a terminal it can't be more than text.
+pub fn diagnostic(line: &str) {
+    static TERMINAL: OnceLock<bool> = OnceLock::new();
+    if *TERMINAL.get_or_init(|| std::io::stderr().is_terminal()) {
+        eprintln!("{}", visible(line));
+    } else {
+        eprintln!("{line}");
+    }
+}
+
 /// Internal: write a complete line to the capture buffer or to stdout.
 ///
 /// Lines arrive here already colored or already plain — the `colors`
 /// constants decide at render time (see the color-gating section below) —
-/// so this writes them verbatim.
+/// so to anything but a terminal this writes them verbatim.
 fn emit_line(s: &str) {
     let captured = CAPTURE_BUFFER.with(|buf| {
         let mut buf = buf.borrow_mut();
@@ -418,9 +443,9 @@ fn emit_line(s: &str) {
     });
     if !captured {
         if NARRATION_TO_STDERR.load(Ordering::Relaxed) {
-            eprintln!("{s}");
+            diagnostic(s);
         } else {
-            write_stdout(s, true);
+            write_stdout(&for_stdout(s), true);
         }
     }
 }
@@ -439,7 +464,11 @@ fn emit_data_line(s: &str) -> bool {
         }
     });
     if !captured {
-        write_stdout(s, true);
+        if std::io::stdout().is_terminal() {
+            write_stdout(&visible_json(s), true);
+        } else {
+            write_stdout(s, true);
+        }
     }
     !captured
 }
@@ -478,7 +507,7 @@ fn emit_stderr_line(s: &str) {
         }
     });
     if !captured {
-        eprintln!("{s}");
+        diagnostic(s);
     }
 }
 
@@ -489,7 +518,7 @@ fn emit_stderr_line(s: &str) {
 /// stdout.
 pub fn progress_line(msg: &str) {
     if activity_enabled() {
-        eprintln!("{msg}");
+        diagnostic(msg);
     }
 }
 
@@ -514,7 +543,7 @@ pub fn print_block(text: &str) {
 /// completions). Same broken-pipe contract as [`print_line`]: a vanished
 /// reader silences output without aborting the command.
 pub fn print_raw(msg: &str) {
-    write_stdout(msg, false);
+    write_stdout(&for_stdout(msg), false);
 }
 
 /// Print a document the server answered, as the command's own JSON. An

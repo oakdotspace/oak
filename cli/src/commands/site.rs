@@ -695,7 +695,11 @@ pub async fn run(
                 } else {
                     output::success(&format!("Added {} to {name}", d.domain));
                     output::print_line("Create these DNS records, then run:");
-                    output::print_line(&format!("  oak page domain verify {name} {}", d.domain));
+                    output::print_line(&format!(
+                        "  oak page domain verify {} {}",
+                        output::shell_quote(&name),
+                        output::shell_quote(&d.domain)
+                    ));
                 }
                 print_domain(&d);
             }

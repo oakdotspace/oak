@@ -377,6 +377,9 @@ fn link_checkout(from: &dyn Repository, path: &Path) -> Result<bool> {
         return Ok(false);
     }
     super::credentials::set_repository_remote(&to, &remote)?;
+    if let Some(server) = from.get_metadata(MetadataKey::UnchosenServer)? {
+        to.set_metadata(MetadataKey::UnchosenServer, &server)?;
+    }
     to.set_metadata(MetadataKey::RepoOwner, &owner)?;
     to.set_metadata(MetadataKey::RepoName, &name)?;
     Ok(true)
@@ -918,15 +921,18 @@ fn clear_checkout_state(target_oak: &Path) -> Result<HashMap<String, StatCacheEn
     Ok(rows)
 }
 
+/// Copy the source's hooks, without those git tracks there: they are the
+/// repository's content, which Oak doesn't run, and in a worktree no `.git`
+/// would say so.
 fn copy_hooks(source_oak: &Path, target_oak: &Path) -> Result<()> {
-    fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+    fn copy_dir(source: &Path, from: &Path, to: &Path) -> std::io::Result<()> {
         fs::create_dir_all(to)?;
         for entry in fs::read_dir(from)? {
             let entry = entry?;
             let kind = entry.file_type()?;
             if kind.is_dir() {
-                copy_dir(&entry.path(), &to.join(entry.file_name()))?;
-            } else if kind.is_file() {
+                copy_dir(source, &entry.path(), &to.join(entry.file_name()))?;
+            } else if kind.is_file() && !super::hooks::tracked_by_git(source, &entry.path()) {
                 fs::copy(entry.path(), to.join(entry.file_name()))?;
             }
         }
@@ -934,7 +940,8 @@ fn copy_hooks(source_oak: &Path, target_oak: &Path) -> Result<()> {
     }
     let hooks = source_oak.join("hooks");
     if hooks.is_dir() {
-        copy_dir(&hooks, &target_oak.join("hooks"))?;
+        let source = source_oak.parent().unwrap_or(source_oak);
+        copy_dir(source, &hooks, &target_oak.join("hooks"))?;
     }
     Ok(())
 }

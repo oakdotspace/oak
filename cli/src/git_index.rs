@@ -17,20 +17,87 @@ use std::path::Path;
 /// config, which sends it to git.
 const HASH_LEN: usize = 20;
 
-/// Whether the git repository at `<dir>/.git` tracks what `path` (inside
+/// Whether the git repository around `dir`, if there is one, tracks what
+/// `path` (inside `<dir>/.oak`) opens: `.oak` may sit beside `.git`, or in a
+/// folder below it. `None` when neither the index nor git can tell. `dir` is
+/// canonical, so nothing above `.oak` is a symlink the repository brought.
+pub(crate) fn tracked_around(dir: &Path, path: &str) -> Option<bool> {
+    let Some((root, above)) = git_root_around(dir) else {
+        return Some(false);
+    };
+    tracked(root, &format!("{above}{path}"))
+}
+
+/// Something of Oak's own in `<dir>/.oak` that the git repository around `dir`
+/// tracks: its database, but also a journal, a save or a folder for temporary
+/// files, any of which tells a command what to write or delete. `None` when
+/// there is nothing, and when neither the index nor git can tell.
+pub(crate) fn tracked_state(dir: &Path) -> Option<String> {
+    let (root, above) = git_root_around(dir)?;
+    find(root, &|name| is_state(&above, name))?
+}
+
+/// The root of the git repository around `dir`, and what comes before a path
+/// in `dir` there: `""` or `"folder/"`.
+fn git_root_around(dir: &Path) -> Option<(&Path, String)> {
+    let root = dir.ancestors().find(|root| is_git_root(root))?;
+    let mut above = crate::pathutil::tree_path_lossy(dir.strip_prefix(root).ok()?).into_owned();
+    if !above.is_empty() {
+        above.push('/');
+    }
+    Some((root, above))
+}
+
+/// Whether git's entry `name` is in the `.oak` after `above`, and not one of
+/// the files there that aren't Oak's state: those a repository may track, the
+/// hooks (which [`crate::commands::hooks`] doesn't run) and the workflows of
+/// an older Oak.
+fn is_state(above: &str, name: &[u8]) -> bool {
+    if !covers(format!("{above}.oak").as_bytes(), name) {
+        return false;
+    }
+    let name = String::from_utf8_lossy(name);
+    let inside = name.split('/').nth(above.matches('/').count() + 1);
+    inside.is_none_or(|inside| {
+        ![
+            "attributes",
+            "PERMISSIONS",
+            "hooks",
+            "workflows",
+            ".gitignore",
+        ]
+        .contains(&inside)
+    })
+}
+
+/// Whether git takes `<dir>/.git` for a repository, or the file that points to
+/// one. It looks further up past an empty or broken `.git` folder.
+fn is_git_root(dir: &Path) -> bool {
+    let git = dir.join(".git");
+    std::fs::metadata(&git).is_ok_and(|found| found.is_file() || git.join("HEAD").exists())
+}
+
+/// Whether the git repository at `<dir>/.git` tracks what `path` (inside a
 /// `.oak/`) opens, by any spelling (see [`covers`]). Read from the index file
 /// in the plain cases, otherwise asked of git. `None` when neither can tell.
 pub(crate) fn tracked(dir: &Path, path: &str) -> Option<bool> {
-    if let Some(tracked) = tracks(dir, path) {
-        return Some(tracked);
+    find(dir, &|name| covers(path.as_bytes(), name)).map(|found| found.is_some())
+}
+
+/// The first name `wanted` takes among those the git repository at
+/// `<dir>/.git` tracks in any `.oak` (by any spelling), from its index or from
+/// git. `None` when neither can tell.
+fn find(dir: &Path, wanted: &dyn Fn(&[u8]) -> bool) -> Option<Option<String>> {
+    if let Some(found) = find_in_index(dir, wanted) {
+        return Some(found);
     }
     // Every spelling of `.oak` starts with a dot, or is its short name. git
     // compares what it's asked for exactly, so the names are compared here.
     let out = std::process::Command::new("git")
         .arg("-C")
         .arg(dir)
-        .args(["ls-files", "-z", "--", ":(glob).*", ":(glob).*/**"])
-        .args([":(glob,icase)oak~*", ":(glob,icase)oak~*/**"])
+        .args(["ls-files", "-z", "--", ":(glob)**/.*", ":(glob)**/.*/**"])
+        .args([":(glob,icase)**/oak~*", ":(glob,icase)**/oak~*/**"])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
@@ -38,14 +105,14 @@ pub(crate) fn tracked(dir: &Path, path: &str) -> Option<bool> {
     out.status.success().then(|| {
         out.stdout
             .split(|byte| *byte == 0)
-            .any(|name| !name.is_empty() && covers(path.as_bytes(), name))
+            .find(|name| !name.is_empty() && wanted(name))
+            .map(|name| String::from_utf8_lossy(name).into_owned())
     })
 }
 
-/// Whether the index of the git repository at `<dir>/.git` lists `path`, or
-/// anything that can stand in for it (see [`covers`]). `None` when the index
-/// alone can't tell: ask git.
-fn tracks(dir: &Path, path: &str) -> Option<bool> {
+/// [`find`] in the index of the git repository at `<dir>/.git`. `None` when
+/// the index alone can't tell: ask git.
+fn find_in_index(dir: &Path, wanted: &dyn Fn(&[u8]) -> bool) -> Option<Option<String>> {
     // These point git somewhere other than `<dir>/.git`.
     for var in [
         "GIT_DIR",
@@ -79,17 +146,17 @@ fn tracks(dir: &Path, path: &str) -> Option<bool> {
         }
     }
     match std::fs::read(git.join("index")) {
-        Ok(index) => index_lists(&index, path.as_bytes()),
+        Ok(index) => index_lists(&index, wanted),
         // No index yet: nothing is tracked.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(None),
         Err(_) => None,
     }
 }
 
-/// Whether the index file `index` lists `path` (see [`covers`]). `None`
-/// for a format this doesn't read, and for anything that doesn't parse to
+/// The first name `wanted` takes in the index file `index`. `None` for a
+/// format this doesn't read, and for anything that doesn't parse to
 /// exactly the end of the file.
-fn index_lists(index: &[u8], path: &[u8]) -> Option<bool> {
+fn index_lists(index: &[u8], wanted: &dyn Fn(&[u8]) -> bool) -> Option<Option<String>> {
     if index.len() < 12 + HASH_LEN || &index[..4] != b"DIRC" {
         return None;
     }
@@ -102,7 +169,7 @@ fn index_lists(index: &[u8], path: &[u8]) -> Option<bool> {
     let body = &index[..index.len() - HASH_LEN];
     let mut at = 12;
     let mut name: Vec<u8> = Vec::new();
-    let mut found = false;
+    let mut found = None;
     for _ in 0..count {
         let start = at;
         // ctime, mtime (8 bytes each), dev, ino, mode, uid, gid, size (4
@@ -141,7 +208,9 @@ fn index_lists(index: &[u8], path: &[u8]) -> Option<bool> {
                 return None;
             }
         }
-        found |= covers(path, &name);
+        if found.is_none() && wanted(&name) {
+            found = Some(String::from_utf8_lossy(&name).into_owned());
+        }
     }
     // Extensions: a four-byte signature and a 32-bit length each.
     while at < body.len() {
@@ -160,7 +229,9 @@ fn index_lists(index: &[u8], path: &[u8]) -> Option<bool> {
 /// Whether git's entry `name` can put something at `path`: it is `path`, is
 /// below it, or is a folder above it (git lists no folders, so that is a
 /// symlink or a submodule, and what `path` opens is inside it). Compared as
-/// file systems that fold names do, so `.OAK` is `.oak`.
+/// file systems that fold names do, so `.OAK` is `.oak`. The folders above
+/// `.oak` only have to be as many: which spellings of those are one folder is
+/// up to the file system.
 fn covers(path: &[u8], name: &[u8]) -> bool {
     // Every command in such a checkout looks at every name, and hardly any
     // can be `.oak`: that starts with its dot, with a character that file
@@ -170,13 +241,22 @@ fn covers(path: &[u8], name: &[u8]) -> bool {
         return false;
     }
     let (path, name) = (String::from_utf8_lossy(path), String::from_utf8_lossy(name));
-    path.split('/').zip(name.split('/')).all(|(ours, theirs)| {
-        oak_core::is_metadata_dir_component(theirs, ours)
+    let ours: Vec<&str> = path.split('/').collect();
+    let theirs: Vec<&str> = name.split('/').collect();
+    let above = ours.iter().rposition(|part| *part == ".oak").unwrap_or(0);
+    if theirs.len() <= above {
+        return false;
+    }
+    ours[above..]
+        .iter()
+        .zip(&theirs[above..])
+        .all(|(ours, theirs)| {
+            oak_core::is_metadata_dir_component(theirs, ours)
             // The short name Windows gives `.oak`.
-            || (ours == ".oak"
+            || (*ours == ".oak"
                 && theirs.len() > 4
                 && theirs.as_bytes()[..4].eq_ignore_ascii_case(b"oak~"))
-    })
+        })
 }
 
 fn memchr(bytes: &[u8]) -> Option<usize> {
@@ -213,6 +293,11 @@ fn varint(bytes: &[u8]) -> Option<(u64, usize)> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    /// Whether the index alone says `path` is tracked.
+    fn tracks(dir: &Path, path: &str) -> Option<bool> {
+        find_in_index(dir, &|name| covers(path.as_bytes(), name)).map(|found| found.is_some())
+    }
     use std::process::{Command, Stdio};
 
     fn git(dir: &Path, args: &[&str]) {
@@ -384,6 +469,71 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_of_the_repository_can_bring_one_too() {
+        for (name, tracked) in [
+            ("a/b/.oak/oak.db", true),
+            ("A/b/.OAK/oak.db", true),
+            ("a/b/.oak", true),
+            ("a/b", false),
+            ("a/b/file", false),
+            ("a/.oak/oak.db", false),
+            ("a/b/c/.oak/oak.db", false),
+            (".oak/oak.db", false),
+        ] {
+            let (_temp, dir) = repo_with(&[]);
+            let info = format!("100644,e69de29bb2d1d6434b8b29ae775ad8c2e48c5391,{name}");
+            git(&dir, &["update-index", "--add", "--cacheinfo", &info]);
+            let below = dir.join("a").join("b");
+            // Not a repository, so git looks past it.
+            std::fs::create_dir_all(below.join(".git")).unwrap();
+            assert_eq!(
+                tracked_around(&below, ".oak/oak.db"),
+                Some(tracked),
+                "{name}"
+            );
+            std::fs::rename(dir.join(".git"), dir.join("moved.git")).unwrap();
+            std::fs::write(dir.join(".git"), "gitdir: moved.git\n").unwrap();
+            assert_eq!(
+                tracked_around(&below, ".oak/oak.db"),
+                Some(tracked),
+                "git, {name}"
+            );
+        }
+        let (_temp, plain) = repo_with(&[]);
+        std::fs::remove_dir_all(plain.join(".git")).unwrap();
+        assert_eq!(tracked_around(&plain, ".oak/oak.db"), Some(false));
+    }
+
+    #[test]
+    fn oaks_own_state_is_told_from_what_a_repository_may_track() {
+        for (name, state) in [
+            (".oak/oak.db", true),
+            (".OAK/WORKTREE_UPDATE", true),
+            (".oak/worktree-tmp", true),
+            (".oak/undo/files/x", true),
+            (".oak", true),
+            // Another spelling opens the same file, but isn't what it says.
+            (".oak/Hooks/pre-commit", true),
+            (".oak/hooks/pre-commit", false),
+            (".oak/attributes", false),
+            (".oak/PERMISSIONS", false),
+            (".oak/workflows/ci.yml", false),
+            (".oak/.gitignore", false),
+            ("sub/.oak/oak.db", false),
+            (".oakish/oak.db", false),
+        ] {
+            for above in ["", "a/"] {
+                let name = format!("{above}{name}");
+                let (_temp, dir) = repo_with(&[]);
+                let info = format!("100644,e69de29bb2d1d6434b8b29ae775ad8c2e48c5391,{name}");
+                git(&dir, &["update-index", "--add", "--cacheinfo", &info]);
+                let found = tracked_state(&dir.join(above));
+                assert_eq!(found, state.then_some(name));
+            }
+        }
+    }
+
+    #[test]
     fn split_index_and_odd_repositories_go_to_git() {
         let (_temp, dir) = repo_with(&["a", ".oak/oak.db"]);
         git(&dir, &["add", "-f", "--", "."]);
@@ -406,16 +556,19 @@ mod tests {
         let (_temp, dir) = repo_with(&["a", "b/c", ".oak/oak.db"]);
         git(&dir, &["add", "-f", "--", "."]);
         let index = std::fs::read(dir.join(".git/index")).unwrap();
-        assert_eq!(index_lists(&index, b".oak/oak.db"), Some(true));
+        let listed = |index: &[u8]| {
+            index_lists(index, &|name| covers(b".oak/oak.db", name)).map(|found| found.is_some())
+        };
+        assert_eq!(listed(&index), Some(true));
         // Every truncation either still parses to the end or is refused;
         // none reads as "not tracked" by accident of a short file.
         for len in 0..index.len() {
-            let answer = index_lists(&index[..len], b".oak/oak.db");
+            let answer = listed(&index[..len]);
             assert_ne!(answer, Some(false), "truncated to {len}");
         }
         let mut wrong = index.clone();
         wrong[7] = 9;
-        assert_eq!(index_lists(&wrong, b".oak/oak.db"), None);
+        assert_eq!(listed(&wrong), None);
     }
 
     #[test]
