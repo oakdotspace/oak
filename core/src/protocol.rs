@@ -51,6 +51,13 @@ pub const RETENTION_PROTOCOL: &str = "expired_v1";
 /// ([`expand_compact_pull`]). Servers that predate it ignore the parameter
 /// and send everything.
 pub const PULL_COMPACT_V1: &str = "v1";
+/// `/pull?body=zstd`: the client reads an answer of type
+/// [`PULL_ZSTD_CONTENT_TYPE`], the usual JSON compressed with zstd. Asked for
+/// in the query and named by its type, not as a `Content-Encoding`, because a
+/// proxy in between may take part in those. Servers that predate it ignore the
+/// parameter and answer `application/json`.
+pub const PULL_BODY_ZSTD: &str = "zstd";
+pub const PULL_ZSTD_CONTENT_TYPE: &str = "application/zstd";
 /// `missing_content[].reason_code` for content operator adjudication declared
 /// permanently unavailable.
 pub const OPERATOR_LOSS_REASON: &str = "operator_adjudicated_loss";

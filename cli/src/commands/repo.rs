@@ -973,6 +973,20 @@ pub(super) fn split_pull_missing_content(
     Ok((operator, retention))
 }
 
+/// Whether a pull's answer came compressed as `body=zstd` asked.
+fn pull_body_is_zstd(response: &reqwest::Response) -> bool {
+    response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .is_some_and(|kind| kind == oak_core::protocol::PULL_ZSTD_CONTENT_TYPE)
+}
+
+/// The JSON in a pull's zstd body.
+fn decode_pull_body(body: &[u8]) -> Result<Vec<u8>> {
+    zstd::decode_all(body)
+        .map_err(|e| OakError::Http(format!("Failed to decompress server response: {e}")))
+}
+
 async fn request_clone_pull(
     client: &reqwest::Client,
     request: ClonePullRequest<'_>,
@@ -1029,6 +1043,7 @@ async fn request_clone_pull(
     req = req.query(&[("retention_protocol", oak_core::protocol::RETENTION_PROTOCOL)]);
     // What the client can rebuild is left out; older servers ignore it.
     req = req.query(&[("compact", oak_core::protocol::PULL_COMPACT_V1)]);
+    req = req.query(&[("body", oak_core::protocol::PULL_BODY_ZSTD)]);
     // The request URL carries the server-issued admission token, so it is
     // never echoed: not when it is too large to send, and not in a transport
     // error (the HTTP client would otherwise name the whole URL).
@@ -1372,6 +1387,7 @@ async fn get_single_repo(
     // Stream the response body with a progress bar. The server may or may not
     // send Content-Length — fall back to a byte-counting spinner when unknown.
     let total_bytes = resp.content_length();
+    let zstd = pull_body_is_zstd(&resp);
     let download_pb = match total_bytes {
         Some(total) => {
             let pb = indicatif::ProgressBar::new(total);
@@ -1420,6 +1436,9 @@ async fn get_single_repo(
     }
     download_pb.finish_and_clear();
 
+    if zstd {
+        body_buf = decode_pull_body(&body_buf).inspect_err(|_| cleanup())?;
+    }
     let pull_response_body_bytes = body_buf.len() as u64;
     let mut pull_resp: PullResponse = serde_json::from_slice(&body_buf)
         .map_err(|e| OakError::Http(format!("Failed to parse server response: {e}")))
