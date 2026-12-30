@@ -5,8 +5,9 @@ use oak_core::{Blob, Commit, Hash, ManifestEntry, MetadataKey, OakError, Reposit
 use serde::{Deserialize, Serialize};
 
 use super::commit_meta::{
-    fetch_commit_metadata, fetch_verified_commit, file_change_from_wire, files_for_remote_commit,
-    store_verified_commit, with_auth, CommitInfoEntry, CommitInfoResp, RemoteCommitMeta,
+    commit_metadata, fetch_commit_metadata, fetch_verified_commit, file_change_from_wire,
+    files_for_remote_commit, store_verified_commit, with_auth, CommitInfoEntry, CommitInfoResp,
+    RemoteCommitMeta,
 };
 use crate::commands::{self, access, blob_fetch, credentials};
 use crate::output;
@@ -22,6 +23,11 @@ struct RepoInfoResponse {
     head: Option<String>,
     #[serde(default)]
     encrypted_paths: Option<String>,
+    /// What `/commits/info` says about `head`, but for the directories it
+    /// shares with the commit named in `since`. Servers that predate it, and
+    /// ones that can't answer, leave it out.
+    #[serde(default)]
+    head_info: Option<CommitInfoResp>,
 }
 
 /// Fetch the parent branch's HEAD commit + manifest + missing blobs from
@@ -172,7 +178,9 @@ pub(crate) async fn fetch_parent_with_bounds(
     // moved host would surface as a JSON decode error instead of the
     // structured `RemoteMoved` that `oak fetch` / `oak pull` know how to
     // follow.
-    let info_url = format!("{remote}/api/{owner}/{repo_name}");
+    // It names the commit the checkout has all of, for `head_info`.
+    let asked_since = hydrated_base(repo)?.map(|(commit, _)| commit);
+    let info_url = head_url(&remote, &owner, &repo_name, asked_since.as_ref());
     let head_request = with_auth(client.get(&info_url), api_key.as_deref());
     let resp = match bounds {
         FetchBounds::Unbounded => crate::http::ahead::send(head_request)
@@ -338,7 +346,17 @@ pub(crate) async fn fetch_parent_with_bounds(
             .await
         }
     };
-    let mut meta = fetch_meta(base.as_ref().map(|(commit, _)| commit.clone())).await?;
+    // The answer that named the head may have brought this too.
+    let brought = match (&asked_since, &base, info.head_info) {
+        (Some(asked), Some((commit, _)), Some(answer)) if asked == commit => {
+            Some(commit_metadata(answer, &head_hash)).filter(|meta| meta.manifest_hash.is_some())
+        }
+        _ => None,
+    };
+    let mut meta = match brought {
+        Some(meta) => meta,
+        None => fetch_meta(base.as_ref().map(|(commit, _)| commit.clone())).await?,
+    };
 
     // 3. Check the server shipped the head's canonical tree objects. Older
     //    servers that omit `/commits/info` trees cannot provide enough data
@@ -553,7 +571,18 @@ fn remote_head_url(
     let remote = remote.trim_end_matches('/');
     let (owner, name) = commands::read_repo_identity(repo).ok()?;
     let api_key = credentials::effective_token_for_repository(remote, repo);
-    Some((format!("{remote}/api/{owner}/{name}"), api_key))
+    let since = hydrated_base(repo).ok()?.map(|(commit, _)| commit);
+    Some((head_url(remote, &owner, &name, since.as_ref()), api_key))
+}
+
+/// Where the head of `main` is asked for, by a checkout that has all of the
+/// commit `since`.
+fn head_url(remote: &str, owner: &str, name: &str, since: Option<&Hash>) -> String {
+    let mut url = format!("{remote}/api/{owner}/{name}");
+    if let Some(since) = since {
+        url.push_str(&format!("?since={since}"));
+    }
+    url
 }
 
 /// The files of `entries`, read from a commit's raw endpoint and checked

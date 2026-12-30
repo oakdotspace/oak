@@ -215,6 +215,11 @@ pub(super) async fn fetch_commit_metadata(
         .json()
         .await
         .map_err(|e| OakError::Http(e.to_string()))?;
+    Ok(commit_metadata(parsed, head))
+}
+
+/// What an answer says about the commit `head`; nothing when it isn't there.
+pub(super) fn commit_metadata(parsed: CommitInfoResp, head: &Hash) -> RemoteCommitMeta {
     let trees: Vec<oak_core::Tree> = parsed
         .trees
         .iter()
@@ -222,12 +227,12 @@ pub(super) async fn fetch_commit_metadata(
         .collect();
     let entry = match parsed.commits.into_iter().find(|c| c.hash == head.0) {
         Some(e) => e,
-        None => return Ok(RemoteCommitMeta::default()),
+        None => return RemoteCommitMeta::default(),
     };
     let files = entry
         .files
         .map(|files| files.into_iter().map(file_change_from_wire).collect());
-    Ok(RemoteCommitMeta {
+    RemoteCommitMeta {
         branch_name: entry.branch_name,
         parent_hash: entry.parent_hash.map(Hash),
         merge_parent_hash: entry.merge_parent_hash.map(Hash),
@@ -241,7 +246,7 @@ pub(super) async fn fetch_commit_metadata(
             .map(|dt| dt.with_timezone(&chrono::Utc)),
         files,
         trees,
-    })
+    }
 }
 
 pub(super) fn file_change_from_wire(file: oak_core::protocol::FileChangeData) -> FileChange {

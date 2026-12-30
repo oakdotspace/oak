@@ -1624,10 +1624,13 @@ async fn fetching_main_reads_files_whatever_their_names() {
 
 /// Fetching main names the last head verified local, and takes an answer
 /// that leaves out what is the same in it. An answer that leaves out
-/// anything else is asked for again, whole.
+/// anything else is asked for again, whole. A server may give it along with
+/// the head; then there is nothing left to ask.
 #[tokio::test(flavor = "current_thread")]
 async fn fetching_main_takes_only_the_directories_that_changed() {
-    for leaves_out_too_much in [false, true] {
+    for (leaves_out_too_much, with_the_head) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
         let temp = TempDir::new().unwrap();
         let server = MockServer::start().await;
         let repo = open_linked_repo(&temp, &server.uri());
@@ -1675,10 +1678,15 @@ async fn fetching_main_takes_only_the_directories_that_changed() {
         let whole = wire(&all);
         Mock::given(method("GET"))
             .and(urlpath("/api/oak/oak"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({"head": head.hash.to_string()})),
-            )
+            .and(wiremock::matchers::query_param("since", old.hash.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(if with_the_head {
+                serde_json::json!({
+                    "head": head.hash.to_string(),
+                    "head_info": {"commits": [commit_info_json(&head)], "trees": partial},
+                })
+            } else {
+                serde_json::json!({"head": head.hash.to_string()})
+            }))
             .mount(&server)
             .await;
         let (info, base) = (commit_info_json(&head), old.hash.to_string());
@@ -1712,7 +1720,8 @@ async fn fetching_main_takes_only_the_directories_that_changed() {
             .iter()
             .filter(|request| request.url.path().ends_with("/commits/info"))
             .count();
-        assert_eq!(infos, if leaves_out_too_much { 2 } else { 1 });
+        let expected = usize::from(!with_the_head) + usize::from(leaves_out_too_much);
+        assert_eq!(infos, expected);
     }
 }
 
