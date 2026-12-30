@@ -1025,14 +1025,23 @@ mod tests {
         // The same, but the file there is one an older client made since.
         leave_behind();
         fs::remove_file(&lock_path).unwrap();
-        thread::sleep(Duration::from_millis(20));
+        next_tick();
         fs::write(&lock_path, std::process::id().to_string()).unwrap();
+        next_tick();
         assert!(matches!(
             WorkdirLock::acquire(&oak_dir),
             Err(OakError::RepoLocked)
         ));
         assert_eq!(live_holder(&oak_dir), Some(std::process::id()));
         assert!(lock_path.exists());
+    }
+
+    /// Where a test's older and newer clients are both this process, only the
+    /// time tells the older one's file from the one the newer one noted, also
+    /// when the newer one was refused. Windows' clock moves in steps of up to
+    /// 16 ms.
+    fn next_tick() {
+        thread::sleep(Duration::from_millis(20));
     }
 
     /// The protocol of clients up to 0.139: create `wdlock` exclusively, then
@@ -1074,8 +1083,10 @@ mod tests {
             Err(OakError::RepoLocked)
         ));
         fs::remove_file(&lock_path).unwrap();
+        next_tick();
         older_client_acquires(&lock_path).unwrap();
         for _ in 0..2 {
+            next_tick();
             assert!(matches!(
                 WorkdirLock::acquire(&oak_dir),
                 Err(OakError::RepoLocked)

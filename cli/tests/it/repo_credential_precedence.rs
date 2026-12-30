@@ -12,10 +12,10 @@ const REPO_TOKEN: &str = "repo-token-a";
 const ACCOUNT_TOKEN: &str = "stored-token-b";
 
 fn write_account_credential(home: &Path, remote: &str) {
-    let oak_dir = home.join(".oak");
-    std::fs::create_dir_all(&oak_dir).unwrap();
+    let config_dir = home.join(".config/oak");
+    std::fs::create_dir_all(&config_dir).unwrap();
     std::fs::write(
-        oak_dir.join("credentials"),
+        config_dir.join("credentials"),
         serde_json::to_vec_pretty(&serde_json::json!([{
             "server": remote,
             "token": ACCOUNT_TOKEN,
@@ -42,6 +42,8 @@ fn oak_command(home: &Path, cwd: &Path) -> tokio::process::Command {
     command
         .current_dir(cwd)
         .env("HOME", home)
+        // On Windows `HOME` doesn't move the home directory.
+        .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("OAK_API_KEY", " \t ")
         .env("OAK_NO_UPDATE_CHECK", "1");
     command

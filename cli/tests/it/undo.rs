@@ -46,7 +46,7 @@ fn refused(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(out.stderr).unwrap()
 }
 
-/// Every file outside `.oak`, links as `-> target`.
+/// Every file outside `.oak` by its path with `/`, links as `-> target`.
 fn files(dir: &Path) -> BTreeMap<String, String> {
     fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, String>) {
         for entry in fs::read_dir(dir).unwrap() {
@@ -55,14 +55,15 @@ fn files(dir: &Path) -> BTreeMap<String, String> {
                 continue;
             }
             let name = path.strip_prefix(root).unwrap().to_str().unwrap();
+            let name = name.replace(std::path::MAIN_SEPARATOR, "/");
             let md = fs::symlink_metadata(&path).unwrap();
             if md.is_dir() {
                 walk(root, &path, out);
             } else if md.file_type().is_symlink() {
                 let target = fs::read_link(&path).unwrap();
-                out.insert(name.to_string(), format!("-> {}", target.display()));
+                out.insert(name, format!("-> {}", target.display()));
             } else {
-                out.insert(name.to_string(), fs::read_to_string(&path).unwrap());
+                out.insert(name, fs::read_to_string(&path).unwrap());
             }
         }
     }

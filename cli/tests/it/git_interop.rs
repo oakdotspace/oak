@@ -637,6 +637,8 @@ fn init_in_a_folder_of_a_git_repository_names_the_repository() {
     let sub = dir.join("src");
     fs::create_dir_all(&sub).unwrap();
     let root = dir.canonicalize().unwrap().display().to_string();
+    // Windows' own spelling of it, which Oak doesn't print.
+    let root = root.trim_start_matches(r"\\?\");
     for args in [&["init"][..], &["init", "--import-git"]] {
         let text = said(&sb.oak(&sub, args), 2);
         assert!(
@@ -646,8 +648,14 @@ fn init_in_a_folder_of_a_git_repository_names_the_repository() {
         assert!(!sub.join(".oak").exists(), "nothing created");
     }
     sb.oak_json(&sub, &["init", "--no-import-git", "--json"]);
+}
 
-    // Dotfiles kept in git in the home directory say nothing about projects.
+/// Dotfiles kept in git in the home directory say nothing about projects.
+/// Unix only: on Windows a test can't move the home directory.
+#[cfg(unix)]
+#[test]
+fn init_under_a_home_directory_kept_in_git_starts_a_repository() {
+    let sb = Sandbox::new();
     sb.git(&sb.home(), &["init", "-q"]);
     let project = sb.home().join("project");
     fs::create_dir_all(&project).unwrap();
