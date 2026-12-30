@@ -1,15 +1,41 @@
 # Git
 
-Import a git history into Oak, export an Oak history back to git, or keep a repository in step with one on GitHub. Importing and exporting run in the `oak` CLI on your machine and need `git` on your `PATH`. Syncing with GitHub runs on the server.
+Work on a GitHub repository with Oak, import a git history into Oak, export an Oak history back to git, or keep a repository in step with one on GitHub. All but the last run in the `oak` CLI on your machine and need `git` on your `PATH`. Syncing with GitHub runs on the server.
 
 | You want to… | Use |
 |---|---|
+| Work on a GitHub repo with `oak`, without an Oak account | `oak clone <git-url>`, then `oak push` |
 | Bring a Git repo over from its URL | `oak clone <git-url>` |
 | Convert a Git checkout you already have | `oak init --import-git` |
 | Bring over a large repository without a local Oak copy | `oak import` |
 | Start a repo from a folder in the browser | Upload a folder |
 | Get the history back out as Git | `oak export` |
 | Keep a repository in step with GitHub | Settings → GitHub |
+
+## Work on a GitHub repository
+
+You can use `oak` on a repository that lives on GitHub, with nothing on oak.space and no Oak account. It uses your own `git` login, and [`gh`](https://cli.github.com) for pull requests.
+
+```bash
+oak clone github.com/acme/web
+cd web
+oak start "Fix the login redirect"   # or: oak switch -c fix-login
+# work in the folder it names
+oak finish                           # commit, push, open the pull request
+```
+
+- `oak push` sends the branch to a GitHub branch of the same name and opens a pull request. The title is the first line of the branch's description and the body is the rest. Pushing again adds to the same pull request, and updates its text if you changed the description.
+- Each push is one git commit by your git identity, however many Oak commits it holds.
+- `oak finish` keeps the folder `oak start` made, for the changes a review asks for: make them there and run `oak finish` again. Once the pull request is merged, run `oak pull` there, then `oak worktree remove` it from the first checkout.
+- Once the pull request is merged or closed, pushing the same work again says so and doesn't open another.
+- `oak pull` brings in new commits from GitHub's default branch and merges them into yours. `oak fetch` only updates `main`.
+- Merge on GitHub. `oak merge` says so and does nothing.
+- Without `gh`, or when it isn't signed in, `oak push` prints the link that opens the pull request. On other git hosts it only pushes the branch.
+- To push to a fork, set git's own `remote.pushDefault`: `gh repo fork --remote --remote-name fork`, then `git config remote.pushDefault fork`.
+- `oak push` never replaces commits on the GitHub branch that your branch doesn't have, unless you pass `--force`. `oak pull` doesn't bring in commits others add to your branch there.
+- Submodules and other files Oak [leaves out](#whats-preserved) stay as they are in what you push. If git changes a file as it stores it (line endings, Git LFS), Oak keeps your version, and the two can conflict once the pull request is merged.
+
+Publishing the clone with `oak push --repo ORG/REPO` makes it an Oak repository, and `oak push` and `oak pull` go there from then on.
 
 ## Sync with GitHub
 
@@ -70,7 +96,7 @@ oak clone https://git.example.com/acme/web.git my-dir    # choose the directory
 oak clone ../web my-dir                                  # a git repository on this machine
 ```
 
-Oak runs `git clone --no-checkout` (your git credentials apply), creates an Oak repository, replays the history of the repository's default branch onto `main`, writes the files of the tip, and leaves you on a branch of your own there. It then offers to delete the `.git` directory it made, and keeps it if you decline or there's no terminal.
+Oak runs `git clone --no-checkout` (your git credentials apply), creates an Oak repository, replays the history of the repository's default branch onto `main`, writes the files of the tip, and leaves you on a branch of your own there. The `.git` directory stays, for `oak pull` and `oak push` to [work with the remote](#work-on-a-github-repository).
 
 A large history takes a while to convert. If the conversion stops part-way (Ctrl-C, a crash, a full disk), run the same command again: it picks up after the last commits it stored instead of starting over. It keeps its place in `.oak/git-import` until it finishes. The conversion stops on its own, keeping its place, when less than 2 GB of disk is left; free up space and run the command again. If `git clone` itself fails, git removes what it downloaded, and the next run starts from the beginning.
 

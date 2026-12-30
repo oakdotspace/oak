@@ -46,7 +46,7 @@ Create a repository in `PATH` (default: the current directory) and put you on a 
 oak clone [ORG/REPO | GIT-URL] [DEST]
 ```
 
-Clone a repository and put you on a personal branch. A clone takes `main`'s history and the branch it checks out; other branches are fetched when you switch to them. With no argument, pick from a list. A bare `REPO` means your personal organization. The repository's own URL works too, also written as git writes it (`git@oak.space:ORG/REPO.git`). Any other git URL, or a path to a local git repository, is imported instead; see [git](git.md).
+Clone a repository and put you on a personal branch. A clone takes `main`'s history and the branch it checks out; other branches are fetched when you switch to them. With no argument, pick from a list. A bare `REPO` means your personal organization. The repository's own URL works too, also written as git writes it (`git@oak.space:ORG/REPO.git`). Any other git URL, or a path to a local git repository, is imported instead, and `oak push` and `oak pull` then [work with that git repository](git.md#work-on-a-github-repository).
 
 | Flag | Effect |
 |---|---|
@@ -343,7 +343,7 @@ Inspect a conflict from `oak pull`, and resolve a file by taking one side: of ev
 oak push [--repo ORG/REPO] [-f] [--json] [--plan --json] [--server URL]
 ```
 
-Publish the current branch. `--repo` (or `OAK_REPO`) links a new repo on its first push without a prompt; the organization must exist, and the repo is created. `-f` overwrites a diverged remote branch. `--plan --json` reports what would be sent without sending it; before a first push, add `--repo ORG/REPO` to name the destination (nothing is linked or created). Afterwards it names other open branches [changing the same files](branches.md#who-else-is-in-a-file), if the server has answered by then.
+Publish the current branch. In a clone of a git repository this pushes a git branch and opens or updates its [pull request](git.md#work-on-a-github-repository). `--repo` (or `OAK_REPO`) links a new repo on its first push without a prompt; the organization must exist, and the repo is created. `-f` overwrites a diverged remote branch. `--plan --json` reports what would be sent without sending it; before a first push, add `--repo ORG/REPO` to name the destination (nothing is linked or created). Afterwards it names other open branches [changing the same files](branches.md#who-else-is-in-a-file), if the server has answered by then.
 
 ### oak pull
 

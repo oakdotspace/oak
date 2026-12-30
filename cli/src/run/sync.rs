@@ -11,6 +11,22 @@ pub(crate) fn push(cwd: &Path, rt: &Runtime, args: PushArgs) -> oak_core::Result
         plan,
     } = args;
 
+    if repo.is_none() && remote.is_none() {
+        if let Some(git) = commands::git_remote::of(cwd) {
+            if plan {
+                return commands::git_remote::refuse(
+                    cwd,
+                    "`oak diff --branch` shows what a push sends",
+                );
+            }
+            let receipt = git.push(force)?;
+            if json {
+                return output::print_json(&receipt);
+            }
+            commands::git_remote::report_push(&receipt);
+            return Ok(());
+        }
+    }
     if plan {
         rt.block_on(commands::push::plan_json(
             cwd,
@@ -69,6 +85,18 @@ pub(crate) fn pull(cwd: &Path, rt: &Runtime, args: PullArgs) -> oak_core::Result
     } else {
         if json {
             output::route_narration_to_stderr();
+        }
+        if let Some(git) = remote
+            .is_none()
+            .then(|| commands::git_remote::of(cwd))
+            .flatten()
+        {
+            let receipt = rt.block_on(git.pull())?;
+            if json {
+                return output::print_json(&receipt);
+            }
+            commands::git_remote::report_pull(&receipt);
+            return Ok(());
         }
         let pull = || {
             if json {
@@ -129,8 +157,15 @@ pub(crate) fn fetch(cwd: &Path, rt: &Runtime, args: FetchArgs) -> oak_core::Resu
         output::route_narration_to_stderr();
         observed_branch_head(cwd, "main")
     });
+    let git = remote
+        .is_none()
+        .then(|| commands::git_remote::of(cwd))
+        .flatten();
     match (
-        rt.block_on(commands::fetch::run(cwd, remote.as_deref())),
+        match git {
+            Some(git) => git.fetch().map(|_| ()),
+            None => rt.block_on(commands::fetch::run(cwd, remote.as_deref())),
+        },
         before,
     ) {
         (Ok(()), Some(head_before)) => {

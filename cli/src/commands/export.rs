@@ -708,7 +708,7 @@ fn write_commit(
     Ok(mark)
 }
 
-fn git_mode(mode: FileMode) -> &'static str {
+pub(crate) fn git_mode(mode: FileMode) -> &'static str {
     match mode {
         FileMode::Regular => "100644",
         FileMode::Executable => "100755",

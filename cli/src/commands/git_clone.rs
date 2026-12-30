@@ -3,7 +3,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use dialoguer::Confirm;
 use gix::ObjectId;
 use oak_core::{
     Branch, Commit, FileMode, Hash, MetadataKey, OakError, Result, Tree, TreeEntry, TreeEntryKind,
@@ -92,8 +91,9 @@ pub(crate) fn derive_dest_dir_from_git_url(url: &str) -> String {
 ///   3. Walk the git commit graph (parents-before-children) and replay every
 ///      commit as an oak commit on `main`, copying blob contents into oak's
 ///      content-addressed storage. Merge commits keep their two parents.
-///   4. Write the working tree from the imported tip, and offer to remove the
-///      .git directory.
+///   4. Write the working tree from the imported tip. The .git directory
+///      stays, so that `oak pull` and `oak push` can work with the remote
+///      ([`super::git_remote`]).
 ///
 /// From step 2 on, a failure or an interruption (Ctrl-C, a full disk) leaves
 /// the destination as it is, and running the same command again picks up
@@ -195,7 +195,11 @@ pub fn run(url: &str, dest: Option<PathBuf>, cwd: &Path) -> Result<()> {
     };
     let branch_name = checkpoint.branch.clone();
     drop(checkpoint);
-    fs::remove_file(&state_path)?;
+    if report.commits > 0 {
+        super::git_remote::keep(&full_dest, &state_path)?;
+    } else {
+        fs::remove_file(&state_path)?;
+    }
 
     if report.commits == 0 {
         output::info("Git repository has no commits; oak repo initialized empty.");
@@ -214,39 +218,11 @@ pub fn run(url: &str, dest: Option<PathBuf>, cwd: &Path) -> Result<()> {
     ));
     report.warn_about_skips();
 
-    // Offer to remove the .git directory now that the history lives in oak.
-    // Skip the prompt entirely when stdin isn't a terminal (CI, scripts);
-    // leaving .git in place is the safe default.
-    let git_dir = full_dest.join(".git");
-    if git_dir.exists() {
-        output::blank();
-        if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-            let prompt = format!(
-                "Conversion complete. Would you like to clean up the temporary '{}' directory?",
-                git_dir.display()
-            );
-            let remove = Confirm::new()
-                .with_prompt(prompt)
-                .default(false)
-                .interact()
-                .map_err(|e| OakError::Io(std::io::Error::other(e)))?;
-            if remove {
-                fs::remove_dir_all(&git_dir)?;
-                output::success(&format!("Removed {}", git_dir.display()));
-            } else {
-                output::info(&format!(
-                    "Left '{}' in place. You can delete it later with `rm -rf {}`.",
-                    git_dir.display(),
-                    git_dir.display()
-                ));
-            }
-        } else {
-            output::info(&format!(
-                "Conversion complete. The git directory at '{}' is no longer needed and can be deleted with `rm -rf {}`.",
-                git_dir.display(),
-                git_dir.display()
-            ));
-        }
+    if report.commits > 0 {
+        output::item(&format!(
+            "`oak pull` and `oak push` work with {}",
+            crate::http::redact_url_userinfo(url)
+        ));
     }
 
     Ok(())
@@ -442,7 +418,7 @@ impl ImportCheckpoint {
         })
     }
 
-    fn open(path: &Path) -> Result<Self> {
+    pub(crate) fn open(path: &Path) -> Result<Self> {
         let text = fs::read_to_string(path)?;
         let unreadable = || {
             OakError::InvalidArgument(format!(
@@ -494,6 +470,14 @@ impl ImportCheckpoint {
             done,
             file,
         })
+    }
+
+    /// The git commit that became `commit`.
+    pub(crate) fn git_commit_of(&self, commit: &Hash) -> Option<String> {
+        self.done
+            .iter()
+            .find(|(_, oak)| *oak == commit)
+            .map(|(git, _)| git.to_string())
     }
 
     /// Record commits whose batch is committed to the database.
@@ -1132,6 +1116,49 @@ pub(crate) fn convert_history(
     report.commits = ordered.len();
     report.describe_git(&git, head_id, &ordered)?;
     Ok(report)
+}
+
+/// Convert `new` git commits (parents first; every other parent is already in
+/// `commits` and in `repo`) and move the local `main` to the last one.
+pub(crate) fn convert_new_commits(
+    git_dir: &Path,
+    repo: &SqliteRepository,
+    new: &[&str],
+    commits: &mut ImportCheckpoint,
+) -> Result<()> {
+    let git = open_git(git_dir)?;
+    let new = new
+        .iter()
+        .map(|id| ObjectId::from_hex(id.as_bytes()).map_err(|e| OakError::Git(e.to_string())))
+        .collect::<Result<Vec<_>>>()?;
+    let mut report = ImportReport::default();
+    let sync = git.clone().into_sync();
+    let mut ctx = TreeConversion::new(&git, &mut report, false);
+    let mut importer = repo.bulk_importer(1000)?;
+    importer.enable_git_originals()?;
+    let shallow = HashSet::new();
+    let mut map = commits.done.clone();
+    for batch in new.chunks(IMPORT_PREFETCH_COMMITS) {
+        ensure_free_space(git_dir)?;
+        let roots = commit_tree_ids(&git, batch)?;
+        ctx.prefetch_blobs(&sync, &roots, &mut importer)?;
+        for id in batch {
+            let commit = convert_commit(&mut ctx, *id, &shallow, &map, &mut importer)?;
+            map.insert(*id, commit.hash);
+        }
+        importer.flush()?;
+        // Another worktree may have converted some of them already.
+        let unlisted: Vec<_> = batch
+            .iter()
+            .filter(|id| !commits.done.contains_key(*id))
+            .collect();
+        commits.record(unlisted.into_iter().map(|id| (id, &map[id])))?;
+    }
+    importer.finish()?;
+    if let Some(tip) = new.last().and_then(|id| map.get(id)) {
+        repo.set_branch_head("main", tip)?;
+    }
+    Ok(())
 }
 
 /// Convert one git commit, whose parents were already converted (their oak

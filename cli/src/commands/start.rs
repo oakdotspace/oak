@@ -349,6 +349,7 @@ pub async fn run(
 
     let intended_head = repo.get_branch_head(&branch)?.map(|head| head.to_string());
     let is_linked = linked(repo.as_ref());
+    let on_git = super::git_remote::of(path).is_some();
     let mut receipt = StartJson {
         worktree: worktree_root.display().to_string(),
         schema_version: 1,
@@ -390,6 +391,8 @@ pub async fn run(
 
     if options.no_push {
         receipt.push_skipped_reason = Some("--no-push".to_string());
+    } else if on_git {
+        receipt.push_skipped_reason = Some("git_remote".to_string());
     } else if !is_linked {
         receipt.push_skipped_reason = Some("not_linked".to_string());
     } else {
@@ -493,7 +496,7 @@ pub async fn run(
             .recommended_next_commands
             .push("oak push --json".to_string());
     }
-    if !is_linked {
+    if !is_linked && !on_git {
         receipt
             .recommended_next_commands
             .push(super::push::PUSH_REPO_PLACEHOLDER_COMMAND.to_string());
@@ -546,6 +549,7 @@ pub async fn run(
                 "Not pushed: this repository isn't on a server yet. Run `oak push` here first"
                     .to_string()
             }
+            "git_remote" => "`oak finish` there opens the pull request".to_string(),
             "no_local_head" => "Not pushed: there are no commits yet".to_string(),
             reason => format!("Not pushed ({reason})"),
         });

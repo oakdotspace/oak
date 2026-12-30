@@ -824,6 +824,7 @@ pub(crate) fn prepare(ctx: &RepoContext, cwd: &Path, dir: &Path, branch: &str) -
     prepared.copy = copy_database(&ctx.oak_dir, &target.join(".oak"))?;
     prepared.source_rows = clear_checkout_state(&target.join(".oak"))?;
     copy_hooks(&ctx.oak_dir, &target.join(".oak"))?;
+    super::git_remote::share(ctx, &target.join(".oak"))?;
     Ok(Prepare::Ready(Box::new(prepared)))
 }
 
@@ -1562,10 +1563,23 @@ fn force_command(root: &Path) -> String {
 async fn check_nothing_to_lose(root: &Path) -> Result<HashSet<Hash>> {
     check_clean(root)?;
     let repo = crate::resolve::resolve(root)?.open()?;
-    let work = unpushed::not_held_in(
+    let mut work = unpushed::not_held_in(
         unpushed::local_work(repo.as_ref())?,
         &other_checkouts(repo.as_ref(), root),
     );
+    let mut pushed = HashSet::new();
+    if let Some(remote) = super::git_remote::of(root) {
+        work.retain(|work| {
+            let there = work
+                .branch
+                .as_ref()
+                .is_some_and(|branch| remote.has_pushed(branch, &work.head));
+            if there {
+                pushed.insert(work.head.clone());
+            }
+            !there
+        });
+    }
     let force = force_command(root);
     let mut lost = unpushed::not_on_server(repo.as_ref(), &work)
         .await
@@ -1584,7 +1598,8 @@ async fn check_nothing_to_lose(root: &Path) -> Result<HashSet<Hash>> {
             ))
         })?;
     if lost.is_empty() {
-        return Ok(work.into_iter().map(|work| work.head).collect());
+        pushed.extend(work.into_iter().map(|work| work.head));
+        return Ok(pushed);
     }
     // The branch checked out goes first: pushing the others leaves it.
     let current = repo.get_current_branch_name()?;

@@ -18,7 +18,7 @@ Type a git command Oak doesn't have, such as `add` or `push origin main`, after 
 | Git | Oak | Notes |
 |---|---|---|
 | `git init` | `oak init` | `--import-git` brings over an existing `.git` history. |
-| `git clone <url>` | `oak clone <org>/<repo>` | The repository's URL works too, with or without `.git`. Another host's git URL is imported. |
+| `git clone <url>` | `oak clone <org>/<repo>` | The repository's URL works too, with or without `.git`. Another host's git URL works too: see [git](git.md#work-on-a-github-repository). |
 | `git clone --depth 1` | `oak clone --shallow` | |
 | `git sparse-checkout` | `oak clone --path <dir>`, `oak sparse` | See [sparse-clones](sparse-clones.md). |
 | `git worktree add` | `oak worktree add <dir>` | A second checkout on a new branch off `main`. `oak start "…"` starts a task in one. |

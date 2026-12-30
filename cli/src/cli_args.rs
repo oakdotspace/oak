@@ -251,8 +251,8 @@ pub(super) enum Commands {
     /// Clone a repository
     ///
     /// Puts you on a new branch of your own, from the latest main. A git URL
-    /// is imported into a new Oak repository instead. With no repository,
-    /// pick one interactively.
+    /// is imported into a new Oak repository instead, and `oak push` opens
+    /// pull requests on it. With no repository, pick one interactively.
     // Args in their own struct, like `Diff` (debug stack frame).
     Clone(CloneArgs),
 

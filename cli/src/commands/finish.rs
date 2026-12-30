@@ -47,6 +47,7 @@ pub struct FinishJson {
 /// `description` is the new one; without it the branch keeps its own.
 pub async fn run(path: &Path, description: Option<&str>, keep_worktree: bool) -> Result<()> {
     let root = crate::resolve::resolve(path)?.work_tree;
+    let on_git = super::git_remote::of(path).is_some();
     let mut finished = run_inner(path, description).await?;
     if let Some(check) = &finished.merge_check {
         check.report(&finished.branch);
@@ -59,7 +60,7 @@ pub async fn run(path: &Path, description: Option<&str>, keep_worktree: bool) ->
             output::item(&format!("Kept the worktree {} ({reason})", worktree.path));
         }
     }
-    if let Some(next) = next_step(&finished) {
+    if let Some(next) = next_step(&finished, on_git) {
         output::item(&format!("Next: {next}"));
     }
     Ok(())
@@ -67,15 +68,17 @@ pub async fn run(path: &Path, description: Option<&str>, keep_worktree: bool) ->
 
 /// What to run after a finish: back to the checkout the worktree was made
 /// from, when it is gone, and the merge, when the branch has work to land.
-/// Conflicts have their own advice, already printed.
-fn next_step(finished: &FinishJson) -> Option<String> {
+/// Conflicts have their own advice, already printed, and a pull request on a
+/// git host is merged there.
+fn next_step(finished: &FinishJson, on_git: bool) -> Option<String> {
     let removed = finished.worktree.as_ref().filter(|w| w.removed);
     let home = removed.and_then(|worktree| worktree.home.as_ref());
     let conflicts = finished
         .merge_check
         .as_ref()
         .is_some_and(|check| check.has_conflicts());
-    let to_merge = finished.head_after.is_some()
+    let to_merge = !on_git
+        && finished.head_after.is_some()
         && (finished.committed || finished.unpushed_before > 0)
         && !conflicts;
     let merge = to_merge.then(|| match removed {
@@ -115,6 +118,10 @@ async fn clean_up_worktree(root: &Path, finished: &mut FinishJson, keep_worktree
         Some("keep_worktree")
     } else if conflicts {
         Some("merge_conflicts")
+    } else if finished.branch_url.is_some() && super::git_remote::of(root).is_some() {
+        // A git host can't give the Oak branch back, for changes a review
+        // asks for.
+        Some("pull_request_open")
     } else {
         None
     };
@@ -191,6 +198,10 @@ async fn run_inner(path: &Path, new_description: Option<&str>) -> Result<FinishJ
     }
     let kept_description = crate::crypt_state::readable(repo.as_ref(), branch.description.clone())
         .filter(|text| !text.trim().is_empty());
+    if let Some(git) = super::git_remote::of(path) {
+        let description = new_description.map(str::to_string).or(kept_description);
+        return finish_to_git(&git, &ctx, &branch_name, description);
+    }
     let mut remote_preflight = require_finish_remote_preconditions(&ctx.work_tree, repo.as_ref())?;
     let head_before = crate::commands::commit::resolve_effective_head(repo.as_ref(), &branch_name)?
         .map(|h| h.to_string());
@@ -556,6 +567,75 @@ async fn run_inner(path: &Path, new_description: Option<&str>) -> Result<FinishJ
         merge_check,
         worktree: None,
         recommended_next_commands,
+    })
+}
+
+/// Finish in a checkout that follows a git repository: describe, commit and
+/// push, which opens the pull request.
+fn finish_to_git(
+    git: &super::git_remote::GitRemote,
+    ctx: &crate::resolve::RepoContext,
+    branch_name: &str,
+    description: Option<String>,
+) -> Result<FinishJson> {
+    let repo = ctx.open()?;
+    let Some(description) = description else {
+        return Err(finish_preflight_error(
+            oak_core::FinishBlocker::InvalidDescription,
+            format!(
+                "branch '{branch_name}' has no description. Give it one with `oak finish --desc \"...\"`"
+            ),
+            Some("oak finish --desc-file <file> --json".to_string()),
+            &["oak status --json"],
+        ));
+    };
+    let head = || -> Result<Option<String>> {
+        let head = crate::commands::commit::resolve_effective_head(repo.as_ref(), branch_name)?;
+        Ok(head.map(|head| head.to_string()))
+    };
+    let head_before = head()?;
+    let unpushed_before =
+        crate::commands::commit::unmerged_commit_count(repo.as_ref(), branch_name)?;
+    repo.edit_branch_description(branch_name, &description)?;
+    let (changes, _, _) = crate::commands::commit::compute_changes(repo.as_ref(), &ctx.work_tree)?;
+    let committed = !changes.is_empty();
+    if committed {
+        crate::commands::commit::run(&ctx.work_tree)?;
+    }
+    let receipt = git.push(false)?;
+    super::git_remote::report_push(&receipt);
+    let pushed = receipt.pushed;
+    let mut completed_phases = vec!["preflight", "description"];
+    if committed {
+        completed_phases.push("commit");
+    }
+    if pushed {
+        completed_phases.push("push");
+    }
+    Ok(FinishJson {
+        schema_version: crate::work_state::SCHEMA_VERSION,
+        context: "checkout".to_string(),
+        branch: branch_name.to_string(),
+        branch_description: description,
+        phase: "complete".to_string(),
+        completed_phases: completed_phases.into_iter().map(str::to_string).collect(),
+        pending_phases: Vec::new(),
+        retry_command: None,
+        manual_recovery_commands: Vec::new(),
+        branch_url: receipt.pull_request.or(receipt.open_pull_request_url),
+        head_before,
+        head_after: head()?,
+        committed,
+        pushed,
+        description_synced: receipt.git_commit.is_some(),
+        unpushed_before,
+        unpushed_after: 0,
+        ready: false,
+        ready_error: None,
+        impact: None,
+        merge_check: None,
+        worktree: None,
+        recommended_next_commands: Vec::new(),
     })
 }
 

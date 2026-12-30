@@ -142,6 +142,12 @@ pub(crate) fn branch_publication(
     branch: &str,
     head: Option<&oak_core::Hash>,
 ) -> Result<BranchPublication> {
+    if let Some(git) = commands::git_remote::of(&ctx.work_tree) {
+        return Ok(match head {
+            Some(head) if git.has_pushed(branch, head) => BranchPublication::Pushed,
+            _ => BranchPublication::NotPushed,
+        });
+    }
     let remote = repo
         .get_metadata(oak_core::MetadataKey::RemoteUrl)?
         .as_deref()
@@ -184,14 +190,22 @@ pub fn status_next_commands(
         .get_metadata(oak_core::MetadataKey::RemoteUrl)?
         .as_deref()
         .and_then(commands::push::normalize_remote_url);
-    let remote_configured = repo_owner.is_some() && repo_name.is_some() && remote_url.is_some();
-    let remote_auth_configured = remote_url
-        .as_deref()
-        .is_some_and(|remote| finish_auth_configured(repo, remote));
+    // Git signs in by itself.
+    let git = commands::git_remote::of(&ctx.work_tree);
+    let remote_configured =
+        git.is_some() || repo_owner.is_some() && repo_name.is_some() && remote_url.is_some();
+    let remote_auth_configured = git.is_some()
+        || remote_url
+            .as_deref()
+            .is_some_and(|remote| finish_auth_configured(repo, remote));
     let pushed_head = match (branch_name, remote_url.as_deref(), &repo_owner, &repo_name) {
         (Some(branch), Some(remote), Some(owner), Some(name)) => {
             load_checkout_pushed_head(&ctx.oak_dir, remote, owner, name, branch)
         }
+        (Some(branch), ..) => git
+            .as_ref()
+            .and_then(|git| git.pushed_head(branch))
+            .map(Some),
         _ => None,
     };
     let local_head = head.map(ToString::to_string);

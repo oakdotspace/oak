@@ -341,6 +341,10 @@ pub(crate) fn merge(cwd: &Path, rt: &Runtime, args: MergeArgs) -> oak_core::Resu
         wait,
     } = args;
 
+    commands::git_remote::refuse(
+        cwd,
+        "Push the branch and merge its pull request there, then `oak pull`",
+    )?;
     if dry_run {
         // `--dry-run` implies `--json` (see `imply_json`).
         debug_assert!(json);

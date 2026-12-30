@@ -33,6 +33,7 @@ mod discard_and_status_cache;
 mod file_inspect;
 mod git_habits;
 mod git_interop;
+mod git_remote;
 mod help_surface;
 mod hooks;
 mod integration;
