@@ -659,7 +659,7 @@ pub async fn delete(target: RepoTarget, mark: &str, json: bool) -> Result<()> {
             "recommended_next_commands": [format!("oak mark list --repo {} --json", output::shell_quote(&target.slug()))],
         }));
     }
-    output::success(&format!("Deleted {mark} and its moves"));
+    output::success(&format!("Deleted {mark} and its log"));
     Ok(())
 }
 

@@ -299,11 +299,11 @@ pub(crate) fn mark(cwd: &Path, rt: &Runtime, args: MarkArgs) -> oak_core::Result
             if !yes {
                 if json || !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
                     return Err(oak_core::OakError::InvalidArgument(format!(
-                        "deleting {m} drops its moves too; pass --yes"
+                        "deleting {m} drops its log too; pass --yes"
                     )));
                 }
                 let ok = dialoguer::Confirm::new()
-                    .with_prompt(format!("Delete {m} and its moves?"))
+                    .with_prompt(format!("Delete {m} and its log?"))
                     .default(false)
                     .interact()
                     .unwrap_or(false);

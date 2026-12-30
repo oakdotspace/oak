@@ -113,6 +113,8 @@ If a file the commit touched has changed since, the revert is refused. Then take
 oak revert COMMIT --branch undo-it
 ```
 
+Where the commit and the later work can't be told apart, it stops with conflicts, as a pull does: resolve them and run `oak pull --continue`.
+
 ## When a merge is refused
 
 | What you see | Meaning | What to do |

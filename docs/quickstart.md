@@ -25,13 +25,15 @@ oak clone https://github.com/acme/web.git
 cd web
 ```
 
-or `oak init --import-git` inside a git checkout. See [git](git.md). For a large repository, `--shallow` leaves out the history and `--path DIR` checks out only some folders ([sparse-clones](sparse-clones.md)).
+or `oak init --import-git` inside a git checkout. See [git](git.md). For a large repository on Oak, `--shallow` leaves out the history and `--path DIR` checks out only some folders ([sparse-clones](sparse-clones.md)).
 
 You're now on a branch of your own, such as `zdgeier-3f2a8b`, that starts from `main`. You never work on `main` directly.
 
 ### Put a new repository on oak.space
 
 A repository from `oak init` or from git is only on your machine until its first push, so push it before starting a task. If you cloned it from Oak, skip to step 2.
+
+In a clone of a git repository, plain `oak push` goes to that git repository, as a [pull request](git.md#work-on-a-github-repository) on GitHub. To move the repository to Oak instead, name it on the first push: `oak push --repo acme/web`. To stay with GitHub, skip to step 2.
 
 ```bash
 oak commit          # save the files that are there

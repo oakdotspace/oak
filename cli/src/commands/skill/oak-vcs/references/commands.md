@@ -13,7 +13,7 @@
 - [Sync with the server](#sync-with-the-server): push, pull, fetch
 - [Account & repos](#account--repos): login/logout/whoami, auth, org, repo, webhook, revert, branch reopen
 - [Groups and path rules](#groups-and-path-rules): groups, group, access, owners, encrypted paths (crypt, device), partial checkouts
-- [Marks](#marks): mark list, show, create, move, rollback, moves, log, follow, watch, delete
+- [Marks](#marks): mark list, show, create, move, rollback, log, note, follow, watch, delete
 - [Sites](#sites): Oak Pages
 - [Retention](#retention): retention list, set, remove, run; expired versions; forget
 - [Repo health](#repo-health): doctor, doctor blob, doctor compact
@@ -306,7 +306,7 @@ oak mark log MARK [COMMIT] [-n N] [--body TEXT|--body-file F] [--url U] [--move-
 oak mark note MARK TEXT [--commit C] [--url U] --json  # e.g. why a deploy is held
 oak mark follow MARK|--match 'PAT' [--jobs N] [--check S] [--run S] [--dir D] [--once] [-- ARGS]
 oak mark watch MARK [--log] [--timeout S] [--json] # exit 0 pass/live, 1 fail/timeout
-oak mark delete MARK --yes                 # the mark and its moves (repo admins)
+oak mark delete MARK --yes                 # the mark and its log (repo admins)
 ```
 
 - Commits: `main`, full hash, or unique ≥7-hex prefix. Moving needs owner group (or any writer if unowned) and `write`/`release` API scope. `--follower AGENT` grants `OAK_REPO_ID` and log-writing on a read-only key (cannot move). Create moves are never deployed.

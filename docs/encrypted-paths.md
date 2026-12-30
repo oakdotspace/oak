@@ -104,7 +104,7 @@ oak crypt grant secrets @agents/deployer
 
 Registering takes an API key with the write scope; after that a read-only key is enough. An agent can't change key lists. What it may read is decided by its groups, like everything else.
 
-A task started with `oak start` leaves encrypted paths out of its worktree, whatever keys the machine holds. `oak start "..." --unlock secrets` starts one that has `secrets`, so giving a task plaintext is something you say.
+A task started with `oak start` leaves encrypted paths out of its worktree, whatever keys the machine holds. `oak start "..." --unlock secrets` starts one that has `secrets`, so giving a task plaintext is something you say. Leaving a path out needs the branch on the server: with `--no-push`, or when the push fails, the worktree holds every encrypted path the checkout you ran it in does.
 
 ### Recovery
 

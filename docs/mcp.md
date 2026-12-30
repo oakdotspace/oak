@@ -77,7 +77,7 @@ Only on connections allowed to make changes. Each one is checked by the API as t
 - `oak_branch_describe`: replace an open branch's description
 - `oak_branch_ready`: mark an open branch [ready](branches.md#ready), or clear that
 - `oak_merge`: merge a branch into `main`, with merging allowed. `head` refuses if the branch has moved since you looked
-- `oak_mark_log_write`: write a mark's log at a commit (what was done with it there)
+- `oak_mark_log_write`: write a mark's log at a commit (what was done with it there), or add a note
 - `oak_mark_create` and `oak_mark_move`: create a mark, move it forward
 - `oak_path_rule_create`, `oak_path_rule_update` and `oak_path_rule_delete`: edit path rules (admins)
 - `oak_group_create`: create a group (admins)

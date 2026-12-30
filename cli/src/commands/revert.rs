@@ -158,7 +158,11 @@ pub fn on_branch(cwd: &Path, commit: &str, name: &str, json_out: bool) -> Result
         return receipt(json_out, name, &hash, None);
     };
     output::success(&format!("Took {} out on branch {name}", hash.short()));
-    output::item("Test it, then `oak push` and `oak merge`");
+    output::item(if super::git_remote::of(cwd).is_some() {
+        "Test it, then `oak push`"
+    } else {
+        "Test it, then `oak push` and `oak merge`"
+    });
     receipt(json_out, name, &hash, Some(&head))
 }
 

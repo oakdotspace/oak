@@ -108,7 +108,7 @@ Outside the JSON API, `https://oak.space/{owner}/{name}/docs/llms.txt` is the sa
 
 ## Marks
 
-[Marks](marks.md) live under `/{owner}/{name}/marks`, each mark's logs under `/{owner}/{name}/marks/{mark}/logs`, and every mark's log at a commit under `/{owner}/{name}/commits/{commit}/logs`. The routes are listed in [Marks](marks.md).
+[Marks](marks.md) live under `/{owner}/{name}/marks`, each mark's log under `/{owner}/{name}/marks/{mark}/logs`, and every mark's log at a commit under `/{owner}/{name}/commits/{commit}/logs`. The routes are listed in [Marks](marks.md).
 
 ## Retention, path rules and encrypted paths
 

@@ -61,7 +61,7 @@ Type a git command Oak doesn't have, such as `add` or `push origin main`, after 
 - **Tags.** Refer to commits by hash, or move a [mark](marks.md).
 - **Issues and review threads.** Review happens on the branch's page and with `oak branch review`.
 - **Submodules.** Imports leave them out.
-- **Other remotes.** You push to an Oak server. `oak export` writes a git repository you can push anywhere, and a repository on GitHub can be [kept in step](git.md).
+- **Other remotes.** A repository has one place it pushes to: an Oak server, or the git remote it was [cloned from](git.md#work-on-a-github-repository). `oak export` writes a git repository you can push anywhere, and a repository on GitHub can be [kept in step](git.md).
 
 ## Git tools and an Oak repository
 

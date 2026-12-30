@@ -3527,7 +3527,7 @@ pub(super) enum MarkCommands {
         #[arg(short = 'n', long, default_value_t = 20)]
         limit: u32,
     },
-    /// Delete a mark and its moves (repo admins)
+    /// Delete a mark and its log (repo admins)
     Delete {
         /// The mark's name.
         mark: String,

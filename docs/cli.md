@@ -215,7 +215,7 @@ Begin a task in a new worktree: make a checkout beside this one, create a branch
 |---|---|
 | `--name <NAME>` | Branch name to use instead of the slugified summary. |
 | `--private <PATH>` | Keep the summary as the note of this [encrypted path](encrypted-paths.md), and give the branch a generated name. |
-| `--unlock <PATH>` | Check out this encrypted path in the worktree. Encrypted paths are left out otherwise (unless the branch isn't pushed). |
+| `--unlock <PATH>` | Check out this encrypted path in the worktree. Encrypted paths are left out otherwise. With `--no-push`, or when the push fails, the worktree holds the ones this checkout does. |
 | `--only <FOLDER>` | Make a checkout that holds only this folder, with an API key that reads and writes only it and pushes only this branch. Repeat it for more folders. |
 | `--no-push` | Don't push the new branch. Also skipped when the checkout isn't linked to a remote yet. |
 | `--dir <DIR>` | Folder for the new worktree (default: beside this checkout, named after the branch). |
@@ -305,7 +305,7 @@ Mark a branch (default: the current one) ready to merge, at the head this checko
 oak finish [--desc TEXT | --desc-file FILE] [--keep-worktree] [--json]
 ```
 
-Check that the branch can publish, then set the description, checkpoint, push, and mark the branch ready (see `oak ready`). Without `--desc` or `--desc-file` the branch keeps its description, and finish refuses if it has none. If the check (the preflight) refuses, finish changes nothing. In a worktree made by `oak start`, finish then removes the worktree and says where to `cd` back to; it keeps it when the branch conflicts with `main`, when another branch there has unpushed commits or files changed meanwhile, or with `--keep-worktree`. The branch still has to be merged, and finish prints the command. With no description given, a branch with no commits isn't published; finish only removes the worktree.
+Check that the branch can publish, then set the description, checkpoint, push, and mark the branch ready (see `oak ready`). Without `--desc` or `--desc-file` the branch keeps its description, and finish refuses if it has none. If the check (the preflight) refuses, finish changes nothing. In a worktree made by `oak start`, finish then removes the worktree and says where to `cd` back to; it keeps it when the branch conflicts with `main`, when another branch there has unpushed commits or files changed meanwhile, with `--keep-worktree`, or when it opened a [pull request](git.md#work-on-a-github-repository) on GitHub, where a review may ask for changes. The branch still has to be merged, and finish prints the command. With no description given, a branch with no commits isn't published; finish only removes the worktree.
 
 The JSON names the phase that completed. A step that was clearly rejected may name a next command. A publication whose outcome is unconfirmed (the request may have landed but the reply was lost) names no retry command: it points at read-only checks instead. Run those, don't push again until you know. See [Working with agents](agents.md) and [Unconfirmed publications](agents.md).
 

@@ -179,7 +179,7 @@ oak mark note web "Held until the migration is done"
 
 What belongs together is one line: a check that passed, the move it made and the deploy that followed. "Live" is what the mark's current move has running, and "deployed" is what was live before it. The count is the commits that move brought, only those touching the mark's folders when it has some. Commits you can't read aren't counted, and what happened at them isn't listed.
 
-Anyone who can write the repository can write to a mark's log, with a key that has the `write` scope, and everyone who can read the repository can read it. A note is about the mark's commit unless `--commit` names another.
+Anyone who can write the repository can write to a mark's log, with a key that has the `write` scope, and everyone who can read the repository can read it. The note on a pause is the exception: only the repository's admins, and its writers who can read all of the mark's folders, see it. A note is about the mark's commit unless `--commit` names another.
 
 A script that deploys without `oak mark follow` can record how it went:
 
@@ -201,12 +201,12 @@ Under that is the mark's log, by day. A line opens to the commits it brought and
 
 | Request | What |
 |---|---|
-| `GET /api/:owner/:name/marks` | Every mark, with how far behind `main` it is (`behind`) and how many of those commits touch its folders (`not_out`). Signed out, `owner_group` is left out |
+| `GET /api/:owner/:name/marks?limit=N&after=NAME` | Every mark by name, with how far behind `main` it is (`behind`) and how many of those commits touch its folders (`not_out`). With `limit`, that many at a time: pass `next` as `after` for more. Signed out, `owner_group` is left out |
 | `POST /api/:owner/:name/marks` | Create one (`name`, `description`, `commit`, `note`, `owner_group`, `followers`, `paths`) |
 | `GET`, `PATCH`, `DELETE /api/:owner/:name/marks/:mark` | Show, change, delete |
 | `POST /api/:owner/:name/marks/:mark/move`, `…/rollback` | `{"commit", "note"}`. With `expected_move_id`, it is refused (`mark_moved`) when the mark has moved since that move; with `unless_paused`, it is refused (`mark_paused`) while the mark is paused |
 | `GET /api/:owner/:name/marks/:mark/moves` | The moves, newest first, with what was written about each |
-| `GET /api/:owner/:name/marks/:mark/history?limit=N&before=TIME` | The mark's log, newest first, one row for each thing that happened: `at`, `status`, `commit`, `from`, `commits` (how many it brought), `text`, `by`, `move_id`, `url`, and with `output=true` what its check and deploy printed. `next_before` is the next page |
+| `GET /api/:owner/:name/marks/:mark/history?limit=N&before=TIME` | The mark's log, newest first, one row for each thing that happened: `at`, `status`, `commit`, `from`, `commits` (how many it brought), `text`, `by`, `move_id`, `url`, and with `output=true` what its check and deploy printed. `next_before` is the next page. `status` is `live`, `deployed`, `deploying`, `failed`, `checking`, `check_passed`, `check_failed`, `not_finished`, `moved`, `moved_back`, `created`, `note`, `paused` or `resumed` |
 | `GET /api/:owner/:name/marks/:mark/logs?limit=N&before=ID` | What was written to the log, as it was written, newest first: `kind`, `state`, `commit`, `headline`, `body`, `url`, `move_id`, `author`, `created_at`, `updated_at`. `commit=C` for one commit |
 | `POST /api/:owner/:name/marks/:mark/logs` | Write to the log: `{"commit", "body", "url", "move_id"}` (`commit` defaults to the move's, then the mark's). `"kind": "note"` makes it a note whatever its words. A follower adds `progress` (`kind`, `state`, `step`, `steps`, `started_at`, `estimate_seconds`) |
 | `GET /api/:owner/:name/marks/:mark/now?after=VERSION&timeout=S&log=true` | The mark's run in progress (or its last): `run` (`kind`, `state`, `commit`, `headline`, `step`, `steps`, `elapsed_seconds`, `estimate_seconds`, with `log=true` the end of the output), `follower` (writers and admins: `online`, `seen_at`, `doing`, `commit`), `waiting` (`reason`, `text`) and `version`. With `after`, it waits up to 55 seconds for something newer |
