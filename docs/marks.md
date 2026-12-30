@@ -150,6 +150,7 @@ Owners and admins of the organization set it, there or in Settings → Access. A
 For them the repository ends at the mark, everywhere: web pages, the API, clones and pulls, MCP, live updates and events. Nothing says there is more.
 
 - **Branches.** They see branches that were merged by the mark, and branches from outside contributors that are built on commits they can see. The team's open branches are hidden, since work in progress can give a fix away.
+- **Logs.** They see which commits a mark moved to and when, but nothing written in its [log](#a-marks-log): no notes, and no output of checks and deploys.
 - **Outside contributors** branch from the commit the mark is at. A conflict with something newer shows only to the team, so tell the contributor when you move the mark. A branch name the team is using is refused as taken.
 - **Webhooks** hear only what the public sees, unless **Who reads it** is a group ([Webhooks](webhooks.md#who-reads-it)).
 - **GitHub sync** sends `main` up to the mark and no branches, and Oak has to be the one that makes `main`.
@@ -179,7 +180,7 @@ oak mark note web "Held until the migration is done"
 
 What belongs together is one line: a check that passed, the move it made and the deploy that followed. "Live" is what the mark's current move has running, and "deployed" is what was live before it. The count is the commits that move brought, only those touching the mark's folders when it has some. Commits you can't read aren't counted, and what happened at them isn't listed.
 
-Anyone who can write the repository can write to a mark's log, with a key that has the `write` scope, and everyone who can read the repository can read it. The note on a pause is the exception: only the repository's admins, and its writers who can read all of the mark's folders, see it. A note is about the mark's commit unless `--commit` names another.
+Anyone who can write the repository can write to a mark's log, with a key that has the `write` scope, and everyone who can read the repository can read it, except the public of a repository [shown up to a mark](#showing-the-public-main-up-to-a-mark). The note on a pause is another exception: only the repository's admins, and its writers who can read all of the mark's folders, see it. A note is about the mark's commit unless `--commit` names another.
 
 A script that deploys without `oak mark follow` can record how it went:
 
