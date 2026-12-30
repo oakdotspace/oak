@@ -82,7 +82,8 @@ pub(crate) fn set_aside(target: &Path) -> Option<PathBuf> {
         ino: md.ino(),
     })
     .ok()?;
-    crate::atomic_file::write_atomic_private(&record, bytes).ok()?;
+    // On disk before the rename below is; when is up to the drive.
+    crate::atomic_file::write_atomic_private_ordered(&record, bytes).ok()?;
     if std::fs::rename(target, &aside).is_err() {
         let _ = std::fs::remove_file(&record);
         return None;

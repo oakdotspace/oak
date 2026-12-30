@@ -95,9 +95,11 @@ pub(crate) fn seed(
     upserts.sort_by(|a, b| a.0.cmp(&b.0));
     repo.update_stat_cache(&upserts, &[])?;
     // One flush for the whole copy: file systems that clone order the
-    // folder's entries and the extents they share ahead of it.
+    // folder's entries and the extents they share ahead of it. It has to come
+    // before the records that call the checkout finished, not by any moment:
+    // a power loss can only take a checkout that holds nothing but HEAD.
     #[cfg(unix)]
-    std::fs::File::open(target)?.sync_all()?;
+    crate::atomic_file::sync_ordered(&std::fs::File::open(target)?)?;
     update.finish();
     Ok(true)
 }
@@ -154,6 +156,7 @@ mod clone {
 
     use super::*;
     use crate::commands::commit::file_stat_for_cache;
+    use crate::dir_listing::{self, EntryKind, FileStat};
 
     /// Set when the file system turned out not to clone files here.
     type Unsupported = AtomicBool;
@@ -266,22 +269,19 @@ where {
         let Ok(md) = fs::symlink_metadata(dir) else {
             return Ok(plan);
         };
-        let Ok(listing) = fs::read_dir(dir) else {
+        let Ok(listing) = dir_listing::list(dir) else {
             return Ok(plan);
         };
         if !md.is_dir() || md.dev() != ctx.dev {
             return Ok(plan);
         }
-        plan.whole =
-            cfg!(target_vendor = "apple") && md.mode() & 0o7777 == ctx.dir_mode && plain(dir, &md);
+        plan.whole = cfg!(target_vendor = "apple")
+            && md.mode() & 0o7777 == ctx.dir_mode
+            && plain(dir, flags(&md));
         let mut subdirs = Vec::new();
         for item in listing {
-            let Ok(item) = item else {
-                plan.whole = false;
-                continue;
-            };
-            let name = item.file_name();
-            let found = name
+            let found = item
+                .name
                 .to_str()
                 .filter(|name| *name != ".oak" && *name != ".git");
             let Some(name) = found else {
@@ -289,7 +289,7 @@ where {
                 continue;
             };
             if let Some((&name, below)) = tracked.dirs.get_key_value(name) {
-                if item.file_type().is_ok_and(|kind| kind.is_dir()) {
+                if item.kind == EntryKind::Directory {
                     subdirs.push((name, below));
                 } else {
                     plan.whole = false;
@@ -300,7 +300,7 @@ where {
                 plan.whole = false;
                 continue;
             };
-            let path = item.path();
+            let path = dir.join(&item.name);
             if entry.mode == FileMode::Symlink {
                 if link_matches(ctx, entry, &path) && plain_link(&path) {
                     plan.links.push(entry);
@@ -311,8 +311,9 @@ where {
             }
             match ctx.rows.get(&entry.path) {
                 Some(row) if row.blob_hash == entry.blob_hash => {
-                    let unchanged = fs::symlink_metadata(&path)
-                        .is_ok_and(|md| source_matches(&md, entry, row) && plain(&path, &md));
+                    let unchanged = file_stat(&item, &path).is_some_and(|stat| {
+                        source_matches(&stat, entry, row) && plain(&path, stat.flags)
+                    });
                     if unchanged {
                         plan.files.push((entry, row));
                     } else {
@@ -337,30 +338,54 @@ where {
         Ok(plan)
     }
 
-    /// Whether `md` (an lstat of the source) is still the file the stat cache
-    /// recorded, as the materializer would have made it.
-    fn source_matches(md: &Metadata, entry: &ManifestEntry, row: &StatCacheEntry) -> bool {
-        let (size, mtime_ns, ctime_ns) = file_stat_for_cache(md);
-        copy_matches(md, entry, row, size, mtime_ns) && ctime_ns == row.ctime_ns
+    /// What a listing says about the file at `path`, or its lstat where the
+    /// listing says nothing. `None` for anything but a regular file.
+    fn file_stat(item: &dir_listing::Entry, path: &Path) -> Option<FileStat> {
+        if item.kind != EntryKind::File {
+            return None;
+        }
+        if item.stat.is_some() {
+            return item.stat;
+        }
+        let md = fs::symlink_metadata(path).ok()?;
+        let (size, mtime_ns, ctime_ns) = file_stat_for_cache(&md);
+        md.is_file().then(|| FileStat {
+            size,
+            mtime_ns,
+            ctime_ns,
+            executable: md.mode() & 0o111 != 0,
+            mode: md.mode() & 0o7777,
+            links: md.nlink(),
+            flags: flags(&md),
+        })
     }
 
-    fn copy_matches(
-        md: &Metadata,
-        entry: &ManifestEntry,
-        row: &StatCacheEntry,
-        size: i64,
-        mtime_ns: Option<i64>,
-    ) -> bool {
+    #[cfg(target_vendor = "apple")]
+    fn flags(md: &Metadata) -> u32 {
+        std::os::darwin::fs::MetadataExt::st_flags(md)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn flags(_md: &Metadata) -> u32 {
+        0
+    }
+
+    /// Whether the source's file is still the one the stat cache recorded, as
+    /// the materializer would have made it.
+    fn source_matches(stat: &FileStat, entry: &ManifestEntry, row: &StatCacheEntry) -> bool {
+        copy_matches(stat, entry, row) && stat.ctime_ns == row.ctime_ns
+    }
+
+    fn copy_matches(stat: &FileStat, entry: &ManifestEntry, row: &StatCacheEntry) -> bool {
         let mode = match entry.mode {
             FileMode::Regular => 0o644,
             FileMode::Executable => 0o755,
             FileMode::Symlink => return false,
         };
-        md.is_file()
-            && md.nlink() == 1
-            && md.mode() & 0o7777 == mode
-            && size == row.size
-            && mtime_ns == Some(row.mtime_ns)
+        stat.links == 1
+            && stat.mode == mode
+            && stat.size == row.size
+            && stat.mtime_ns == Some(row.mtime_ns)
     }
 
     fn link_matches(ctx: &Context<'_, '_>, entry: &ManifestEntry, path: &Path) -> bool {
@@ -376,19 +401,18 @@ where {
     /// along with a clone: no file flags (immutable, not downloaded), and no
     /// extended attributes but the one macOS itself puts on every new file.
     #[cfg(target_vendor = "apple")]
-    fn plain(path: &Path, md: &Metadata) -> bool {
-        use std::os::darwin::fs::MetadataExt as _;
-        md.st_flags() == 0 && no_attributes(path)
+    fn plain(path: &Path, flags: u32) -> bool {
+        flags == 0 && no_attributes(path)
     }
 
     #[cfg(target_vendor = "apple")]
     fn plain_link(path: &Path) -> bool {
-        fs::symlink_metadata(path).is_ok_and(|md| plain(path, &md))
+        fs::symlink_metadata(path).is_ok_and(|md| plain(path, flags(&md)))
     }
 
     /// `FICLONE` copies bytes only.
     #[cfg(target_os = "linux")]
-    fn plain(_path: &Path, _md: &Metadata) -> bool {
+    fn plain(_path: &Path, _flags: u32) -> bool {
         true
     }
 
@@ -581,6 +605,9 @@ where {
         from: &Path,
         to: &Path,
     ) -> Result<InPlace<'m>> {
+        // One listing at each end instead of a look at every file by its path,
+        // which for a new file is the slowest part of making it.
+        let copies = dir_listing::list(to)?;
         // Clones of a whole folder bring whatever was in it at that moment.
         if plan.whole {
             let mut expected: std::collections::HashSet<&std::ffi::OsStr> = plan
@@ -594,36 +621,44 @@ where {
                     .map(|entry| std::ffi::OsStr::new(leaf(entry))),
             );
             expected.extend(plan.dirs.iter().map(|(name, _)| std::ffi::OsStr::new(name)));
-            for item in fs::read_dir(to)? {
-                let item = item?;
-                if expected.contains(item.file_name().as_os_str()) {
-                    continue;
+            for item in &copies {
+                if !expected.contains(item.name.as_os_str()) {
+                    delete(&to.join(&item.name))?;
                 }
-                delete(&item.path())?;
             }
         }
+        let sources = match plan.files.is_empty() {
+            true => Vec::new(),
+            // Gone since: nothing of it is proved.
+            false => dir_listing::list(from).unwrap_or_default(),
+        };
+        let (copies, sources) = (by_name(&copies), by_name(&sources));
         let mut in_place: InPlace<'m> = plan
             .files
             .par_iter()
+            .with_min_len(64)
             .map(|(entry, row)| {
-                let name = leaf(entry);
-                let copy = to.join(name);
-                let Ok(md) = fs::symlink_metadata(&copy) else {
+                let name = std::ffi::OsStr::new(leaf(entry));
+                let Some(item) = copies.get(name) else {
                     return Ok(None);
                 };
-                let (size, mtime_ns, ctime_ns) = file_stat_for_cache(&md);
-                let source_unchanged = fs::symlink_metadata(from.join(name))
-                    .is_ok_and(|md| source_matches(&md, entry, row));
-                if !source_unchanged || !copy_matches(&md, entry, row, size, mtime_ns) {
+                let copy = to.join(name);
+                let source_unchanged = sources
+                    .get(name)
+                    .and_then(|item| file_stat(item, &from.join(name)))
+                    .is_some_and(|stat| source_matches(&stat, entry, row));
+                let proved = file_stat(item, &copy)
+                    .filter(|stat| source_unchanged && copy_matches(stat, entry, row));
+                let Some(stat) = proved else {
                     delete(&copy)?;
                     return Ok(None);
-                }
+                };
                 Ok(Some((
                     entry.path.as_str(),
                     Some(StatCacheEntry {
                         mtime_ns: row.mtime_ns,
-                        ctime_ns,
-                        size,
+                        ctime_ns: stat.ctime_ns,
+                        size: stat.size,
                         blob_hash: entry.blob_hash.clone(),
                     }),
                 )))
@@ -661,6 +696,13 @@ where {
             .collect::<Result<_>>()?;
         in_place.extend(below.into_iter().flatten());
         Ok(in_place)
+    }
+
+    fn by_name(items: &[dir_listing::Entry]) -> HashMap<&std::ffi::OsStr, &dir_listing::Entry> {
+        items
+            .iter()
+            .map(|item| (item.name.as_os_str(), item))
+            .collect()
     }
 
     /// Delete one path of the new checkout, whatever it is.

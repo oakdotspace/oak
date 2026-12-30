@@ -26,6 +26,12 @@ pub(crate) struct FileStat {
     pub mtime_ns: Option<i64>,
     pub ctime_ns: i64,
     pub executable: bool,
+    /// The permission bits, `0o7777`.
+    pub mode: u32,
+    /// How many names the file has.
+    pub links: u64,
+    /// BSD file flags (`chflags`); zero where there are none.
+    pub flags: u32,
 }
 
 #[derive(Debug)]
@@ -107,8 +113,9 @@ mod macos {
                     | libc::ATTR_CMN_OBJTYPE
                     | libc::ATTR_CMN_MODTIME
                     | libc::ATTR_CMN_CHGTIME
-                    | libc::ATTR_CMN_ACCESSMASK;
-                wanted.fileattr = libc::ATTR_FILE_DATALENGTH;
+                    | libc::ATTR_CMN_ACCESSMASK
+                    | libc::ATTR_CMN_FLAGS;
+                wanted.fileattr = libc::ATTR_FILE_LINKCOUNT | libc::ATTR_FILE_DATALENGTH;
                 // SAFETY: `fd` is an open directory, `wanted` and the buffer
                 // are valid for the call, and the size is the buffer's.
                 let count = unsafe {
@@ -193,14 +200,19 @@ mod macos {
             _ => EntryKind::Other,
         };
         let stat = if kind == EntryKind::File {
-            let required =
-                libc::ATTR_CMN_MODTIME | libc::ATTR_CMN_CHGTIME | libc::ATTR_CMN_ACCESSMASK;
-            if common & required != required || file & libc::ATTR_FILE_DATALENGTH == 0 {
+            let required = libc::ATTR_CMN_MODTIME
+                | libc::ATTR_CMN_CHGTIME
+                | libc::ATTR_CMN_ACCESSMASK
+                | libc::ATTR_CMN_FLAGS;
+            let of_files = libc::ATTR_FILE_LINKCOUNT | libc::ATTR_FILE_DATALENGTH;
+            if common & required != required || file & of_files != of_files {
                 return None;
             }
             let (mtime_s, mtime_n) = (fields.i64()?, fields.i64()?);
             let (ctime_s, ctime_n) = (fields.i64()?, fields.i64()?);
             let mode = fields.u32()?;
+            let flags = fields.u32()?;
+            let links = u64::from(fields.u32()?);
             let size = fields.i64()?;
             let nanos = |s: i64, n: i64| s.saturating_mul(1_000_000_000).saturating_add(n);
             Some(FileStat {
@@ -208,6 +220,9 @@ mod macos {
                 mtime_ns: (mtime_s >= 0).then(|| nanos(mtime_s, mtime_n)),
                 ctime_ns: nanos(ctime_s, ctime_n),
                 executable: mode & 0o111 != 0,
+                mode: mode & 0o7777,
+                links,
+                flags,
             })
         } else {
             None
@@ -271,6 +286,12 @@ mod tests {
             mtime_ns,
             ctime_ns,
             executable: md.permissions().mode() & 0o111 != 0,
+            mode: md.permissions().mode() & 0o7777,
+            links: std::os::unix::fs::MetadataExt::nlink(&md),
+            #[cfg(target_os = "macos")]
+            flags: std::os::darwin::fs::MetadataExt::st_flags(&md),
+            #[cfg(not(target_os = "macos"))]
+            flags: 0,
         }
     }
 
@@ -315,6 +336,15 @@ mod tests {
         std::os::unix::fs::symlink("sub", dir.join("dirlink")).unwrap();
         std::os::unix::fs::symlink("nowhere", dir.join("dangling")).unwrap();
         fs::hard_link(dir.join("plain"), dir.join("hard")).unwrap();
+        #[cfg(target_os = "macos")]
+        {
+            let hidden = std::ffi::CString::new(dir.join("empty").to_str().unwrap()).unwrap();
+            // SAFETY: a valid path and flags.
+            assert_eq!(
+                unsafe { libc::chflags(hidden.as_ptr(), libc::UF_HIDDEN) },
+                0
+            );
+        }
         let _socket = std::os::unix::net::UnixListener::bind(dir.join("socket"));
         assert_agrees(dir);
 

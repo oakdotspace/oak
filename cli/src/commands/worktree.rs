@@ -258,7 +258,12 @@ fn save_registry(_lock: &RegistryLock, registry: &mut Registry) -> Result<()> {
     }
     let bytes =
         serde_json::to_vec_pretty(registry).map_err(|e| OakError::Io(std::io::Error::other(e)))?;
-    crate::atomic_file::write_atomic_private(&path, bytes)
+    // Every command that makes or removes a worktree waits here, one at a
+    // time. Ordered is enough: a power loss leaves the old list or the new
+    // one, and never a worktree's folder without its record, since the folder
+    // is made after it. The databases the records are about aren't flushed
+    // through the drive's cache either.
+    crate::atomic_file::write_atomic_private_ordered(&path, bytes)
 }
 
 fn canonical(path: &Path) -> PathBuf {
