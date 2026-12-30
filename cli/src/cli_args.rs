@@ -394,6 +394,10 @@ pub(super) enum Commands {
     /// The server writes a commit that undoes COMMIT and lands it on
     /// COMMIT's own branch, usually main. It refuses when files the commit
     /// touched have changed since. Run `oak pull` afterwards to get it.
+    ///
+    /// With --branch, it takes COMMIT's changes out on a new branch here,
+    /// around what later work did to the same files, for you to test and
+    /// merge.
     Revert(RevertArgs),
 
     /// List a folder on the server without checking it out
@@ -1534,6 +1538,10 @@ pub(super) enum WebhookCommands {
 pub(super) struct RevertArgs {
     /// The commit: a full hash, or in a checkout a unique prefix, HEAD or HEAD~N.
     pub(super) commit: String,
+
+    /// Undo it on a new branch NAME in this checkout, not on the server.
+    #[arg(short, long, value_name = "NAME", conflicts_with_all = ["repo", "remote"])]
+    pub(super) branch: Option<String>,
 
     /// The repository as OWNER/NAME, instead of this checkout's.
     #[arg(long, value_name = "OWNER/NAME")]

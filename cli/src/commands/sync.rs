@@ -90,6 +90,72 @@ pub async fn sync_from_local_branch(path: &Path, parent: &str) -> Result<()> {
         .map(|_| ())
 }
 
+/// Take what `undone` changed since `before`, its parent, out of the checked
+/// out branch: a merge from `undone` with `before` as the other side. Returns
+/// the new commit, or `None` when nothing of it is left. Conflicts pause like
+/// a pull's, for `oak pull --continue`.
+pub(crate) fn take_out(
+    path: &Path,
+    undone: &oak_core::Commit,
+    before: &oak_core::Commit,
+) -> Result<Option<Hash>> {
+    let ctx = crate::resolve::resolve(path)?;
+    crate::paused_pull::refuse(&ctx.oak_dir)?;
+    let repo = SqliteRepository::open(&ctx.db_path()?)?;
+    let root = &ctx.work_tree;
+    let lock = WorkdirLock::acquire(&ctx.oak_dir)?;
+    let branch = repo
+        .get_current_branch_name()?
+        .ok_or_else(|| OakError::BranchNotFound("no current branch set".to_string()))?;
+    let head = super::commit::resolve_effective_head(&repo, &branch)?.ok_or(OakError::NoCommits)?;
+    let ours = repo
+        .get_commit(&head)?
+        .ok_or_else(|| OakError::CommitNotFound(head.to_string()))?
+        .manifest_hash;
+    let other = format!("before {}", undone.hash.short());
+    let merge = merge_tree::merge_roots(
+        &repo,
+        &undone.manifest_hash,
+        &ours,
+        &before.manifest_hash,
+        &branch,
+        &other,
+        (None, None),
+    )?;
+    super::merge::refuse_conflicts_outside_cone(
+        &repo,
+        merge
+            .conflict_paths
+            .iter()
+            .chain(merge.binary_conflict_paths.iter()),
+    )?;
+    let conflicts = merge.conflict_count();
+    if conflicts > 0 {
+        write_sync_conflict_state(
+            &lock, &repo, root, &branch, &other, None, None, &ours, &merge,
+        )?;
+        return Err(OakError::MergeConflict(conflicts));
+    }
+    if merge.merged.root == ours {
+        return Ok(None);
+    }
+    output::begin_capture();
+    let done = complete_sync(
+        &lock,
+        &repo,
+        root,
+        &branch,
+        &other,
+        Some(head),
+        None,
+        &merge.merged,
+        SyncWorktree::Diff(&ours),
+    );
+    let _ = output::end_capture();
+    done?;
+    repo.get_branch_head(&branch)
+}
+
 async fn sync_from(
     path: &Path,
     branch_open_at_pull_start: Option<&str>,

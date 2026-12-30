@@ -105,7 +105,13 @@ Oak runs none of your code, before or after a merge. Run the tests before you pu
 
 ## Undoing a merge
 
-Run `oak revert <commit>`, or open the commit on oak.space and press Revert: Oak lands a new commit on `main` that undoes that commit's changes, like `git revert`. If a file the commit touched has changed since, the revert is refused. `oak pull` then brings the new commit to your branch.
+Run `oak revert <commit>`, or open the commit on oak.space and press Revert: Oak lands a new commit on `main` that undoes that commit's changes, like `git revert`. `oak pull` then brings the new commit to your branch.
+
+If a file the commit touched has changed since, the revert is refused. Then take it out on a branch, which keeps the later work, and merge that:
+
+```bash
+oak revert COMMIT --branch undo-it
+```
 
 ## When a merge is refused
 

@@ -908,10 +908,14 @@ pub(crate) fn webhook(cwd: &Path, rt: &Runtime, args: WebhookArgs) -> oak_core::
 pub(crate) fn revert(cwd: &Path, rt: &Runtime, args: RevertArgs) -> oak_core::Result<()> {
     let RevertArgs {
         commit,
+        branch,
         repo,
         remote,
         json,
     } = args;
+    if let Some(branch) = branch {
+        return commands::revert::on_branch(cwd, &commit, &branch, json);
+    }
     let in_checkout = repo.is_none();
     let target = commands::access::RepoTarget::resolve(cwd, repo.as_deref(), remote.as_deref())?;
     rt.block_on(commands::revert::run(

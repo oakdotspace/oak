@@ -203,7 +203,7 @@ Refresh local `main` only; never touches working tree (`kind: fetch`, `head_befo
 - `oak repo visibility [public|private] [--up-to MARK|--all] [--repo ORG/REPO] [-r URL] [--json]` — inspect or change visibility; `public --up-to MARK` shows the public `main` only as of that mark (org owners/admins; no-op returns `changed: false`; exit `6` on error).
 - `oak repo create ORG/NAME [--public] [--folder REPO:PATH]` (`--folder`: a live view of one folder of the org's REPO, not a copy; a merge there is a commit in REPO), `delete ORG/NAME --yes` (restorable 30 days), `archive`/`unarchive`, `transfer NEW_OWNER`, `access [grant USER read|write | revoke USER]` (`--repo`, `--json`).
 - `oak webhook [list]|add URL [--event E]... [--secret-file F] [--audience G]|set ID --audience G|--everyone|rm ID` — repo webhooks (write access).
-- `oak revert COMMIT [--repo ORG/REPO] [--json]` — server writes a commit undoing COMMIT on its own branch (usually main); refuses if its files changed since. Then `oak pull`.
+- `oak revert COMMIT [--repo ORG/REPO] [--json]` — server writes a commit undoing COMMIT on its own branch (usually main); refuses if its files changed since. Then `oak pull`. `--branch NAME` instead takes COMMIT out on a new local branch, merging around later work (exit `5` on conflicts: resolve, `oak pull --continue`), to test, push and merge.
 - `oak branch reopen NAME [--repo ORG/REPO] [--json]` — reopen a closed branch.
 
 ## Groups and path rules

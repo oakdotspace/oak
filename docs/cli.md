@@ -427,9 +427,12 @@ Print the full hash of the current commit, bare, for scripts. Repository, branch
 
 ```text
 oak revert COMMIT [--repo OWNER/NAME] [--json]
+oak revert COMMIT --branch NAME [--json]
 ```
 
 Undo a commit on the server: it writes a commit that reverses COMMIT and lands it on COMMIT's own branch, usually `main`. It refuses when files the commit touched have changed since. In a checkout, COMMIT can be a unique prefix, `HEAD` or `HEAD~N`; with `--repo`, pass the full hash. Run `oak pull` afterwards to bring it here. Landing on `main` takes the `merge` scope on a scoped key.
+
+With `--branch`, nothing changes on the server. A new branch NAME off latest `main` takes COMMIT's changes out and keeps what later work did to the same files. Where the two can't be told apart it stops with conflicts (exit `5`), like a pull: resolve them and run `oak pull --continue`. Then test it, push and merge. The checkout must have no uncommitted changes.
 
 ### oak open
 
