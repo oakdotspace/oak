@@ -145,12 +145,19 @@ async fn download_and_verify(
     platform: &str,
 ) -> Result<Vec<u8>> {
     let url = release_url(version, platform);
-    let binary_data = download_binary(client, &url, version, platform).await?;
+    let manifest_url = format!("{}/api/releases/{version}/manifest", release_base_url());
+    let signature_url = format!("{manifest_url}.sig");
+    // All three at once: none of them depends on another's answer.
+    let (binary_data, manifest, signature) = tokio::join!(
+        download_binary(client, &url, version, platform),
+        fetch_release_text(client, &manifest_url, version),
+        fetch_release_text(client, &signature_url, version),
+    );
+    // A release without a build for this platform says so first.
+    let binary_data = binary_data?;
 
     output::info("Verifying signature...");
-    let manifest_url = format!("{}/api/releases/{version}/manifest", release_base_url());
-    let manifest = fetch_release_text(client, &manifest_url, version).await?;
-    let signature = fetch_release_text(client, &format!("{manifest_url}.sig"), version).await?;
+    let (manifest, signature) = (manifest?, signature?);
     verify_release(
         &manifest,
         &signature,
