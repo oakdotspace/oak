@@ -746,7 +746,7 @@ pub(super) async fn push_async_with_endpoint_outcome(
     // before the outgoing-commit planner (there are no own commits to send).
     if preplanned_batch.is_none() && !force && !repo_needs_creation {
         if let Some(name) = branch_name.filter(|name| *name != oak_core::DEFAULT_BRANCH) {
-            if repo.get_commits_for_branch(name)?.is_empty() {
+            if repo.count_commits_for_branch(name)? == 0 {
                 if let (Some(branch), Some(target)) =
                     (repo.get_branch(name)?, repo.get_branch_head(name)?)
                 {
@@ -996,7 +996,7 @@ pub(super) async fn push_async_with_endpoint_outcome(
                     // (`main` was empty), with no commit of its own: the
                     // server takes a first head only from the parent, so the
                     // branch goes up with its first commit.
-                    if !repo.get_commits_for_branch(name)?.is_empty() {
+                    if repo.count_commits_for_branch(name)? > 0 {
                         if emit_result {
                             output::info(&format!(
                                 "Nothing to push yet: '{name}' has no commits of its own"

@@ -3615,8 +3615,9 @@ pub(crate) fn remote_branch_comparison(
     let branch_commit_count = match branch_head.as_ref() {
         Some(head) => {
             let walk = collect_ancestors(repo, head)?;
-            let count =
-                count_remote_branch_commits(&walk, &branch.name, |hash| repo.get_commit(hash))?;
+            let count = count_remote_branch_commits(&walk, &branch.name, |hash| {
+                repo.get_commit_links(hash)
+            })?;
             if !walk.missing_edges.is_empty() {
                 caveats.push("branch_commit_count is a lower bound from available remote ancestry; older commits are missing.".to_string());
             }
@@ -3648,7 +3649,7 @@ pub(crate) fn remote_branch_comparison(
 fn count_remote_branch_commits(
     walk: &ReviewAncestorWalk,
     branch: &str,
-    mut load: impl FnMut(&Hash) -> Result<Option<oak_core::Commit>>,
+    mut load: impl FnMut(&Hash) -> Result<Option<oak_core::CommitLinks>>,
 ) -> Result<usize> {
     let mut count = 0;
     let mut head_name: Option<String> = None;
@@ -4421,6 +4422,9 @@ fn first_common_ancestor(
     // point on a partial graph is either the complete-graph result or
     // unavailable (see `certify_common_ancestor_from_walks`).
     use crate::commands::merge::CommonAncestorCertificate;
+    if let Some(base) = crate::commands::merge::single_merge_base(repo, left, right)? {
+        return Ok(ForkPointResolution::Found(base));
+    }
     let (certificate, left_walk, right_walk) =
         crate::commands::merge::certify_common_ancestor(repo, left, right)?;
     Ok(match certificate {
@@ -4461,7 +4465,7 @@ fn collect_ancestors(repo: &dyn Repository, head: &Hash) -> Result<ReviewAncesto
         if !seen.insert(hash.to_string()) {
             continue;
         }
-        let Some(commit) = repo.get_commit(&hash)? else {
+        let Some(commit) = repo.get_commit_links(&hash)? else {
             missing_edges.push(hash);
             continue;
         };

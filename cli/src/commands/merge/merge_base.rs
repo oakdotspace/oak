@@ -1,8 +1,9 @@
 //! Merge-base resolution, ancestry certification, and virtual merge bases.
 
 use oak_core::diff::MAX_MERGE_BYTES;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 
+use chrono::{DateTime, Utc};
 use oak_core::{
     Commit, FileMode, Hash, Manifest, ManifestEntry, MergeConflict, MetadataKey, OakError,
     Repository, Result,
@@ -191,7 +192,7 @@ pub(crate) fn resolve_merge_base_identity_from_heads(
     branch_b_head: Option<&Hash>,
 ) -> Result<MergeBaseIdentity> {
     if let (Some(left), Some(right)) = (branch_a_head, branch_b_head) {
-        if let Some(base) = nearby_ancestor_base(repo, left, right)? {
+        if let Some(base) = single_merge_base(repo, left, right)? {
             return Ok(MergeBaseIdentity::Commit(base));
         }
     }
@@ -525,7 +526,7 @@ pub(crate) fn merge_base_commits(
     left: &Hash,
     right: &Hash,
 ) -> Result<Vec<Hash>> {
-    if let Some(base) = nearby_ancestor_base(repo, left, right)? {
+    if let Some(base) = single_merge_base(repo, left, right)? {
         return Ok(vec![base]);
     }
     let a = collect_ancestors_from_head(repo, left)?;
@@ -572,7 +573,7 @@ pub(crate) fn virtual_merge_base(
     let (Some(left), Some(right)) = (left, right) else {
         return Ok(None);
     };
-    if nearby_ancestor_base(repo, left, right)?.is_some() {
+    if single_merge_base(repo, left, right)?.is_some() {
         return Ok(None);
     }
     let a = collect_ancestors_from_head(repo, left)?;
@@ -914,6 +915,122 @@ pub(crate) fn certify_common_ancestor_from_walks(
     }
 }
 
+/// The merge base of two heads, when it is the only best one, read from the
+/// commits made since it: the history behind it is as long as the repository
+/// is old. `None` says nothing; the full walks decide then.
+///
+/// The answer is the one [`certify_common_ancestor_from_walks`] gives. Every
+/// commit that only one head reaches is visited before the walk ends, and so
+/// is every best common ancestor, since the commits on the way to one are not
+/// common themselves. A visited commit that isn't stored and isn't known to be
+/// behind a common ancestor could hide a better base, so it ends the search
+/// without an answer. What is never visited is behind the base.
+pub(crate) fn single_merge_base(
+    repo: &dyn Repository,
+    left: &Hash,
+    right: &Hash,
+) -> Result<Option<Hash>> {
+    if let Some(base) = nearby_ancestor_base(repo, left, right)? {
+        return Ok(Some(base));
+    }
+    Ok(recent_merge_base(repo, left, right)?.map(|(base, _)| base))
+}
+
+/// [`single_merge_base`] by walking both histories together, newest commit
+/// first, with the number of commits it read. Timestamps only decide how soon
+/// it ends, never the answer.
+pub(super) fn recent_merge_base(
+    repo: &dyn Repository,
+    left: &Hash,
+    right: &Hash,
+) -> Result<Option<(Hash, usize)>> {
+    const LEFT: u8 = 1;
+    const RIGHT: u8 = 2;
+    const COMMON: u8 = LEFT | RIGHT;
+    /// Behind a common ancestor.
+    const BEHIND: u8 = 4;
+
+    struct Seen {
+        reached: u8,
+        queued: bool,
+        /// Its time and parents.
+        commit: Option<(DateTime<Utc>, Vec<Hash>)>,
+    }
+
+    let mut seen: HashMap<Hash, Seen> = HashMap::new();
+    // A commit that isn't stored has no time and comes out first.
+    let mut queue: BinaryHeap<(DateTime<Utc>, Hash)> = BinaryHeap::new();
+    // Queued commits not known to be behind a common ancestor.
+    let mut open = 0usize;
+    let mut candidates: Vec<Hash> = Vec::new();
+    let mut reach = vec![(left.clone(), LEFT), (right.clone(), RIGHT)];
+    loop {
+        for (hash, from) in reach.drain(..) {
+            if !seen.contains_key(&hash) {
+                let commit = repo.get_commit_header(&hash)?.map(|commit| {
+                    let parents = [commit.parent_hash, commit.merge_parent_hash];
+                    (commit.timestamp, parents.into_iter().flatten().collect())
+                });
+                seen.insert(
+                    hash.clone(),
+                    Seen {
+                        reached: 0,
+                        queued: false,
+                        commit,
+                    },
+                );
+            }
+            let entry = seen.get_mut(&hash).expect("inserted above");
+            let before = entry.reached;
+            entry.reached |= from;
+            if entry.reached == before {
+                continue;
+            }
+            if entry.queued {
+                if before & BEHIND == 0 && entry.reached & BEHIND != 0 {
+                    open -= 1;
+                }
+                continue;
+            }
+            entry.queued = true;
+            if entry.reached & BEHIND == 0 {
+                open += 1;
+            }
+            let at = entry
+                .commit
+                .as_ref()
+                .map_or(DateTime::<Utc>::MAX_UTC, |(at, _)| *at);
+            queue.push((at, hash));
+        }
+        if open == 0 {
+            break;
+        }
+        let (_, hash) = queue.pop().expect("open commits are queued");
+        let entry = seen.get_mut(&hash).expect("queued commits are seen");
+        entry.queued = false;
+        let mut pass_on = entry.reached;
+        if pass_on & BEHIND == 0 {
+            open -= 1;
+            if pass_on == COMMON {
+                candidates.push(hash.clone());
+                pass_on |= BEHIND;
+            }
+        }
+        let Some((_, parents)) = &entry.commit else {
+            if pass_on & BEHIND == 0 || candidates.last() == Some(&hash) {
+                return Ok(None);
+            }
+            continue;
+        };
+        reach.extend(parents.iter().map(|parent| (parent.clone(), pass_on)));
+    }
+    candidates.retain(|hash| seen[hash].reached & BEHIND == 0);
+    Ok(match candidates.as_slice() {
+        [base] => Some((base.clone(), seen.len())),
+        _ => None,
+    })
+}
+
 /// Certify the merge base / fork point of two heads on the local graph.
 /// Prove a nearby tip-to-tip ancestor relationship without walking older
 /// history. A verified path from one tip to the other makes the older tip
@@ -1027,6 +1144,10 @@ pub(super) fn collect_ancestors_bounded(
         queue.extend(edges.iter().cloned());
         parents.insert(hash.to_string(), edges);
         ancestors.push(hash);
+    }
+    if !missing_edges.is_empty() {
+        // What reports this tells its reader to pull, which has to look for it.
+        crate::commands::sync::forget_complete_history(repo);
     }
 
     Ok(AncestorWalk {

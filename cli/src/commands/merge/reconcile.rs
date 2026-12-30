@@ -234,63 +234,38 @@ pub(super) fn main_history_contains_merge_parent(
     main_head: &Hash,
     merged_branch_head: &Hash,
 ) -> Result<bool> {
-    const MAX_MAIN_WALK: usize = 100_000;
-
-    let mut seen = HashSet::new();
-    let mut current = Some(main_head.clone());
-    let mut walked = 0usize;
-    while let Some(hash) = current {
-        if walked >= MAX_MAIN_WALK || !seen.insert(hash.clone()) {
-            break;
-        }
-        walked += 1;
-
-        let Some(commit) = repo.get_commit(&hash)? else {
-            break;
-        };
-        if commit.merge_parent_hash.as_ref() == Some(merged_branch_head) {
-            return Ok(true);
-        }
-        // Walk the first-parent `main` chain only. `merge_parent_hash` points
-        // at merged feature branches; following it would leave main history and
-        // turn unrelated feature ancestry into merge proof.
-        current = commit.parent_hash;
-    }
-
-    Ok(false)
+    let tips = HashSet::from([merged_branch_head.clone()]);
+    Ok(!merged_tips_on_main(repo, main_head.clone(), tips)?.is_empty())
 }
 
-/// Collect the tip of every branch that `main`'s first-parent history
-/// records as squash-merged: each squash commit carries the merged branch's
-/// tip in `merge_parent_hash`. Only main's chain is walked — sync commits on
-/// feature branches also carry `merge_parent_hash` (pointing at main), and
-/// trusting those would let a fresh branch seeded at main's head look
-/// "merged".
-fn collect_main_merge_tips(repo: &dyn Repository) -> Result<HashSet<Hash>> {
-    const MAX_MAIN_WALK: usize = 100_000;
-
-    let mut tips = HashSet::new();
-    let Some(main_head) = repo.get_branch_head("main")? else {
-        return Ok(tips);
-    };
-
+/// Which of `tips` `main`'s first-parent history records as squash-merged:
+/// each squash commit carries the merged branch's tip in `merge_parent_hash`.
+/// Only main's chain is walked — sync commits on feature branches also carry
+/// `merge_parent_hash` (pointing at main), and trusting those would let a
+/// fresh branch seeded at main's head look "merged". The walk is as long as
+/// the history, so ask only about tips some commit merged
+/// ([`Repository::merge_child_exists`]).
+fn merged_tips_on_main(
+    repo: &dyn Repository,
+    main_head: Hash,
+    mut tips: HashSet<Hash>,
+) -> Result<HashSet<Hash>> {
+    let mut merged = HashSet::new();
     let mut seen = HashSet::new();
     let mut current = Some(main_head);
-    let mut walked = 0usize;
     while let Some(hash) = current {
-        if walked >= MAX_MAIN_WALK || !seen.insert(hash.clone()) {
+        if tips.is_empty() || !seen.insert(hash.clone()) {
             break;
         }
-        walked += 1;
-        let Some(commit) = repo.get_commit(&hash)? else {
+        let Some(commit) = repo.get_commit_links(&hash)? else {
             break;
         };
-        if let Some(tip) = commit.merge_parent_hash {
-            tips.insert(tip);
+        if let Some(tip) = commit.merge_parent_hash.and_then(|tip| tips.take(&tip)) {
+            merged.insert(tip);
         }
         current = commit.parent_hash;
     }
-    Ok(tips)
+    Ok(merged)
 }
 
 /// Delete local rows for branches whose work already landed on `main` —
@@ -305,25 +280,37 @@ fn collect_main_merge_tips(repo: &dyn Repository) -> Result<HashSet<Hash>> {
 /// Returns the pruned branch names. No-ops (returning what was pruned so
 /// far) on backends without delete support.
 pub(crate) fn prune_merged_branches(repo: &dyn Repository) -> Result<Vec<String>> {
-    let merge_tips = collect_main_merge_tips(repo)?;
     let current = repo.get_current_branch_name()?;
-
-    let mut pruned = Vec::new();
+    let mut others = Vec::new();
+    let mut merged_somewhere = HashSet::new();
     for br in repo.list_branches()? {
         if br.name == oak_core::DEFAULT_BRANCH || current.as_deref() == Some(br.name.as_str()) {
             continue;
         }
-        let merged = match repo.get_branch_head(&br.name)? {
+        let head = repo.get_branch_head(&br.name)?;
+        if let Some(head) = &head {
+            if repo.merge_child_exists(head)? {
+                merged_somewhere.insert(head.clone());
+            }
+        }
+        others.push((br, head));
+    }
+    let merge_tips = match repo.get_branch_head(oak_core::DEFAULT_BRANCH)? {
+        Some(main_head) => merged_tips_on_main(repo, main_head, merged_somewhere)?,
+        None => HashSet::new(),
+    };
+
+    let mut pruned = Vec::new();
+    for (br, head) in others {
+        let merged = match head {
             // An open branch with no commits of its own sits at main's head,
             // which is often a merge tip, but it is unmerged work-to-be, not a
             // merged branch. Keep it.
-            Some(_)
-                if br.status == BranchStatus::Open
-                    && repo.count_commits_for_branch(&br.name)? == 0 =>
-            {
-                false
+            Some(head) => {
+                merge_tips.contains(&head)
+                    && (br.status != BranchStatus::Open
+                        || repo.count_commits_for_branch(&br.name)? > 0)
             }
-            Some(head) => merge_tips.contains(&head),
             // A closed branch with no head has no commits to lose.
             None => br.status == BranchStatus::Closed,
         };

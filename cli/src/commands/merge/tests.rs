@@ -62,6 +62,172 @@ fn ancestor_tip_proof_bounds_irrelevant_history_scans() {
     assert!(left.ancestors.len() > 64 && right.ancestors.len() > 64);
 }
 
+/// Commits in a line on `main`, every tenth one merging a branch of its own,
+/// one minute apart. Returns them oldest first.
+fn long_main(repo: &oak_core::SqliteRepository, commits: usize) -> Vec<oak_core::Hash> {
+    let mut main: Vec<oak_core::Hash> = Vec::new();
+    for n in 0..commits {
+        let tip = (n % 10 == 9).then(|| commit_at(repo, "task", main.last(), None, 2 * n as i64));
+        main.push(commit_at(
+            repo,
+            "main",
+            main.last(),
+            tip.as_ref(),
+            2 * n as i64 + 1,
+        ));
+    }
+    main
+}
+
+fn commit_at(
+    repo: &oak_core::SqliteRepository,
+    branch: &str,
+    parent: Option<&oak_core::Hash>,
+    merged: Option<&oak_core::Hash>,
+    minute: i64,
+) -> oak_core::Hash {
+    use oak_core::Repository;
+    let commit = oak_core::Commit::with_timestamp(
+        branch.into(),
+        parent.cloned(),
+        merged.cloned(),
+        oak_core::Tree::empty_hash(),
+        "test".into(),
+        None,
+        vec![],
+        chrono::DateTime::UNIX_EPOCH + chrono::Duration::minutes(minute),
+    )
+    .unwrap();
+    repo.store_commit(&commit).unwrap();
+    commit.hash
+}
+
+#[test]
+fn a_merge_base_is_found_without_reading_the_history_behind_it() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let repo = oak_core::SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+    let main = long_main(&repo, 300);
+    // Forked twenty commits back, then merged `main` five commits back.
+    let own = commit_at(&repo, "feature", Some(&main[279]), None, 590);
+    let synced = commit_at(&repo, "feature", Some(&own), Some(&main[294]), 595);
+    let (base, read) = super::recent_merge_base(&repo, &synced, main.last().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(base, main[294]);
+    assert!(read < 40, "read {read} commits");
+}
+
+/// Whatever the graph, the timestamps and the gaps, an answer is the only
+/// best common ancestor of the whole graph.
+#[test]
+fn a_merge_base_found_early_is_the_one_the_whole_history_has() {
+    use oak_core::{Hash, Repository, SqliteRepository};
+    use std::collections::HashSet;
+
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut random = move |below: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % below as u64) as usize
+    };
+    let (mut found, mut silent) = (0, 0);
+    for round in 0..120 {
+        let temp = tempfile::TempDir::new().unwrap();
+        let whole = SqliteRepository::open(&temp.path().join("whole.db")).unwrap();
+        let partial = SqliteRepository::open(&temp.path().join("partial.db")).unwrap();
+        let mut commits: Vec<Hash> = Vec::new();
+        let mut ancestors: Vec<HashSet<usize>> = Vec::new();
+        for n in 0..24usize {
+            let recent = |pick: usize| n - 1 - pick.min(n - 1);
+            let parent = (n > 0).then(|| recent(random(4)));
+            let merged = (n > 1 && random(3) == 0).then(|| recent(random(8)));
+            let merged = merged.filter(|m| Some(*m) != parent);
+            // Every other round has clocks that disagree.
+            let minute = n as i64 * 10 + if round % 2 == 0 { 0 } else { random(80) as i64 };
+            let hash = commit_at(
+                &whole,
+                &format!("b{n}"),
+                parent.map(|p| &commits[p]),
+                merged.map(|m| &commits[m]),
+                minute,
+            );
+            if round % 4 < 2 || random(12) != 0 {
+                let commit = whole.get_commit(&hash).unwrap().unwrap();
+                partial.store_commit(&commit).unwrap();
+            }
+            commits.push(hash);
+            let mut behind = HashSet::from([n]);
+            for p in parent.into_iter().chain(merged) {
+                behind.extend(ancestors[p].iter().copied());
+            }
+            ancestors.push(behind);
+        }
+        for _ in 0..12 {
+            let (left, right) = (random(24), random(24));
+            let common: HashSet<usize> = ancestors[left]
+                .intersection(&ancestors[right])
+                .copied()
+                .collect();
+            let best: Vec<usize> = common
+                .iter()
+                .copied()
+                .filter(|a| !common.iter().any(|b| a != b && ancestors[*b].contains(a)))
+                .collect();
+            let answer =
+                super::recent_merge_base(&partial, &commits[left], &commits[right]).unwrap();
+            match answer {
+                Some((base, _)) => {
+                    found += 1;
+                    assert_eq!(best.len(), 1, "round {round}");
+                    assert_eq!(base, commits[best[0]], "round {round}");
+                }
+                None => {
+                    silent += 1;
+                    assert!(
+                        best.len() != 1 || round % 4 != 0,
+                        "round {round}: nothing is missing and the clocks agree"
+                    );
+                }
+            }
+        }
+    }
+    assert!(found > 300 && silent > 50, "{found} found, {silent} not");
+}
+
+#[test]
+fn merged_branches_are_pruned_and_the_rest_kept() {
+    use oak_core::{Branch, Repository};
+    let temp = tempfile::TempDir::new().unwrap();
+    let repo = oak_core::SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+    let main = long_main(&repo, 20);
+    let head = main.last().unwrap();
+    repo.store_branch(&Branch::new("main".into(), None, None))
+        .unwrap();
+    repo.set_branch_head("main", head).unwrap();
+    let merged = repo
+        .get_commit_links(&main[9])
+        .unwrap()
+        .unwrap()
+        .merge_parent_hash
+        .unwrap();
+    // Merged into another branch, not into `main`.
+    let elsewhere = commit_at(&repo, "elsewhere", Some(head), None, 100);
+    commit_at(&repo, "other", Some(head), Some(&elsewhere), 101);
+    let open = commit_at(&repo, "open", Some(head), None, 102);
+    for (name, at) in [
+        ("task".to_string(), &merged),
+        ("elsewhere".to_string(), &elsewhere),
+        ("open".to_string(), &open),
+        ("empty".to_string(), head),
+    ] {
+        repo.store_branch(&Branch::new(name.clone(), None, Some("main".to_string())))
+            .unwrap();
+        repo.set_branch_head(&name, at).unwrap();
+    }
+    assert_eq!(super::prune_merged_branches(&repo).unwrap(), ["task"]);
+}
+
 use super::*;
 use oak_core::FileChange;
 use wiremock::matchers::{method, path};

@@ -1477,6 +1477,10 @@ pub enum MetadataKey {
     /// whole-snapshot check, and a pull to a newer head checks only the blobs
     /// that changed since this one. Any other head is checked in full.
     MainHydratedHead,
+    /// A commit whose every ancestor was last verified to be stored here.
+    /// Commits are never deleted, so a pull looking for missing history stops
+    /// at it. Empty once a commit turned out to be missing.
+    CompleteHistoryHead,
     /// The root tree hash whose every blob was last verified to be local
     /// (no sparse cone, nothing withheld or adjudicated lost). Blobs are never
     /// deleted, so status/commit/merge resolving that tree again skip the
@@ -1538,6 +1542,7 @@ impl MetadataKey {
             MetadataKey::MainLastObservedHead => "main_last_observed_head",
             MetadataKey::MainLastFetchIntegrityError => "main_last_fetch_integrity_error",
             MetadataKey::MainHydratedHead => "main_hydrated_head",
+            MetadataKey::CompleteHistoryHead => "complete_history_head",
             MetadataKey::HydratedTree => "hydrated_tree",
             MetadataKey::HashFormat => "hash_format",
             MetadataKey::SparsePaths => "sparse_paths",

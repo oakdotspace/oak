@@ -715,9 +715,12 @@ pub(super) async fn backfill_ancestors(
     // already has, and a fresh shallow clone reaches its whole history in a
     // handful of rounds instead of one request per commit.
     let mut seen = std::collections::HashSet::new();
+    let mut complete = CompleteHistory::load(repo)?;
     // The first root is the first parent: the main line to walk.
     let mut next_spine: Option<Hash> = roots.first().cloned().flatten();
-    let mut frontier: Vec<Hash> = roots.into_iter().flatten().collect();
+    let first_root = next_spine.clone();
+    let roots: Vec<Hash> = roots.into_iter().flatten().collect();
+    let mut frontier = roots.clone();
     let mut report = BackfillReport::default();
     let mut spine_walk = 8usize;
     // A server can refuse the walk (a view of the repo answers only for the
@@ -727,22 +730,14 @@ pub(super) async fn backfill_ancestors(
     loop {
         // Follow everything already stored locally without asking the server.
         let mut wanted: Vec<Hash> = Vec::new();
-        let mut budget_hit = false;
         while let Some(ancestor_hash) = frontier.pop() {
-            if seen.contains(ancestor_hash.as_str()) {
+            if !seen.insert(ancestor_hash.to_string()) {
                 continue;
             }
-            // Bound all unique visited rows, including locally cached history.
-            // Duplicate edges must not exhaust the budget at the boundary.
-            if seen.len() >= MAX_CHAIN_BACKFILL {
-                budget_hit = true;
-                break;
-            }
-            seen.insert(ancestor_hash.to_string());
             // A cached commit may itself be the boundary of a shallow clone.
             // Its presence proves this row, not the closure of either parent edge.
-            if let Some(commit) = repo.get_commit(&ancestor_hash)? {
-                if ends_scope(&commit) {
+            if let Some(commit) = repo.get_commit_header(&ancestor_hash)? {
+                if ends_scope(&commit) || complete.contains(repo, &commit)? {
                     continue;
                 }
                 frontier.extend(
@@ -754,11 +749,20 @@ pub(super) async fn backfill_ancestors(
             }
             wanted.push(ancestor_hash);
         }
-        if budget_hit {
-            report.incomplete = true;
-            break;
+        if complete.has_gap {
+            // It vouched for commits it shouldn't have: start over without it.
+            complete = CompleteHistory::default();
+            seen.clear();
+            frontier.clone_from(&roots);
+            continue;
         }
         if wanted.is_empty() {
+            break;
+        }
+        // Bounds what one command downloads, not the history stored here: the
+        // next one goes on from where this one stopped.
+        if report.linked >= MAX_CHAIN_BACKFILL {
+            report.incomplete = true;
             break;
         }
 
@@ -835,8 +839,16 @@ pub(super) async fn backfill_ancestors(
                 continue;
             }
             // A first-parent walk can run on into commits this repository
-            // already has; they were stored with their edges, so skip them.
-            if repo.get_commit(&ancestor_hash)?.is_some() {
+            // already has, and another command can have stored this one since
+            // it was found missing. Neither says that its parents are here.
+            if let Some(stored) = repo.get_commit_header(&ancestor_hash)? {
+                if !ends_scope(&stored) {
+                    frontier.extend(
+                        [stored.parent_hash, stored.merge_parent_hash]
+                            .into_iter()
+                            .flatten(),
+                    );
+                }
                 continue;
             }
             seen.insert(entry.hash.clone());
@@ -868,7 +880,93 @@ pub(super) async fn backfill_ancestors(
         }
     }
 
+    if report.incomplete {
+        forget_complete_history(repo);
+    } else if scope == BackfillScope::Everything {
+        CompleteHistory::record(repo, first_root.as_ref());
+    }
     Ok(report)
+}
+
+/// The history behind the commit recorded in
+/// [`MetadataKey::CompleteHistoryHead`], all of it stored here. Commits are
+/// never deleted, so a walk looking for missing ones can stop where it meets
+/// this, instead of following the whole history again on every pull. Whoever
+/// finds a commit missing calls [`forget_complete_history`], so that the next
+/// pull looks everywhere.
+#[derive(Default)]
+struct CompleteHistory {
+    /// Known to be in it; grows as [`Self::contains`] is asked about older
+    /// commits.
+    seen: std::collections::HashSet<Hash>,
+    /// Commits whose parents aren't in `seen` yet, newest first.
+    queue: std::collections::BinaryHeap<(chrono::DateTime<chrono::Utc>, Hash)>,
+    /// A commit in it turned out to be missing: no answer so far counts.
+    has_gap: bool,
+}
+
+/// Make the next pull follow the whole history: a commit is missing.
+pub(crate) fn forget_complete_history(repo: &dyn Repository) {
+    let recorded = repo.get_metadata(MetadataKey::CompleteHistoryHead);
+    if recorded.is_ok_and(|head| head.is_some_and(|head| !head.is_empty())) {
+        let _ = repo.set_metadata(MetadataKey::CompleteHistoryHead, "");
+    }
+}
+
+impl CompleteHistory {
+    fn load(repo: &dyn Repository) -> Result<Self> {
+        let mut history = Self::default();
+        let recorded = repo.get_metadata(MetadataKey::CompleteHistoryHead)?;
+        if let Some(head) = recorded.filter(|head| !head.is_empty()) {
+            history.reach(repo, Hash(head))?;
+        }
+        Ok(history)
+    }
+
+    /// Whether `commit` is in it. A "no" can be wrong when a commit is older
+    /// than its parents; the caller then walks further than it had to.
+    fn contains(&mut self, repo: &dyn Repository, commit: &Commit) -> Result<bool> {
+        while self
+            .queue
+            .peek()
+            .is_some_and(|(at, _)| *at >= commit.timestamp)
+        {
+            let Some((_, hash)) = self.queue.pop() else {
+                break;
+            };
+            if let Some(links) = repo.get_commit_links(&hash)? {
+                for parent in [links.parent_hash, links.merge_parent_hash]
+                    .into_iter()
+                    .flatten()
+                {
+                    self.reach(repo, parent)?;
+                }
+            }
+        }
+        Ok(self.seen.contains(&commit.hash))
+    }
+
+    fn reach(&mut self, repo: &dyn Repository, hash: Hash) -> Result<()> {
+        if self.seen.contains(&hash) {
+            return Ok(());
+        }
+        if let Some(commit) = repo.get_commit_header(&hash)? {
+            self.queue.push((commit.timestamp, hash.clone()));
+            self.seen.insert(hash);
+        } else {
+            self.has_gap = true;
+            forget_complete_history(repo);
+        }
+        Ok(())
+    }
+
+    /// Record that everything behind `head` is stored. Not being able to only
+    /// means the next walk is longer.
+    fn record(repo: &dyn Repository, head: Option<&Hash>) {
+        if let Some(head) = head {
+            let _ = repo.set_metadata(MetadataKey::CompleteHistoryHead, head.as_str());
+        }
+    }
 }
 
 /// One `commits/info` round for the ancestor backfill: metadata only for
@@ -1145,24 +1243,21 @@ pub(super) fn local_ancestry_has_missing_edges(
     repo: &dyn Repository,
     roots: impl IntoIterator<Item = Option<Hash>>,
 ) -> Result<bool> {
-    const MAX_LOCAL_ANCESTRY_WALK: usize = 100_000;
-    let mut queue = std::collections::VecDeque::new();
-    for root in roots.into_iter().flatten() {
-        queue.push_back(root);
-    }
+    let mut queue: std::collections::VecDeque<Hash> = roots.into_iter().flatten().collect();
+    let first_root = queue.front().cloned();
+    let mut complete = CompleteHistory::load(repo)?;
     let mut seen = std::collections::HashSet::new();
-    let mut walked = 0usize;
     while let Some(hash) = queue.pop_front() {
         if !seen.insert(hash.to_string()) {
             continue;
         }
-        if walked >= MAX_LOCAL_ANCESTRY_WALK {
-            return Ok(true);
-        }
-        walked += 1;
-        let Some(commit) = repo.get_commit(&hash)? else {
+        let Some(commit) = repo.get_commit_header(&hash)? else {
+            forget_complete_history(repo);
             return Ok(true);
         };
+        if complete.contains(repo, &commit)? {
+            continue;
+        }
         if let Some(parent) = commit.parent_hash {
             queue.push_back(parent);
         }
@@ -1170,6 +1265,10 @@ pub(super) fn local_ancestry_has_missing_edges(
             queue.push_back(merge_parent);
         }
     }
+    if complete.has_gap {
+        return Ok(true);
+    }
+    CompleteHistory::record(repo, first_root.as_ref());
     Ok(false)
 }
 
@@ -1227,29 +1326,28 @@ pub(crate) fn reconcile_synthetic_main(
     repo: &dyn Repository,
     canonical: &Hash,
 ) -> Result<Vec<String>> {
-    let Some(canon) = repo.get_commit(canonical)? else {
+    let Some(canon) = repo.get_commit_links(canonical)? else {
         return Ok(Vec::new());
     };
-    let synthetic: std::collections::HashSet<String> = repo
-        .get_commits_for_branch(oak_core::DEFAULT_BRANCH)?
-        .into_iter()
-        .filter(|c| c.hash != *canonical && c.manifest_hash == canon.manifest_hash)
-        .map(|c| c.hash.0)
-        .collect();
-    if synthetic.is_empty() {
-        return Ok(Vec::new());
-    }
+    // Only the heads are looked up: `main` is as long as the history.
+    let synthetic = |head: &Hash| -> Result<bool> {
+        Ok(head != canonical
+            && repo.get_commit_links(head)?.is_some_and(|commit| {
+                commit.branch_name == oak_core::DEFAULT_BRANCH
+                    && commit.manifest_hash == canon.manifest_hash
+            }))
+    };
     let mut repointed = Vec::new();
     for br in repo.list_branches()? {
         if let Some(head) = repo.get_branch_head(&br.name)? {
-            if synthetic.contains(head.as_str()) {
+            if synthetic(&head)? {
                 repo.set_branch_head(&br.name, canonical)?;
                 repointed.push(br.name);
             }
         }
     }
     if let Some(h) = repo.get_head()? {
-        if synthetic.contains(h.as_str()) {
+        if synthetic(&h)? {
             repo.set_head(canonical)?;
         }
     }

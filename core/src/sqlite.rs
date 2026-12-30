@@ -4023,24 +4023,23 @@ impl Repository for SqliteRepository {
         }
     }
 
-    fn get_all_commits(&self) -> Result<Vec<Commit>> {
+    fn get_all_commit_hashes(&self) -> Result<Vec<Hash>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
             .prepare("SELECT hash FROM commits ORDER BY timestamp ASC")
             .map_err(|e| OakError::Database(e.to_string()))?;
-
-        let hashes: Vec<String> = stmt
-            .query_map([], |row| row.get(0))
+        let hashes = stmt
+            .query_map([], |row| row.get(0).map(Hash))
             .map_err(|e| OakError::Database(e.to_string()))?
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|e| OakError::Database(e.to_string()))?;
+        Ok(hashes)
+    }
 
-        drop(stmt);
-        drop(conn);
-
+    fn get_all_commits(&self) -> Result<Vec<Commit>> {
         let mut commits = Vec::new();
-        for hash in hashes {
-            if let Some(edit) = self.get_commit(&Hash(hash))? {
+        for hash in self.get_all_commit_hashes()? {
+            if let Some(edit) = self.get_commit(&hash)? {
                 commits.push(edit);
             }
         }

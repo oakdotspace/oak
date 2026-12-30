@@ -68,26 +68,27 @@ impl ReparentPlan {
     }
 }
 
-/// Walk `from`'s local ancestry (parent + merge-parent edges) looking for
-/// `target`. Bounded; missing rows just end their chain.
+/// Whether `from`'s local ancestry (parent + merge-parent edges) holds
+/// `target`. Missing rows just end their chain.
 pub(crate) fn local_history_contains(
     repo: &dyn Repository,
     from: &Hash,
     target: &Hash,
 ) -> Result<bool> {
-    const MAX_WALK: usize = 100_000;
+    // An ancestor is its own merge base with `from`.
+    if let Some(base) = merge::single_merge_base(repo, from, target)? {
+        return Ok(base == *target);
+    }
     let mut queue = std::collections::VecDeque::from([from.clone()]);
     let mut seen = std::collections::HashSet::new();
-    let mut walked = 0usize;
     while let Some(hash) = queue.pop_front() {
-        if walked >= MAX_WALK || !seen.insert(hash.0.clone()) {
+        if !seen.insert(hash.0.clone()) {
             continue;
         }
-        walked += 1;
         if &hash == target {
             return Ok(true);
         }
-        if let Some(commit) = repo.get_commit(&hash)? {
+        if let Some(commit) = repo.get_commit_links(&hash)? {
             if let Some(p) = commit.parent_hash {
                 queue.push_back(p);
             }
@@ -288,7 +289,7 @@ async fn remote_head_contains_tip(
         if !seen.insert(hash.0.clone()) {
             continue;
         }
-        if let Some(commit) = repo.get_commit(&hash)? {
+        if let Some(commit) = repo.get_commit_links(&hash)? {
             queue.extend(
                 [commit.parent_hash, commit.merge_parent_hash]
                     .into_iter()

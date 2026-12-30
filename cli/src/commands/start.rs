@@ -149,6 +149,7 @@ pub(crate) async fn remote_branch_exists(repo: &dyn Repository, name: &str) -> b
 /// A name checked out in another worktree of this repository counts as
 /// taken even when it exists only there.
 pub(crate) async fn dedupe(repo: &dyn Repository, here: &Path, base: &str) -> Result<String> {
+    let elsewhere = super::worktree::branches_checked_out_elsewhere(repo, here);
     for n in 1..100 {
         let candidate = if n == 1 {
             base.to_string()
@@ -156,7 +157,7 @@ pub(crate) async fn dedupe(repo: &dyn Repository, here: &Path, base: &str) -> Re
             format!("{base}-{n}")
         };
         if repo.get_branch(&candidate)?.is_none()
-            && super::worktree::checked_out_elsewhere(repo, here, &candidate).is_none()
+            && !elsewhere.contains(&candidate)
             && !remote_branch_exists(repo, &candidate).await
         {
             return Ok(candidate);

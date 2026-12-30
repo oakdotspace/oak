@@ -951,29 +951,29 @@ impl LocalHeadRelation {
     }
 }
 
-/// Bound on commits walked when proving ancestry between two heads.
-const HEAD_ANCESTRY_WALK_LIMIT: usize = 100_000;
-
 /// Distance from `descendant` back to `ancestor` along any parent edge, or
-/// `None` when `ancestor` is not reachable within the walk bound.
+/// `None` when `ancestor` is not reachable.
 pub(crate) fn ancestry_distance(
     repo: &SqliteRepository,
     descendant: &Hash,
     ancestor: &Hash,
 ) -> Option<usize> {
+    // Without this a "no" reads the whole history.
+    if let Ok(Some(base)) = crate::commands::merge::single_merge_base(repo, descendant, ancestor) {
+        if base != *ancestor {
+            return None;
+        }
+    }
     let mut seen = std::collections::HashSet::new();
     let mut queue = std::collections::VecDeque::from([(descendant.clone(), 0usize)]);
     while let Some((hash, depth)) = queue.pop_front() {
         if &hash == ancestor {
             return Some(depth);
         }
-        if !seen.insert(hash.clone()) || seen.len() > HEAD_ANCESTRY_WALK_LIMIT {
-            if seen.len() > HEAD_ANCESTRY_WALK_LIMIT {
-                return None;
-            }
+        if !seen.insert(hash.clone()) {
             continue;
         }
-        let Ok(Some(commit)) = repo.get_commit(&hash) else {
+        let Ok(Some(commit)) = repo.get_commit_links(&hash) else {
             continue;
         };
         for parent in [commit.parent_hash, commit.merge_parent_hash]

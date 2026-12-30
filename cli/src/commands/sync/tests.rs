@@ -3830,3 +3830,257 @@ fn complete_reparent_publishes_ref_only_after_materialization() {
     );
     assert_eq!(repo.get_head().unwrap(), Some(old_tip));
 }
+
+/// A pull at a long history follows it only down to what an earlier one
+/// already followed to the start.
+#[test]
+fn looking_for_missing_history_stops_at_what_is_known_to_be_complete() {
+    use super::parent_fetch::local_ancestry_has_missing_edges;
+    let commit = |parent: Option<&Hash>, merged: Option<&Hash>, minute: i64| {
+        oak_core::Commit::with_timestamp(
+            "main".into(),
+            parent.cloned(),
+            merged.cloned(),
+            oak_core::Tree::empty_hash(),
+            "test".into(),
+            None,
+            vec![],
+            chrono::DateTime::UNIX_EPOCH + chrono::Duration::minutes(minute),
+        )
+        .unwrap()
+    };
+    let temp = TempDir::new().unwrap();
+    let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+    let absent = commit(None, None, 0);
+    let mut line = vec![commit(Some(&absent.hash), None, 1)];
+    for minute in 2..10 {
+        line.push(commit(line.last().map(|c| &c.hash), None, minute));
+    }
+    // Merges a branch that started before the last commit known complete.
+    let task = commit(Some(&line[4].hash), None, 20);
+    let head = commit(line.last().map(|c| &c.hash), Some(&task.hash), 21);
+    for commit in line.iter().chain([&task, &head]) {
+        repo.store_commit(commit).unwrap();
+    }
+    let missing = |root: &Hash| local_ancestry_has_missing_edges(&repo, [Some(root.clone())]);
+    assert!(missing(&head.hash).unwrap());
+    assert_eq!(
+        repo.get_metadata(MetadataKey::CompleteHistoryHead).unwrap(),
+        None
+    );
+
+    // As if an earlier walk had found everything: this one can't tell that
+    // the first commit is gone, since it no longer goes there.
+    repo.set_metadata(
+        MetadataKey::CompleteHistoryHead,
+        line.last().unwrap().hash.as_str(),
+    )
+    .unwrap();
+    assert!(!missing(&head.hash).unwrap());
+    assert_eq!(
+        repo.get_metadata(MetadataKey::CompleteHistoryHead)
+            .unwrap()
+            .as_deref(),
+        Some(head.hash.as_str())
+    );
+
+    // A gap that isn't behind it is still found.
+    let gap = commit(Some(&head.hash), Some(&Hash("ab".repeat(32))), 22);
+    repo.store_commit(&gap).unwrap();
+    assert!(missing(&gap.hash).unwrap());
+}
+
+/// A `commits/info` server that answers `honest`ly, after another command
+/// stored the commits asked for in `db`, or fails from request `fails_at` on.
+struct MeddlingCommitInfo {
+    honest: HonestCommitInfo,
+    db: Option<std::path::PathBuf>,
+    fails_at: usize,
+    requests: std::sync::atomic::AtomicUsize,
+}
+
+impl wiremock::Respond for MeddlingCommitInfo {
+    fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+        let earlier = self
+            .requests
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if earlier >= self.fails_at {
+            return ResponseTemplate::new(503);
+        }
+        if let Some(db) = &self.db {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            let other = SqliteRepository::open(db).unwrap();
+            for hash in body["hashes"].as_array().unwrap() {
+                let commit = &self.honest.commits[hash.as_str().unwrap()];
+                other.store_commit(commit).unwrap();
+            }
+        }
+        self.honest.respond(request)
+    }
+}
+
+async fn backfill_from(repo: &SqliteRepository, server: &MockServer, root: &Hash) -> Result<bool> {
+    backfill_parent_ancestor_chain(
+        repo,
+        &crate::http::api_client(),
+        &server.uri(),
+        "oak",
+        "oak",
+        vec![Some(root.clone())],
+        None,
+    )
+    .await
+    .map(|report| !report.incomplete)
+}
+
+fn honest(commits: &[Commit]) -> HonestCommitInfo {
+    HonestCommitInfo {
+        commits: commits
+            .iter()
+            .map(|commit| (commit.hash.to_string(), commit.clone()))
+            .collect(),
+        refuse_walk: true,
+    }
+}
+
+fn complete_history_head(repo: &SqliteRepository) -> Option<String> {
+    repo.get_metadata(MetadataKey::CompleteHistoryHead)
+        .unwrap()
+        .filter(|head| !head.is_empty())
+}
+
+/// Another command stores a commit between this one finding it missing and
+/// the answer arriving, and stops there. Its parents are still looked for.
+#[tokio::test(flavor = "current_thread")]
+async fn a_commit_stored_meanwhile_still_has_its_parents_fetched() {
+    let temp = TempDir::new().unwrap();
+    let server = MockServer::start().await;
+    let repo = open_linked_repo(&temp, &server.uri());
+    let main = main_chain(None, &Manifest::empty().hash, 6, "remote");
+    let head = &main.last().unwrap().hash;
+    Mock::given(method("POST"))
+        .and(urlpath("/api/oak/oak/commits/info"))
+        .respond_with(MeddlingCommitInfo {
+            honest: honest(&main),
+            db: Some(temp.path().join("oak.db")),
+            fails_at: usize::MAX,
+            requests: Default::default(),
+        })
+        .mount(&server)
+        .await;
+    assert!(backfill_from(&repo, &server, head).await.unwrap());
+    for commit in &main {
+        assert!(repo.has_commit(&commit.hash).unwrap());
+    }
+    assert_eq!(complete_history_head(&repo), Some(head.to_string()));
+}
+
+/// A backfill that stops part-way doesn't claim the history is complete, and
+/// the next one goes on from there.
+#[tokio::test(flavor = "current_thread")]
+async fn an_interrupted_backfill_is_finished_by_the_next_one() {
+    let temp = TempDir::new().unwrap();
+    let server = MockServer::start().await;
+    let repo = open_linked_repo(&temp, &server.uri());
+    let main = main_chain(None, &Manifest::empty().hash, 6, "remote");
+    let head = &main.last().unwrap().hash;
+    let failing = Mock::given(method("POST"))
+        .and(urlpath("/api/oak/oak/commits/info"))
+        .respond_with(MeddlingCommitInfo {
+            honest: honest(&main),
+            db: None,
+            // A refused walk and the request in its place, then one by hash.
+            fails_at: 3,
+            requests: Default::default(),
+        })
+        .mount_as_scoped(&server)
+        .await;
+    assert!(backfill_from(&repo, &server, head).await.is_err());
+    drop(failing);
+    assert!(repo.has_commit(head).unwrap());
+    assert!(!repo.has_commit(&main[0].hash).unwrap());
+    assert_eq!(complete_history_head(&repo), None);
+
+    Mock::given(method("POST"))
+        .and(urlpath("/api/oak/oak/commits/info"))
+        .respond_with(honest(&main))
+        .mount(&server)
+        .await;
+    assert!(backfill_from(&repo, &server, head).await.unwrap());
+    assert!(repo.has_commit(&main[0].hash).unwrap());
+    assert_eq!(complete_history_head(&repo), Some(head.to_string()));
+}
+
+/// History recorded as complete over a gap doesn't stay that way: whoever
+/// meets the gap clears the record, and the next pull fills it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_gap_in_history_recorded_as_complete_is_repaired() {
+    use super::parent_fetch::local_ancestry_has_missing_edges;
+    let temp = TempDir::new().unwrap();
+    let server = MockServer::start().await;
+    let repo = open_linked_repo(&temp, &server.uri());
+    // A minute apart: the record is followed back only as far as is asked.
+    let mut main: Vec<Commit> = Vec::new();
+    for minute in 0..6 {
+        let commit = Commit::with_timestamp(
+            "main".into(),
+            main.last().map(|commit| commit.hash.clone()),
+            None,
+            Manifest::empty().hash,
+            "tester".into(),
+            None,
+            Vec::new(),
+            chrono::DateTime::from_timestamp(1_700_000_000 + 60 * minute, 0).unwrap(),
+        )
+        .unwrap();
+        main.push(commit);
+    }
+    let head = &main.last().unwrap().hash;
+    for commit in main.iter().filter(|commit| commit.hash != main[2].hash) {
+        repo.store_commit(commit).unwrap();
+    }
+    let record = || {
+        repo.set_metadata(MetadataKey::CompleteHistoryHead, head.as_str())
+            .unwrap()
+    };
+    record();
+    assert!(!local_ancestry_has_missing_edges(&repo, [Some(head.clone())]).unwrap());
+    // What `oak status` and a merge read when there is no quick answer.
+    crate::commands::merge::certify_common_ancestor(&repo, head, &Hash("ab".repeat(32))).unwrap();
+    assert_eq!(complete_history_head(&repo), None);
+    assert!(local_ancestry_has_missing_edges(&repo, [Some(head.clone())]).unwrap());
+
+    // A pull that needs an old commit finds the gap on the way to it.
+    record();
+    let old = Commit::with_timestamp(
+        "topic".into(),
+        Some(main[0].hash.clone()),
+        None,
+        Manifest::empty().hash,
+        "tester".into(),
+        None,
+        Vec::new(),
+        main[0].timestamp - chrono::Duration::minutes(1),
+    )
+    .unwrap();
+    repo.store_commit(&old).unwrap();
+    Mock::given(method("POST"))
+        .and(urlpath("/api/oak/oak/commits/info"))
+        .respond_with(honest(&main))
+        .mount(&server)
+        .await;
+    let complete = backfill_parent_ancestor_chain(
+        &repo,
+        &crate::http::api_client(),
+        &server.uri(),
+        "oak",
+        "oak",
+        vec![Some(head.clone()), Some(old.hash.clone())],
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(!complete.incomplete);
+    assert!(repo.has_commit(&main[2].hash).unwrap());
+    assert_eq!(complete_history_head(&repo), Some(head.to_string()));
+}

@@ -25,8 +25,9 @@ pub(crate) use history_repair::{
 pub(crate) use parent_fetch::{
     ask_remote_head_ahead, entries_from_trees, fetch_parent_from_server,
     fetch_parent_from_server_with_remote, fetch_parent_from_server_with_remote_quiet,
-    fetch_parent_with_bounds, forget_remote_head, parent_fetch_integrity_error,
-    record_parent_integrity_failure_if_any, AncestryNeed, FetchBounds,
+    fetch_parent_with_bounds, forget_complete_history, forget_remote_head,
+    parent_fetch_integrity_error, record_parent_integrity_failure_if_any, AncestryNeed,
+    FetchBounds,
 };
 #[cfg(test)]
 use parent_fetch::{

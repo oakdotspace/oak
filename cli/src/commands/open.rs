@@ -137,7 +137,7 @@ fn branch_is_viewable(repo: &SqliteRepository, branch: &str) -> bool {
         // Unknown branch / lookup error: don't deep-link.
         _ => return false,
     }
-    matches!(repo.get_commits_for_branch(branch), Ok(commits) if !commits.is_empty())
+    matches!(repo.count_commits_for_branch(branch), Ok(count) if count > 0)
 }
 
 #[cfg(test)]

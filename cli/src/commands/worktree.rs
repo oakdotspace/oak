@@ -419,6 +419,31 @@ pub(crate) fn checked_out_elsewhere(
     holder_of(&registry, &identity, &here, branch)
 }
 
+/// Every branch [`checked_out_elsewhere`] would find, for a caller with many
+/// to ask about: each checkout is opened once.
+pub(crate) fn branches_checked_out_elsewhere(
+    repo: &dyn Repository,
+    here: &Path,
+) -> std::collections::HashSet<String> {
+    let registry = load_registry();
+    if registry.checkouts.is_empty() && registry.unfinished.is_empty() {
+        return Default::default();
+    }
+    let here = canonical(here);
+    let identity = identity_for(&registry, repo, &here);
+    let unfinished = registry
+        .unfinished
+        .iter()
+        .filter(|entry| entry.repo == identity && entry.path != here && entry.exists())
+        .map(|entry| entry.branch.clone());
+    let checked_out = registry
+        .checkouts
+        .iter()
+        .filter(|entry| entry.repo == identity && entry.path != here)
+        .filter_map(|entry| checked_out_branch(&entry.path));
+    unfinished.chain(checked_out).collect()
+}
+
 /// The checkout of `identity` (other than `here`) that has `branch`, or is
 /// being made for it.
 fn holder_of(registry: &Registry, identity: &str, here: &Path, branch: &str) -> Option<PathBuf> {

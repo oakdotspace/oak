@@ -17,7 +17,7 @@ pub enum HashKind {
 /// A content hash. SQLite/Postgres backends produce BLAKE3; git object ids
 /// (SHA-1, or SHA-256 in repos using the sha256 object format) are also
 /// recognized.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Hash(pub String);
 
 impl Hash {

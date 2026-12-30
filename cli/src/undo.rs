@@ -444,9 +444,11 @@ pub(crate) fn store(
         undo_to,
     };
     let json = serde_json::to_vec(&save).map_err(|e| OakError::Io(e.into()))?;
+    let added = copied + json.len() as u64;
     crate::atomic_file::write_atomic_private_ordered(&record_path(oak_dir, id), json)?;
 
-    if copied >= LARGE_SAVE || id % 16 == 0 || ids.len() >= KEEP_SAVES {
+    // Cleaning up reads every record, so not after each save.
+    if added >= LARGE_SAVE || id % 16 == 0 {
         // Only disk space is at stake.
         let _ = clean_up(lock);
     }
@@ -586,9 +588,12 @@ fn clean_up_to(
                 _ => None,
             })
             .collect();
+        // The record too: it lists every changed file.
         let size = new
             .iter()
-            .filter_map(|name| fs::metadata(stored_path(oak_dir, name)).ok())
+            .map(|name| stored_path(oak_dir, name))
+            .chain([record_path(oak_dir, id)])
+            .filter_map(|path| fs::metadata(path).ok())
             .map(|md| md.len())
             .sum::<u64>();
         // Older saves than the first one dropped go too.
@@ -777,8 +782,9 @@ mod tests {
         assert_eq!(ids(&oak_dir).unwrap(), [4, 3, 2]);
         assert_eq!(stored_files(&oak_dir), 3);
 
-        // "version N" is nine bytes: two fit.
-        clean_up_to(&lock, Utc::now(), KEEP_SAVES, 18).unwrap();
+        // A save is its file and its record: two fit.
+        let size = 9 + fs::metadata(record_path(&oak_dir, 4)).unwrap().len();
+        clean_up_to(&lock, Utc::now(), KEEP_SAVES, 2 * size + size / 2).unwrap();
         assert_eq!(ids(&oak_dir).unwrap(), [4, 3]);
 
         // However old or large, the newest stays.
@@ -796,6 +802,24 @@ mod tests {
             .unwrap()
             .is_some());
         assert!(store(&lock, &root, first, "test", None).unwrap().is_none());
+    }
+
+    #[test]
+    fn cleaning_up_waits_for_a_round_of_saves_however_many_there_are() {
+        let (_dir, lock, root) = fixture();
+        let oak_dir = lock.oak_dir().to_path_buf();
+        fs::create_dir_all(dir(&oak_dir)).unwrap();
+        for id in 1..=KEEP_SAVES as u64 {
+            fs::write(record_path(&oak_dir, id), "not a record").unwrap();
+        }
+        let first = state(&root, "a.txt", "one");
+        store(&lock, &root, first, "test", None).unwrap().unwrap();
+        assert_eq!(ids(&oak_dir).unwrap().len(), KEEP_SAVES + 1);
+        for n in KEEP_SAVES + 2..=KEEP_SAVES + 8 {
+            let next = state(&root, "a.txt", &format!("version {n}"));
+            store(&lock, &root, next, "test", None).unwrap().unwrap();
+        }
+        assert_eq!(ids(&oak_dir).unwrap().len(), 8, "save 208 cleaned up");
     }
 
     #[test]

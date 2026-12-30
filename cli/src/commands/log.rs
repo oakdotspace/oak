@@ -129,13 +129,14 @@ pub fn run(
             walk.commits
         }
         None => {
-            let mut all = repo.get_all_commits()?;
-            all.reverse();
             let mut kept = Vec::new();
-            for mut commit in all {
+            for hash in repo.get_all_commit_hashes()?.into_iter().rev() {
                 if cap.is_some_and(|cap| kept.len() >= cap) {
                     break;
                 }
+                let Some(mut commit) = repo.get_commit(&hash)? else {
+                    continue;
+                };
                 if keep(&mut commit)? {
                     kept.push(commit);
                 }
@@ -297,13 +298,14 @@ pub fn run_json(
             walk.commits
         }
         None => {
-            let mut all = repo.get_all_commits()?;
-            all.reverse();
             let mut kept = Vec::new();
-            for mut commit in all {
+            for hash in repo.get_all_commit_hashes()?.into_iter().rev() {
                 if limit.is_some_and(|cap| kept.len() >= cap) {
                     break;
                 }
+                let Some(mut commit) = repo.get_commit(&hash)? else {
+                    continue;
+                };
                 if keep(&mut commit)? {
                     kept.push(commit);
                 }

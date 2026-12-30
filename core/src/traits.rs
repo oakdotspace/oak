@@ -798,6 +798,11 @@ pub trait Repository: Send + Sync {
     fn get_commits_for_branch(&self, branch_name: &str) -> Result<Vec<Commit>>;
     fn get_commits_since(&self, branch_name: &str, since: Option<&Hash>) -> Result<Vec<Commit>>;
     fn get_all_commits(&self) -> Result<Vec<Commit>>;
+    /// The hashes [`Self::get_all_commits`] reads, in the same order.
+    fn get_all_commit_hashes(&self) -> Result<Vec<Hash>> {
+        let commits = self.get_all_commits()?;
+        Ok(commits.into_iter().map(|commit| commit.hash).collect())
+    }
 
     /// Repair the commit row stored under `verified.hash` when its stored
     /// fields don't reproduce that hash. `store_commit` keeps the first row it
