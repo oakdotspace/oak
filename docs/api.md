@@ -58,7 +58,7 @@ When the server can't read its storage it answers with a 5xx, never with an empt
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/{owner}/{name}/events` | What happened to its branches (`branch.created`, `push`, `merge`), oldest first. Without `?after=`, the newest `?limit=` (50, at most 200); with it, what came after. `next` is the `after` to go on from, and nothing appears behind it. |
+| `GET` | `/{owner}/{name}/events` | What happened to its branches (`branch.created`, `push`, `merge`), oldest first. Without `?after=`, the newest `?limit=` (50, at most 200); with it, what came after. `next` is the `after` to go on from, and nothing appears behind it. Where the public sees a repo up to a mark, a later answer also has what the mark has shown since. |
 | `GET` | `/{owner}/{name}/branches` | Open branches, with descriptions, heads, and status, most recently active first. `?status=closed` or `all` for others, `?name=` for one, `?ready=true` for the ready ones. Up to 1,000 at a time (`?limit=` for fewer); pass `next_cursor` as `?after=` for more. |
 | `POST` | `/{owner}/{name}/branches` | Create one: `{"name", "description"?, "parent_branch"?}`. For an open branch that already exists, sets its description. |
 | `GET` | `/{owner}/{name}/branches/{branch}` | One branch. Add `?record_read=1` to record that you've read it; the response includes who else has. |
