@@ -1,6 +1,6 @@
 use rusqlite::{params, Connection, OptionalExtension};
 pub mod file_inspect;
-pub(crate) mod large_blobs;
+mod large_blobs;
 #[cfg(test)]
 mod upgrade_tests;
 use std::collections::{HashMap, HashSet};
@@ -95,7 +95,7 @@ const MIGRATION_0011_SERVE_MAPPING_PROOFS: &str =
 
 /// SQLite-backed repository for local storage
 pub struct SqliteRepository {
-    pub(crate) conn: Mutex<Connection>,
+    conn: Mutex<Connection>,
     /// For reading objects while `conn` is busy on another thread.
     readers: ReaderPool,
     /// Whole-tree flattens served through this handle
@@ -393,10 +393,6 @@ fn encode_blob(content: &[u8]) -> Result<(std::borrow::Cow<'_, [u8]>, i64)> {
     }
 }
 
-pub(crate) fn encode_blob_bytes(content: &[u8]) -> Result<(std::borrow::Cow<'_, [u8]>, i64)> {
-    encode_blob(content)
-}
-
 /// The time a file made in `dir` now gets, by making one.
 fn file_clock(dir: &Path) -> Option<i64> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -444,10 +440,6 @@ fn decode_blob(content: Vec<u8>, codec: i64) -> Result<Vec<u8>> {
     } else {
         Ok(content)
     }
-}
-
-pub(crate) fn decode_blob_bytes(content: Vec<u8>, codec: i64) -> Result<Vec<u8>> {
-    decode_blob(content, codec)
 }
 
 /// Read the repository's configured content-addressing [`HashFormat`].

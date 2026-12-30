@@ -30,8 +30,6 @@ pub mod view;
 #[cfg(feature = "local-repo")]
 pub mod blame;
 #[cfg(feature = "local-repo")]
-pub mod hash_migration;
-#[cfg(feature = "local-repo")]
 pub mod sqlite;
 #[cfg(feature = "local-repo")]
 pub mod traits;

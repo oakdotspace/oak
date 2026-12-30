@@ -14,11 +14,11 @@ use crate::chunking::stream_chunk_content;
 use crate::{ChunkInfo, Hash, OakError, Repository, Result, LARGE_FILE_THRESHOLD};
 
 /// `blobs.codec` of a file stored as chunks.
-pub(crate) const CODEC_CHUNKS: i64 = 2;
+pub(super) const CODEC_CHUNKS: i64 = 2;
 /// What `blobs.content` holds for one. It is text, so a version of Oak that
 /// had the repository open during the upgrade fails to read it as content
 /// rather than taking it for the file.
-pub(crate) const CHUNKED_CONTENT: &str = "chunks";
+const CHUNKED_CONTENT: &str = "chunks";
 
 /// Chunks compressed and stored together: about 16 MiB, at most 64.
 const BATCH_CHUNKS: usize = 16;
