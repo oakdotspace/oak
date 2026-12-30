@@ -86,14 +86,10 @@ pub(crate) fn download_client(concurrency: usize) -> reqwest::Client {
 /// keep their own cache-fronted GET while the many tiny self-chunk blobs batch.
 pub(crate) const SMALL_CHUNK_THRESHOLD: u64 = 256 * 1024;
 
-/// Chunks per batch-download request. Each cold chunk costs the Worker one R2
-/// `BUCKET.get`, which counts against Cloudflare's per-invocation subrequest
-/// limit (50 on the Workers free tier). At 64 the Worker exhausted its budget
-/// mid-batch and silently dropped the overflow ("Too many subrequests by single
-/// Worker invocation"), so a clone lost ~25% of every batch to the slow
-/// per-chunk recovery path. Stay comfortably under the 50 cap (and the Worker's
-/// `MAX_BATCH`) so a full batch fits one invocation; bump this up if the Worker
-/// moves to the paid tier (1000-subrequest budget).
+/// Chunks per batch-download request. The CDN reads each cold
+/// chunk from storage and caps how many it reads per request; past the cap it
+/// drops the rest of the batch, and those fall to the slow per-chunk recovery
+/// path. Stay comfortably under that cap (50).
 pub(crate) const BATCH_DOWNLOAD_SIZE: usize = 40;
 
 /// Batches of small chunks in flight at once (or fewer, when
@@ -230,8 +226,7 @@ pub(crate) fn decode_chunk_batch(body: &[u8]) -> Result<ChunkBatch> {
 
 /// Fetch one chunk's raw (possibly zstd-compressed) bytes from its single-chunk
 /// CDN GET URL, retrying a few times on transient failure. This is the fallback
-/// path when a bulk batch request fails (e.g. the CDN Worker returns a 5xx /
-/// Cloudflare error code 1101): rather than aborting the whole pull, each chunk
+/// path when a bulk batch request fails (e.g. the CDN returns a 5xx): rather than aborting the whole pull, each chunk
 /// in the failed batch is fetched individually, which the Worker serves one R2
 /// read at a time. Returns the raw bytes; the caller `chunk_decode`s them.
 async fn fetch_chunk_via_url(client: &reqwest::Client, url: &str) -> Result<Vec<u8>> {
@@ -746,8 +741,7 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
                 continue;
             }
             return Err(OakError::Server(format!(
-                "Server returned blob {} with no chunk refs, so its bytes are unreachable. \
-                 The server may need to run migrate-blobs-to-r2.",
+                "The server listed blob {} without saying where its content is, so it can't be downloaded.",
                 blob_data.hash
             )));
         }
@@ -986,7 +980,7 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
 
                         if !chunk_resp.status().is_success() {
                             return Err(OakError::Server(format!(
-                                "Failed to download chunk from R2: {}",
+                                "Failed to download file content: {}",
                                 crate::http::error_text(chunk_resp).await
                             )));
                         }
@@ -1103,8 +1097,7 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
                             // read inside the Worker, and a read that throws or
                             // transiently fails is silently omitted from the framed
                             // body (the Worker tolerates it by design). A whole-batch
-                            // failure (e.g. the CDN Worker threw — Cloudflare error
-                            // 1101) yields no chunks at all. Either way, recover every
+                            // failure (e.g. a 5xx from the CDN) yields no chunks at all. Either way, recover every
                             // hash the batch didn't return via its own cache-fronted
                             // single-chunk GET — the same path the Worker serves one
                             // R2 read at a time. Without this, omitted chunks slip
@@ -1330,6 +1323,10 @@ pub(crate) struct VerifiedBlob {
     pub(crate) repaired: bool,
 }
 
+/// The most a skew repair in [`verify_blob_content`] inflates a blob to, so a
+/// small hostile zstd frame can't exhaust memory before its hash is checked.
+const MAX_REPAIRED_BLOB_BYTES: usize = 2 * 1024 * 1024 * 1024;
+
 /// Gate every downloaded blob on `hash(content) == expected` before it is
 /// stored. Without this, a server bug ships bytes that get written to the
 /// local blob store under a hash they don't match — and from there straight
@@ -1345,10 +1342,6 @@ pub(crate) struct VerifiedBlob {
 /// the true content. `chunk_decode` does exactly that probe (decompress,
 /// check the hash, pass through unchanged otherwise). Anything else is
 /// corruption and gets a hard error rather than a silent store.
-/// The most a skew repair in [`verify_blob_content`] inflates a blob to, so a
-/// small hostile zstd frame can't exhaust memory before its hash is checked.
-const MAX_REPAIRED_BLOB_BYTES: usize = 2 * 1024 * 1024 * 1024;
-
 pub(crate) fn verify_blob_content(content: Vec<u8>, expected: &Hash) -> Result<VerifiedBlob> {
     if &oak_core::hash_bytes(&content) == expected {
         return Ok(VerifiedBlob {
@@ -1456,9 +1449,8 @@ pub(crate) fn store_verified_blob_chunks(
 pub(crate) fn warn_repaired_blobs(repaired: usize) {
     if repaired > 0 {
         output::warning(&format!(
-            "repaired {repaired} blob(s) whose server-side chunk data was \
-             zstd-compressed at rest (blob-store/chunk skew); the server \
-             should be checked for mis-chunked blobs"
+            "The server stored {repaired} file version(s) in the wrong form. \
+             Oak repaired them here; the copies on the server still need fixing"
         ));
     }
 }
@@ -3919,7 +3911,7 @@ async fn hydrate_unwritten_files(
     .await
     {
         output::warning(&format!(
-            "Could not hydrate files missing from the working tree: {error}"
+            "Could not download files missing from the working tree: {error}"
         ));
     }
 }
@@ -3972,7 +3964,7 @@ async fn hydrate_unwritten_files_inner(
         super::hydrate::write_unwritten_files(lock, work_tree, repo, &manifest, &fetched)?;
     if emit_human_output && !written.is_empty() {
         output::info(&format!(
-            "Hydrated {} file(s) missing from the working tree",
+            "Downloaded {} file(s) missing from the working tree",
             written.len()
         ));
     }
@@ -4116,10 +4108,9 @@ pub(crate) fn update_working_dir(
             }
             if !repo.has_blob(&entry.blob_hash)? {
                 return Err(OakError::Server(format!(
-                    "pull is missing blob {} for '{}'. The server didn't ship \
-                     this blob's bytes; check `blob_chunks` / R2 state for \
-                     this hash on the server. Set OAK_ALLOW_PARTIAL_CLONE=1 \
-                     to skip missing files instead.",
+                    "pull is missing blob {} for '{}'. The server didn't send \
+                     its content. Set OAK_ALLOW_PARTIAL_CLONE=1 to skip \
+                     missing files instead.",
                     entry.blob_hash, entry.path,
                 )));
             }

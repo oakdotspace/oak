@@ -12,7 +12,7 @@ This page follows the source on `main`, so it can be ahead of the release you ha
 | `-h`, `--help` | Help for any command or subcommand. |
 | `--version` | Print the CLI version. |
 
-Commands that talk to a server take `--server <URL>` (default `https://oak.space`). The server used is: the flag, then `OAK_REMOTE`, then the one the checkout is linked to, then the default.
+Most commands that talk to a server take `--server <URL>`. Without it they use `OAK_REMOTE`, then, for work on a checkout, the server it is linked to, then `https://oak.space`. Commands that act on the checkout's own repository there (`oak branch`, `oak ready`, `oak access`, `oak mark` and others) always use its linked server; for those, `--server` goes with `--repo`.
 
 Most commands take `--json` for machine-readable output. Environment variables are listed in [Files and environment variables](configuration.md).
 
@@ -24,7 +24,7 @@ Most commands take `--json` for machine-readable output. Environment variables a
 | `1` | General error. |
 | `2` | Usage error (bad flags or arguments, or an interactive prompt with no terminal). |
 | `3` | Repository locked by another `oak` process; retry. |
-| `4` | The working tree has uncommitted changes that block the operation. |
+| `4` | The working tree blocks the operation: uncommitted changes, or an interrupted update to recover first. |
 | `5` | Merge or sync conflicts, or a conflict is already in progress. |
 | `6` | Network, server, or authentication failure. |
 | `7` | Merge prediction couldn't be certified. |
@@ -51,7 +51,7 @@ Clone a repository and put you on a personal branch. A clone takes `main`'s hist
 | Flag | Effect |
 |---|---|
 | `--branch <NAME>` | Switch to this remote branch after cloning. |
-| `--expected-head <HASH>` | With `--branch`: fail unless the branch is open at exactly this commit. |
+| `--expected-head <HASH>` | With `--branch`, or with `--detached` for `main`: fail unless the branch is open at exactly this commit. |
 | `--shallow` | Only the newest commit on the selected branch (`main` by default). |
 | `--path <PREFIX>` | Only these directories. Repeatable or comma-separated. The other directories aren't in the tree at all. `--path /` takes everything. A directory with no files gets a warning. See [Sparse clones](sparse-clones.md). |
 | `--detached` | Check out `main`'s head with no personal branch. |
@@ -64,9 +64,9 @@ Clone a repository and put you on a personal branch. A clone takes `main`'s hist
 ### oak login / logout / whoami
 
 ```text
-oak login  [-r URL]
-oak logout [-r URL]
-oak whoami [-r URL] [--json]
+oak login  [--server URL]
+oak logout [--server URL]
+oak whoami [--server URL] [--json]
 ```
 
 `oak login` signs in through your browser, with a password or GitHub (or prints a URL and asks for a one-time code when there's no browser) and saves a token in `~/.config/oak/credentials`. `whoami` prints the signed-in username, and this machine's device fingerprint when it has one; with `OAK_API_KEY` set it asks the server whose key it is, and what an agent's key is limited to. `logout` removes the saved token and ends it on the server, and removes the key the current checkout stored for that server; it never revokes an API key. See [Install and sign in](install.md).
@@ -74,8 +74,8 @@ oak whoami [-r URL] [--json]
 ### oak auth status / oak auth key
 
 ```text
-oak auth status [--json] [-r URL]
-oak auth key list [--json] [-r URL]
+oak auth status [--json] [--server URL]
+oak auth key list [--json] [--server URL]
 oak auth key create NAME [--read-only] [--only-repo OWNER/NAME] [--org ORG [--group GROUP]...] [--expires DAYS] [--json]
 oak auth key rm ID [--json]
 ```
@@ -87,9 +87,9 @@ oak auth key rm ID [--json]
 ### oak repo
 
 ```text
-oak repo list [--org ORG] [--limit N] [--json] [-r URL]
-oak repo create OWNER/NAME [--public] [--description TEXT] [--folder REPO:PATH] [--json] [-r URL]
-oak repo delete OWNER/NAME [--yes] [--json] [-r URL]
+oak repo list [--org ORG] [--limit N] [--json] [--server URL]
+oak repo create OWNER/NAME [--public] [--description TEXT] [--folder REPO:PATH] [--json] [--server URL]
+oak repo delete OWNER/NAME [--yes] [--json] [--server URL]
 oak repo archive [--repo OWNER/NAME] [--json]
 oak repo unarchive [--repo OWNER/NAME] [--json]
 oak repo transfer NEW_OWNER [--repo OWNER/NAME] [--json]
@@ -167,7 +167,7 @@ Show changes. With no revision: the working tree against your last checkpoint. O
 ### oak commit
 
 ```text
-oak commit [PATHS...] [--push] [--no-verify] [--json] [--quiet]
+oak commit [PATHS...] [--push] [--no-verify] [--allow-decrypt] [--json] [--quiet]
 ```
 
 Save a local checkpoint of every change (or only those under `PATHS`). Takes no message: `-m` is refused; describe the branch with `oak desc`. `--push` publishes afterwards; `--no-verify` skips [hooks](making-changes.md). A commit that takes a file out of an [encrypted path](encrypted-paths.md) stops unless `--allow-decrypt` is given.
@@ -175,18 +175,18 @@ Save a local checkpoint of every change (or only those under `PATHS`). Takes no 
 ### oak restore
 
 ```text
-oak restore [PATHS...] [-s COMMIT] [-f]
+oak restore [PATHS...] [-s COMMIT] [-f] [--json]
 ```
 
-Restore files (or everything) to the last checkpoint, or to `COMMIT` (a hash, a unique prefix or `HEAD~N`). A path that is neither here nor in that commit is an error. Asks first unless `-f` (or `-y`, `--yes`).
+Restore files (or everything) to the last checkpoint, or to `COMMIT` (a hash, a unique prefix or `HEAD~N`). A path that is neither here nor in that commit is an error. Asks first unless `-f` (or `-y`, `--yes`); `--json` needs it.
 
 ### oak reset
 
 ```text
-oak reset [PATH] [-f]
+oak reset [PATH] [-f] [--json]
 ```
 
-Discard uncommitted changes: everything, or under `PATH`. It takes no commit, and never moves the branch. Asks first unless `-f` (or `-y`, `--yes`). `oak undo` brings them back.
+Discard uncommitted changes: everything, or under `PATH`. It takes no commit, and never moves the branch. Asks first unless `-f` (or `-y`, `--yes`); `--json` needs it. `oak undo` brings them back.
 
 ### oak undo
 
@@ -265,7 +265,7 @@ Set the current branch's description, the commit message it will merge with. `--
 
 ```text
 oak branch [--show-current] [--json]
-oak branch list [--remote] [--ready] [--status open|closed|all] [--json]
+oak branch list [--remote] [--ready] [--status open|closed|all] [--limit N] [--after CURSOR] [--all] [--json]
 oak branch show <NAME> [--remote] [--json]
 oak branch rename <OLD> <NEW>
 oak branch reopen <NAME> [--repo OWNER/NAME] [--json]
@@ -320,7 +320,7 @@ Squash-merge a branch (default: the current one) onto `main` and close it. The b
 
 | Flag | Effect |
 |---|---|
-| `--dry-run` | With `--json`: predict the merge and change nothing. The prediction is certified against the server's current `main`; exit 7 means it couldn't be certified. |
+| `--dry-run` | Predict the merge and change nothing. Output is JSON. The prediction is certified against the server's current `main`; exit 7 means it couldn't be certified. |
 | `--offline` | With `--dry-run`: make no network request. The prediction uses your local `main` and is reported uncertified (exit 7). |
 
 ### oak conflict
@@ -339,7 +339,7 @@ Inspect a conflict from `oak pull`, and resolve a file by taking one side: of ev
 ### oak push
 
 ```text
-oak push [--repo ORG/REPO] [-f] [--json] [--plan --json] [-r URL]
+oak push [--repo ORG/REPO] [-f] [--json] [--plan --json] [--server URL]
 ```
 
 Publish the current branch. `--repo` (or `OAK_REPO`) links a new repo on its first push without a prompt; the organization must exist, and the repo is created. `-f` overwrites a diverged remote branch. `--plan --json` reports what would be sent without sending it; before a first push, add `--repo ORG/REPO` to name the destination (nothing is linked or created). Afterwards it names other open branches [changing the same files](branches.md#who-else-is-in-a-file), if the server has answered by then.
@@ -347,16 +347,16 @@ Publish the current branch. `--repo` (or `OAK_REPO`) links a new repo on its fir
 ### oak pull
 
 ```text
-oak pull [--branch-only] [-f] [--json] [-r URL]
+oak pull [--branch-only] [-f] [--json] [--server URL]
 oak pull --continue [--allow-markers] | --abort
 ```
 
-Fetch new commits on your branch, then merge the latest `main` into it. `--branch-only` skips the merge; `-f` discards local commits the server doesn't have. `--allow-markers` commits resolved files even where a line looks like a conflict marker.
+Fetch new commits on your branch, then merge the latest `main` into it. `--branch-only` skips the merge; `-f` matches the server's branch: local commits it doesn't have move to a `<branch>.orphaned-…` branch, and uncommitted changes make it refuse. `--allow-markers` commits resolved files even where a line looks like a conflict marker.
 
 ### oak fetch
 
 ```text
-oak fetch [-r URL]
+oak fetch [--server URL] [--json]
 ```
 
 Refresh your copy of `main` without touching your branch or files. It also fetches any history of your branch that is missing from this clone.
@@ -364,12 +364,12 @@ Refresh your copy of `main` without touching your branch or files. It also fetch
 ### oak sparse
 
 ```text
-oak sparse list [--json]
 oak sparse [--json]
-oak sparse set <PREFIX...>
-oak sparse add <PREFIX...>
-oak sparse disable
-oak sparse remove <PREFIX...>
+oak sparse list [--json]
+oak sparse set <PREFIX...> [--json]
+oak sparse add <PREFIX...> [--json]
+oak sparse remove <PREFIX...> [--json]
+oak sparse disable [--json]
 ```
 
 Show or change the directories a [sparse checkout](sparse-clones.md) holds. In a clone made with `--path`, a change needs a clean working tree with everything pushed, and `disable` is refused.
@@ -476,7 +476,7 @@ This machine's [device key](encrypted-paths.md) and the ones on your account. `n
 ### oak retention
 
 ```text
-oak retention list [--repo OWNER/NAME] [-r URL] [--json]
+oak retention list [--repo OWNER/NAME] [--server URL] [--json]
 oak retention [--repo OWNER/NAME] [--json]
 oak retention set DIR --keep N [--json]
 oak retention remove DIR [--json]
@@ -488,7 +488,7 @@ Lists or changes the repo's [retention rules](retention.md): keep only the newes
 ### oak forget
 
 ```text
-oak forget PATH [-y|--yes] [--repo OWNER/NAME] [-r URL] [--json]
+oak forget PATH [-y|--yes] [--repo OWNER/NAME] [--server URL] [--json]
 ```
 
 [Erases a file's contents](retention.md#forgetting-a-file) from every commit on every branch, for good. Commits keep their hashes. The version on `main` now stays, so remove or replace the file there first. It shows what would go and asks for the path to be typed; `--yes` skips that. Needs an organization owner or admin.
@@ -554,7 +554,7 @@ A webhook POSTs a JSON event to URL when something happens in the repo: `branch.
 ### oak repo visibility
 
 ```text
-oak repo visibility [public | private] [--up-to MARK | --all] [--repo OWNER/NAME] [--json] [-r URL]
+oak repo visibility [public | private] [--up-to MARK | --all] [--repo OWNER/NAME] [--json] [--server URL]
 ```
 
 With no argument, print whether the repository is public or private (this checkout's, unless `--repo`). With `public` or `private`, change it; only owners and admins of the repository's organization can. `oak group grant public REPO` and `oak group revoke public REPO` do the same through the group commands.
@@ -565,7 +565,7 @@ With no argument, print whether the repository is public or private (this checko
 
 ```text
 oak branch triage [--remote] [--only mergeable|closable|ambiguous] [--against BRANCH]
-                  [--status STATUS] [--analysis-depth DEPTH] [--limit N] [--json]
+                  [--status open|closed|all] [--analysis-depth summary|manifest|full] [--limit N] [--json]
 ```
 
 Score the open branches at once (mergeability, contribution, recommended action) without switching. Output is JSON. `--status closed` or `--status all` covers other branches.
@@ -594,7 +594,7 @@ oak branch diff <NAME> [PATHS...] [--against BRANCH]
                 [--line-numbers] [--max-bytes N] [-U N] [-a] [--changed-files-limit N] [--changed-files-offset N]
 ```
 
-A branch's diff without checking it out. Default mode is `tree`. `--max-bytes` is a byte budget across all `--hunks` patches, `-U/--unified N` sets context lines, `-a/--text` treats oversized text files as text, and `--changed-files-limit` / `--changed-files-offset` page the changed-file summaries. `--line-numbers` works as in `oak diff`.
+A branch's diff without checking it out. Default mode is `tree`. `--max-bytes` is a byte budget across all `--hunks` patches, `-U/--unified N` sets context lines and `-a/--text` treats oversized text files as text (all three need `--hunks`), and `--changed-files-limit` / `--changed-files-offset` page the changed-file summaries. `--line-numbers` works as in `oak diff`.
 
 ## Marks
 
@@ -670,7 +670,7 @@ Replay a branch's history into a new Git repo. [Encrypted paths](encrypted-paths
 ### oak import
 
 ```text
-oak import <PATH> --repo ORG/REPO [-r REMOTE] [--scratch DIR] [--window-commits N] [--window-mb N] [--dry-run] [--json]
+oak import <PATH> --repo ORG/REPO [--server URL] [--scratch DIR] [--window-commits N] [--window-mb N] [--dry-run] [--json]
 ```
 
 Publish a Git repository's history to a new repository on the server, one window at a time, with no local Oak copy. Run it again to resume. `--dry-run` converts everything and reports what would be sent, and how long each phase took, without contacting the server. See [Import a large repository](git.md).
@@ -710,11 +710,11 @@ List every environment variable Oak reads and its effective value (secrets shown
 
 ```text
 oak doctor --repo ORG/REPO [--verify metadata|existence|bytes] [--depth N] [--max-chunks N] [--max-bytes N] [--json]
-oak doctor file <PATH> --at <HEAD|HASH> [--remote] [--output FILE] [--max-bytes N] [--json]
+oak doctor file <PATH> --at <HEAD|HASH> [--remote | --output FILE] [--max-bytes N] [--json]
 oak doctor compact
 ```
 
-With `--repo`, check a repository on the server: `--server`, else this checkout's server. `--verify` picks how far to go:
+With `--repo`, check a repository on the server. `--verify` picks how far to go:
 
 - `metadata` (the default) checks the history and the folders. It doesn't look for the files.
 - `existence` also checks that every file is in storage. It needs you to be signed in.
@@ -724,7 +724,7 @@ With `--repo`, check a repository on the server: `--server`, else this checkout'
 
 The subcommands check one thing each, without changing anything except `compact`:
 
-- `oak doctor file` verifies one file's bytes at a commit. `--remote` reads it from the server without a clone; `--output` also writes the verified bytes to a new file.
+- `oak doctor file` verifies one file's bytes at a commit. `--remote` reads it from the server, and `--at` can then be a branch; without it, `--output` also writes the verified bytes to a new file. Exits 1 if the file fails the check.
 - `oak doctor compact` rewrites a local database made by an older CLI in the current storage format and reclaims disk space.
 
 See [History and inspection](history.md). `oak doctor blob` is under Staff and recovery commands.

@@ -5,25 +5,25 @@
 ## Contents
 
 - [Create or get a repo](#create-or-get-a-repo): init, clone
-- [Working tree](#working-tree): status, diff, commit, restore, reset, conflict
+- [Working tree](#working-tree): status, diff, commit, restore, reset, undo, conflict
 - [Branches & tasks](#branches--tasks): branch, start, worktree, switch, desc, finish, close, ready
 - [Review & merge](#review--merge): merge
 - [History & inspection](#history--inspection): log, blame, why, hash, doctor file
 - [Sparse checkouts](#sparse-checkouts): sparse, restricted content
 - [Sync with the server](#sync-with-the-server): push, pull, fetch
-- [Account & repos](#account--repos): login/logout/whoami, auth status, repo list, repo visibility
+- [Account & repos](#account--repos): login/logout/whoami, auth, org, repo, webhook, revert, branch reopen
 - [Groups and path rules](#groups-and-path-rules): groups, group, access, owners, encrypted paths (crypt, device), partial checkouts
 - [Marks](#marks): mark list, show, create, move, rollback, moves, log, follow, watch, delete
 - [Sites](#sites): Oak Pages
-- [Retention](#retention): retention list, set, remove, run; expired versions
+- [Retention](#retention): retention list, set, remove, run; expired versions; forget
 - [Repo health](#repo-health): doctor, doctor blob, doctor compact
-- [More](#more): import, export, environment, open, feedback, completions, upgrade, skill
+- [More](#more): import, export, environment, open, docs, feedback, completions, upgrade, skill
 - Elsewhere: merging, marks, and branch review in [merging.md](merging.md)
 
 ## Create or get a repo
 
-### oak init [PATH] [--json] [--import-git | --no-import-git]
-Initialize a repo in the current (or given) directory. In a git checkout, `--import-git` imports history (working files stay untouched; diffs vs last git commit appear in `oak status`), `--no-import-git` starts empty beside it. Prompts on a TTY; exits `2` unattended until chosen, also in a subfolder of a git repo. The checked-out git branch becomes `main`: unless it is the default branch, unattended import exits `2` (`git switch` to it first). `.git` is never deleted. `--json` never prompts (`kind: init`, `path`, `branch`, `imported_commit_count`, `git_import: {skipped_paths, skipped_submodules, octopus_merge_count, shallow_git_history, git_branch, git_commit, not_imported: {branches, tag_count, stash_count}, lfs_pointers}`). Oak does not open plain `.git` repos directly; run `oak init --import-git`.
+### oak init [PATH] [--json] [--import-git | --no-import-git] [--agents-md]
+Initialize a repo in the current (or given) directory. In a git checkout, `--import-git` imports history (working files stay untouched; diffs vs last git commit appear in `oak status`), `--no-import-git` starts empty beside it. Prompts on a TTY; exits `2` unattended until chosen, also in a subfolder of a git repo. The checked-out git branch becomes `main`: unless it is the default branch, unattended import exits `2` (`git switch` to it first). `.git` is never deleted. `--agents-md` writes `AGENTS.md` without asking (only that, in an existing repo). `--json` never prompts (`kind: init`, `path`, `branch`, `imported_commit_count`, `git_import: {skipped_paths, skipped_submodules, octopus_merge_count, shallow_git_history, git_branch, git_commit, not_imported: {branches, tag_count, stash_count}, lfs_pointers}`). Oak does not open plain `.git` repos directly; run `oak init --import-git`.
 
 ### oak clone [ORG/REPO] [DEST]
 Clone from the server (bare `repo` defaults to personal org; omitting repo opens an interactive picker, so always pass it unattended). An Oak repo's URL works, with or without `.git`; another git URL, or a path to a local git repo (`./dir`), imports git history into Oak; the flags below are refused with one.
@@ -82,16 +82,16 @@ Inspect/resolve `oak pull` conflicts: `status [--json]`, `show --json`, `take PA
 - bare / `list` (`--show-current` prints current name), `show NAME`.
 - `diff NAME [--json --hunks]` — checkout-free branch diff, fetching a branch that is only on the server; `diff main` is `diff --branch` (`patch_omitted_reason` explains omissions).
 - `review NAME [--merge-preview] [--json]` — checkout-free review evidence (`--merge-preview` adds local uncertified prediction).
-- `triage [--against main] [--status closed|all] [--only BUCKET] [--limit N] [--analysis-depth D]` — batch analysis (always JSON).
+- `triage [--remote] [--against main] [--status closed|all] [--only BUCKET] [--limit N] [--analysis-depth D]` — batch analysis (always JSON).
 - `rename OLD NEW` — here and on the server; other checkouts follow on their next pull.
 - **Remote review/triage bounds:** deduplicates shared bases; max 256 commit IDs/fetch; 128 MiB response bytes + 30s cooperative deadline across prep; tree expansion budget 1M entries / 64 MiB path bytes / depth 256 / 100k unique trees. Exhaustion or missing objects yield explicit unavailable evidence, never a clean merge certification. Read-only (no branch switch or dirty-file scan).
 
 ### oak start "SUMMARY" [--name NAME] [--dir DIR] [--private PATH] [--unlock PATH]... [--only FOLDER]... [--no-push] [--no-build-cache] [--json]
-Start a task in a new sibling worktree (`../<checkout>-<branch>` or `--dir`; leaves current checkout untouched), branching from `main` (verified online; receipt reports `base_branch`, `base_head`, `base_head_source: "verified_remote"|"unverified"`, `base_head_observed_at`, `base_head_error`), slugifying SUMMARY (suffixing `-2`/`-3` on collision, or `--name`), setting description, and pushing.
+Start a task in a new sibling worktree (`../<checkout>-<branch>` or `--dir`; leaves current checkout untouched), branching from `main` (verified online; receipt reports `base_branch`, `base_head`, `base_head_source: "verified_remote"|"unverified"|"cached"|"local_only"`, `base_head_observed_at`, `base_head_error`), slugifying SUMMARY (suffixing `-2`/`-3` on collision, or `--name`), setting description, and pushing.
 - Receipt's first field is `worktree`; `cd` there for all task commands.
 - `build_caches` lists ignored `target/`/`node_modules/` (up to 3 levels deep) reflinked on CoW filesystems (APFS, btrfs, XFS); `--no-build-cache` skips.
-- `--only FOLDER` (repeatable; not with `--private`, `--unlock`, `--no-push`) — makes a standalone checkout holding only those folders, with its own API key: reads/writes only them, pushes only this branch, can't merge, ends when the branch merges or closes. Receipt adds `only[]` and `key` (`id`, `secret` shown once, `clone_command` to run elsewhere with `OAK_API_KEY=secret`). For handing a task to an agent in a container. Not in `oak worktree list`.
-- `--no-push` (or unlinked repo) skips push. Receipt separates `metadata_synced` from `pushed` / `pushed_head` / `push_error` / `branch_url`. Unchanged branch seed requires server `branch_seed_protocol=parent_head_cas_v1` (explicit `expected_head` CAS + ancestry proof; refuses `parent_head_v1`/unknown versions and never rewinds). Unconfirmed replies give read-only reconciliation commands. Legacy `--worktree [DIR]` and `--clean` remain accepted.
+- `--only FOLDER` (repeatable; not with `--private`, `--unlock`, `--no-push`) — makes a standalone checkout holding only those folders, with its own API key: reads/writes only them, pushes only this branch, can't merge, ends when the branch merges or closes. Receipt adds `only[]` and `key` (`id`, `secret` shown once, `clone_command` to run elsewhere with `OAK_API_KEY=secret`). For handing a task to an agent in a container. Not in `oak worktree list`, and `oak finish` doesn't delete it. The key protects the other folders only where the agent can't reach your own login.
+- `--no-push` (or unlinked repo) skips push. Receipt separates `metadata_synced` from `pushed` / `pushed_head` / `push_error` / `push_skipped_reason` / `branch_url`. Unchanged branch seed requires server `branch_seed_protocol=parent_head_cas_v1` (explicit `expected_head` CAS + ancestry proof; refuses `parent_head_v1`/unknown versions and never rewinds). Unconfirmed replies give read-only reconciliation commands. Legacy `--worktree [DIR]` and `--clean` remain accepted.
 
 ### oak worktree add|list|remove|prune
 - `add DIR [--branch NAME] [--no-build-cache]` — CoW-copies local store (`copy: reflink|full`), creates branch named after DIR off `main` (or checks out `--branch`), copies build caches, does not push.
@@ -293,7 +293,7 @@ Named server-side pointer on `main` per deployable/release:
 oak mark list [--changed] --json           # name, commit, behind, owner_group, paths, can_move
 oak mark show MARK --json                  # + current_move + in-progress run
 oak mark create MARK --path DIRS --owner-group G  # org owners/admins
-oak mark paths MARK PATH...                # update watched paths (admins)
+oak mark paths MARK PATH...|--clear        # set watched paths, or none: followers then hear moves only (admins)
 oak mark set MARK [--description T] [--owner-group G|--writers] [--follower A|--no-followers]  # admins
 oak mark move MARK COMMIT [--note TEXT] --json    # forward along main only (same commit = redeploy)
 oak mark rollback MARK COMMIT --json       # owners or admins (pauses if paths set)
@@ -358,6 +358,7 @@ oak retention run                          # apply the rules now, not on the ser
 - `oak export DEST [-b BRANCH] [--git-branch NAME] [-f]` — replay branch into git via `git fast-import` (deterministic IDs, preserves author/message/timestamp/same-branch merge parents, ignores `.gitignore`/hooks/signing).
 - `oak environment [--json]` (alias `oak env`) — binary's env-var registry (secrets as presence only, URLs sanitized) + update-check config.
 - `oak open [--page NAME] [--print|--json]` — open repo or Oak Pages site.
+- `oak docs [PAGE] [--search WORDS] [--repo ORG/REPO] [--json]` — read Oak's docs, or a repo's own.
 - `oak feedback [-m TEXT|--file FILE]` — send feedback (`-m`/`--file` required unattended, else exit `2`; JSON `{"status":"ok"}`).
 - `oak completions [--install] [SHELL]` — print or install bash/zsh/fish completions.
 - `oak upgrade [-f]` — signature-verified self-upgrade from `OAK_URL` (single release line).

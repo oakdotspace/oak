@@ -254,12 +254,6 @@ pub(crate) struct ReparentResult {
     pub reset_worktree: bool,
 }
 
-/// Apply a conflict-free [`ReparentPlan`]: record the overlay as one new
-/// commit parented on the seed (old tip kept reachable via
-/// `merge_parent_hash`), move the branch there, and — when the working tree
-/// was clean and a workdir lock is held — reset the tree to the overlay.
-/// A dirty tree is left untouched, exactly like `oak switch -c` carrying
-/// dirty files onto a new branch.
 /// Does `seed`'s history contain `tip`? Walks parent and merge-parent
 /// edges, using local rows where present and fetching missing ones from
 /// `/commits/info`. Every fetched row must reproduce its hash
@@ -342,6 +336,12 @@ async fn remote_head_contains_tip(
     Ok(false)
 }
 
+/// Apply a conflict-free [`ReparentPlan`]: record the overlay as one new
+/// commit parented on the seed (old tip kept reachable via
+/// `merge_parent_hash`), move the branch there, and — when the working tree
+/// was clean and a workdir lock is held — reset the tree to the overlay.
+/// A dirty tree is left untouched, exactly like `oak switch -c` carrying
+/// dirty files onto a new branch.
 pub(crate) fn complete_reparent(
     lock: Option<&WorkdirLock>,
     repo: &SqliteRepository,

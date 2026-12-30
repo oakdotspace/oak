@@ -410,6 +410,7 @@ oak switch my-feature       # switch branch
 Merge your own routine, completed changes by default unless the user or repo requires review or a branch-only handoff.
 Set the description, test locally after pulling, and check `oak merge --dry-run --json` from a clean worktree.
 Only proceed with passing checks, `merge_would_succeed: true`, and no unresolved risk.
+An agent's key can push but not merge: push, then run `oak ready` instead.
 ```bash
 oak merge --json            # push and squash into main, then verify the result
 ```
@@ -420,7 +421,7 @@ Run `oak --help` for all commands.
 
 /// Pick a default name for the user's local branch on this clone.
 ///
-/// Format: `<author>-<rand6hex>` (e.g. `zdgeier-3f2a8b`). The random suffix
+/// Format: `<author>-<rand6hex>` (e.g. `alice-3f2a8b`). The random suffix
 /// makes each clone of the same repo get its own server-side branch — two
 /// clones by the same user no longer collide on push. Each new branch is
 /// cheap (branch-per-session is the expected workflow), so we don't bother

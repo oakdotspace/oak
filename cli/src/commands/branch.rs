@@ -239,8 +239,6 @@ pub fn list_branches_json(path: &Path, status: Option<&str>) -> Result<()> {
     })
 }
 
-/// List branch metadata directly from the configured remote without switching
-/// or materializing any worktree files.
 /// Which part of the remote's branch list `oak branch list --remote` reads.
 pub struct RemoteListPage {
     /// At most this many branches, or every one when `None` (`--all`).
@@ -249,6 +247,8 @@ pub struct RemoteListPage {
     pub after: Option<String>,
 }
 
+/// List branch metadata directly from the configured remote without switching
+/// or materializing any worktree files.
 pub async fn list_remote_branches_json(
     path: &Path,
     status: Option<&str>,
@@ -692,10 +692,10 @@ impl RemoteIdentity {
                 )
             })?;
         let owner = repo.get_metadata(MetadataKey::RepoOwner)?.ok_or_else(|| {
-            OakError::Server("Repository metadata is missing remote owner.".to_string())
+            OakError::Server("This checkout doesn't record which organization its repository is in. Run `oak push --repo ORG/REPO` to link it.".to_string())
         })?;
         let repo_name = repo.get_metadata(MetadataKey::RepoName)?.ok_or_else(|| {
-            OakError::Server("Repository metadata is missing remote repo name.".to_string())
+            OakError::Server("This checkout doesn't record its repository's name. Run `oak push --repo ORG/REPO` to link it.".to_string())
         })?;
         let token = super::credentials::effective_token_for_repository(&remote_url, repo);
         Ok(Self {

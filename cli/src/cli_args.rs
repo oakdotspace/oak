@@ -434,7 +434,9 @@ pub(super) enum Commands {
     /// Log in to an Oak server
     ///
     /// Opens your browser to approve this device; you can sign up there too.
-    /// Without a browser, set OAK_API_KEY to an API key instead.
+    /// Where no browser can open, it prints a URL to open elsewhere and asks
+    /// for the code shown there. With nobody to approve it, set OAK_API_KEY to
+    /// an API key instead.
     Login(LoginArgs),
 
     /// Log out of an Oak server
@@ -1157,8 +1159,8 @@ pub(super) enum AccessCommands {
     /// The folder's owner group runs the rule. Readers and writers default
     /// to everyone who can read the repo; name people (`@user`) or groups
     /// (`@group/web`, `@public`) to narrow them. An empty `--read ""` leaves
-    /// only org owners and admins. Takes an org owner or admin, or, inside a
-    /// folder a group owns, a maintainer of that group.
+    /// only the owner group and org owners and admins. Takes an org owner or
+    /// admin, or, inside a folder a group owns, a maintainer of that group.
     Add {
         /// The folder, relative to the repo root (`/` for the whole repo).
         path: String,
@@ -1291,7 +1293,8 @@ pub(super) struct GroupArgs {
     #[arg(long, global = true, value_name = "ORG")]
     pub(super) org: Option<String>,
 
-    /// Server URL (default: OAK_REMOTE, then this checkout's, then oak.space).
+    /// Server URL (default: this checkout's, or with --org, OAK_REMOTE
+    /// first; then oak.space).
     #[arg(
         long = "server",
         short_alias = 'r',
@@ -1316,7 +1319,8 @@ pub(super) struct OrgArgs {
     #[arg(long, global = true, value_name = "ORG")]
     pub(super) org: Option<String>,
 
-    /// Server URL (default: OAK_REMOTE, then this checkout's, then oak.space).
+    /// Server URL (default: this checkout's, or with --org, OAK_REMOTE
+    /// first; then oak.space).
     #[arg(
         long = "server",
         short_alias = 'r',
@@ -1703,7 +1707,8 @@ pub(super) struct WhoamiArgs {
     )]
     pub(super) remote: Option<String>,
 
-    /// Emit machine-readable JSON (`remote`, `username`, `device`).
+    /// Emit machine-readable JSON (`remote`, `username`, `device`, and
+    /// `grant` for a limited key).
     #[arg(long)]
     pub(super) json: bool,
 }
@@ -2033,11 +2038,11 @@ pub(super) enum BranchCommands {
         #[arg(long)]
         status: Option<String>,
 
-        /// How deeply to analyze each branch
+        /// How deeply to analyze each branch: summary, manifest or full
         #[arg(long = "analysis-depth", default_value = "manifest")]
         analysis_depth: String,
 
-        /// Return only rows matching a triage bucket
+        /// Return only these rows: closable, mergeable or ambiguous
         #[arg(long)]
         only: Option<String>,
 
@@ -3324,14 +3329,14 @@ pub(super) enum MarkCommands {
         followers: Vec<String>,
         /// A folder (or file) of main the mark is about; its followers hear
         /// when main's head changes it (repeatable or comma-separated).
-        /// Without any, the mark covers the whole repo.
+        /// Without any, they hear of its moves only.
         #[arg(long = "path", value_delimiter = ',', value_name = "PATH")]
         paths: Vec<String>,
     },
     /// Set the folders a mark is about (repo admins)
     ///
     /// Replace the paths a mark covers. Its followers hear when main's head
-    /// changes what is under them. `--clear` makes it cover the whole repo.
+    /// changes what is under them. After `--clear` they hear of its moves only.
     Paths {
         /// The mark's name.
         mark: String,
@@ -3342,7 +3347,7 @@ pub(super) enum MarkCommands {
             required_unless_present = "clear"
         )]
         paths: Vec<String>,
-        /// Cover the whole repo again.
+        /// Remove its folders.
         #[arg(long, conflicts_with = "paths")]
         clear: bool,
     },
@@ -3854,7 +3859,7 @@ pub(super) enum GroupCommands {
     /// Remove someone from a group
     ///
     /// `oak group remove members USER` takes them out of the org (and every
-    /// group); anyone may remove themselves.
+    /// group); anyone may take themselves out of the org that way.
     Remove {
         /// Group name.
         slug: String,

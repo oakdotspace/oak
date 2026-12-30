@@ -691,7 +691,7 @@ pub(crate) struct HistoryWalk {
     pub(crate) stop: HistoryWalkStop,
 }
 
-/// [`walk_history_from_branch`] with a filter: only commits `keep` accepts
+/// Walk a branch's history with a filter: only commits `keep` accepts
 /// are collected, and `cap` bounds the *matches*. Because `keep` runs while
 /// the walk streams newest→oldest, an expensive predicate (the `-S`/`-G`
 /// pickaxe loads and diffs blobs) is evaluated only until the window fills,
@@ -920,8 +920,8 @@ impl<'a> Pickaxe<'a> {
     fn hydration_caveat(&self) -> Option<String> {
         (self.skipped_unhydrated > 0).then(|| {
             format!(
-                "{} file(s) skipped: content not hydrated locally; \
-                 pickaxe results may be incomplete (run 'oak pull' to hydrate)",
+                "{} file(s) skipped: content not downloaded here, \
+                 so results may be incomplete",
                 self.skipped_unhydrated
             )
         })
@@ -1824,7 +1824,7 @@ mod pickaxe_tests {
         );
         let caveat = pickaxe.hydration_caveat().expect("caveat for skipped file");
         assert!(
-            caveat.contains("1 file(s) skipped") && caveat.contains("not hydrated"),
+            caveat.contains("1 file(s) skipped") && caveat.contains("not downloaded"),
             "caveat should say what was skipped and why: {caveat}"
         );
         assert!(

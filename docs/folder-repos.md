@@ -45,6 +45,7 @@ Making one takes an owner or admin of the organization, since it opens the folde
 
 - The folder has to be on `main` already, and in a repository of the same organization.
 - Marks, webhooks, Pages, retention, GitHub sync and path rules are set in the repository the folder is in.
+- It can't be transferred, and a commit is reverted in the repository the folder is in.
 - On the web it has its README, its files and its settings. Branches and commits are on the pages of the repository the folder is in.
 - There are no partial checkouts of it (`oak clone --path`).
 - A [key for one task](api-keys.md#a-key-for-one-task) is made in the repository the folder is in.

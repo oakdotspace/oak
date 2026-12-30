@@ -328,7 +328,7 @@ pub(crate) fn ensure_manifest_blobs_available(
         .filter(|r| !r.is_empty())
     else {
         return Err(OakError::Server(format!(
-            "{what} references {count} blob(s) missing locally and no remote is configured to hydrate them. First missing: {first}"
+            "{what} references {count} blob(s) missing locally and no remote is configured to download them from. First missing: {first}"
         )));
     };
 
@@ -349,7 +349,7 @@ pub(crate) fn ensure_manifest_blobs_available(
     ))
     .map_err(|e| {
         OakError::Server(format!(
-            "{what} references {count} blob(s) missing locally, and Oak could not hydrate them from the remote. First missing: {first}. Cause: {e}"
+            "{what} references {count} blob(s) missing locally, and Oak could not download them from the remote. First missing: {first}. Cause: {e}"
         ))
     })?;
 
@@ -473,7 +473,7 @@ fn fetch_remote_branch(
             let _ = repo.delete_branch(name);
             return Err(OakError::Server(format!(
                 "branch '{name}' is seeded at commit {} which isn't available locally. \
-                 Commit on the branch from the machine that created it, then retry",
+                 Commit and `oak push` on the machine that created it, then retry",
                 head.short()
             )));
         }

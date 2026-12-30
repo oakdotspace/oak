@@ -1076,7 +1076,7 @@ fn capture_path_string(path: &Path) -> Result<String> {
 
 /// Read a symlink's target as the bytes oak stores for it — the raw target
 /// path, matching what git records as a symlink blob (and what
-/// `git_clone::copy_tree_to_oak` imports). Never follows the link.
+/// `oak clone` of a git repo imports). Never follows the link.
 #[cfg(unix)]
 pub(crate) fn symlink_target_bytes(path: &std::path::Path) -> Result<Vec<u8>> {
     use std::os::unix::ffi::OsStrExt;

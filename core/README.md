@@ -27,7 +27,7 @@ but the library is imported as `oak_core`:
 
 ```toml
 [dependencies]
-oakvcs-core = "0.134.0"
+oakvcs-core = "0.140.0"
 ```
 
 ```rust
@@ -35,11 +35,11 @@ use oak_core::{Blob, Manifest, Commit};
 ```
 
 Server-side consumers that only need the data model can skip the local
-SQLite/git layer:
+SQLite repository:
 
 ```toml
 [dependencies]
-oakvcs-core = { version = "0.134.0", default-features = false }
+oakvcs-core = { version = "0.140.0", default-features = false }
 ```
 
 ## License

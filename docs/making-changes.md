@@ -20,7 +20,7 @@ oak diff --print           # plain unified diff to stdout instead of the viewer
 oak diff --check           # whitespace errors and leftover conflict markers; exits 1 if any
 ```
 
-On a terminal, `oak diff` opens a full-screen viewer, a file tree beside the diff, that takes arrow, vi and emacs keys; `?` lists them. Piped, or with `--print` or `--json`, it prints instead. `OAK_DIFF_TOOL` names an external diff tool to use instead.
+On a terminal, `oak diff` opens a full-screen viewer, a file tree beside the diff, that takes arrow, vi and emacs keys; `?` lists them. `--print` prints a unified diff instead, and piped without it you get a summary of each file. `OAK_DIFF_TOOL` names an external diff tool to use instead.
 
 `oak diff` also compares branches and commits without checking anything out; see [reviewing](reviewing.md).
 
@@ -71,7 +71,7 @@ oak pull
 ## Undo things
 
 ```bash
-oak restore path/to/file      # put a file back to your last checkpoint
+oak restore path/to/file      # put a file back to your last checkpoint (asks first; -f to skip)
 oak restore -s 3f9fab02 file  # …or to how it was at another commit
 oak reset                     # discard every uncommitted change (asks first; -f to skip)
 oak reset src/                # …or only under a path
@@ -101,7 +101,7 @@ What an undo replaces is saved first, so it can be undone with the `oak undo --t
 
 A file you save while `oak reset`, `oak restore`, `oak switch` or `oak pull` is running is kept: the command names it and says what to do next.
 
-`oak switch -d <hash>` puts the working tree at an earlier commit to look around or build it. A new branch always starts from the latest `main`, so to work from the old files, create one and bring them back:
+`oak switch -d <hash>` puts the working tree at an earlier commit to look around or build it. A new branch starts from the latest `main`, so to work from the old files, create one and bring them back:
 
 ```bash
 oak switch -c try-the-old-parser
@@ -112,7 +112,7 @@ oak restore -s 3f9fab02 . -f
 
 Put gitignore patterns in `.oakignore` at the repository root. Without one, Oak reads `.gitignore`, so an imported git repository keeps working. When both exist, only `.oakignore` counts.
 
-Always ignored: `.oak/`, `.git` (a directory, or the file a git worktree or submodule has), and OS files such as `.DS_Store`, `._*`, `Thumbs.db` and `desktop.ini`.
+Always ignored: `.oak/` (except [`.oak/attributes`](merging.md#files-that-keep-both-sides)), `.git` (a directory, or the file a git worktree or submodule has), and OS files such as `.DS_Store`, `._*`, `Thumbs.db` and `desktop.ini`.
 
 ## Scripts and symlinks on Windows
 

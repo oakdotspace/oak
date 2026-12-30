@@ -613,9 +613,12 @@ fn capability_refusal_names_each_measured_total_and_its_limit() {
             recommended_next_commands,
         } => {
             assert_eq!(recommended_next_commands, ["oak push --plan --json"]);
-            assert!(message.contains("requires staged_v1"), "{message}");
             assert!(
-                message.ends_with("no remote state was mutated"),
+                message.contains("larger than the server takes in one push"),
+                "{message}"
+            );
+            assert!(
+                message.contains("nothing changed on the server"),
                 "{message}"
             );
             message

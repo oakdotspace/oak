@@ -4,7 +4,7 @@
 
 Every repository belongs to an organization, at `oak.space/<organization>/<repo>`. An organization is known only by its lowercase name, the same one in its URLs and clone paths. Every account comes with a personal organization named after its username, which has exactly one member. To work with others, create an organization from your home page (or `POST /api/orgs`) and invite them.
 
-Storage is counted per organization, and content is stored once per organization, so the same large file in five of its repositories counts once. Each repository's first push of it still uploads it, since a repository can only use content it has sent or published itself. See [limits](limits.md).
+Storage is counted per organization, as the sum of its repositories. Each repository stores its own content, so the same file in two of them counts in both. See [limits](limits.md).
 
 ## Members and roles
 
@@ -14,7 +14,7 @@ Storage is counted per organization, and content is stored once per organization
 | **Admin** | Manage members, groups and what they can reach, the organization's agents, and settings. Full access to every repo. |
 | **Member** | Create repos in the organization, which they can then read and write, and read or write the repos they've been given access to. |
 
-The organization's people are its built-in `members` group, managed under People in Settings → Groups, where owners and admins add people, change roles and remove them, and anyone can leave. From the terminal, `oak group add members alice` and `oak group remove members alice`. Removing someone also takes away everything they were granted inside the organization. Owners and admins can always read and write every repository, and change any [path rule](path-permissions.md).
+The organization's people are its built-in `members` group, managed under People in Settings → Groups, where owners and admins add people, change roles and remove them, and anyone can leave. From the terminal, `oak group add members alice` and `oak group remove members alice`. Removing someone also takes away their groups and what they were given on its repositories. Path rules that name them (`@alice`) stay, so take them out of those too. Only an owner can add, change or remove an owner. Owners and admins can always read and write every repository, and change any [path rule](path-permissions.md).
 
 ## Who can see a repository
 
@@ -56,7 +56,7 @@ Their branch shows on the Branches page marked External, with who opened it, and
 
 - **Transfer a repository** to another organization from its Settings (or `POST /api/{owner}/{name}/transfer`). Its history, branches and settings come along; the old organization's grants don't, so the new owners grant access again. A public repository stays public.
 - **Rename a repository** from its Settings.
-- **Rename an organization** from its Settings → General. Addresses with the old name stop working, so update remotes and links.
+- **Rename an organization** from its Settings → General. Addresses with the old name stop working, so update remotes and links. The old name isn't kept for you: someone else can take it.
 
 ## Restoring a repository
 

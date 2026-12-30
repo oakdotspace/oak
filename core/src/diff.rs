@@ -80,13 +80,6 @@ pub fn notice_for(
     None
 }
 
-/// Byte ranges that differ between a paired removed/added line, computed
-/// with a word-level diff: `(ranges_in_old, ranges_in_new)`.
-///
-/// Powers word-level emphasis — the diff browser's intra-line highlights
-/// and `oak diff --word-diff`. Returns `None` when the pair is mostly
-/// different (similarity below 0.4): highlighting nearly everything reads
-/// worse than a plain replaced line.
 /// Byte ranges of intra-line changes, one list per side of a paired line.
 pub type InlineRanges = Vec<std::ops::Range<usize>>;
 
@@ -96,6 +89,13 @@ pub type InlineRanges = Vec<std::ops::Range<usize>>;
 /// unreadable; callers fall back to plain whole-line coloring.
 pub const MAX_INLINE_DIFF_LINE_BYTES: usize = 4096;
 
+/// Byte ranges that differ between a paired removed/added line, computed
+/// with a word-level diff: `(ranges_in_old, ranges_in_new)`.
+///
+/// Powers word-level emphasis — the diff browser's intra-line highlights
+/// and `oak diff --word-diff`. Returns `None` when the pair is mostly
+/// different (similarity below 0.4): highlighting nearly everything reads
+/// worse than a plain replaced line.
 pub fn inline_diff_ranges(old: &str, new: &str) -> Option<(InlineRanges, InlineRanges)> {
     if old.len() > MAX_INLINE_DIFF_LINE_BYTES || new.len() > MAX_INLINE_DIFF_LINE_BYTES {
         return None;

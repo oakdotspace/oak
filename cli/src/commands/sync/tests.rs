@@ -3062,8 +3062,8 @@ async fn fetch_parent_hydrated_complete_chain_skips_commit_info_request() {
 }
 
 /// Older `oak merge` binaries stored the server's squash commit with a
-/// placeholder author and the client's clock (zach/nas-monitoring
-/// 0b40b5ee). With main already at that head, a refresh re-derives the
+/// placeholder author and the client's clock. With main
+/// already at that head, a refresh re-derives the
 /// row from `/commits/info` and repairs it in place.
 #[tokio::test(flavor = "current_thread")]
 async fn fetch_parent_repairs_a_placeholder_head_row_without_moving_main() {

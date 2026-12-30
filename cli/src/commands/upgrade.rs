@@ -48,8 +48,8 @@ pub(crate) fn release_url(version: &str, platform: &str) -> String {
     format!("{}/api/releases/{version}/{platform}", release_base_url())
 }
 
-/// Client for the release API. Carries the standard CLI User-Agent —
-/// Cloudflare's bot rules reject UA-less requests.
+/// Client for the release API. Carries the standard CLI User-Agent:
+/// bot rules in front of a server can reject UA-less requests.
 fn download_client() -> Result<reqwest::Client> {
     crate::http::ensure_crypto_provider();
     crate::http::stall_bounds(reqwest::Client::builder())
@@ -310,7 +310,8 @@ fn confirm_upgrade(force: bool) -> Result<bool> {
 
 /// Run the upgrade command. There is one release line, and every release
 /// comes from oak.space (see [`release_base_url`]); the downloaded binary is
-/// verified against its `.minisig` before being swapped into place.
+/// verified against the release's signed manifest before being swapped into
+/// place.
 pub async fn run(force: bool) -> Result<()> {
     let platform = detect_platform()?;
     let current_version = format!("v{VERSION}");

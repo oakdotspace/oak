@@ -8,7 +8,7 @@
 //! (`update.json`) and an auto-update log and lock here; nothing reads them
 //! now.
 //!
-//! Versions before 0.118 kept these files in `~/.oak`. [`file`] moves a file
+//! Versions before 0.118 kept these files in `~/.oak`. [`file()`] moves a file
 //! from there the first time it is asked for, so an existing login keeps
 //! working after an upgrade, and removes `~/.oak` once it is empty. Anything
 //! else in `~/.oak` is left alone.

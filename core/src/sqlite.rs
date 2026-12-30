@@ -2345,20 +2345,6 @@ pub struct CompactStats {
     pub blobs_recompressed: u64,
 }
 
-/// Bulk-write helper for git import (and similar one-shot replays).
-///
-/// Wraps a private connection to the repo's SQLite database that:
-///   - Runs with relaxed durability pragmas (`synchronous=NORMAL`, larger cache,
-///     `temp_store=MEMORY`) — appropriate for a re-runnable bulk import.
-///   - Holds an outer transaction across `batch_size` commits, flushed
-///     automatically when the threshold is reached. This collapses thousands
-///     of per-commit `tx.commit()` fsyncs into a handful.
-///   - Caches inserted tree hashes in a `HashSet` so unchanged subtrees skip
-///     the SQL `SELECT EXISTS` lookup on every commit.
-///
-/// `finish()` flushes the final batch and must be called for the import to
-/// be durable. If the importer is dropped without finishing, the open
-/// transaction is rolled back.
 /// A blob hashed, and optionally zstd-compressed, for
 /// [`BulkImporter::put_prepared_blob`]. Building one is the expensive part of
 /// storing a blob and needs no database, so many can be built in parallel.
@@ -2399,6 +2385,20 @@ impl PreparedBlob {
     }
 }
 
+/// Bulk-write helper for git import (and similar one-shot replays).
+///
+/// Wraps a private connection to the repo's SQLite database that:
+///   - Runs with relaxed durability pragmas (`synchronous=NORMAL`, larger cache,
+///     `temp_store=MEMORY`) — appropriate for a re-runnable bulk import.
+///   - Holds an outer transaction across `batch_size` commits, flushed
+///     automatically when the threshold is reached. This collapses thousands
+///     of per-commit `tx.commit()` fsyncs into a handful.
+///   - Caches inserted tree hashes in a `HashSet` so unchanged subtrees skip
+///     the SQL `SELECT EXISTS` lookup on every commit.
+///
+/// `finish()` flushes the final batch and must be called for the import to
+/// be durable. If the importer is dropped without finishing, the open
+/// transaction is rolled back.
 pub struct BulkImporter {
     retain_git: bool,
     conn: Connection,
@@ -2515,7 +2515,7 @@ impl BulkImporter {
 
     /// Insert a single, already-built tree node into the open batch, skipping
     /// the write if this importer session already stored a tree with the same
-    /// hash (same dedup as [`put_tree`], one node at a time).
+    /// hash (same dedup as [`Self::put_tree`], one node at a time).
     ///
     /// Lets a caller that builds trees bottom-up — the git converter memoizing
     /// on git tree oids — store each node as it's produced instead of handing
@@ -5442,7 +5442,7 @@ mod tests {
 
     /// The server's squash commit, and the row older `oak merge` binaries
     /// stored for it: the server's hash over a placeholder author and the
-    /// client's clock (zach/nas-monitoring 0b40b5ee).
+    /// client's clock.
     fn squash_commit_and_placeholder_row() -> (Commit, Commit) {
         let server = Commit::with_timestamp(
             "main".to_string(),

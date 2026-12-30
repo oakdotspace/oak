@@ -106,7 +106,7 @@ Seconds.
 | commit the new file | 1.46 | 0.26 |
 | commit a 1 MB edit to it | 1.47 | 0.29 |
 
-Large files need no setup: they're [split into chunks](internals.md#chunks) for upload and download. Oak 0.140.0 can't commit a file of 1 GB or more.
+Large files need no setup: they're [split into chunks](internals.md#chunks) for upload and download. Oak 0.140.0 can't commit a file of 1 GB or more; later versions can.
 
 ## oak.space and github.com
 
@@ -249,4 +249,4 @@ From 2026-11-22, on an older version:
 - **`log` of one file on 5,000 imported commits:** 74 ms against git's 15.
 - **Store size:** 1.6× git's on 65k files, 3.4× on 5,000 imported commits and 4.5× on 1M files. Oak stores no deltas.
 - **First status in a copied checkout:** 3× jj's, though git takes over 9 seconds.
-- **Files of 1 GB or more:** 0.140.0 can't commit them.
+- **Files of 1 GB or more:** 0.140.0 can't commit them. Later versions can.

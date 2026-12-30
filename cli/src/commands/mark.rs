@@ -4,8 +4,8 @@
 //!
 //! Marks live on the server (`/api/:owner/:name/marks`). A mark moves
 //! forward along `main`'s first-parent history; moving it back is a
-//! rollback, which takes a repo admin (or its owners, when the mark allows
-//! it). `oak mark follow` runs its `--run` script for each move with
+//! rollback, which whoever may move the mark can do.
+//! `oak mark follow` runs its `--run` script for each move with
 //! `OAK_COMMIT`, `OAK_MOVE_ID` and the rest. What was done with the mark at a
 //! commit (checked it, deployed it) is the mark's log there
 //! (`oak mark log`).
@@ -539,7 +539,10 @@ pub async fn set_paths(
         }));
     }
     if m.paths.is_empty() {
-        output::success(&format!("{} covers the whole repo", m.name));
+        output::success(&format!(
+            "{} has no folders: its followers hear of its moves only",
+            m.name
+        ));
     } else {
         output::success(&format!("{} covers {}", m.name, m.paths.join(", ")));
     }

@@ -12,7 +12,7 @@ oak retention remove build/artifacts
 
 A version is a distinct content of a file on `main`. Walking `main` from the newest commit back, the first N distinct contents of each path keep their bytes and older ones expire. A file reverted to an old content counts that content as new again, so it's kept.
 
-The deepest matching rule wins: `assets/` can keep 5 versions while `assets/raw/` keeps 1. A rule for `/` covers the whole repository.
+The deepest matching rule wins: `assets/` can keep 5 versions while `assets/raw/` keeps 1. A rule for `/` covers the whole repository. A rule keeps 1 to 10,000 versions, and a repository can have 100 rules.
 
 Commits on branches don't count as versions, but their content under a rule expires too once it's old and no longer in use, so editing a file 30 times on a branch doesn't keep 30 copies.
 
@@ -27,7 +27,8 @@ Commits on branches don't count as versions, but their content under a rule expi
 - **History is untouched.** Commits, trees and hashes stay as they were, so `oak log` and every hash check work as before. Only the old version's bytes go.
 - **Clone and pull skip it.** Checking out an old commit leaves those files out. `oak clone --shallow` never needs them.
 - **The web and raw API say so.** Opening an expired version shows that it expired; `GET /api/:owner/:name/raw/:commit/*path` answers `410 Gone`.
-- **Storage is reclaimed after 7 days.** Until then, removing or loosening the rule brings the versions back. After that, the bytes are gone for good: those versions keep showing as expired even if the rule is removed.
+- **Storage is reclaimed after 7 days.** Until then, removing or loosening the rule brings the versions back. After that, the versions are gone for good: they keep showing as expired even if the rule is removed.
+- **Files from before the repository's first rule can stay stored.** Oak stops serving their expired versions like any other, but a small file that was stored together with others keeps its bytes on our side. To erase a file, use [`oak forget`](#forgetting-a-file).
 
 Older CLIs can't skip expired versions, so a full clone or pull that needs them fails and asks you to upgrade or clone `--shallow`.
 
@@ -52,7 +53,7 @@ What it doesn't do:
 - **The hash stays in the history.** Someone who guesses a short or predictable content can check the guess against the hash.
 - **A linked git repository keeps its copy.** [Syncing](git.md) stops when it needs the forgotten content, since git needs every version.
 
-Oak stops serving the content right away. A small file's stored bytes are deleted then too; a large file's follow within about a day. A download link handed out just before can work for up to an hour, and backups keep a copy for a limited time.
+Oak stops serving the content right away. A small file's stored bytes are deleted within a few hours, and a large file's within about a day. A download link handed out just before can work for up to an hour, and backups keep a copy for a limited time.
 
 Only organization owners and admins can forget a file, and each time is in the organization's audit log.
 
@@ -61,7 +62,7 @@ Only organization owners and admins can forget a file, and each time is in the o
 Organization owners and admins change rules, from the repository's **Settings → Retention** or the CLI. Every change is in the organization's audit log, with the rule before and after. Anyone who can read the repository can list the rules.
 
 ```bash
-oak retention --json                        # rules, expired counts and bytes, can_edit
+oak retention --json                        # rules, expired counts, can_edit
 oak retention set / --keep 100 --repo acme/data
 ```
 

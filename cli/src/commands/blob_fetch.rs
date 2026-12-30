@@ -157,7 +157,7 @@ async fn legacy_pull_blob_info(
         serde_json::from_slice(&body).map_err(|error| OakError::Http(error.to_string()))?;
     if pull.branch.is_none() {
         return Err(legacy_pull_envelope_error(format!(
-            "pull returned branch:null for unpublished branch {branch_name}; deploy the fixed server first because v0.102.1 cannot expose repo-wide blob mappings through a branch that does not exist"
+            "pull returned branch:null for unpublished branch {branch_name}; this server is too old to send content for a branch it doesn't have, so it must be updated first"
         )));
     }
     if pull.branch.as_ref().map(|branch| branch.name.as_str()) != Some(branch_name) {
@@ -1256,8 +1256,7 @@ async fn ensure_blobs_local_with_legacy_branch(
                 continue;
             }
             return Err(OakError::Server(format!(
-                "Server returned blob {} with no chunk refs, so its bytes are unreachable. \
-                 The server may need to run migrate-blobs-to-r2.",
+                "The server listed blob {} without saying where its content is, so it can't be downloaded.",
                 blob_data.hash
             )));
         }

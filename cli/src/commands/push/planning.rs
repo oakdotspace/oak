@@ -905,8 +905,8 @@ pub struct PushPlanJson {
     /// How push would publish this exact plan against the server's current
     /// capabilities: `ordinary` (one request), `ordinary_blob_preload`
     /// (new blobs uploaded in `preload_requests` headless requests, then one
-    /// ordinary publication), `phase_one_bootstrap`, `staged_v1`,
-    /// `staged_window_v1`, or `unavailable` (see `publication_blocked`).
+    /// ordinary publication), `phase_one_bootstrap`,
+    /// or `unavailable` (see `publication_blocked`).
     /// Absent when it could not be determined (see `incomplete`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transport: Option<&'static str>,

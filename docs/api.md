@@ -18,7 +18,7 @@ Requests without a token can read public resources only.
 
 **Format:** request and response bodies are JSON (`Content-Type: application/json`). `{owner}` is an organization slug (including personal organizations, which are named after their user).
 
-**Errors** use the usual status codes: `400` bad request, `401` not signed in, `403` signed in but not allowed (including a key missing a scope), `404` not found (also returned for things you can't see), `409` conflict, `410` content a [retention rule](retention.md) has expired or `oak forget` removed, `412` precondition failed, `429` too many requests (see [limits](limits.md)), `500` something went wrong on our side, `503` temporarily unavailable. The body looks like:
+**Errors** use the usual status codes: `400` bad request, `401` not signed in, `403` signed in but not allowed (including a key missing a scope), `404` not found (also returned for things you can't see), `409` conflict, `410` content a [retention rule](retention.md) has expired or `oak forget` removed, `412` precondition failed, `422` a body with missing or wrong fields (in plain text), `429` too many requests (see [limits](limits.md)), `500` something went wrong on our side, `503` temporarily unavailable. The body looks like:
 
 ```json
 { "error": "human-readable message" }
@@ -35,9 +35,9 @@ When the server can't read its storage it answers with a 5xx, never with an empt
 | `GET` | `/whoami` | The user (or organization agent) behind the token. |
 | `GET` | `/version` | Server version. |
 | `GET` | `/api-keys` | Your personal API keys (prefixes only). |
-| `POST` | `/api-keys` | Create a key: `{"name", "scope": "full"\|"read", "repo"?: "owner/name", "expires_in"?, "org"?, "groups"?}` (see [API keys](api-keys.md)). Returns the full key **once**. |
+| `POST` | `/api-keys` | Create a key: `{"name", "scope": "full"\|"read", "repo"?: "owner/name", "expires_in"?, "org"?, "groups"?, "branch"?, "paths"?}` (see [API keys](api-keys.md)). Returns the full key **once**. Making or revoking a key takes an `oak login` session, not an API key. |
 | `DELETE` | `/api-keys/{id}` | Revoke a key. |
-| `GET` `POST` | `/device-keys` | List or register your [device keys](encrypted-paths.md). |
+| `GET` `POST` | `/device-keys` | List or register your [device keys](encrypted-paths.md). Registering or removing your own takes an `oak login` session; an agent's key manages the agent's. |
 | `DELETE` | `/device-keys/{id}` | Remove one. |
 
 ## Repositories
@@ -52,43 +52,45 @@ When the server can't read its storage it answers with a 5xx, never with an empt
 | `POST` | `/{owner}/{name}/transfer` | Move it to another organization: `{"to_organization": "slug"}`. |
 | `POST` | `/{owner}/{name}/archive` | Archive it: every write except unarchive, transfer, and delete then gets `403` (org owners and admins). |
 | `POST` | `/{owner}/{name}/unarchive` | Make an archived repo writable again (org owners and admins). |
+| `GET` `PUT` `DELETE` | `/{owner}/{name}/git-link` | The link to a [GitHub repository](git.md#sync-with-github). `PUT` takes `{"git_url", "git_branch"?, "leader": "git"\|"oak"}` (org owners and admins). |
 
 ## Branches
 
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/{owner}/{name}/events` | What happened to its branches (`branch.created`, `push`, `merge`), oldest first. Without `?after=`, the newest `?limit=` (50, at most 200); with it, what came after. `next` is the `after` to go on from, and nothing appears behind it. |
-| `GET` | `/{owner}/{name}/branches` | List branches, with descriptions, heads, and status. |
+| `GET` | `/{owner}/{name}/branches` | Open branches, with descriptions, heads, and status, most recently active first. `?status=closed` or `all` for others, `?name=` for one, `?ready=true` for the ready ones. Up to 1,000 at a time (`?limit=` for fewer); pass `next_cursor` as `?after=` for more. |
 | `POST` | `/{owner}/{name}/branches` | Create one: `{"name", "description"?, "parent_branch"?}`. For an open branch that already exists, sets its description. |
 | `GET` | `/{owner}/{name}/branches/{branch}` | One branch. Add `?record_read=1` to record that you've read it; the response includes who else has. |
-| `GET` | `/{owner}/{name}/branches/{branch}/changes` | What the branch changes, with patches. `?path=` for one file, `?max_bytes=` to cap the patches. |
-| `GET` | `/{owner}/{name}/commits/{hash}/changes` | What changed between a commit and its parent, or since `?from=` (a commit hash), with patches. `?path=` for one file or folder, `?max_bytes=` to cap the patches. |
-| `GET` | `/{owner}/{name}/branches/{branch}/conflicts` | Whether it would merge cleanly now (`clean`), and the `conflict_files` if not. |
-| `GET` | `/{owner}/{name}/branches/{branch}/wait` | Held until the branch or its target moves, or it closes: `?head=`, `?target_head=` are what you saw, `?timeout=` up to 50 seconds. Answers `state` (`open`, `merged`, `closed`) and the heads. |
+| `GET` | `/{owner}/{name}/branches/{branch}/changes` | What the branch changes, with patches. `?path=` for one file or folder, `?max_bytes=` to cap the patches (200,000 by default, at most 2,000,000). `truncated` says some were left out. |
+| `GET` | `/{owner}/{name}/commits/{hash}/changes` | What changed between a commit and its parent, or since `?from=` (a commit hash), with patches. `?path=` and `?max_bytes=` as above. |
+| `GET` | `/{owner}/{name}/branches/{branch}/conflicts` | Whether it would merge cleanly now (`clean`), and the `conflict_files` if not. With `?branch_head=`, `clean` is `null` when the branch has moved on from it. |
+| `GET` | `/{owner}/{name}/branches/{branch}/wait` | Held until the branch or its target moves, or it closes: `?head=`, `?target_head=` are what you saw, `?timeout=` up to 50 seconds (the default). Answers `state` (`open`, `merged`, `closed`) and the heads. |
 | `POST` | `/{owner}/{name}/branches/{branch}/merge` | Squash-merge onto the parent. See below. |
-| `POST` | `/{owner}/{name}/branches/{branch}/sync` | Merge the parent into the branch. `409` with `code: "branch_moved"` (retryable) if it received new commits meanwhile. |
+| `POST` | `/{owner}/{name}/branches/{branch}/sync` | Merge the parent into the branch. `409` with `conflict_paths` if they conflict, or with `code: "branch_moved"` (retryable) if it received new commits meanwhile. |
 | `POST` | `/{owner}/{name}/branches/{branch}/close` | Close a branch. Idempotent. |
-| `POST` | `/{owner}/{name}/branches/{branch}/reopen` | Reopen a closed branch. `409` if [retention](retention.md) has deleted content it needs. |
-| `POST` | `/{owner}/{name}/branches/{branch}/ready` | Mark it [ready](branches.md#ready), or clear that: `{"ready": true\|false, "head"?}`. `409` if `head` is given and isn't the branch's head. |
+| `POST` | `/{owner}/{name}/branches/{branch}/reopen` | Reopen a closed branch. `409` if it is already open, or [retention](retention.md) has deleted content it needs. |
+| `POST` | `/{owner}/{name}/branches/{branch}/ready` | Mark it [ready](branches.md#ready), or clear that: `{"ready": true\|false, "head"?}`. Marking it gives `409` if the branch is closed, or if `head` is given and isn't its head. |
 | `POST` | `/{owner}/{name}/branches/{branch}/rename` | Rename it: `{"new_name"}`. `409` if the name is taken. |
 
 ### Merge responses
 
-`POST …/merge` lands one squash commit on `main` whose message is the branch description.
+`POST …/merge` lands one squash commit on `main` whose message is the branch description, or the branch name when it has none.
 
 | Status | Meaning |
 |---|---|
 | `200` | Merged. The body has `commit_hash` (the new commit on `main`) and `merge_parent_hash` (the branch tip). |
 | `409` with `conflict_paths` | The branch conflicts with `main`. Sync, resolve, and push. |
 | `409` with `code: "main_moved"` or `"branch_moved"` | `main` or the branch changed during the merge. Nothing was merged; retry. |
+| `409` with `code: "merge_requested_in_git"` | `main` [follows GitHub](git.md#sync-with-github), so the merge was asked for there. Use `…/wait` to see it land. |
 | `400` "already closed" | The branch was already merged or closed. |
 
 ## Commits and content
 
 | Method | Path | Description |
 |---|---|---|
-| `POST` | `/{owner}/{name}/commits/info` | Commits for a list of hashes, with their trees unless `"metadata_only": true`. `"base": HASH` names a commit you hold the whole tree of; directories that are the same in it are left out. `"first_parent": N` with one hash walks back from it instead (up to 200; `first_parent.next` continues). If some directory is hidden from you, only metadata requests are answered, and commits that changed a hidden directory are left out. `account` is who pushed a commit and `merged_by` who merged it; `author` is part of its hash and only what a client wrote. |
-| `POST` | `/{owner}/{name}/commits/{hash}/revert` | Land a commit that undoes `{hash}` on its branch. `409` if the affected files have changed since. |
+| `POST` | `/{owner}/{name}/commits/info` | Commits for `"hashes"` (at most 256), with their trees unless `"metadata_only": true`. `"base": HASH` names a commit you hold the whole tree of; directories that are the same in it are left out. `"first_parent": N` with one hash and `metadata_only` walks back from it instead (up to 200; `first_parent.next` continues). If some directory is hidden from you, only metadata requests are answered, and commits that changed a hidden directory are left out. `account` is who pushed a commit and `merged_by` who merged it; `author` is part of its hash and only what a client wrote. |
+| `POST` | `/{owner}/{name}/commits/{hash}/revert` | Land a commit that undoes `{hash}` on its branch. `409` if the affected files have changed since, or the branch moved meanwhile. |
 | `GET` | `/{owner}/{name}/tree/{commit}` | The root directory listing at a commit. |
 | `GET` | `/{owner}/{name}/tree/{commit}/{path}` | A subdirectory listing. |
 | `GET` | `/{owner}/{name}/raw/{commit}/{path}` | A file's bytes at a commit. |
@@ -113,11 +115,12 @@ Outside the JSON API, `https://oak.space/{owner}/{name}/docs/llms.txt` is the sa
 | Method | Path | Description |
 |---|---|---|
 | `GET` `PUT` `DELETE` | `/{owner}/{name}/retention` | [Retention](retention.md) rules. |
+| `POST` | `/{owner}/{name}/retention/run` | Apply them now rather than at the next run. `202` once queued. |
 | `GET` `POST` | `/{owner}/{name}/retention/forget` | What [forgetting a file](retention.md#forgetting-a-file) would erase, and erasing it. |
 | `GET` `POST` | `/{owner}/{name}/boundaries` | [Path rules](path-permissions.md). |
 | `PATCH` `DELETE` | `/{owner}/{name}/boundaries/{id}` | Change or delete one. |
 | `GET` | `/{owner}/{name}/owners?path=P` | The rule that covers a path. |
-| `GET` | `/{owner}/{name}/encrypted-paths` | [Encrypted paths](encrypted-paths.md), with their key lists. |
+| `GET` | `/{owner}/{name}/encrypted-paths` | [Encrypted paths](encrypted-paths.md), with their key lists. Its other routes are [listed there](encrypted-paths.md#api). |
 
 ## Who else is changing a file
 
@@ -133,7 +136,7 @@ Outside the JSON API, `https://oak.space/{owner}/{name}/docs/llms.txt` is the sa
 | `POST` | `/orgs` | Create one: `{"slug", "description"?}`. The slug is lowercase and is the organization's only name. |
 | `GET` | `/orgs/{slug}` | One organization. |
 | `PATCH` | `/orgs/{slug}` | Update its description: `{"description"}`. |
-| `DELETE` | `/orgs/{slug}` | Delete it. |
+| `DELETE` | `/orgs/{slug}` | Delete it (owners only). |
 | `GET` | `/orgs/{slug}/members` | Members and roles. |
 | `POST` | `/orgs/{slug}/members` | Add someone: `{"username", "role"?: "member"\|"admin"\|"owner"}`. |
 | `PATCH` | `/orgs/{slug}/members/{username}` | Change a role: `{"role"}`. |
@@ -154,7 +157,7 @@ Outside the JSON API, `https://oak.space/{owner}/{name}/docs/llms.txt` is the sa
 | `DELETE` | `/{owner}/{name}/access/users/{username}` | Take one person's access away. |
 | `GET` | `/user/groups` | The groups you're in, across your organizations. |
 | `GET` | `/orgs/{slug}/storage` | Storage used against the quota. |
-| `GET` | `/orgs/{slug}/audit` | The audit log. |
+| `GET` | `/orgs/{slug}/audit` | The audit log, newest first (owners and admins). `?limit=` up to 500 (100 by default); while `has_more`, pass the last `id` as `?before_id=`. `?action_prefix=` keeps one kind, such as `repo`. |
 
 Managing members and organization agents needs owner or admin. Groups are managed by owners and admins and by each group's maintainers; giving groups access to repos takes owner or admin. See [Path rules](path-permissions.md) for who changes rules on folders.
 
@@ -163,7 +166,7 @@ Managing members and organization agents needs owner or admin. Groups are manage
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/orgs/{slug}/agents` | List them, each with the `groups` it's on. |
-| `POST` | `/orgs/{slug}/agents` | Create one: `{"name", "display_name"?}`. |
+| `POST` | `/orgs/{slug}/agents` | Create one: `{"name", "display_name"?, "repo"?}`. `repo`, a repository's name, keeps it to that one. |
 | `PATCH` | `/orgs/{slug}/agents/{name}` | `{"disabled": true\|false}`. |
 | `DELETE` | `/orgs/{slug}/agents/{name}` | Delete it. |
 | `GET` | `/orgs/{slug}/agents/{name}/keys` | Its keys. |
@@ -177,7 +180,7 @@ An agent reaches what its groups reach. Scopes are explained in [API keys and to
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/{owner}/{name}/webhooks` | A repo's webhooks. |
-| `POST` | `/{owner}/{name}/webhooks` | Create one: `{"url", "secret"?, "events"?: ["push", "merge", …]}`, using the names in [Webhooks](webhooks.md). |
+| `POST` | `/{owner}/{name}/webhooks` | Create one: `{"url", "secret"?, "events"?: ["push", "merge", …], "audience"?}`, using the names in [Webhooks](webhooks.md). |
 | `PATCH` | `/{owner}/{name}/webhooks/{id}` | Change who reads it: `{"audience": "<group>"}`, or `null` for every reader. |
 | `DELETE` | `/{owner}/{name}/webhooks/{id}` | Delete one. |
 
@@ -206,12 +209,12 @@ Unavailable names all return 409 with the same message. See [Pages](pages.md).
 
 ## CLI releases
 
-Public endpoints the installer and `oak upgrade` use to fetch and verify binaries.
+What the installer and `oak upgrade` use to fetch and verify binaries. All but the list are public.
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/releases` | Published CLI versions. |
-| `GET` | `/releases/latest` | The latest version. CLIs from 0.107.0 through 0.123.0 receive v0.138.0 for compatibility. |
+| `GET` | `/releases` | Published CLI versions. Takes a token. |
+| `GET` | `/releases/latest` | The latest version. CLIs through 0.123 receive v0.138.0 for compatibility. |
 | `GET` | `/releases/{version}/manifest` | Version, commit and binary hashes. Append `.sig` for the SSH signature. |
 | `GET` | `/releases/{version}/{platform}` | Download a binary. |
 | `GET` | `/releases/{version}/{platform}/sha256` | Its SHA-256. |

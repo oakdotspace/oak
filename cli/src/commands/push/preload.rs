@@ -44,7 +44,7 @@ pub(super) async fn publish_phase_one_ordinary_bootstrap(
 ) -> Result<()> {
     if expected_head.is_some() || !outgoing_operation_is_self_contained(&commits) {
         return Err(OakError::InvalidArgument(
-            "phase-one ordinary bootstrap requires a self-contained first publication; wait for staged_v1 readiness. No remote state was mutated"
+            "this push needs commits the server doesn't have yet. Nothing changed on the server; run `oak pull`, then push again"
                 .to_string(),
         ));
     }
@@ -763,7 +763,7 @@ pub(super) async fn preload_blobs_headless(
         OakError::PushCapabilityUnavailable { message, .. } => {
             Err(OakError::PushCapabilityUnavailable {
                 message: format!(
-                    "the server refused blob preload for this repository (request {ordinal}/{total_requests}: {message}), and this push exceeds the ordinary publication envelope, so it requires staged_v1, which the server has not activated; no branch state was changed; {stored_blobs} of {total_blobs} new blob(s) were uploaded and remain unreferenced content-addressed objects; the commits stay safe locally and publish unchanged once the server accepts the preload or activates staged_v1"
+                    "the server refused blob preload for this repository (request {ordinal}/{total_requests}: {message}), and it is too large to send without that. No branch changed; {stored_blobs} of {total_blobs} new files were uploaded, and nothing uses them yet. Your commits are safe here. Please tell us with `oak feedback`"
                 ),
                 recommended_next_commands: vec!["oak status --json".to_string()],
             })

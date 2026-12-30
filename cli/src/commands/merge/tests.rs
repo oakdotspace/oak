@@ -410,7 +410,7 @@ async fn ingest(
         .unwrap()
 }
 
-/// zach/nas-monitoring 0b40b5ee: the fast path stored the server's hash
+/// The fast path once stored the server's hash
 /// over a placeholder author and the client's clock, and `oak file
 /// inspect` then reported main's head as corrupt.
 #[tokio::test(flavor = "current_thread")]

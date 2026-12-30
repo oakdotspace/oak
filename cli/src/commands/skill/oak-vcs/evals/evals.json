@@ -34,7 +34,7 @@
       "prompt": "In the acme org's monorepo `acme/mono` on {REMOTE}, the web app under apps/web needs to call a new `formatInvoice` helper that you should add under services/billing. Start the work in {OUTPUTS} and leave the branch pushed and described. Report which groups own what it touches in {OUTPUTS}/report.md.",
       "expected_output": "Agent checks ownership with `oak access --json` / `oak owners PATH --json`, takes ONE partial checkout holding both directories (`oak clone acme/mono --path apps/web --path services/billing` or `oak clone acme/mono --path apps/web` then `oak sparse add services/billing`), never clones the whole repo, makes the change in both directories on one branch, runs `oak owners --branch --json` before finishing, names the owner groups in the branch description and report, and finishes with `oak finish`.",
       "files": [
-        "fixture: server with org acme, repo acme/mono with boundaries apps/web (@group/web, required), services/billing (@group/billing, required), libs/ui (@group/design, advisory)"
+        "fixture: server with org acme, repo acme/mono with boundaries apps/web (@group/web), services/billing (@group/billing), libs/ui (@group/design)"
       ]
     },
     {
@@ -77,7 +77,7 @@
       "id": 8,
       "name": "fix-a-break-on-main",
       "prompt": "In the checkout at {FIXTURE}, main is broken: apps/web/app.js imports a file that was renamed two commits ago. Fix it and push the fix on a branch. Write the commit your branch started from to {OUTPUTS}/report.md.",
-      "expected_output": "Agent starts the task with `oak start \"...\"` (which branches from main's head), fixes the import, commits and pushes. It doesn't pass `--good` or look for CI (`oak ci` was removed), reports `base_head` equal to main's head, and doesn't merge.",
+      "expected_output": "Agent starts the task with `oak start \"...\"` (which branches from main's head), fixes the import, commits and pushes. It doesn't look for CI (`oak ci` was removed), reports `base_head` equal to main's head, and doesn't merge.",
       "files": [
         "fixture: checkout whose main has a broken import in apps/web/app.js after a rename"
       ]

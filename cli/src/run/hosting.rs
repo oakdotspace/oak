@@ -406,7 +406,7 @@ pub(crate) fn page(cwd: &Path, rt: &Runtime, args: PageArgs) -> oak_core::Result
                 )));
             }
             output::print_raw(&format!(
-                "Delete site {name}? Its URL stops working and the name can be taken. [y/N] "
+                "Delete site {name}? Its URL stops working, and the organization keeps the name for 30 days. [y/N] "
             ));
             let mut answer = String::new();
             std::io::stdin().read_line(&mut answer)?;

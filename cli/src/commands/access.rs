@@ -175,7 +175,7 @@ impl RepoTarget {
         }
         if remote.is_some() {
             return Err(OakError::InvalidArgument(
-                "--remote applies with --repo; in a checkout the checkout's remote is used"
+                "--server applies with --repo; in a checkout the checkout's remote is used"
                     .to_string(),
             ));
         }
@@ -417,7 +417,7 @@ impl Boundary {
 fn access_label(list: &Option<Vec<String>>, default: &str) -> String {
     match list {
         None => default.to_string(),
-        Some(list) if list.is_empty() => "org owners and admins".to_string(),
+        Some(list) if list.is_empty() => "the owner group, org owners and admins".to_string(),
         Some(list) => list.join(", "),
     }
 }
@@ -949,7 +949,10 @@ mod tests {
         let public = Some(vec!["@public".to_string()]);
         assert_eq!(rule.access_label(&public, "all"), "@public");
         rule.owner_team = "web".to_string();
-        assert_eq!(rule.access_label(&none, "all"), "org owners and admins");
+        assert_eq!(
+            rule.access_label(&none, "all"),
+            "the owner group, org owners and admins"
+        );
     }
 
     #[test]

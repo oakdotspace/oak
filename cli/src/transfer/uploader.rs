@@ -774,12 +774,12 @@ async fn upload_large_chunk(
             let detail =
                 chunk_error_text_with_deadline(response, &retry, "presigned chunk upload").await;
             return Err(OakError::Server(format!(
-                "Failed to upload chunk to R2: {detail}"
+                "Failed to upload file content: {detail}"
             )));
         }
         let seconds = started.elapsed().as_secs_f64();
         output::vlog(&format!(
-            "push: chunk {short} ({size} B) -> R2 in {seconds:.3}s ({:.0} KiB/s)",
+            "push: chunk {short} ({size} B) uploaded in {seconds:.3}s ({:.0} KiB/s)",
             rate(seconds)
         ));
         return Ok(Uploaded::AwaitingConfirmation { hash, size });
@@ -1305,7 +1305,7 @@ mod tests {
 
         let (result, first) = upload(&server, &chunks).await;
         let error = result.unwrap_err();
-        assert!(error.to_string().contains("Failed to upload chunk to R2"));
+        assert!(error.to_string().contains("Failed to upload file content"));
 
         // Whatever finished uploading before the failure was acknowledged —
         // nothing that reached storage was left unconfirmed — and the counts

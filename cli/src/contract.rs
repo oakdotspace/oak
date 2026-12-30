@@ -15,12 +15,8 @@
 //!
 //! * A new failure: add the `OakError` variant, add its [`ErrorCode`] (one
 //!   table in `core/src/error.rs`), add one arm below. Nothing else.
-//! * Remote failures (workstream F2): replace the `Http | Server | R2` arm
-//!   with arms over the classified failure (`connect_failed`, `rate_limited`,
-//!   ...). `RemoteError` stays only for an unclassified server failure.
-//! * Operation-state refusals (workstream F4): one arm per refusal; the
-//!   state-dependent advice arrives on the error and is passed through
-//!   [`NextCommand::Carried`] until those errors carry typed commands.
+//! * Advice that depends on the state arrives on the error and is passed
+//!   through [`NextCommand::Carried`].
 
 use std::path::Path;
 

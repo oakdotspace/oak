@@ -94,7 +94,7 @@ Preflights, saves the description, checkpoints dirty files, pushes, and marks th
 
 ### Unconfirmed publications
 
-If a push reply is lost, `oak finish` / `oak push` exit `6` with `publication_unconfirmed` and no retry command (retrying blindly can duplicate or overwrite work). Inspect first:
+If a push reply is lost, `oak push` exits `6` with `publication_unconfirmed`, and `oak finish` exits `6` with `finish_phase_failed`. Neither names a retry command (retrying blindly can duplicate or overwrite work). Inspect first:
 
 ```bash
 oak branch show BRANCH --remote --json  # head currently on the server

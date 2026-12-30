@@ -48,7 +48,7 @@ Save working progress before a risky rewrite, after a coherent change passes its
 
 1. Checkpoint remaining work, run `oak pull`, review `oak diff --branch --print`, and run relevant local checks on the synced result. Update `oak desc` with what changed and why.
 2. With a clean worktree, run `oak merge --dry-run --json`. Require `merge_would_succeed: true` even on exit 0. Fix conflicts or failures and repeat affected checks. If blocked, report the specific blocker and keep unfinished work off main.
-3. Run `oak merge --json` from the task worktree. It pushes and squashes. Verify the result and report the merge commit. See [landing and cleanup](references/merging.md#landing-sequence).
+3. Run `oak merge --json` from the task worktree. It pushes and squashes. Verify the result and report the merge commit (`commit_hash`). `merge_requested: true` means `main` follows a git repository and nothing has landed yet: use `oak branch wait`. See [landing and cleanup](references/merging.md#landing-sequence).
 
 For a completed branch that needs review, publish it without merging:
 

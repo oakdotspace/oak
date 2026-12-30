@@ -55,7 +55,7 @@ It follows a line through edits, renames of the file, and moves within the file 
 ### Read a remote branch's history without fetching it
 
 ```bash
-oak log --remote --json --branch fix-auth--a1b2c3d4 -n 50
+oak log --remote --json --branch fix-auth -n 50
 ```
 
 A bounded walk of the branch's history on the server, `main` by default. Each row is checked against its hash; when the list stops early, the output says so and gives a `--from <hash>` to continue from.
@@ -74,9 +74,9 @@ oak open                       # open this repo on oak.space (--print prints the
 This reads committed content without changing your working tree.
 
 ```bash
-oak doctor file src/main.rs --at <full-hash>           # one file at a commit
-oak doctor file src/main.rs --at HEAD --output /tmp/main.rs
-oak doctor file src/main.rs --at <full-hash> --remote  # from the server, no clone needed
+oak doctor file src/main.rs --at <full-hash>           # check one file at a commit
+oak doctor file src/main.rs --at HEAD --output /tmp/main.rs   # and write it out
+oak doctor file src/main.rs --at <full-hash> --remote  # from the server, run in any checkout of the repository
 ```
 
 `oak doctor file` caps output at 16 MiB by default (`--max-bytes` to change it). It takes `--json`.

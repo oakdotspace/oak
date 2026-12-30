@@ -677,13 +677,6 @@ fn format_missing_blob_hashes(missing_blobs: &[(oak_core::Hash, String)]) -> Str
     missing.join(", ")
 }
 
-/// Write one materialized entry to disk, replacing whatever is currently at
-/// `file_path`. Symlink entries become real symlinks — their stored content is
-/// the target path; regular/executable entries are written as files. Any
-/// Existing files and symlinks are replaced by renaming a completed sibling temp
-/// path into place, so a crash cannot leave the path missing between remove and
-/// write. Existing non-empty directories are refused so file<->directory
-/// transitions cannot silently delete unrelated user content.
 /// Refuse the whole materialization, before anything is written, when a
 /// matching entry of `target` names a path that must never come from a tree
 /// (see [`oak_core::worktree_path_problem`]): a hook under `.oak/`, a `.git`
@@ -729,6 +722,13 @@ pub(crate) fn create_parent_dirs(root: &Path, rel_path: &str) -> Result<()> {
     Ok(())
 }
 
+/// Write one materialized entry to disk, replacing whatever is currently at
+/// `file_path`. Symlink entries become real symlinks — their stored content is
+/// the target path; regular/executable entries are written as files.
+/// Existing files and symlinks are replaced by renaming a completed sibling temp
+/// path into place, so a crash cannot leave the path missing between remove and
+/// write. Existing non-empty directories are refused so file<->directory
+/// transitions cannot silently delete unrelated user content.
 pub(crate) fn materialize_path(
     file_path: &Path,
     mode: FileMode,

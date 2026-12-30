@@ -17,7 +17,11 @@ oak merge --dry-run --json   # certified merge prediction vs remote main (no pus
 oak merge --json             # machine-readable server merge result
 ```
 
-Merging the current branch needs a clean tree and moves you to a fresh branch on the new `main`. Merging any other branch leaves this checkout unchanged (`new_branch` is `null`).
+Merging the current branch needs a clean tree and moves you to a fresh branch on the new `main`. Merging any other branch leaves this checkout unchanged (no `new_branch` in the JSON).
+
+The JSON has `merged: true` and the squash commit in `commit_hash`. Two other answers exit `0` with `merged: false`:
+- `recovered_already_closed: true` — the branch was already closed on the server. [Check that it landed](#did-this-branch-land).
+- `merge_requested: true`, `lands_through: "git"` — `main` follows a git repository, so the branch lands when its pull request is merged there. Wait with `oak branch wait BRANCH --json`.
 
 `--wait` is accepted as a no-op for legacy scripts.
 

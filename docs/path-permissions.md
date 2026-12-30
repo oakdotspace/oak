@@ -13,7 +13,7 @@ A rule (also called a boundary) is a path in one repository, a directory or a si
 | Setting | Means |
 |---|---|
 | **Owner group** | The group that owns the path. It can always read and write it, as far as the rules above let it. |
-| **Readers** | Who can read the path. Blank means everyone who can read the repo. |
+| **Readers** | Who can read the path. Blank means everyone who can read the repo. The owner group and the writers can read it too. |
 | **Writers** | Who can change it. Blank means everyone who can read it. |
 | **Branches** | How many open branches can change it at once: any number, or one at a time. |
 
@@ -25,8 +25,8 @@ Readers and writers are lists of:
 | `@group/ops` | Everyone in the organization's `ops` group, or in a group under it. (`@team/ops` means the same.) |
 | `@group/members` | Everyone in the organization. |
 | `*` | Everyone who can already read the repo. |
-| `@public` | Everyone, including people with no access to the repo at all. |
-| *(an empty list)* | Organization owners and admins only. |
+| `@public` | Everyone, including people with no access to the repo at all. As a writer it opens reading too. |
+| *(an empty list)* | Nobody besides the owner group, and organization owners and admins. |
 
 Organization owners and admins always have full access. A repository with no rules has no restrictions.
 
@@ -50,8 +50,9 @@ A rule can also be [encrypted](encrypted-paths.md): its files are encrypted befo
 Some files can't be merged, such as art or models. A rule can let only one open branch at a time change its path:
 
 ```bash
-oak access set art --one-branch
-oak access set art --any-branches   # any number again
+oak access add art --owner art-team --one-branch   # a new rule
+oak access set art --one-branch                    # a rule that's already there
+oak access set art --any-branches                  # any number again
 ```
 
 In Settings → Access, it's **Branches** when you edit the rule.
@@ -68,9 +69,10 @@ The first branch pushed with a change there has the whole folder. Pushing or mer
 
 | To | You need to be |
 |---|---|
-| Change a rule's settings, readers and writers, or delete it | A maintainer of its owner group, or of a group above it |
+| Change a rule's settings, readers and writers | A maintainer of its owner group, or of a group above it |
 | Add a rule inside one you control | The same. It can go to that group or any group under it |
 | Give a rule to a group outside that tree | Also a maintainer of the receiving group |
+| Delete a rule | A maintainer of the group that owns the rule around it, or of a group above it. With no rule around it, an organization owner or admin |
 | Add a rule where none covers the path | An organization owner or admin |
 | Open a path to `@public`, or otherwise to everyone | An organization owner or admin |
 
@@ -110,7 +112,7 @@ A rule's readers apply to every commit, past ones included, so opening a folder 
 oak access set server --read @public --history from-now
 ```
 
-Every commit up to `main`'s head keeps the readers the rule had until then; the new readers see the commits that come after. In Settings → Access, edit the rule and pick **Old readers keep everything so far** under History as you change Read.
+Every commit up to `main`'s head keeps the readers the rule had until then; the new readers see the commits that come after. This holds back readers only: the rule's writers and its owner group read every commit, so adding a writer or changing the owner group opens the old ones to them. In Settings → Access, edit the rule and pick **Old readers keep everything so far** under History as you change Read.
 
 History is a list of spans, each with its own readers. A commit in a span is read by that span's readers, not the rule's, and the first span it falls in counts. Each end of a span is a commit on `main`, a date (`YYYY-MM-DD`, UTC, the whole day) or an RFC 3339 time, and an end left out is open:
 
@@ -123,7 +125,7 @@ A commit on `main` is placed by where it is on `main`. A commit on a branch is a
 
 What it covers: file views, trees, raw files and diffs at a commit, content asked for by hash, clones and pulls, History and commit pages, and branches. A diff is read by both of its commits' readers. A branch whose base and head fall on different sides of a span's end is judged by both. Things to know:
 
-- **Deleting the rule shows everything.** With no rule, nothing hides the old commits. Widen the readers with history kept hidden instead.
+- **A rule with spans can't be deleted.** With no rule, nothing would hide the old commits. Removing the spans first (`--history shown`) opens the old commits to the rule's readers.
 - **Branches made before the cutoff stay hidden.** A commit on a branch is read by people who could read every commit on `main` it was built on, so the new readers don't see the folder on a branch made before the cutoff, even one that has since pulled `main`. They see it once it's merged.
 - **Partial clones of old commits.** When a folder is hidden from you before a cutoff and readable after, your clone's commits gain the folder at the cutoff, and a branch based on a commit from before it can't be pushed through that clone: start a new branch from `main`.
 - An encrypted path's history can't have spans, and GitHub sync sends each commit as every reader of the repository may see it.
@@ -141,7 +143,7 @@ Outsiders can read a published directory on the web (the file tree and the files
 | `GET /api/{owner}/{repo}/boundaries` | The rules whose paths you can read, plus `view_required` and `hidden_directories`. Signed out, `owner_group` is empty and `readers` and `writers` keep only `*` and `@public`: no group or person is named |
 | `POST /api/{owner}/{repo}/boundaries` | Add one: `{"path", "owner_group", "readers"?, "writers"?, "one_branch"?}` |
 | `PATCH /api/{owner}/{repo}/boundaries/{id}` | Change one; `readers`/`writers` take `null` for the default. `one_branch` takes `true` or `false`. `history` takes `"from_now"`, or a list of `{"from"?, "to"?, "readers"?}` spans (`[]` removes them; `readers` left out keeps the rule's readers before the change) |
-| `DELETE /api/{owner}/{repo}/boundaries/{id}` | Delete one |
+| `DELETE /api/{owner}/{repo}/boundaries/{id}` | Delete one. 409 `has_history` while it has spans |
 | `GET /api/{owner}/{repo}/owners?path=P` | The rule that owns `P`, told the same way |
 | `GET /api/orgs/{org}/groups` | Every group, with members and maintainers |
 | `POST /api/orgs/{org}/groups` | Create one: `{"slug", "parent"?, "description"?}` |

@@ -1969,7 +1969,7 @@ async fn get_single_repo(
             ),
         }
         if shallow {
-            output::item("Shallow clone (recent history only). Re-run without `--shallow` for the complete history");
+            output::item("Shallow clone (newest commit only). Re-run without `--shallow` for the complete history");
         }
     }
 
@@ -2060,17 +2060,6 @@ fn regenerate_personal_branch_name(proposed_name: &str) -> String {
 /// are small (no blob content), so the threshold is in rows, not bytes.
 const BULK_FLUSH_ROWS: usize = 10_000;
 
-/// Store the data side of a clone's pull response into local SQLite:
-/// blobs, trees, branches, commits, and per-branch heads. Returns the
-/// number of commits stored.
-///
-/// This intentionally does NOT pick a current branch, set the global head,
-/// or materialize the working tree — `clone_repo` does that explicitly
-/// after `prepare_personal_branch` decides which branch the user is
-/// actually landing on. Doing it here would race that decision and could
-/// leave the on-disk files written from a different branch than the one
-/// the user lands on (a stale-WD bug under random HashSet iteration order
-/// in `pull_resp.branches`).
 /// The files of `head`'s tree, to write while the clone downloads them.
 fn plan_early_files(
     repo: &SqliteRepository,
@@ -2107,6 +2096,17 @@ fn plan_early_files(
     crate::early_files::EarlyFiles::plan(repo_dir, entries, cone.as_ref(), &encrypted)
 }
 
+/// Store the data side of a clone's pull response into local SQLite:
+/// blobs, trees, branches, commits, and per-branch heads. Returns the
+/// number of commits stored.
+///
+/// This intentionally does NOT pick a current branch, set the global head,
+/// or materialize the working tree — `clone_repo` does that explicitly
+/// after `prepare_personal_branch` decides which branch the user is
+/// actually landing on. Doing it here would race that decision and could
+/// leave the on-disk files written from a different branch than the one
+/// the user lands on (a stale-WD bug under random HashSet iteration order
+/// in `pull_resp.branches`).
 async fn store_pull_response(repo: &SqliteRepository, pull_resp: &PullResponse) -> Result<usize> {
     repo.set_foreign_keys(false)?;
     let _fk_guard = super::FkGuard { repo };
@@ -2406,7 +2406,7 @@ fn write_working_directory(
             && !allow_partial
         {
             return Err(OakError::Server(format!(
-                "clone is missing blob {} for '{}'. The server's pull response didn't include this blob; its `blob_chunks` rows or R2 backing may be incomplete. Refusing to write a partial working tree. Set OAK_ALLOW_PARTIAL_CLONE=1 to skip missing files instead.",
+                "clone is missing blob {} for '{}'. The server didn't send its content. Refusing to write a partial working tree. Set OAK_ALLOW_PARTIAL_CLONE=1 to skip missing files instead.",
                 entry.blob_hash, entry.path,
             )));
         }
@@ -2492,11 +2492,10 @@ fn write_working_directory(
                 }
                 None => {
                     return Err(OakError::Server(format!(
-                        "clone is missing blob {} for '{}'. The server's pull \
-                         response didn't include this blob; its `blob_chunks` rows \
-                         or R2 backing may be incomplete. Refusing to write a \
-                         partial working tree. Set OAK_ALLOW_PARTIAL_CLONE=1 to \
-                         skip missing files instead.",
+                        "clone is missing blob {} for '{}'. The server didn't \
+                         send its content. Refusing to write a partial working \
+                         tree. Set OAK_ALLOW_PARTIAL_CLONE=1 to skip missing \
+                         files instead.",
                         entry.blob_hash, entry.path,
                     )));
                 }

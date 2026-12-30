@@ -14,6 +14,6 @@ Oak is free while it's in beta. This is what we plan to charge once the beta end
 
 Storage is counted after deduplication, as it is today, and averaged over the month. Pages bandwidth counts the bytes Oak sends, not copies a visitor's browser or the CDN already has.
 
-Each organization sets a monthly spending limit, and it starts at $0. At the limit, things work the way they do at the free allowances now: a push that would add storage is refused, and Pages sites answer `429` until the month ends. Nothing is deleted.
+Each organization sets a monthly spending limit, and it starts at $0. At the limit, a push that would add storage is refused, and Pages sites answer `429` until the month ends. Nothing is deleted.
 
 Months under $5 aren't charged. If you need an invoice or a contract, email [zach@oak.space](mailto:zach@oak.space).

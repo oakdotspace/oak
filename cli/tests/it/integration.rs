@@ -2426,8 +2426,8 @@ async fn test_switch_missing_remote_blob_leaves_checkout_unchanged() {
     .unwrap_err();
     let msg = err.to_string();
     assert!(
-        msg.contains("could not hydrate") && msg.contains(missing_blob.as_str()),
-        "expected hydration failure with missing hash, got: {msg}"
+        msg.contains("could not download") && msg.contains(missing_blob.as_str()),
+        "expected download failure with missing hash, got: {msg}"
     );
 
     let repo = open_repo(temp.path());

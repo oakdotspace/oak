@@ -6,24 +6,25 @@ Reading and triaging branches without switching to them. Nothing on this page to
 
 ```bash
 oak branch triage --remote                    # every open branch, scored
-oak branch triage --remote --only mergeable   # only the ones ready to land
-oak branch triage --remote --json             # for an agent doing the triage
+oak branch triage --remote --only mergeable   # only ones that would merge cleanly
 ```
 
-Each row carries:
+The output is JSON. Each branch has:
 
 | Field | Values |
 |---|---|
-| Mergeability | `clean`, `conflicts` |
+| Mergeability | `clean`, `conflicts`, `unknown` |
 | Contribution | `contributes`; or `empty` / `superseded_exact` for a branch that adds nothing `main` doesn't already have |
 | Recommended action | `validate_then_merge`, `resolve`, `close`, `rebuild`, `review`, `do_not_merge` |
+
+`unknown` means this checkout doesn't have the branch's commits yet; `oak diff NAME` fetches them.
 
 `--only mergeable|closable|ambiguous` sorts branches into what can land, what added nothing and can be closed, and what needs a look. `--analysis-depth` trades speed for depth, `--limit N` caps how many branches get the deep pass, and `--against <branch>` compares against something other than `main`.
 
 ## Review one branch
 
 ```bash
-oak branch review fix-auth--a1b2c3d4 --merge-preview
+oak branch review fix-auth --merge-preview
 ```
 
 `oak branch review` gathers what one branch changed and what it's based on, and with `--merge-preview` whether it would merge cleanly and whether the predicted merge would undo work already on `main`. A branch that's only on the server is fetched first, without switching to it.
@@ -31,10 +32,10 @@ oak branch review fix-auth--a1b2c3d4 --merge-preview
 ## Read a diff without switching
 
 ```bash
-oak diff fix-auth--a1b2c3d4                     # full-screen viewer: what the branch contributes
-oak branch diff fix-auth--a1b2c3d4              # summary of changed files
-oak branch diff fix-auth--a1b2c3d4 --json --hunks   # the patch, as JSON
-oak diff 3f9fab02 8fcf5aed                      # any two commits
+oak diff fix-auth                     # full-screen viewer: what the branch contributes
+oak branch diff fix-auth              # summary of changed files
+oak branch diff fix-auth --json --hunks   # the patch, as JSON
+oak diff 3f9fab02 8fcf5aed            # any two commits
 ```
 
 Branch diffs come in three modes, chosen with `--diff-mode` (`oak branch diff`) or `--mode` (`oak diff`):
@@ -72,8 +73,8 @@ Select several branches on the list (Ctrl- or Cmd-click, or Shift-click for a ra
 ## Then land it
 
 ```bash
-oak switch fix-auth--a1b2c3d4     # fetches it if needed
-oak merge                         # squash onto main
+oak switch fix-auth     # fetches it if needed
+oak merge               # squash onto main
 ```
 
 See [merging](merging.md).

@@ -652,8 +652,8 @@ async fn refused_preload_is_a_capability_refusal_without_retry_or_login_advice()
             "the server refused blob preload for this repository",
             "request 1/2",
             detail.as_str(),
-            "no branch state was changed",
-            "0 of 129 new blob(s) were uploaded and remain unreferenced",
+            "No branch changed",
+            "0 of 129 new files were uploaded, and nothing uses them yet",
         ] {
             assert!(
                 message.contains(needle),
@@ -1193,7 +1193,10 @@ async fn cli_refusal_is_exit_6_with_a_stable_code_and_a_truthful_plan() {
     assert_eq!(envelope["error"]["code"], "push_capability_unavailable");
     let message = envelope["error"]["message"].as_str().unwrap();
     assert!(message.contains("129 new blobs > 128"), "{message}");
-    assert!(message.contains("no remote state was mutated"), "{message}");
+    assert!(
+        message.contains("nothing changed on the server"),
+        "{message}"
+    );
     assert_eq!(
         envelope["error"]["recommended_next_commands"],
         json!(["oak push --plan --json"])
@@ -1245,7 +1248,7 @@ async fn cli_preload_403_is_exit_6_capability_refusal_not_auth_denied() {
         message.contains("the server refused blob preload for this repository"),
         "{message}"
     );
-    assert!(message.contains("no branch state was changed"), "{message}");
+    assert!(message.contains("No branch changed"), "{message}");
     assert_eq!(
         envelope["error"]["recommended_next_commands"],
         json!(["oak status --json"])

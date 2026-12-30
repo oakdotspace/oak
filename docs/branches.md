@@ -95,12 +95,12 @@ Ready holds for the head it was set on. The next push clears it, and so do closi
 ```bash
 oak close                                   # close the current branch
 oak close old-experiment --remote --json    # close a pushed branch without switching to it
-oak close old-experiment --reason "superseded by fix-login-redirect"
+oak close old-experiment --remote --reason "superseded by fix-login-redirect"
 ```
 
 To close several pushed branches only if they haven't moved since you looked, pin each to its head: `oak close --remote --json A@FULL_HEAD B@FULL_HEAD --reason superseded`. The pin is checked before the close, not by the server's close itself, so a push in between isn't prevented; the CLI checks again afterward and reports `closed_after_head_moved` if the head moved.
 
-Merging closes a branch. Closing keeps everything, and a closed branch can be reopened from its page on oak.space or through the [API](api.md).
+Merging closes a branch. Closing keeps everything, and a closed branch can be reopened with `oak branch reopen NAME` or from its page on oak.space.
 
 ## Split a branch by hand
 
@@ -119,4 +119,4 @@ Then remove those changes from the original branch (`oak restore -s <main> docs/
 
 Names can't contain whitespace, control characters, `/` or `\`, and `main` is reserved.
 
-`oak branch rename OLD NEW` renames a branch, here and on the server. Other checkouts pick up the new name on their next `oak pull`.
+`oak branch rename OLD NEW` renames a branch, here and on the server. The branch has to be in this checkout; `oak switch OLD` fetches it. Other checkouts pick up the new name on their next `oak pull`.

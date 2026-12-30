@@ -1066,7 +1066,7 @@ async fn first_new_branch_on_v01021_branch_null_fails_actionably_before_mutation
     let message = error.to_string();
     assert!(message.contains("returned branch:null"), "got: {message}");
     assert!(
-        message.contains("deploy the fixed server first"),
+        message.contains("it must be updated first"),
         "got: {message}"
     );
     assert!(

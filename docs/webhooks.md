@@ -20,7 +20,7 @@ A webhook makes oak.space send an HTTP `POST` to a URL of yours when something h
 
 Under the repo's **Settings → Webhooks** (you need write access), enter:
 
-- the **URL** to deliver to, which must resolve to a public address;
+- the **URL** to deliver to, which must be on a public address;
 - a **secret**, to sign deliveries (recommended);
 - which **events** to send. Choosing none means all of them, including events added later, so switch on `event` and ignore what you don't handle.
 
@@ -77,7 +77,7 @@ X-Oak-Signature-256: sha256=5d61…
   "branch": "fix-login-redirect",
   "commit": "8fcf5aed1b2c…",
   "pusher": "zdgeier",
-  "timestamp": "2026-10-06T17:04:11.512Z"
+  "timestamp": "2026-10-06T17:04:11.512038417+00:00"
 }
 ```
 
@@ -85,16 +85,16 @@ X-Oak-Signature-256: sha256=5d61…
 |---|---|
 | `event` | The event name, from the table above. |
 | `owner`, `repo` | The repository. |
-| `branch` | The branch the event is about. |
+| `branch` | The branch the event is about. For `merge` it's `main`, where the commit landed; the merged branch isn't named. |
 | `commit` | The commit it's about; for `merge`, the new squash commit on `main`. |
 | `pusher` | Who did it. |
 | `timestamp` | When the delivery was sent (RFC 3339, UTC). |
 | `mark`, `move_id`, `move_kind`, `from_commit` | On `mark.moved`: the mark, the move, `create`, `forward` or `rollback`, and where it was before. |
 | `mark`, `result`, `headline` | On `mark.checked`: the mark, `passed` or `failed`, and the first line of the mark log the follower wrote. |
-| `description` | The start of the branch's description, up to 500 characters, when the branch has one. |
-| `url` | The page for the branch, when the event has one. |
+| `description` | The start of the branch's description, up to 500 characters, when the branch has one. Not on `merge`, whose commit has it as its message. |
+| `url` | The branch's page. Left out when `branch` is `main`. |
 
-Fields that don't apply are left out rather than sent as `null`. `X-Oak-Delivery-Id`, when present, is unique per delivery; use it to ignore duplicates.
+Fields that don't apply are left out rather than sent as `null`. `X-Oak-Delivery-Id` names the event: retries repeat it, and so do the repository's other webhooks. Use it to ignore duplicates.
 
 ## Verify the signature
 
@@ -105,15 +105,16 @@ import hmac, hashlib
 
 def verify(secret: str, body: bytes, header: str) -> bool:
     expected = "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(expected, header or "")
+    return hmac.compare_digest(expected.encode(), (header or "").encode())
 ```
 
 ```js
 import { createHmac, timingSafeEqual } from "node:crypto";
 
 function verify(secret, rawBody, header = "") {
-  const expected = "sha256=" + createHmac("sha256", secret).update(rawBody).digest("hex");
-  return expected.length === header.length && timingSafeEqual(Buffer.from(expected), Buffer.from(header));
+  const expected = Buffer.from("sha256=" + createHmac("sha256", secret).update(rawBody).digest("hex"));
+  const received = Buffer.from(header);
+  return expected.length === received.length && timingSafeEqual(expected, received);
 }
 ```
 
@@ -123,14 +124,14 @@ Paste a Discord channel webhook URL (`https://discord.com/api/webhooks/…`) and
 
 ## Slack
 
-Paste a Slack incoming webhook URL (`https://hooks.slack.com/services/…`) and Oak recognizes it the same way: the channel gets a readable message with a link to the branch, and the start of the branch's description. Create the URL by adding an [incoming webhook](https://api.slack.com/messaging/webhooks) to a Slack app in your workspace. No secret is needed, and no signature is sent.
+Paste a Slack incoming webhook URL (`https://hooks.slack.com/services/…`) and Oak recognizes it the same way: the channel gets a readable message, with a link to the branch and the start of its description when the event has them. Create the URL by adding an [incoming webhook](https://api.slack.com/messaging/webhooks) to a Slack app in your workspace. No secret is needed, and no signature is sent.
 
 ## Delivery
 
-- Deliveries are sent shortly after the event and retried with backoff if your endpoint fails, so the same `X-Oak-Delivery-Id` can arrive more than once.
+- Deliveries are sent shortly after the event. One that fails is retried after 10 seconds, then at doubling waits up to an hour, until it succeeds or the webhook is deleted, so the same `X-Oak-Delivery-Id` can arrive more than once.
 - Events can arrive out of order.
-- Oak checks that the URL resolves to a public address both when you add it and again before every delivery, and skips it otherwise, so a webhook can't be pointed at internal networks.
-- Respond quickly with any `2xx`; do slow work after responding.
+- Oak checks before every delivery that the URL resolves to a public address, and sends nothing if it doesn't, so a webhook can't be pointed at internal networks.
+- Respond with any `2xx` within 20 seconds; do slow work after responding. Anything else counts as a failure, including a redirect, which Oak doesn't follow.
 
 ## Using webhooks for external CI
 

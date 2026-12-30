@@ -53,9 +53,8 @@
 //! `hash_format` metadata value ([`crate::MetadataKey::HashFormat`]), and an
 //! absent value means v1, so every existing repository — including the Oak
 //! repo itself and everything on the server — keeps hashing and verifying
-//! byte-identically. **Nothing writes that key yet**: no CLI command, no
-//! migration. v2 cannot be enabled today, only exercised through this module
-//! in tests.
+//! byte-identically. **Nothing turns v2 on**: only
+//! [`crate::hash_migration`] writes that key, and no command calls it.
 //!
 //! Flipping a repo to v2 is a full re-hash of every object (blob, chunk,
 //! tree, commit) plus rewrite of every row keyed by hash, so it must be an

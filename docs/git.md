@@ -55,7 +55,7 @@ A repository with encrypted paths syncs `main` only, and its branches aren't sen
 GitHub gets what every reader of the Oak repository may read: anyone, for a public repository, or every member who can read it, for a private one. A folder a path rule keeps from some of them stays on Oak.
 
 - Each commit's files on GitHub are the ones those readers may read at that commit, so a rule that keeps a folder's history hidden is followed commit by commit.
-- A commit that changed only hidden files isn't sent. One that changed hidden files and others is sent with the message "(also changes paths outside your view)" in place of its description.
+- A commit that changed only hidden files isn't sent. One that changed hidden files and others is sent with the names of the other files it changed in place of its description, and the note "(also changes paths outside your view)".
 - When a folder is opened, with or without its history, the next commit sends it whole as it is then. Commits already on GitHub stay as they were.
 - Oak makes `main`: GitHub's copy has no hidden folders, so a commit made there would delete them.
 - A public repository that shows the public [`main` up to a mark](marks.md#showing-the-public-main-up-to-a-mark) sends `main` up to that mark and no branches, and Oak makes `main`.
@@ -164,6 +164,7 @@ When it's done, get a checkout with `oak clone acme/linux --shallow`. The same t
 
 - **Only one line of history** comes across: the checked-out `HEAD`. Other branches aren't recreated.
 - **Tags.** Oak has no tags; refer to commits by hash.
+- **Signatures, time zones, and a committer who isn't the author.** `oak clone <git-url>` and `oak init --import-git` keep them on your machine for [`oak export`](#export-back-to-git), but they don't go to the server.
 - **Git LFS content.** Files tracked by LFS come across as their pointer files, and the import lists them. To bring the current content, clone with Git with `git-lfs` installed, run `oak init --import-git` there, and `oak commit`: the real files differ from the pointers, so the commit stores them. Older versions stay pointers.
 
 `oak clone <git-url>` refuses a repository whose tip tracks files under `.oak/hooks` (or anything else under `.oak/` besides what Oak tracks), because Oak runs `.oak/hooks` on commit.
@@ -178,14 +179,14 @@ When creating a repo on oak.space, you can upload a folder from your computer in
 
 ```bash
 oak export ../web-as-git
-oak export ../web-as-git --branch main --git-branch main
+oak export ../web-main --branch main --git-branch main
 ```
 
 `oak export` writes an Oak branch's history (by default the current one) into a new git repository and checks it out, ready to push anywhere.
 
 - Every commit on the branch comes across with its author, message, and timestamp, so exporting the same history twice gives the same Git commit ids. Local `oak init --import-git` and `oak clone <git-url>` imports keep the original Git commit bytes, including signatures, in the local Oak database. Export from that database preserves IDs when the tree and parent IDs match, even after removing `.git`. Filtering files or cutting history changes IDs from the first affected commit onward. Older imports, fresh clones from an Oak server, and server-only `oak import` histories lack those local bytes and use reconstructed commits. The commits Oak makes on `main` are by the account that pushed, at `NAME@users.noreply.oak.space`.
 - Merges within the branch keep both parents. A squash-merge on `main` exports as one commit, the way it reads on Oak.
-- Every tracked file is written as Oak stores it. Your `.gitignore`, `.gitattributes`, hooks, and signing settings don't change what's exported. The one thing left out, and listed, is a `.git` file an older version of Oak committed, which Git can't hold.
+- Every tracked file is written as Oak stores it. Your `.gitignore`, `.gitattributes`, hooks, and signing settings don't change what's exported. Two things are left out, and listed: [encrypted paths](encrypted-paths.md), unless you pass `--decrypt`, and a `.git` file an older version of Oak committed, which Git can't hold.
 - A checkpoint with no message gets `oak: <hash>` as its Git message.
 - From a shallow clone, the Git history starts at the oldest commit the clone has. Export from a full clone for all of it. A sparse clone needs the left-out directories first (`oak sparse add`).
 
@@ -194,3 +195,4 @@ oak export ../web-as-git --branch main --git-branch main
 | `-b, --branch` | The Oak branch to export (default: current). |
 | `--git-branch` | Name of the branch in the Git repo (default: same as the Oak branch). |
 | `-f, --force` | Write into a destination that isn't empty. In an existing Git repo this overwrites the branch and leaves the working tree alone. |
+| `--decrypt PATH` | Write this encrypted path as plaintext. Needs its key here. Repeatable. |

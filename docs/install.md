@@ -67,7 +67,7 @@ export OAK_API_KEY=oak_...
 
 ### Other servers
 
-Every command that talks to a server takes `--server <URL>` (default `https://oak.space`). You can also set `OAK_REMOTE` for a whole shell. Both need the `http://` or `https://`. With `OAK_API_KEY` set, name the server one of these ways even when `oak clone` is given a full address, or the key isn't sent to it. Once a checkout is linked to a server, it remembers which one.
+`oak login`, `oak clone` and a first `oak push` take `--server <URL>` (default `https://oak.space`), or you can set `OAK_REMOTE`. Both need the `http://` or `https://`. With `OAK_API_KEY` set, name the server one of these ways even when `oak clone` is given a full address, or the key isn't sent to it. Once a checkout is linked to a server, it remembers which one.
 
 ## Keep it up to date
 
@@ -102,6 +102,6 @@ More in [agents](agents.md).
 
 ## Uninstall
 
-Delete the binary (`~/.local/bin/oak`, or `%USERPROFILE%\.local\bin\oak.exe`) and, to drop your login and other local state, `~/.config/oak/`. If you used them, also delete the completion script (see [Shell completion](#shell-completion) for where it is), the skill (`~/.claude/skills/oak-vcs/`), and what an unfinished `oak import` left in your cache directory (`~/Library/Caches/oak` on macOS, `~/.cache/oak` on Linux). Take the `PATH` line out of your shell's startup file. Each checkout keeps its Oak data in its own `.oak/` folder.
+Delete the binary (`~/.local/bin/oak`, or `%USERPROFILE%\.local\bin\oak.exe`) and, to drop your login and other local state, `~/.config/oak/`. If you used them, also delete the completion script (see [Shell completion](#shell-completion) for where it is), the skill (`~/.claude/skills/oak-vcs/`), and what an unfinished `oak import` left in your cache directory (`~/Library/Caches/oak` on macOS, `~/.cache/oak` on Linux, `%LOCALAPPDATA%\oak` on Windows). Take the `PATH` line out of your shell's startup file, or on Windows take the folder out of your user `Path` variable. Each checkout keeps its Oak data in its own `.oak/` folder.
 
 Next: [quickstart](quickstart.md).

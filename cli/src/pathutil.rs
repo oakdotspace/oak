@@ -117,7 +117,7 @@ fn absolutize(cwd: &Path, p: &Path) -> PathBuf {
 /// Canonicalize `p` if it exists; otherwise canonicalize its parent and
 /// re-attach the file name. This lets us resolve symlinks (notably macOS's
 /// `/tmp` → `/private/tmp`) for paths that point at not-yet-created files
-/// (e.g., the destination of `oak mv`).
+/// (e.g., a file about to be created).
 fn canonicalize_lenient(p: &Path) -> PathBuf {
     if let Ok(c) = canonicalize(p) {
         return c;

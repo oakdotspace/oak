@@ -211,8 +211,7 @@ fn present(
             change_type: ChangeType::Modified,
             lines: vec![
                 format!("⚠ {path}: the merge prediction says this file would conflict."),
-                "It is excluded from the net-merge diff; run `oak merge` to resolve it for real."
-                    .to_string(),
+                "It is excluded from the net-merge diff; run `oak pull` to resolve it.".to_string(),
             ],
             emphasis: vec![Vec::new(), Vec::new()],
             category: None,
@@ -227,7 +226,7 @@ fn present(
 /// external-tool output styles, so no style words the invariant differently.
 fn predicted_conflict_line(path: &str) -> String {
     format!(
-        "⚠ predicted conflict: {path} (excluded from the net-merge diff; run `oak merge` to resolve)"
+        "⚠ predicted conflict: {path} (excluded from the net-merge diff; run `oak pull` to resolve)"
     )
 }
 
@@ -1716,8 +1715,8 @@ pub(crate) fn render_change_lines_from_snapshot(
 /// source of truth for *what* a change's diff looks like. The first line is
 /// always the `diff --oak a/<path> b/<path>` header so the path is never
 /// dropped, even when there's no textual hunk (binary, pure rename, mode-only).
-/// [`render_change`] colorizes these for `--print`; the TUI in
-/// [`build_entries`] styles them per-line for the browser.
+/// [`render_change_with_options`] colorizes these for `--print`; the TUI in
+/// [`build_entries_with_worktree_blobs`] styles them per-line for the browser.
 fn render_change_lines_with_options(
     repo: &dyn Repository,
     work_tree: &Path,

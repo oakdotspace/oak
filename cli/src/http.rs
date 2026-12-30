@@ -440,25 +440,11 @@ pub fn redact_url_userinfo(url: &str) -> String {
 }
 
 /// User-Agent sent on every request the CLI makes. reqwest sends no
-/// User-Agent by default, and Cloudflare's bot rules discriminate against
+/// User-Agent by default, and bot rules in front of a server discriminate against
 /// UA-less requests (a byte-identical request with a UA succeeds where the
 /// bare one 404s) — so every client the CLI constructs must set this.
 pub const USER_AGENT: &str = concat!("oak-cli/", env!("CARGO_PKG_VERSION"));
 
-/// Client for Oak API requests. Never follows redirects — a 3xx response
-/// reaches the caller's status check, where [`server_error`] reports the
-/// moved remote instead of replaying the request (as a GET) elsewhere.
-///
-/// One process-wide client: constructing a fresh `reqwest::Client` per call
-/// gave every logical phase its own empty connection pool, so a multi-step
-/// flow (clone's resolve-HEAD → manifest → blob-metadata, push's
-/// head-check → dedup → upload) paid a new TCP+TLS+h2 handshake (~70-90ms
-/// against oak.space) per step and closed the old connection behind it.
-/// `reqwest::Client` is an `Arc` around its pool, so cloning the shared one
-/// is cheap and every step reuses the warm connection. A pooled connection
-/// whose driver task died (e.g. its tokio runtime ended — the CLI builds
-/// more than one) is evicted on checkout and replaced with a fresh dial,
-/// the same cost as the old per-call behavior.
 /// Install the process-default rustls [`CryptoProvider`] exactly once.
 ///
 /// The provider is aws-lc-rs, whose key exchange groups put X25519MLKEM768
@@ -555,6 +541,20 @@ pub fn view_of_checkout(repo: &dyn oak_core::Repository) -> Option<ActiveView> {
     })
 }
 
+/// Client for Oak API requests. Never follows redirects — a 3xx response
+/// reaches the caller's status check, where [`server_error`] reports the
+/// moved remote instead of replaying the request (as a GET) elsewhere.
+///
+/// One process-wide client: constructing a fresh `reqwest::Client` per call
+/// gave every logical phase its own empty connection pool, so a multi-step
+/// flow (clone's resolve-HEAD → manifest → blob-metadata, push's
+/// head-check → dedup → upload) paid a new TCP+TLS+h2 handshake (~70-90ms
+/// against oak.space) per step and closed the old connection behind it.
+/// `reqwest::Client` is an `Arc` around its pool, so cloning the shared one
+/// is cheap and every step reuses the warm connection. A pooled connection
+/// whose driver task died (e.g. its tokio runtime ended — the CLI builds
+/// more than one) is evicted on checkout and replaced with a fresh dial,
+/// the same cost as the old per-call behavior.
 pub fn api_client() -> reqwest::Client {
     #[cfg(debug_assertions)]
     {

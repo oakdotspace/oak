@@ -131,7 +131,7 @@ pub enum OakError {
     #[error("{0}")]
     DirtyWorkingTree(String),
 
-    #[error("Conflict detected: remote has diverged. Pull changes first.")]
+    #[error("Conflict detected: the branch changed on the server. Run `oak pull` first.")]
     ConflictDetected,
 
     #[error(
@@ -151,7 +151,9 @@ pub enum OakError {
     )]
     BranchRenamedOnServer { old_name: String, new_name: String },
 
-    #[error("Remote repository not configured")]
+    #[error(
+        "This repository isn't on a server yet. Run `oak push --repo ORG/REPO` to put it there."
+    )]
     RemoteNotConfigured,
 
     #[error(
@@ -311,7 +313,7 @@ pub enum OakError {
     },
 
     /// `oak pull --continue` / `--abort` with no paused parent sync.
-    #[error("No sync in progress.")]
+    #[error("No paused pull to continue or abort.")]
     NoSyncInProgress,
 
     /// The named branch is the trunk, which exists only on the server and is

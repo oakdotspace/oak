@@ -24,7 +24,7 @@
 //!    Changing them breaks wire compatibility with already-deployed CLIs.
 //! 3. **These DTOs are distinct from the domain model** (`Blob`, `Commit`,
 //!    `Tree`, …). Don't merge them — they serialize differently. The
-//!    [`tree_data_to_core`] / [`tree_to_wire`] helpers convert between the two.
+//!    [`crate::protocol::tree_data_to_core`] / [`crate::protocol::tree_to_wire`] helpers convert between the two.
 
 use serde::{Deserialize, Serialize};
 
@@ -730,7 +730,7 @@ pub struct ChunkCheckRequest {
 #[derive(Serialize, Deserialize)]
 pub struct ChunkUploadInfo {
     pub hash: String,
-    /// Presigned PUT URL for direct R2 upload (None if no R2 configured, in
+    /// Presigned PUT URL for direct upload (None without object storage, in
     /// which case the client uploads via the server-mediated `PUT
     /// /chunks/{hash}` path).
     pub upload_url: Option<String>,
@@ -780,9 +780,9 @@ pub struct PackRangeFile {
 #[derive(Serialize, Deserialize)]
 pub struct ChunkDownloadInfo {
     pub hash: String,
-    /// Presigned GET URL for direct R2 download (None if content is inline).
+    /// Presigned GET URL for direct download (None if content is inline).
     pub download_url: Option<String>,
-    /// Chunk content from DB (only when R2 is not configured).
+    /// Chunk content (only when the server has no object storage).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<Vec<u8>>,
 }

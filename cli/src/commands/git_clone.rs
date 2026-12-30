@@ -2072,7 +2072,7 @@ mod tests {
         assert_eq!(sanitize_commit_field(ok.clone()), ok);
     }
 
-    /// `convert_git_tree` builds oak trees bottom-up with `Tree::new`, while the
+    /// `convert_tree` builds oak trees bottom-up with `Tree::new`, while the
     /// old path flattened to a manifest and called `build_tree`. They must hash
     /// identically or imported commits would get different `manifest_hash`es and
     /// break compatibility with already-pushed repos. Pin that equivalence.
@@ -2104,7 +2104,7 @@ mod tests {
         ];
         let flat_root = build_tree(&flat).unwrap().root_hash;
 
-        // The same structure assembled the way `convert_git_tree` does, leaves up.
+        // The same structure assembled the way `convert_tree` does, leaves up.
         let tree_b = Tree::new(vec![TreeEntry {
             name: "c.txt".into(),
             kind: TreeEntryKind::Blob,

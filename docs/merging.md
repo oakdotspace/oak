@@ -41,12 +41,12 @@ A conflict comes up during `oak pull`, which merges `main` into your branch.
 
 ```bash
 oak pull
-# CONFLICT in src/render/tiles.rs
+# CONFLICT (content): src/render/tiles.rs
 
 oak conflict status              # what's in progress and how much is left
 oak conflict show                # per-file details for every conflicted path
 
-$EDITOR src/render/tiles.rs      # resolve by hand: remove the <<<<<<< ======= >>>>>>> markers
+$EDITOR src/render/tiles.rs      # resolve by hand: keep the lines you want, remove the markers
 oak conflict take src/render/tiles.rs --theirs   # …or take one side of every block in a file
 oak conflict resolved logo.png   # keep a file without markers as it is on disk now
 
@@ -96,7 +96,7 @@ oak switch fix-auth
 oak pull            # conflicts appear here
 # resolve, or hand the clone to an agent to resolve
 oak pull --continue
-oak commit && oak push
+oak push
 ```
 
 ## Tests and deploys
@@ -105,7 +105,7 @@ Oak runs none of your code, before or after a merge. Run the tests before you pu
 
 ## Undoing a merge
 
-Open the commit on oak.space and press Revert: Oak lands a new commit on `main` that undoes that commit's changes, like `git revert`. If a file the commit touched has changed since, the revert is refused. Over the API: `POST /api/{owner}/{name}/commits/{hash}/revert`.
+Run `oak revert <commit>`, or open the commit on oak.space and press Revert: Oak lands a new commit on `main` that undoes that commit's changes, like `git revert`. If a file the commit touched has changed since, the revert is refused. `oak pull` then brings the new commit to your branch.
 
 ## When a merge is refused
 
@@ -116,5 +116,5 @@ Open the commit on oak.space and press Revert: Oak lands a new commit on `main` 
 | "Nothing to merge" | The branch has no changes from `main`. | Commit something, or leave it. |
 | "This key can push but not merge" | You're using an [agent key](api-keys.md). | `oak push`, then `oak ready`, and a person merges. |
 | "the server has commits on ... that aren't here" | Someone pushed to a branch you aren't on since you fetched it. Nothing was merged. | `oak diff <name>` fetches and shows them; then merge again. |
-| "already closed" (400) | The branch was already merged or closed. | Check `oak branch show <name> --remote`. |
+| "already closed" (400), or "already merged" | The branch was already merged or closed. | Check `oak branch show <name> --remote`. |
 | "Repository isn't linked to an organization yet" | The repo has never been pushed. | `oak push --repo <org>/<name>` first. |

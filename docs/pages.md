@@ -8,7 +8,7 @@ Oak Pages publishes a folder of a repo as a static website:
 https://<name>.oak.page/
 ```
 
-You pick the name, and it's yours across all of oak.page. A repo can have as many sites as you like, each from its own folder: `docs/` at one name, `examples/demo/` at another. Every merge to `main` redeploys them. There's no build step on Oak's side: the site serves the files that are on `main`.
+You pick the name, and it's yours across all of oak.page. A repo can have several sites, each from its own folder: `docs/` at one name, `examples/demo/` at another. Every merge to `main` redeploys them. There's no build step on Oak's side: the site serves the files that are on `main`.
 
 ## Create a site
 
@@ -82,6 +82,8 @@ For a request to `/path`, Oak serves, in order:
 4. With the **SPA fallback** on, `index.html` for any path without a file extension. Use this for single-page apps with client-side routing.
 5. Your `404.html`, with status 404, if the site has one.
 
+Symlinks aren't served.
+
 Each site is its own origin, so root-relative links like `/assets/app.js` work without setting a base path in your build. Sites can't read each other's cookies or storage, or oak.space's.
 
 ## Caching
@@ -109,7 +111,9 @@ oak page rollback acme-docs          # back to the previous good deployment
 oak page rollback acme-docs --to 42  # or a specific one
 ```
 
-A rollback points the site back at an older deployment's commit and folder, and lasts until the next merge to `main` that changes the site.
+A rollback points the site back at an older deployment's commit and folder, and lasts until the next merge to `main` that changes the site. Oak keeps a site's last 20 deployments. If a [retention rule](retention.md) has expired a file since, that file answers `410 Gone` until you redeploy.
+
+If the public sees the repository's [`main` up to a mark](marks.md#showing-the-public-main-up-to-a-mark), sites are deployed from the mark's commit instead, each time it moves.
 
 If your site needs a build step, commit the build output to a folder and point the site at it. Uploading a build from CI is on our list.
 

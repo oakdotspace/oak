@@ -198,7 +198,7 @@ pub(super) fn merge_publication_reconciliation_commands(branch_name: &str) -> Ve
 /// the working tree to match. Without this, the new local branch would
 /// sit on the old branch tip — out of sync with main, unreachable from
 /// `oak pull`, and effectively guaranteed to "conflict on the entire
-/// file" on the next `oak sync` because the LCA finder couldn't locate
+/// file" on the next `oak pull` because the LCA finder couldn't locate
 /// a common ancestor.
 pub(crate) async fn merge_to_main_via_server(
     lock: &WorkdirLock,

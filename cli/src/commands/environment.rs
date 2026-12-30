@@ -139,7 +139,7 @@ pub(crate) const REGISTRY: &[EnvVar] = &[
         name: "OAK_PRELOAD_CONCURRENCY",
         category: "network",
         policy: ValuePolicy::Shown,
-        description: "Blob preload requests in flight at once when a push exceeds the ordinary envelope (positive integer, default 3).",
+        description: "Blob preload requests in flight at once when a push exceeds the ordinary envelope (positive integer, default 8, and at least that; 3 on an older server).",
     },
     EnvVar {
         read_by: "oak",
@@ -237,7 +237,7 @@ pub(crate) const REGISTRY: &[EnvVar] = &[
         name: "VISUAL",
         category: "tooling",
         policy: ValuePolicy::Shown,
-        description: "Editor for `oak feedback` and hook editing (before EDITOR).",
+        description: "Editor for `oak feedback` (before EDITOR).",
     },
     EnvVar {
         read_by: "oak",
@@ -360,7 +360,15 @@ pub(crate) const EXPORTED: &[(&str, &str)] = &[
     ),
     (
         "OAK_LINE",
-        "Set by `oak mark follow` for its script: `main`, or `~ROOT` for a mark on a root.",
+        "Set by `oak mark follow` for its script: `main`.",
+    ),
+    (
+        "OAK_REPO",
+        "Set by `oak mark follow` for its script: the repository, as ORG/REPO.",
+    ),
+    (
+        "OAK_REMOTE",
+        "Set by `oak mark follow` for its script: the server.",
     ),
     (
         "OAK_EVENT",
@@ -518,7 +526,7 @@ struct BackgroundNetwork {
     update_check: UpdateCheck,
     overlap_check: OverlapCheck,
     /// Every other network request is made only by commands whose function
-    /// requires the remote (clone, fetch, pull, push, merge, ci, ...).
+    /// requires the remote (clone, fetch, pull, push, merge, ...).
     other: &'static str,
 }
 
@@ -607,7 +615,8 @@ fn update_check() -> UpdateCheck {
             "--json and other structured output",
             "upgrade",
             "completions",
-            "file, refs, tree, environment, change",
+            "doctor file",
+            "environment",
         ],
         state_file: state_file.map(|path| path.display().to_string()),
         last_check_unix: last,

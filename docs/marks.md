@@ -8,9 +8,9 @@ Oak runs none of your code. The checks and deploys run on your machines, and the
 
 - Everyone who can read the repository can list marks, read their history and wait on their moves, read-only API keys included.
 - A mark's **followers** are organization agents listed on it (`--follower NAME`); only the repository's writers and admins see who they are. Only followers get the repository's id with each move, and they can write the mark's logs on its moves and checks with a read-only key (never replacing a log someone else wrote). Being a follower doesn't let an agent move the mark; being on its owner group does.
-- A mark's owner group moves it, forward or back (agents on the group count). Organization owners and admins can too. A mark with no owner group can be moved by anyone who can write the repository. An API key needs the `write` scope, or the `release` scope, to move one. A key with only `read` and `release` moves marks and writes nothing else, which suits the machine that follows one.
+- The members of a mark's owner group who can write the repository move it, forward or back (agents on the group count). Organization owners and admins can too. A mark with no owner group can be moved by anyone who can write the repository. An API key needs the `write` scope, or the `release` scope, to move one. A key with only `read` and `release` moves marks and writes nothing else, which suits the machine that follows one.
 - Whoever may move a mark may also pause and resume it (see Pausing).
-- Owners and admins create, change and delete marks, in the repository's **Settings → Marks** or over the API, its description included. A change can name the `expected_policy_version` it was made against, and is refused when the mark changed since.
+- Owners and admins create, change and delete marks, in the repository's **Settings → Marks**, with `oak mark create`, `set`, `paths` and `delete`, or over the API. A change can name the `expected_policy_version` it was made against, and is refused when the mark changed since.
 
 A thing that needs a person to sign off before it goes out gets an owner group of the people who sign off, and a follower with only `--run`: it deploys what they move the mark to.
 
@@ -26,7 +26,7 @@ oak mark show web
 oak mark moves web
 ```
 
-A mark starts at `main`'s head unless you pass `--commit`. Creating a mark deploys nothing: followers skip its first move. Commits are `main`, a full hash, or a unique prefix of at least seven characters. Every `oak mark` command takes `--repo OWNER/NAME` (default: the checkout's repository), `--server URL` and `--json`.
+The group and the agent have to exist first (`oak group create`, `oak org agent create`). A mark starts at `main`'s head unless you pass `--commit`. Creating a mark deploys nothing: followers skip its first move. Commits are `main`, a full hash, or a unique prefix of at least seven characters. Every `oak mark` command takes `--repo OWNER/NAME` (default: the checkout's repository), `--server URL` and `--json`.
 
 The rules a move has to pass:
 
@@ -35,7 +35,7 @@ The rules a move has to pass:
 
 ## Folders
 
-A mark names the folders (or files) of `main` it is about with `--path` (repeatable; `oak mark paths MARK PATH...` changes them later, repo admins). Whenever `main`'s head holds something different under those paths than the mark's commit, its followers hear about it: a **change**. Oak decides what changed from the tree hashes of the paths, so two commits with the same files under them count as the same however far apart they are, and changes elsewhere in the repository never wake a follower. Name every folder the build reads: a change to a folder the mark doesn't list won't rebuild it. A mark without paths covers the whole repository. `oak mark list --changed` lists the marks whose folders hold something new at `main`'s head.
+A mark names the folders (or files) of `main` it is about with `--path` (repeatable; `oak mark paths MARK PATH...` changes them later, repo admins). Whenever `main`'s head holds something different under those paths than the mark's commit, its followers hear about it: a **change**. Oak decides what changed from the tree hashes of the paths, so two commits with the same files under them count as the same however far apart they are, and changes elsewhere in the repository never wake a follower. Name every folder the build reads: a change to a folder the mark doesn't list won't rebuild it. A mark without paths hears no changes, so `--check` never runs for it: it moves only when someone moves it. `oak mark list --changed` lists the marks whose folders hold something new at `main`'s head.
 
 ## Following a mark
 
@@ -52,7 +52,7 @@ Give both for a thing that deploys, only `--check` for one that only needs the n
 
 What the follower does is the mark's [log](mark-logs.md) at each commit: "checking (change)", then "passed" or "failed (change)"; and for a deploy "deploying (move #12 by zach)", then "live (move #12)" or "failed (move #12)", each followed by the end of the script's output. While a script runs, the follower replaces that log every few seconds (see Steps and progress). Arguments for the `--run` script go after `--`.
 
-It handles one event at a time. If several land while a script runs, only the newest runs next. What it handled is kept in a state file (`--state-file`, default `<dir>.follow.json`), so a restart carries on from there; a move or change that was running when the follower stopped is reported `failed` and not run again (move the mark again to retry a move). `--once` handles at most one event and exits, which suits a cron job or a test. `--no-checkout` runs the scripts without checking anything out. Run it as one of the mark's followers so the scripts get `OAK_REPO_ID` and its logs may be written with a read-only key.
+It handles one event at a time. If several land while a script runs, only the newest runs next. What it handled is kept in a state file (`--state-file`, default `<dir>.follow.json`), so a restart carries on from there. Without one it starts with the mark's newest move, unless that is its creation; a move or change that was running when the follower stopped is reported `failed` and not run again (move the mark again to retry a move). `--once` handles at most one event and exits, which suits a cron job or a test. `--no-checkout` runs the scripts without checking anything out. Run it as one of the mark's followers so the scripts get `OAK_REPO_ID` and its logs may be written with a read-only key.
 
 The check runs with:
 
@@ -112,7 +112,7 @@ oak mark watch web --json      # events as JSON lines on stderr, one document on
 
 `oak mark watch` follows the mark's run in progress or, when none is running, waits for the next one. `--timeout SECONDS` gives up (exit 1). `oak mark show` includes the run in progress.
 
-While a change at `main`'s head under the mark's paths has no check running, the mark's page and `oak mark watch` say why: "waiting: follower offline since 14:05 UTC" when no follower has asked for work in the last 90 seconds, or "queued behind 3f2a8b1c" when the follower is busy with another commit (or waiting for a free job under `--jobs`). A mark nothing follows, such as one people move by hand, never waits. The server hears from each follower every time it waits for work and every time it writes progress, and only the repository's writers and admins see what it is doing.
+While a change at `main`'s head under the mark's paths has no check running, the mark's page and `oak mark watch` say why: "waiting: follower offline since 2026-12-29 14:05 UTC" when no follower has asked for work in the last 90 seconds, "queued behind 3f2a8b1c" when the follower is busy with another commit, or "queued: the follower is busy" when it waits for a free job under `--jobs`. A mark nothing follows, such as one people move by hand, never waits. The server hears from each follower every time it waits for work and every time it writes progress, and only the repository's writers and admins see what it is doing.
 
 ### Many marks on one machine
 
@@ -122,7 +122,7 @@ One follower can follow every mark whose name matches a pattern (`*` stands for 
 oak mark follow --match 'web-*' --repo acme/monorepo --check scripts/test.sh --run scripts/deploy.sh --jobs 8
 ```
 
-Each mark gets its own work dir under `--dir` (`./oak-marks/<MARK>` by default) and its own logs, up to `--jobs` scripts run at once, and one failing doesn't hold up the others. A mark it starts following isn't checked or deployed until it moves or changes again.
+Each mark gets its own work dir under `--dir` (`./oak-marks/<MARK>` by default) and its own logs, up to `--jobs` scripts run at once, and one failing doesn't hold up the others. A mark it starts following isn't deployed until it moves again, but a change already waiting at `main`'s head is checked right away.
 
 ## Pausing and rolling back
 
@@ -172,7 +172,7 @@ oak mark moves web                     # its moves, with the headline of each lo
 
 ## On the web
 
-Marks show on the History tab. Each commit's line starts with its marks, in a column the same width on every line so the messages line up, each in its owner group's colour. Above the commits, **Find a mark** searches marks by name (a mark's exact name opens its page), the owner groups narrow the page to one group's marks (**writers** for marks with no group), **Moved lately** names the marks that moved most recently and where they are, and **All marks** lists every mark with where it is, the message of the commit it points at and when it moved. Signed out, a public repository's marks show without their groups: no name, colour or filter.
+Marks show on the History tab, at the right of the commit they point at, each in its owner group's colour. Marks that were at a commit and moved on show there too, in grey. Above the commits, **Find a mark** searches marks by name (a mark's exact name opens its page), the owner groups narrow the page to one group's marks (**writers** for marks with no group), **Moved lately** names the marks that moved most recently and where they are, and **All marks** lists every mark with where it is, the message of the commit it points at and when it moved. Signed out, a public repository's marks show without their groups: no name, colour or filter.
 
 A mark's page says who owns it and where it is. While its check or deploy runs, a **Now** line under that says what is running, on which commit, the step, the time so far and the estimate; it opens in place to the steps and the end of the output, and keeps up without a reload. While a change waits for the follower, the line says why. Then the page lists the commits it has been at, newest first, with who moved it there and when, and under each the mark's log there, opening in place to its whole text. If you may move the mark, **Move** takes a commit (`main`, a hash or a unique prefix): a later commit moves it forward, and for an earlier one the page asks before rolling it back, under the same rules as `oak mark move` and `oak mark rollback`. A commit's page lists every mark's log there, in full.
 
@@ -181,13 +181,13 @@ A mark's page says who owns it and where it is. While its check or deploy runs, 
 | Request | What |
 |---|---|
 | `GET /api/:owner/:name/marks` | Every mark, with how far behind `main` it is. Signed out, `owner_group` is left out |
-| `POST /api/:owner/:name/marks` | Create one (`name`, `commit`, `owner_group`, `followers`, `paths`) |
+| `POST /api/:owner/:name/marks` | Create one (`name`, `description`, `commit`, `note`, `owner_group`, `followers`, `paths`) |
 | `GET`, `PATCH`, `DELETE /api/:owner/:name/marks/:mark` | Show, change, delete |
 | `POST /api/:owner/:name/marks/:mark/move`, `…/rollback` | `{"commit", "note"}`. With `expected_move_id`, it is refused (`mark_moved`) when the mark has moved since that move; with `unless_paused`, it is refused (`mark_paused`) while the mark is paused |
 | `GET /api/:owner/:name/marks/:mark/moves` | The moves, newest first, with the mark's log at each |
 | `GET /api/:owner/:name/marks/:mark/logs?limit=N&before=ID` | The mark's [logs](mark-logs.md), newest first; `commit=C` for its log at one commit |
 | `POST /api/:owner/:name/marks/:mark/logs` | Write the mark's log: `{"commit", "body", "url", "move_id"}` |
-| `GET /api/:owner/:name/marks/:mark/now?after=VERSION&timeout=S&log=true` | The mark's run in progress (or its last): `run` (`kind`, `state`, `commit`, `headline`, `step`, `steps`, `elapsed_seconds`, `estimate_seconds`, with `log=true` the end of the output), `follower` (writers and admins: `online`, `seen_at`, `doing`), `waiting` (`reason`, `text`) and `version`. With `after`, it waits up to 55 seconds for something newer |
+| `GET /api/:owner/:name/marks/:mark/now?after=VERSION&timeout=S&log=true` | The mark's run in progress (or its last): `run` (`kind`, `state`, `commit`, `headline`, `step`, `steps`, `elapsed_seconds`, `estimate_seconds`, with `log=true` the end of the output), `follower` (writers and admins: `online`, `seen_at`, `doing`, `commit`), `waiting` (`reason`, `text`) and `version`. With `after`, it waits up to 55 seconds for something newer |
 | `GET /api/:owner/:name/marks/:mark/follow?after=ID&timeout=S` | Waits up to 55 seconds for a move newer than `after`; returns the newest move, and for the mark's followers the variables above. With `changes=true` (and `since=COMMIT`, the last change handled) it also answers with a `change` when `main`'s head changed the mark's paths. `doing` (`idle`, `running` or `queued`, with `doing_commit`) says what the follower is doing |
 | `POST /api/:owner/:name/marks/follow` | The same for many marks: `{"match" or "marks", "cursors": {mark: {"after", "since"}}, "skip", "changes", "timeout", "doing": {mark: {"state", "commit"}}}`; returns `events` (one per mark with something new) and starting `cursors` for marks it had none for |
 | `POST /api/:owner/:name/marks/:mark/pause`, `…/resume` | Stop or restart change events (`{"note"}` on pause) |

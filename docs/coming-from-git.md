@@ -36,12 +36,13 @@ Type a git command Oak doesn't have, such as `add` or `push origin main`, after 
 | `git checkout <sha>` | `oak switch -d <sha>` | Detached HEAD. A unique prefix of 4+ characters works. |
 | `git branch` | `oak branch` / `oak branch list` | `--remote` reads the server. |
 | `git branch --show-current` | `oak branch --show-current` | |
-| `git branch -d <b>` | `oak close <b>` | A closed branch can be reopened from its page. |
+| `git branch -d <b>` | `oak close <b>` | `oak branch reopen <b>` opens it again. |
 | `git merge` / "Squash and merge" | `oak merge` | Server-side squash onto `main`. |
 | `git rebase -i` | none | Branch commits aren't rewritten; they're squashed on merge. To keep pieces of work apart, do each in its own worktree. To split a branch afterwards, see [Branches](branches.md). |
 | `git restore <path>` / `git checkout -- <path>` | `oak restore <path>` | `-s <commit>` to restore from elsewhere. `HEAD` and `HEAD~2` work where a commit does. |
 | `git reset --hard` / `git clean -fd` | `oak reset` | Discards uncommitted changes, new files included. `oak undo` brings them back. |
 | `git stash` | `oak commit` | Or `oak switch -c`, which carries uncommitted changes to a new branch. |
+| `git revert <sha>` | `oak revert <sha>` | Lands on the server, usually on `main`; `oak pull` brings it here. |
 | `git cherry-pick <sha>` | none | `oak restore -s <commit> <path>` takes files from another commit. |
 | `git rm`, `git mv` | your shell's `rm`, `mv` | `oak commit` records it. |
 | `git branch -m <old> <new>` | `oak branch rename <old> <new>` | |

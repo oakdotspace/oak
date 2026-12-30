@@ -1013,8 +1013,6 @@ async fn branch_with_history(
         .map(|row| row.name))
 }
 
-/// A failed window leaves `main` at the last window that landed: say so, and
-/// that running the same command again resumes from there.
 /// Whether an import that stopped with `error` can carry on by itself: the
 /// server's answer was lost or it failed transiently (a restart mid-window,
 /// a dropped connection, a 5xx). A resume reads where `main` is and settles
@@ -1032,6 +1030,8 @@ pub fn is_resumable(error: &OakError) -> bool {
 /// Times `oak import` resumes on its own before giving up.
 pub const AUTO_RESUME_ATTEMPTS: u32 = 5;
 
+/// A failed window leaves `main` at the last window that landed: say so, and
+/// that running the same command again resumes from there.
 fn window_error(error: OakError, spec: &str, done_after: usize, total: usize) -> OakError {
     let note = format!(
         "The import stopped before {done_after}/{total} commits; {spec}'s main is still at the last window that landed. Run the same `oak import` again to resume"

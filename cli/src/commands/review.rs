@@ -316,9 +316,8 @@ struct FileSummaryJson {
     /// budget ran out; a path-filtered rerun without the cap succeeds),
     /// `missing_blob` (content is not in the local object store),
     /// `remote_content_budget` (bounded remote hydration ran out of its
-    /// byte/time/object budget before this file), `remote_content_unavailable`
-    /// (the server did not serve verifiable bytes), `fork_unavailable` or
-    /// `merge_prediction_unavailable` (the diff base itself is unknown).
+    /// byte/time/object budget before this file) or `remote_content_unavailable`
+    /// (the server did not serve verifiable bytes).
     #[serde(skip_serializing_if = "Option::is_none")]
     patch_omitted_reason: Option<&'static str>,
     /// Four-tree merge-safety class for this predicted change
@@ -708,11 +707,6 @@ pub(crate) async fn prepare_remote_review_bases_from_snapshots(
     .await
 }
 
-/// Machine-readable endpoint diff — the `--json` twin of `oak diff <rev>
-/// [<rev>]`. Resolves the same manifest pairs the human renderers use
-/// ([`branch_mode_manifests`] / endpoint manifests), so JSON and hunks can
-/// never disagree about what changed. Returns whether differences were
-/// found, for `--exit-code`.
 /// Windowing and hunk options shared by the `oak diff --json` emitters.
 #[derive(Debug, Clone, Copy)]
 pub struct DiffJsonOptions {
@@ -749,6 +743,11 @@ impl Default for DiffJsonOptions {
     }
 }
 
+/// Machine-readable endpoint diff — the `--json` twin of `oak diff <rev>
+/// [<rev>]`. Resolves the same manifest pairs the human renderers use
+/// ([`branch_mode_manifests`] / endpoint manifests), so JSON and hunks can
+/// never disagree about what changed. Returns whether differences were
+/// found, for `--exit-code`.
 pub(crate) fn endpoint_diff_json(
     path: &Path,
     endpoints: &[crate::commands::diff::Endpoint],
@@ -1010,7 +1009,7 @@ pub(crate) fn endpoint_diff_json(
 }
 
 /// Fill `patch` on each windowed file summary from the same
-/// [`crate::commands::diff::render_change_lines_with_context`] pipeline the human
+/// `diff::render_change_lines_*` pipeline the human
 /// renderers use, under an optional byte budget.
 ///
 /// Budget semantics are strict-prefix: files are patched in order until one

@@ -554,7 +554,7 @@ pub(super) fn staged_required_unavailable_error(
     };
     OakError::PushCapabilityUnavailable {
         message: format!(
-            "this push exceeds the safe ordinary publication envelope{measured} and requires staged_v1, but the server has not advertised the complete staged capability set{bridge}; the commits stay safe locally and publish unchanged once the server activates staged_v1; no remote state was mutated"
+            "this push is larger than the server takes in one push{measured}{bridge}; your commits are safe here, and nothing changed on the server. Please tell us with `oak feedback`"
         ),
         recommended_next_commands: vec!["oak push --plan --json".to_string()],
     }

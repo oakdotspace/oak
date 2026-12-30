@@ -36,7 +36,7 @@ curl -X POST https://oak.space/api/api-keys \
 | `org`, `groups` | Make it a key for an agent. |
 | `branch`, `paths` | Make it a key for one task. |
 
-The full key is shown once, when it's created; after that only its first characters are. List your keys with `GET /api/api-keys` and revoke one with `DELETE /api/api-keys/{id}`.
+The full key is shown once, when it's created; after that only its first characters are. List your keys with `GET /api/api-keys` and revoke one with `DELETE /api/api-keys/{id}`. Creating and revoking keys takes an `oak login` session (`$OAK_TOKEN` in these examples), so a key can't make another.
 
 A personal key acts as you. A read-only or single-repository key can do less, never more.
 
@@ -125,11 +125,11 @@ curl -X POST https://oak.space/api/orgs/acme/agents/nightly-agent/keys \
 
 | Scope | Allows |
 |---|---|
-| `read` | Every read request an agent makes: clone, pull, list, view. |
+| `read` | Every read request an agent makes: clone, pull, list, view. An agent that follows a [mark](marks.md) can also write its log. |
 | `write` | Push branches, describe, close, reopen and rename them, move the marks its groups own and write their logs, in repos its groups can write. |
 | `release` | Move [marks](marks.md) (still only the ones the key's groups own), without `write`. No other scope implies it. |
 
-Scopes are required. Merging, creating repositories and settings take a person's credential, so an agent's key can't carry `merge` or `admin`. A key works only inside its organization: the repositories its groups reach (`/api/{org}/{repo}/...`), `/api/repos`, `/api/whoami` and `/api/capabilities`. A repository its groups weren't given answers 404, and anything else out of reach answers 403 saying why. `GET /api/whoami` answers with a `grant` block listing its groups.
+Scopes are required. Merging, creating repositories and settings take a person's credential, so an agent's key can't carry `merge` or `admin`. A key works only inside its organization: the repositories its groups reach (`/api/{org}/{repo}/...`), `/api/repos`, `/api/whoami`, `/api/capabilities` and its own `/api/device-keys`. A repository its groups weren't given answers 404, and anything else out of reach answers 403 saying why. `GET /api/whoami` answers with a `grant` block listing its groups.
 
 Organization agents and their keys can only be managed from a signed-in session, never with an API key, so a key can't mint itself a stronger one.
 

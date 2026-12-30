@@ -19,6 +19,8 @@ Their members follow from the organization, so neither can be nested or take age
 
 ## Creating groups and adding people
 
+Run these in a checkout, or add `--org ORG`.
+
 ```bash
 oak group create web --description "Web app"
 oak group add web alice
@@ -29,7 +31,7 @@ oak group show web              # parent, maintainers, members, repos
 oak groups                      # the groups you're in
 ```
 
-Organization owners and admins manage every group. A group's **maintainers** manage it and every group under it: they add and remove members, appoint maintainers and create sub-groups. Inviting someone who isn't in the organization yet takes an owner or admin. Anyone can remove themselves from a group.
+Organization owners and admins manage every group. A group's **maintainers** manage it and every group under it: they add and remove members, appoint maintainers and create sub-groups. Inviting someone who isn't in the organization yet takes an owner or admin. Anyone can leave the organization (`oak group remove members alice`), which takes them out of every group; leaving one group takes a maintainer of it.
 
 ## Nested groups
 

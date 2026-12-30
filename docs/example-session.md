@@ -79,6 +79,7 @@ oak pull                     # conflicts come up here
 # resolve, or hand this worktree to an agent
 oak pull --continue
 oak push
+oak merge
 ```
 
 That's also how a follow-up prompt keeps working on a branch an agent already pushed.
