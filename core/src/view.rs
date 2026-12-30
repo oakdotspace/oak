@@ -386,6 +386,34 @@ fn finish_dir(
     Ok(Some(hash))
 }
 
+/// The directories of the tree at `root` that `view` keeps only part of: the
+/// ones [`prune_tree`] and [`graft_tree`] open rather than take by hash. Goes
+/// no further down where `find` has no tree.
+pub fn divided_dirs<'t>(
+    root: &Hash,
+    view: &ViewSpec,
+    find: &impl Fn(&Hash) -> Option<&'t Tree>,
+) -> HashSet<Hash> {
+    let mut out = HashSet::new();
+    let mut visited = HashSet::new();
+    let mut stack = vec![(root.clone(), String::new())];
+    while let Some((dir, path)) = stack.pop() {
+        if dir_hash(&dir).is_none()
+            || view.dir_state(&path) != DirState::Partial
+            || !visited.insert((dir.clone(), path.clone()))
+        {
+            continue;
+        }
+        for entry in find(&dir).iter().flat_map(|tree| &tree.entries) {
+            if entry.kind == TreeEntryKind::Tree {
+                stack.push((entry.hash.clone(), child_path(&path, &entry.name)));
+            }
+        }
+        out.insert(dir);
+    }
+    out
+}
+
 /// Splice the view tree `view_root` back into the full tree `full_root`:
 /// everything the view selects is taken from `view_root` (so a file missing
 /// there is a deletion), everything else from `full_root`. `fetch` must

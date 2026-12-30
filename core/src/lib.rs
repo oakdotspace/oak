@@ -68,7 +68,8 @@ pub use tree::{
     ListingLimit, Tree, TreeEntry, TreeEntryKind, MAX_TREE_DEPTH,
 };
 pub use view::{
-    derive_view_commit, graft_tree, prune_tree, DerivedViewCommit, ViewSpec, VIEW_PROTOCOL,
+    derive_view_commit, divided_dirs, graft_tree, prune_tree, DerivedViewCommit, ViewSpec,
+    VIEW_PROTOCOL,
 };
 
 // Client-side storage: the synchronous `Repository` trait and its local
