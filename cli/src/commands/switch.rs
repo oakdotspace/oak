@@ -121,7 +121,7 @@ pub fn run_with_policy(
     }
 
     if policy == WorktreePolicy::Discard {
-        crate::undo::before_discard(&lock, root, repo.as_ref(), "oak switch --clean");
+        crate::undo::before_discard(&lock, root, repo.as_ref(), "oak switch --clean", None);
     }
 
     if detach {
@@ -694,7 +694,13 @@ fn create_from_main_inner(
     };
     let head_before_refresh = repo_probe.get_head()?;
     if discard {
-        crate::undo::before_discard(&lock, &root, repo_probe.as_ref(), "oak switch --clean");
+        crate::undo::before_discard(
+            &lock,
+            &root,
+            repo_probe.as_ref(),
+            "oak switch --clean",
+            None,
+        );
     }
     drop(repo_probe);
     let base = observe_main_for_branch_creation(&ctx)?;

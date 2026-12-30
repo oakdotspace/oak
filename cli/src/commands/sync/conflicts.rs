@@ -607,7 +607,7 @@ pub fn sync_abort(path: &Path) -> Result<()> {
 
     // Not again when an abort that was stopped part-way is finished.
     if !crate::paused_pull::aborting(&ctx.oak_dir)? {
-        crate::undo::before_discard(&lock, root, &repo, "oak pull --abort");
+        crate::undo::before_discard(&lock, root, &repo, "oak pull --abort", None);
     }
 
     // The restore below undoes what the pull wrote. A side the user has taken

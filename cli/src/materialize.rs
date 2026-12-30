@@ -26,6 +26,9 @@ pub enum DeleteScope<'a> {
     /// a fast-forward (pull) that must preserve the user's untracked files
     /// while still applying upstream deletions.
     TrackedRemoved { old: &'a Manifest },
+    /// Delete exactly these untracked files, which the caller found by the
+    /// same rules as [`Self::Untracked`]. Saves the walk that looks for them.
+    Listed(&'a [String]),
     /// Delete nothing.
     Nothing,
 }
@@ -382,6 +385,37 @@ pub(crate) fn apply_manifest_unrecorded(
                 // Prune the cache row either way: the tracked file this row
                 // described no longer exists at this path.
                 report.deleted.push(entry.path.clone());
+            }
+            crash.reached("materialize:deleted");
+            case_renames.respell(root, lock.oak_dir(), &mut cache_upserts, &mut report);
+            if opts.clean_empty_dirs {
+                activity.set_message("Pruning empty directories...");
+                prune_emptied_dirs(root, &ignore, &report.deleted)?;
+            }
+        }
+        DeleteScope::Listed(paths) => {
+            activity.set_message("Removing files no longer tracked...");
+            for path in paths {
+                if target_paths.contains(path.as_str())
+                    || !matches(path)
+                    || ignore.is_path_or_ancestors_ignored(path)
+                {
+                    continue;
+                }
+                let parent = Path::new(path).parent().unwrap_or(Path::new(""));
+                let file_path = root.join(path);
+                let here = real_directory_chain(root, parent)?
+                    && fs::symlink_metadata(&file_path).is_ok_and(|md| !md.is_dir());
+                if here && !case_renames.claims(root, path) {
+                    match remove_checked(&staging, &file_path) {
+                        Err(error) if crate::worktree_update::is_late(&error) => {
+                            report.kept.push(path.clone());
+                            continue;
+                        }
+                        removed => removed?,
+                    }
+                }
+                report.deleted.push(path.clone());
             }
             crash.reached("materialize:deleted");
             case_renames.respell(root, lock.oak_dir(), &mut cache_upserts, &mut report);

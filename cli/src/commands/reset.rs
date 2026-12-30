@@ -48,9 +48,15 @@ pub fn run_reporting(
         .get_commit_links(&head)?
         .ok_or_else(|| OakError::CommitNotFound(head.to_string()))?;
 
-    let manifest = repo
-        .get_manifest(&commit.manifest_hash)?
-        .ok_or_else(|| OakError::ManifestNotFound(commit.manifest_hash.to_string()))?;
+    // One scan says what to look at and what to save.
+    let mut scan = super::restore::HeadScan::new(&ctx.oak_dir, root, repo.as_ref(), &head);
+    let manifest = match scan.as_mut() {
+        Some(scan) => scan.take_manifest(),
+        None => repo
+            .get_manifest(&commit.manifest_hash)?
+            .ok_or_else(|| OakError::ManifestNotFound(commit.manifest_hash.to_string()))?,
+    };
+    let may_differ = |path: &str| scan.as_ref().is_none_or(|scan| scan.may_differ(path));
 
     let ignore = IgnorePatterns::new(root)?;
 
@@ -107,7 +113,9 @@ pub fn run_reporting(
             continue;
         }
 
-        to_check.push(entry);
+        if may_differ(&entry.path) {
+            to_check.push(entry);
+        }
     }
     let found = super::restore::differences(root, repo.as_ref(), &to_check)?;
     let mut paths_to_reset: HashSet<&str> = HashSet::new();
@@ -168,7 +176,7 @@ pub fn run_reporting(
     let now_ignored: Vec<String> = manifest
         .entries
         .iter()
-        .filter(|e| matches_target(&e.path))
+        .filter(|e| matches_target(&e.path) && may_differ(&e.path))
         .filter(|e| super::commit::is_tracked_path_now_ignored(&e.path, root, &ignore))
         .map(|e| e.path.clone())
         .collect();
@@ -228,7 +236,11 @@ pub fn run_reporting(
         }
     }
 
-    crate::undo::before_discard(&lock, root, repo.as_ref(), "oak reset");
+    // Files may have changed while the question above waited for its answer.
+    let scanned = scan
+        .filter(|_| force)
+        .map(super::restore::HeadScan::into_state);
+    crate::undo::before_discard(&lock, root, repo.as_ref(), "oak reset", scanned);
 
     // Materialize through the shared materializer, as `oak restore` does:
     // the files found to differ, and the untracked ones to delete.
@@ -254,6 +266,8 @@ pub fn run_reporting(
                 },
                 delete: if files_to_delete.is_empty() {
                     DeleteScope::Nothing
+                } else if planned.covers_everything() {
+                    DeleteScope::Listed(&files_to_delete)
                 } else {
                     DeleteScope::Untracked
                 },

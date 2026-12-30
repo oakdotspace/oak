@@ -114,9 +114,18 @@ pub fn run_reporting(
         (head, c)
     };
 
-    let manifest = repo
-        .get_manifest(&commit.manifest_hash)?
-        .ok_or_else(|| OakError::ManifestNotFound(commit.manifest_hash.to_string()))?;
+    // Against HEAD, one scan says what to look at and what to save.
+    let mut scan = match source {
+        None => HeadScan::new(&ctx.oak_dir, root, repo.as_ref(), &commit_hash),
+        Some(_) => None,
+    };
+    let manifest = match scan.as_mut() {
+        Some(scan) => scan.take_manifest(),
+        None => repo
+            .get_manifest(&commit.manifest_hash)?
+            .ok_or_else(|| OakError::ManifestNotFound(commit.manifest_hash.to_string()))?,
+    };
+    let may_differ = |path: &str| scan.as_ref().is_none_or(|scan| scan.may_differ(path));
 
     let ignore = IgnorePatterns::new(root)?;
 
@@ -203,7 +212,9 @@ pub fn run_reporting(
             continue;
         }
 
-        to_check.push(entry);
+        if may_differ(&entry.path) {
+            to_check.push(entry);
+        }
     }
     let mut paths_to_restore: HashSet<&str> = HashSet::new();
     for (entry, difference) in to_check
@@ -257,9 +268,10 @@ pub fn run_reporting(
     let now_ignored: Vec<String> = if source.is_none() {
         use rayon::prelude::*;
         let now_ignored = |e: &&oak_core::ManifestEntry| {
-            super::commit::is_tracked_path_now_ignored(&e.path, root, &ignore)
+            may_differ(&e.path)
+                && super::commit::is_tracked_path_now_ignored(&e.path, root, &ignore)
         };
-        if manifest.entries.len() < LIST_FOLDERS_FROM {
+        if scan.is_some() || manifest.entries.len() < LIST_FOLDERS_FROM {
             manifest
                 .entries
                 .iter()
@@ -358,7 +370,9 @@ pub fn run_reporting(
         )?;
     }
 
-    crate::undo::before_discard(&lock, root, repo.as_ref(), "oak restore");
+    // Files may have changed while the question above waited for its answer.
+    let scanned = scan.filter(|_| force).map(HeadScan::into_state);
+    crate::undo::before_discard(&lock, root, repo.as_ref(), "oak restore", scanned);
 
     let planned = PlannedPaths::new(&paths_to_restore, &files_to_delete);
     let is_planned = |path: &str| {
@@ -391,6 +405,8 @@ pub fn run_reporting(
                 // find nothing to do. Two walks of the whole tree, skipped.
                 delete: if files_to_delete.is_empty() {
                     DeleteScope::Nothing
+                } else if planned.covers_everything() {
+                    DeleteScope::Listed(&files_to_delete)
                 } else {
                     DeleteScope::Untracked
                 },
@@ -438,6 +454,57 @@ pub fn run_reporting(
         &files_to_restore,
         &files_to_delete,
     ))
+}
+
+/// One scan of the working tree for a discard against HEAD: what `oak undo`
+/// saves, and so also which paths the discard has to look at. Everything else
+/// is a file that is the one HEAD has.
+pub(super) struct HeadScan {
+    manifest: Manifest,
+    state: crate::undo::State,
+}
+
+impl HeadScan {
+    /// `None` where the scan leaves out something a discard would change or
+    /// report (withheld and unreadable files, a sparse checkout), or fails:
+    /// the discard then looks for itself.
+    pub(super) fn new(
+        oak_dir: &Path,
+        root: &Path,
+        repo: &dyn Repository,
+        head: &Hash,
+    ) -> Option<Self> {
+        if repo.get_metadata(MetadataKey::SparsePaths).ok()?.is_some() {
+            return None;
+        }
+        let mut scan = super::commit::scan_status_noting_unreadable(repo, root).ok()?;
+        if scan.head.as_ref() != Some(head)
+            || !scan.unreadable.is_empty()
+            || !super::restricted::restricted_paths_in_manifest(repo, &scan.head_manifest)
+                .is_empty()
+            || !super::known_loss::known_lost_paths_in_manifest(repo, &scan.head_manifest)
+                .is_empty()
+        {
+            return None;
+        }
+        let state = crate::undo::from_scan(oak_dir, root, repo, &scan).ok()?;
+        let manifest = std::mem::replace(&mut scan.head_manifest, Manifest::empty());
+        Some(HeadScan { manifest, state })
+    }
+
+    /// HEAD's files, which the scan has read.
+    pub(super) fn take_manifest(&mut self) -> Manifest {
+        std::mem::replace(&mut self.manifest, Manifest::empty())
+    }
+
+    /// Whether the tracked file `path` can be anything but HEAD's.
+    pub(super) fn may_differ(&self, path: &str) -> bool {
+        self.state.files.contains_key(path)
+    }
+
+    pub(super) fn into_state(self) -> crate::undo::State {
+        self.state
+    }
 }
 
 /// The paths a discard has to look at again when it writes: the files found to
@@ -963,6 +1030,125 @@ mod tests {
                 "before"
             );
             assert!(!root.join("new.txt").exists());
+        }
+    }
+
+    /// A discard against HEAD reads the working tree once, for what it
+    /// overwrites and for what `oak undo` saves, and still finds every kind of
+    /// change.
+    #[test]
+    fn a_forced_discard_scans_the_working_tree_once() {
+        for reset in [false, true] {
+            let temp = tempfile::TempDir::new().unwrap();
+            let root = temp.path();
+            let write = |path: &str, text: &str| {
+                let path = root.join(path);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, text).unwrap();
+            };
+            crate::commands::init::run(root, false).unwrap();
+            for path in [
+                "same.txt",
+                "edited.txt",
+                "gone/a.txt",
+                "script.sh",
+                "ignored.log",
+            ] {
+                write(path, path);
+            }
+            std::os::unix::fs::symlink("same.txt", root.join("link")).unwrap();
+            crate::commands::commit::run(root).unwrap();
+
+            write("edited.txt", "after");
+            fs::remove_dir_all(root.join("gone")).unwrap();
+            fs::set_permissions(root.join("script.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+            fs::remove_file(root.join("link")).unwrap();
+            std::os::unix::fs::symlink("edited.txt", root.join("link")).unwrap();
+            write("new/deep/a.txt", "new");
+            write("new/kept.tmp", "mine");
+            write(".oakignore", "*.log\n*.tmp\n");
+            write("ignored.log", "edited and ignored");
+
+            crate::undo::OWN_SCANS.with(|scans| scans.set(0));
+            if reset {
+                crate::commands::reset::run(root, None, true).unwrap();
+            } else {
+                run(root, &[], None, true).unwrap();
+            }
+            assert_eq!(crate::undo::OWN_SCANS.with(|scans| scans.get()), 0);
+
+            for path in ["same.txt", "edited.txt", "gone/a.txt", "script.sh"] {
+                assert_eq!(fs::read_to_string(root.join(path)).unwrap(), path);
+            }
+            let mode = fs::metadata(root.join("script.sh")).unwrap().permissions();
+            assert_eq!(mode.mode() & 0o111, 0);
+            assert_eq!(
+                fs::read_link(root.join("link")).unwrap(),
+                Path::new("same.txt")
+            );
+            assert!(!root.join("new/deep").exists());
+            assert_eq!(
+                fs::read_to_string(root.join("new/kept.tmp")).unwrap(),
+                "mine"
+            );
+        }
+    }
+
+    /// A tracked file replaced by a folder with something in it: neither
+    /// command writes over the folder, and nothing is lost.
+    #[test]
+    fn a_discard_refuses_to_replace_a_folder_that_holds_files() {
+        for reset in [false, true] {
+            let temp = tempfile::TempDir::new().unwrap();
+            let root = temp.path();
+            crate::commands::init::run(root, false).unwrap();
+            fs::write(root.join("folder"), "tracked").unwrap();
+            fs::write(root.join("other.txt"), "before").unwrap();
+            crate::commands::commit::run(root).unwrap();
+            fs::remove_file(root.join("folder")).unwrap();
+            fs::create_dir(root.join("folder")).unwrap();
+            fs::write(root.join("folder/new.txt"), "new").unwrap();
+            fs::write(root.join("other.txt"), "after").unwrap();
+            let refused = if reset {
+                crate::commands::reset::run(root, None, true).err()
+            } else {
+                run(root, &[], None, true).err()
+            };
+            assert!(
+                matches!(refused, Some(OakError::DirtyWorkingTree(_))),
+                "{refused:?}"
+            );
+            let read = |path: &str| fs::read_to_string(root.join(path)).unwrap();
+            assert_eq!(read("folder/new.txt"), "new");
+            assert_eq!(read("other.txt"), "after");
+        }
+    }
+
+    /// Status shows a moved file as one change with two paths; a discard has
+    /// to put the old one back and delete the new one.
+    #[test]
+    fn a_discard_undoes_an_uncommitted_move() {
+        for reset in [false, true] {
+            let temp = tempfile::TempDir::new().unwrap();
+            let root = temp.path();
+            crate::commands::init::run(root, false).unwrap();
+            let text = "a line of text\n".repeat(20);
+            fs::create_dir(root.join("old")).unwrap();
+            fs::write(root.join("old/file.txt"), &text).unwrap();
+            fs::write(root.join("other.txt"), "other").unwrap();
+            crate::commands::commit::run(root).unwrap();
+            fs::create_dir(root.join("new")).unwrap();
+            fs::rename(root.join("old/file.txt"), root.join("new/name.txt")).unwrap();
+            if reset {
+                crate::commands::reset::run(root, None, true).unwrap();
+            } else {
+                run(root, &[], None, true).unwrap();
+            }
+            assert_eq!(fs::read_to_string(root.join("old/file.txt")).unwrap(), text);
+            assert!(!root.join("new").exists());
+            let repo = crate::resolve::resolve(root).unwrap().open().unwrap();
+            let left = super::super::commit::scan_status(repo.as_ref(), root).unwrap();
+            assert!(left.changes.is_empty());
         }
     }
 

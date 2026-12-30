@@ -173,9 +173,27 @@ pub(crate) fn load(oak_dir: &Path, id: u64) -> Result<Save> {
         .map_err(|e| OakError::InvalidArgument(format!("save {id} can't be read: {e}")))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often a save had to scan the working tree itself.
+    pub(crate) static OWN_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The checkout as it is now, with nothing stored yet.
 pub(crate) fn current(oak_dir: &Path, root: &Path, repo: &dyn Repository) -> Result<State> {
+    #[cfg(test)]
+    OWN_SCANS.with(|scans| scans.set(scans.get() + 1));
     let scan = commit::scan_status_noting_unreadable(repo, root)?;
+    from_scan(oak_dir, root, repo, &scan)
+}
+
+/// [`current`], from a scan the caller has just made.
+pub(crate) fn from_scan(
+    oak_dir: &Path,
+    root: &Path,
+    repo: &dyn Repository,
+    scan: &commit::StatusScan,
+) -> Result<State> {
     let ignore = IgnorePatterns::new(root)?;
     let mut files = BTreeMap::new();
     for change in &scan.changes {
@@ -223,8 +241,8 @@ pub(crate) fn current(oak_dir: &Path, root: &Path, repo: &dyn Repository) -> Res
         }
     }
     Ok(State {
-        branch: scan.branch_name,
-        head: scan.head,
+        branch: scan.branch_name.clone(),
+        head: scan.head.clone(),
         sparse: repo.get_metadata(MetadataKey::SparsePaths)?,
         paused_pull,
         files,
@@ -251,19 +269,22 @@ pub(crate) fn restore_paused_pull(oak_dir: &Path, state: &State) -> Result<()> {
 
 /// Save uncommitted work that `command` is about to throw away. Call it under
 /// the command's lock, once the user has agreed. A save that can't be made is
-/// a warning: the user asked for the command, not for the save.
+/// a warning: the user asked for the command, not for the save. `scanned` is
+/// the checkout's state when the command has just read it.
 pub(crate) fn before_discard(
     lock: &WorkdirLock,
     root: &Path,
     repo: &dyn Repository,
     command: &str,
+    scanned: Option<State>,
 ) {
     let oak_dir = lock.oak_dir();
     // A worktree being made holds nobody's work.
     if crate::commands::worktree::is_being_made(oak_dir) {
         return;
     }
-    let saved = current(oak_dir, root, repo).and_then(|state| {
+    let scanned = scanned.map_or_else(|| current(oak_dir, root, repo), Ok);
+    let saved = scanned.and_then(|state| {
         if state.is_clean() {
             return Ok(None);
         }
