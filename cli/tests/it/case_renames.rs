@@ -9,7 +9,7 @@
 //! case-sensitive filesystem too, where the spellings are two files and the
 //! dropped one is deleted.
 
-use crate::support::{check_out_feature, open_repo};
+use crate::support::check_out_feature;
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -125,7 +125,7 @@ fn expected(files: &[(&str, &str)]) -> Vec<(String, String)> {
 #[cfg(unix)]
 fn assert_stat_cache(dir: &Path, files: &[(&str, &str)]) {
     use std::os::unix::fs::MetadataExt;
-    let cache = open_repo(dir).load_stat_cache().unwrap();
+    let cache = crate::support::open_repo(dir).load_stat_cache().unwrap();
     let mut cached: Vec<&str> = cache.keys().map(String::as_str).collect();
     cached.sort_unstable();
     let mut paths: Vec<&str> = files.iter().map(|(path, _)| *path).collect();

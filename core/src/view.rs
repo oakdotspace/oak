@@ -393,7 +393,6 @@ fn outside_view(path: &str) -> OakError {
     OakError::InvalidPath(format!("{shown}{}", crate::push_refusal::OUTSIDE_VIEW_END))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn graft_dir<F>(
     full: Option<&Hash>,
     viewed: Option<&Hash>,

@@ -400,7 +400,6 @@ impl WorktreeDiff {
     /// it writes (within the sparse cone) is local, so a caller can verify
     /// before publishing refs that the update after them can't stop halfway.
     /// `created` holds trees under `new_root` that aren't stored yet.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn plan(
         repo: &dyn Repository,
         created: &[Tree],

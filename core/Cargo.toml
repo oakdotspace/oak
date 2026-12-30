@@ -34,8 +34,9 @@ diffy = "0.5"
 # data model with `default-features = false`.
 rusqlite = { version = "0.41", features = ["bundled", "blob", "fallible_uint"], optional = true }
 # At-rest compression for the local SQLite store (tree content + blob content).
-# Local-repo only; the server brings its own zstd.
-zstd = { version = "0.14", optional = true }
+# Local-repo only; the server brings its own zstd. The default features (formats
+# from before zstd 0.8, dictionary training) are off in every crate here.
+zstd = { version = "0.14", default-features = false, optional = true }
 # SHA-256 of verified logical file bytes for inspection evidence (fb-519).
 sha2 = { version = "0.11", optional = true }
 # Parallel hashing/encoding for batched blob writes in the SQLite backend.
@@ -47,8 +48,8 @@ data-encoding = "2.11"
 # Encrypted paths (feature `crypt`): age wraps folder keys to devices,
 # AES-SIV encrypts names, ChaCha20-Poly1305 encrypts contents.
 age = { version = "0.13.0", default-features = false, features = ["plugin", "ssh", "legacy"], optional = true }
-aes-siv = { version = "0.7", optional = true }
-chacha20poly1305 = { version = "0.10", optional = true }
+aes-siv = { version = "0.7", default-features = false, features = ["alloc"], optional = true }
+chacha20poly1305 = { version = "0.10", default-features = false, optional = true }
 getrandom = { version = "0.3", optional = true }
 bech32 = { version = "0.11", optional = true }
 zeroize = { version = "1", optional = true }

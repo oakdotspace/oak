@@ -39,7 +39,7 @@ futures-util = "0.3"
 # `rustls-no-provider`: the CLI installs the crypto provider itself (the
 # `rustls` dep below) as the process default at startup (cli/src/main.rs,
 # `http::ensure_crypto_provider`).
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "webpki-roots", "stream", "charset", "http2", "form", "query", "multipart", "gzip"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "stream", "charset", "http2", "query", "gzip"] }
 # The crypto provider for reqwest's rustls: aws-lc-rs, for its hybrid
 # post-quantum key exchange. `prefer-post-quantum` puts X25519MLKEM768 first,
 # so every connection to a server that supports it (oak.space does) uses it.
@@ -52,8 +52,8 @@ clap = { version = "4.6", features = ["derive", "env"] }
 # lockstep with clap's major.minor so the derived `Command` stays compatible.
 clap_complete = "4.6"
 
-# TUI
-ratatui = "0.30"
+# TUI. No default features: they add a calendar widget and macros we don't use.
+ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache", "underline-color"] }
 crossterm = "0.29"
 
 # Time

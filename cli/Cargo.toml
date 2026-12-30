@@ -31,13 +31,9 @@ path = "src/lib.rs"
 # oak-core also carries the client storage layer:
 # Repository, SqliteRepository, BulkImporter, StatCacheEntry.
 oak-core = { workspace = true, features = ["crypt"] }
-# `color` (on top of the workspace's derive+env) lets clap colorize its
-# auto-generated `oak <cmd> --help`, matching the hand-rolled `oak --help`
-# banner. oak-cli is the only crate that depends on clap, so this stays
-# scoped here and doesn't pull anstream into other oak-core consumers.
 # `wrap_help` wraps help text to the terminal width (capped by
 # `max_term_width` on `Cli`) instead of letting long lines run on.
-clap = { workspace = true, features = ["color", "wrap_help"] }
+clap = { workspace = true, features = ["wrap_help"] }
 # Generates the shell-completion scripts emitted by `oak completions <shell>`.
 clap_complete = { workspace = true, features = ["unstable-dynamic"] }
 thiserror.workspace = true
@@ -56,15 +52,13 @@ chrono.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 zeroize = "1"
-dialoguer = "0.12"
+dialoguer = { version = "0.12", default-features = false, features = ["password"] }
 ratatui.workspace = true
 crossterm.workspace = true
 indicatif.workspace = true
 dirs = "7"
 tempfile.workspace = true
 uuid = { workspace = true }
-# Publication-state fingerprints.
-sha2 = "0.11"
 # Opens another checkout's database directly (`oak worktree`); integrity tests
 # also construct storage states no public API can produce.
 # Same version + features oak-core already links, so this adds no second build.
@@ -75,7 +69,7 @@ rayon = { workspace = true }
 regex = { workspace = true }
 libc = "0.2"
 # Compresses large push bodies (`Content-Encoding: zstd`).
-zstd = "0.14"
+zstd = { version = "0.14", default-features = false }
 
 # Used by `oak clone <git-url>` to walk the cloned git history and replay it
 # as oak commits (also `oak init` inside a git checkout).
@@ -96,8 +90,7 @@ windows = { version = "0.62", features = [
 ] }
 
 [dev-dependencies]
-tempfile.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+sha2 = "0.11"
 # HTTP-level tests (blob_fetch, push, ...) run the real reqwest client
 # against a wiremock server, with no real Oak server needed.
 wiremock = "0.6"
