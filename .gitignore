@@ -10,7 +10,6 @@ node_modules/
 **/.wrangler/
 .oak-local-chunks/
 .oak-postgres-data/
-.pgdata/
 .oak-dev.mk
 .env
 .env.local
