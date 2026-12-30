@@ -55,8 +55,8 @@ pub use ignore::{
     TRACKED_OAK_FILES,
 };
 pub use merge::{
-    three_way_merge_manifests, three_way_merge_text, three_way_merge_trees, MergeConflict,
-    MergeOutcome, TextMerge, TreeMergeOutcome,
+    merged_file_mode, three_way_merge_manifests, three_way_merge_text, three_way_merge_trees,
+    MergeConflict, MergeOutcome, TextMerge, TreeMergeOutcome,
 };
 pub use merge_rules::{keep_both_sides, MergeRules, ATTRIBUTES_FILE};
 pub use sparse::SparseCone;

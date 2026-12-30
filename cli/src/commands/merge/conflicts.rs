@@ -95,25 +95,8 @@ pub(crate) fn resolve_conflicts_with_markers(
                 let base = base_entry(&path)?;
                 // Content and mode are independent three-way values. A
                 // branch content edit must not discard the parent's chmod.
-                // A symlink is a different object type, not a permission bit.
-                let regular = |mode| {
-                    matches!(
-                        mode,
-                        oak_core::FileMode::Regular | oak_core::FileMode::Executable
-                    )
-                };
-                let chmod_only = regular(be.mode)
-                    && regular(pe.mode)
-                    && base.as_ref().is_some_and(|e| regular(e.mode));
-                let mode = if be.mode == pe.mode {
-                    Some(be.mode)
-                } else if chmod_only && base.as_ref().is_some_and(|e| e.mode == be.mode) {
-                    Some(pe.mode)
-                } else if chmod_only && base.as_ref().is_some_and(|e| e.mode == pe.mode) {
-                    Some(be.mode)
-                } else {
-                    None
-                };
+                let mode =
+                    oak_core::merged_file_mode(base.as_ref().map(|e| e.mode), be.mode, pe.mode);
                 let base_bytes = match base {
                     Some(entry) => {
                         let blob = conflict_blob(repo, &path, &entry.blob_hash)?;

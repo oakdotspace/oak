@@ -458,6 +458,27 @@ where
     }
 }
 
+/// The mode of a file both sides changed, merged apart from its content: the
+/// side that changed it from `base`. `None` is a conflict: a symlink against a
+/// file, or an executable bit with no common version to tell who changed it.
+pub fn merged_file_mode(
+    base: Option<FileMode>,
+    ours: FileMode,
+    theirs: FileMode,
+) -> Option<FileMode> {
+    if ours == theirs {
+        return Some(ours);
+    }
+    if [ours, theirs].contains(&FileMode::Symlink) {
+        return None;
+    }
+    match base? {
+        base if base == ours => Some(theirs),
+        base if base == theirs => Some(ours),
+        _ => None,
+    }
+}
+
 /// Outcome of a line-level 3-way text merge.
 ///
 /// `Clean` means diffy reconciled both sides with no overlapping hunks — the
@@ -718,6 +739,27 @@ pub(crate) mod test_support {
 mod tests {
     use super::*;
     use crate::{hash_string, FileMode};
+
+    #[test]
+    fn a_mode_goes_to_the_side_that_changed_it() {
+        use FileMode::{Executable, Regular, Symlink};
+        for (base, ours, theirs, merged) in [
+            (Some(Regular), Executable, Regular, Some(Executable)),
+            (Some(Regular), Regular, Executable, Some(Executable)),
+            (Some(Executable), Regular, Executable, Some(Regular)),
+            (Some(Executable), Executable, Regular, Some(Regular)),
+            (None, Executable, Executable, Some(Executable)),
+            // Nothing says who changed it.
+            (None, Executable, Regular, None),
+            (Some(Symlink), Executable, Regular, None),
+            // A link and a file aren't one file with two modes.
+            (Some(Regular), Symlink, Regular, None),
+            (Some(Symlink), Symlink, Regular, None),
+        ] {
+            let got = merged_file_mode(base, ours, theirs);
+            assert_eq!(got, merged, "{base:?} {ours:?} {theirs:?}");
+        }
+    }
 
     // --- line-level text merge ---
 

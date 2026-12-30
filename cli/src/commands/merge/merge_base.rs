@@ -679,15 +679,8 @@ fn merge_virtual_bases(
         if !conflicts.contains(&conflict.path) {
             if let (Some(ours), Some(theirs)) = (&conflict.branch_entry, &conflict.parent_entry) {
                 let ancestor = base.manifest.get(&conflict.path);
-                let mode = if ours.mode == theirs.mode {
-                    Some(ours.mode)
-                } else if ancestor.map(|e| e.mode) == Some(ours.mode) {
-                    Some(theirs.mode)
-                } else if ancestor.map(|e| e.mode) == Some(theirs.mode) {
-                    Some(ours.mode)
-                } else {
-                    None
-                };
+                let mode =
+                    oak_core::merged_file_mode(ancestor.map(|e| e.mode), ours.mode, theirs.mode);
                 if let Some(mode) = mode.filter(|_| {
                     [Some(ours), Some(theirs), ancestor]
                         .into_iter()

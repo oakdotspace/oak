@@ -32,6 +32,8 @@ pub enum PushRefusal {
     EmailUnverified,
     /// The repository is archived.
     Archived,
+    /// The path rules this was checked against changed before it landed.
+    RulesChanged,
     /// The key was made for an agent working in `org`: it reads and pushes
     /// there, and the request takes the person's own credential.
     GrantedKey { org: String },
@@ -77,6 +79,9 @@ pub(crate) const OUTSIDE_VIEW_END: &str = " is outside this view";
 pub const EMAIL_UNVERIFIED: &str = "Please verify your email address first: open the link we sent \
      you. Settings can send a new one.";
 const ARCHIVED: &str = "This repository has been archived and is read-only";
+const RULES_CHANGED: &str =
+    "This repository's path rules changed while this was being checked, so \
+     nothing was changed. Try again.";
 const GRANTED_KEY: &str = "This API key carries a grant for '";
 const GRANTED_KEY_END: &str = "': it reads and pushes to that organization's repositories, and \
      this endpoint takes your own credential";
@@ -160,8 +165,17 @@ impl PushRefusal {
             Self::ReadOnlyKey => READ_ONLY_KEY,
             Self::EmailUnverified => EMAIL_UNVERIFIED,
             Self::Archived => ARCHIVED,
+            Self::RulesChanged => RULES_CHANGED,
         }
         .to_string()
+    }
+
+    /// The refusal inside `error` that storage makes under its lock, when the
+    /// repository or its rules changed since the request was checked.
+    pub fn overtaken_in(error: &str) -> Option<Self> {
+        [Self::Archived, Self::RulesChanged]
+            .into_iter()
+            .find(|refusal| error.ends_with(&refusal.message()))
     }
 
     /// The [`Self::Forgotten`] refusal inside `error`, which storage can wrap
@@ -187,6 +201,7 @@ impl PushRefusal {
             Self::BranchLimit,
             Self::EmailUnverified,
             Self::Archived,
+            Self::RulesChanged,
             Self::ReadOnlyKey,
         ]
         .into_iter()
@@ -271,6 +286,7 @@ mod tests {
             },
             PushRefusal::EmailUnverified,
             PushRefusal::Archived,
+            PushRefusal::RulesChanged,
             PushRefusal::GrantedKey {
                 org: "acme".to_string(),
             },

@@ -66,7 +66,7 @@ When the server can't read its storage it answers with a 5xx, never with an empt
 | `GET` | `/{owner}/{name}/commits/{hash}/changes` | What changed between a commit and its parent, or since `?from=` (a commit hash), with patches. `?path=` and `?max_bytes=` as above. |
 | `GET` | `/{owner}/{name}/branches/{branch}/conflicts` | Whether it would merge cleanly now (`clean`), and the `conflict_files` if not. With `?branch_head=`, `clean` is `null` when the branch has moved on from it. |
 | `GET` | `/{owner}/{name}/branches/{branch}/wait` | Held until the branch or its target moves, or it closes: `?head=`, `?target_head=` are what you saw, `?timeout=` up to 50 seconds (the default). Answers `state` (`open`, `merged`, `closed`) and the heads. |
-| `POST` | `/{owner}/{name}/branches/{branch}/merge` | Squash-merge onto the parent. See below. |
+| `POST` | `/{owner}/{name}/branches/{branch}/merge` | Squash-merge onto the parent: `{"head"?}`. See below. |
 | `POST` | `/{owner}/{name}/branches/{branch}/sync` | Merge the parent into the branch. `409` with `conflict_paths` if they conflict, or with `code: "branch_moved"` (retryable) if it received new commits meanwhile. |
 | `POST` | `/{owner}/{name}/branches/{branch}/close` | Close a branch. Idempotent. |
 | `POST` | `/{owner}/{name}/branches/{branch}/reopen` | Reopen a closed branch. `409` if it is already open, or [retention](retention.md) has deleted content it needs. |
@@ -75,13 +75,13 @@ When the server can't read its storage it answers with a 5xx, never with an empt
 
 ### Merge responses
 
-`POST …/merge` lands one squash commit on `main` whose message is the branch description, or the branch name when it has none.
+`POST …/merge` lands one squash commit on `main` whose message is the branch description, or the branch name when it has none. Name the branch tip you reviewed as `head` to merge that commit or nothing.
 
 | Status | Meaning |
 |---|---|
 | `200` | Merged. The body has `commit_hash` (the new commit on `main`) and `merge_parent_hash` (the branch tip). |
 | `409` with `conflict_paths` | The branch conflicts with `main`. Sync, resolve, and push. |
-| `409` with `code: "main_moved"` or `"branch_moved"` | `main` or the branch changed during the merge. Nothing was merged; retry. |
+| `409` with `code: "main_moved"` or `"branch_moved"` | `main` or the branch changed during the merge, or the branch isn't at the `head` you named. Nothing was merged. Retry if `retryable` is true. |
 | `409` with `code: "merge_requested_in_git"` | `main` [follows GitHub](git.md#sync-with-github), so the merge was asked for there. Use `…/wait` to see it land. |
 | `400` "already closed" | The branch was already merged or closed. |
 
