@@ -10,6 +10,7 @@ use oak_core::{Repository, SqliteRepository};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
+use crate::http::with_auth;
 use crate::materialize::MissingBlobs;
 use crate::output;
 use crate::workdir_lock::WorkdirLock;
@@ -543,14 +544,6 @@ pub(crate) fn validate_known_loss_absent_from_selected_head(
 }
 
 /// Helper to add auth header to a request builder
-fn with_auth(builder: reqwest::RequestBuilder, api_key: Option<&str>) -> reqwest::RequestBuilder {
-    if let Some(key) = api_key {
-        builder.header("authorization", format!("Bearer {key}"))
-    } else {
-        builder
-    }
-}
-
 /// Fetch every chunk a blob list references and materialize each blob into
 /// local SQLite (writing both the `blobs` row and the `blob_chunks`
 /// mapping). Shared between `oak pull` and `oak clone` so they go through
@@ -2325,7 +2318,7 @@ async fn run_once(
             } else {
                 branch_open_at_pull_start.clone()
             };
-        let state = match super::sync::sync_from_parent_for_pull(
+        let state = match super::sync::sync_from_parent(
             path,
             branch_open_for_sync.as_deref(),
             Some(remote_url),

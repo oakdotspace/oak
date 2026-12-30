@@ -518,8 +518,6 @@ pub struct NowWire {
     pub follower: Option<NowFollower>,
     #[serde(default)]
     pub waiting: Option<NowWaiting>,
-    #[serde(default)]
-    pub timed_out: bool,
 }
 
 /// The lines of `now` that weren't at the end of `before`: what a log tail

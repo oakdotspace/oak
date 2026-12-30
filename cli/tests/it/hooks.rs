@@ -7,6 +7,7 @@
 //! would corrupt `--json` documents.
 #![cfg(unix)]
 
+use crate::support::{stderr, stdout};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -20,14 +21,6 @@ fn oak(dir: &Path, args: &[&str]) -> Output {
         .stdin(std::process::Stdio::null())
         .output()
         .expect("oak binary should run")
-}
-
-fn stdout(out: &Output) -> String {
-    String::from_utf8_lossy(&out.stdout).into_owned()
-}
-
-fn stderr(out: &Output) -> String {
-    String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
 /// A repo with one commit, so later commits have a HEAD to compare against.

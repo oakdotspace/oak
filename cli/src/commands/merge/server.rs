@@ -112,7 +112,7 @@ struct MergeSuccessJson<'a> {
     branch: &'a str,
     merged: bool,
     parent: &'static str,
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(skip_serializing_if = "crate::output::bool_is_false")]
     recovered_already_closed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     new_branch: Option<&'a str>,
@@ -142,10 +142,6 @@ fn after_merge_commands(root: &Path) -> Vec<String> {
         format!("cd {}", quoted(&commands::worktree::home_checkout(root))),
         format!("oak worktree remove {}", quoted(root)),
     ]
-}
-
-fn is_false(value: &bool) -> bool {
-    !*value
 }
 
 pub(super) fn validate_merge_receipt(

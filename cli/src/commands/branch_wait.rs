@@ -60,8 +60,6 @@ struct Snapshot {
     target_head: Option<String>,
     #[serde(default)]
     merge_commit: Option<String>,
-    #[serde(default)]
-    timed_out: bool,
 }
 
 /// What `oak branch wait --json` prints. Append-only within `schema_version`.
@@ -126,7 +124,6 @@ pub async fn run(path: &Path, args: WaitArgs) -> Result<()> {
                 target: repo.get_branch(&branch)?.and_then(|b| b.parent_branch),
                 target_head: None,
                 merge_commit: None,
-                timed_out: false,
             };
             let local = repo.get_branch_head(&branch)?.map(|h| h.to_string());
             return report(
@@ -383,7 +380,6 @@ async fn legacy_snapshot(remote: &RemoteIdentity, branch: &str) -> Result<Snapsh
         target,
         target_head,
         merge_commit: None,
-        timed_out: false,
     })
 }
 

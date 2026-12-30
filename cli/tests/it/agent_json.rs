@@ -1,5 +1,6 @@
 //! Machine-readable output and non-interactive safety contracts.
 
+use crate::support::{stderr, stdout};
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -31,14 +32,6 @@ fn oak_with_env(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
         command.env(key, value);
     }
     command.output().expect("oak binary should run")
-}
-
-fn stdout(out: &Output) -> String {
-    String::from_utf8_lossy(&out.stdout).into_owned()
-}
-
-fn stderr(out: &Output) -> String {
-    String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
 fn fixture_repo() -> tempfile::TempDir {

@@ -4,7 +4,8 @@ use oak_core::protocol::{BlobCheckRequest, BlobCheckResponse, BranchPushData as 
 use oak_core::{Hash, OakError, Repository, Result, SqliteRepository};
 
 use super::planning::{PlannedBlob, PlannedObjects};
-use super::wire::{commit_to_wire, with_auth};
+use super::wire::commit_to_wire;
+use crate::http::with_auth;
 
 #[cfg(test)]
 pub(super) fn wire_size<T: serde::Serialize>(value: &T) -> Result<usize> {
@@ -171,15 +172,6 @@ pub(super) fn staged_protocol_required(totals: PushOperationTotals) -> bool {
         || totals.blobs > publication_max_blobs(totals.framed, totals.declared_blob_bytes)
         || totals.chunk_refs > oak_core::protocol::MAPPING_PROOF_PAGE_CHUNK_REFS
         || totals.declared_blob_bytes > STAGED_CLIENT_BLOB_BATCH_BYTES
-}
-
-#[cfg(test)]
-pub(super) fn select_staged_protocol(totals: PushOperationTotals) -> Result<bool> {
-    let staged = staged_protocol_required(totals);
-    if staged {
-        validate_push_operation_caps(totals)?;
-    }
-    Ok(staged)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

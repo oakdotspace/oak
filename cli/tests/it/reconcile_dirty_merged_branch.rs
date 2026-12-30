@@ -4,6 +4,7 @@
 //! files, and the branch they land on must keep status down to the real edits.
 //! Basing it on main's head would show everything main gained since the fork
 //! as uncommitted, and the next `oak commit` would revert it.
+use crate::support::assert_ok;
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -23,15 +24,6 @@ fn oak(dir: &Path, args: &[&str]) -> Output {
         .stdin(std::process::Stdio::null())
         .output()
         .expect("oak binary should run")
-}
-
-fn assert_ok(out: &Output) {
-    assert!(
-        out.status.success(),
-        "stdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
 }
 
 fn open(dir: &Path) -> SqliteRepository {

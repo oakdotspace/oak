@@ -15,8 +15,9 @@ use super::transport::{
 };
 use super::wire::{
     admit_commit_file_changes, admit_local_blob_descriptor, branch_to_push_data, commit_to_wire,
-    with_auth, BranchHeadResponse, RepoResponse,
+    BranchHeadResponse, RepoResponse,
 };
+use crate::http::with_auth;
 use crate::output;
 
 pub(super) fn plan_outgoing_commits(

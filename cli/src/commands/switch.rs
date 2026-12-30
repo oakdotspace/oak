@@ -13,7 +13,7 @@ use crate::commands::commit::worktree_is_clean_without_storing_blobs;
 use crate::commands::merge_tree::{Removed, WorktreeDiff};
 use crate::materialize::{ApplyReport, MissingBlobs};
 use crate::output;
-use crate::remote_head::{self, ObserveOptions, RemoteHeadObservation, RemoteHeadSource};
+use crate::remote_head::{self, RemoteHeadObservation, RemoteHeadSource};
 use crate::workdir_lock::WorkdirLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -851,10 +851,7 @@ fn observe_main_for_branch_creation(
         let rt = tokio::runtime::Runtime::new().map_err(|e| OakError::Http(e.to_string()))?;
         // Branch creation only needs main's head; the first merge-base
         // caller (sync/pull/push re-parent) links the full ancestry.
-        rt.block_on(remote_head::observe(
-            &sqlite_repo,
-            ObserveOptions::default(),
-        ))?
+        rt.block_on(remote_head::observe(&sqlite_repo, false))?
     };
     if let RemoteHeadSource::Unverified { .. } = &observation.source {
         output::warning(&format!(

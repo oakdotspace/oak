@@ -11,6 +11,7 @@
 //! 4. `oak merge` had no preconditions: it merged a stale server-side tip
 //!    when the branch wasn't pushed and wiped uncommitted work.
 
+use crate::support::{open_repo, write_file};
 use std::fs;
 use std::path::Path;
 
@@ -35,18 +36,6 @@ fn init_repo(dir: &Path) {
     let br = oak_core::Branch::new(DEFAULT_BRANCH.to_string(), None, Some("main".to_string()));
     repo.store_branch(&br).unwrap();
     repo.set_current_branch(DEFAULT_BRANCH).unwrap();
-}
-
-fn open_repo(dir: &Path) -> SqliteRepository {
-    SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap()
-}
-
-fn write_file(dir: &Path, name: &str, content: &str) {
-    let path = dir.join(name);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).unwrap();
-    }
-    fs::write(path, content).unwrap();
 }
 
 fn head_manifest(repo: &SqliteRepository, branch: &str) -> oak_core::Manifest {
@@ -416,11 +405,14 @@ async fn sync_from_parent_carries_executable_bit_flip() {
         "the parent's chmod must survive the sync merge"
     );
     #[cfg(unix)]
-    assert_eq!(
-        oak_cli::file_permissions::current_file_mode(&temp.path().join("script.sh")),
-        Some(FileMode::Executable),
-        "the synced working tree must carry the executable bit"
-    );
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let md = std::fs::symlink_metadata(temp.path().join("script.sh")).unwrap();
+        assert!(
+            md.is_file() && md.permissions().mode() & 0o111 != 0,
+            "the synced working tree must carry the executable bit"
+        );
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]

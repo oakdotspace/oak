@@ -599,6 +599,17 @@ fn api_client_builder(view: Option<&ActiveView>) -> reqwest::ClientBuilder {
     builder
 }
 
+/// `builder` with the API key, when there is one, as its bearer token.
+pub(crate) fn with_auth(
+    builder: reqwest::RequestBuilder,
+    api_key: Option<&str>,
+) -> reqwest::RequestBuilder {
+    match api_key {
+        Some(key) => builder.header("authorization", format!("Bearer {key}")),
+        None => builder,
+    }
+}
+
 /// An API client (same identity, redirect policy and view headers as
 /// [`api_client`]) on its own HTTP/1.1 connections. For small control
 /// requests that must not queue behind large request bodies multiplexed on

@@ -9,6 +9,7 @@
 //! case-sensitive filesystem too, where the spellings are two files and the
 //! dropped one is deleted.
 
+use crate::support::{check_out_feature, open_repo};
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -51,11 +52,6 @@ fn init_repo(dir: &Path) -> SqliteRepository {
     repo
 }
 
-#[cfg(unix)]
-fn open_repo(dir: &Path) -> SqliteRepository {
-    SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap()
-}
-
 fn entries(repo: &SqliteRepository, files: &[(&str, &str)]) -> Vec<ManifestEntry> {
     files
         .iter()
@@ -88,16 +84,6 @@ fn commit(
         .unwrap();
     repo.set_branch_head(branch, &hash).unwrap();
     hash
-}
-
-/// Point the checkout at `feature`'s head and write its tree to disk.
-fn check_out_feature(dir: &Path, repo: &SqliteRepository) {
-    let head = repo.get_branch_head("feature").unwrap().unwrap();
-    repo.set_head(&head).unwrap();
-    let root = repo.get_commit(&head).unwrap().unwrap().manifest_hash;
-    let manifest = repo.get_manifest(&root).unwrap().unwrap();
-    let lock = oak_cli::workdir_lock::WorkdirLock::acquire(&dir.join(".oak")).unwrap();
-    oak_cli::commands::switch::update_working_dir(&lock, dir, repo, &manifest).unwrap();
 }
 
 /// Every file under `dir` except `.oak`, sorted, as spelled on disk, with its

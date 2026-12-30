@@ -13,7 +13,7 @@ use oak_core::{OakError, Result};
 use serde_json::{json, Value};
 
 use super::access::RepoTarget;
-use super::mark::send;
+use super::mark::{send, short};
 use crate::output;
 
 pub const SCHEMA_VERSION: u32 = 1;
@@ -32,10 +32,6 @@ pub struct LogArgs {
     /// A follower's run as data (`oak mark follow`): its kind, state and
     /// steps. See `mark_live`.
     pub progress: Option<Value>,
-}
-
-fn short(hash: &str) -> &str {
-    &hash[..hash.len().min(12)]
 }
 
 fn mark_url(target: &RepoTarget, mark: &str) -> String {

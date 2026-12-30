@@ -3,6 +3,7 @@
 //! These tests verify init, commit, log, branch, merge, status,
 //! diff, reset, and ignore functionality without requiring a server.
 
+use crate::support::{open_repo, write_file};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -22,25 +23,6 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 /// `init` derives the local branch name from the user/`USERNAME`;
 /// `init_repo` pins `USER=tester` so this is deterministic.
 const DEFAULT_BRANCH: &str = "tester";
-
-/// `oak sync` (the parent-merge phase of `oak pull`) is async because it
-/// fetches `main` from the remote when the parent isn't materialized
-/// locally. Tests still call it synchronously; this helper drives the
-/// future to completion via a fresh single-threaded runtime per invocation
-/// so the existing per-test code keeps working.
-fn run_sync(path: &Path, continue_sync: bool, abort_sync: bool) -> oak_core::Result<()> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    if continue_sync {
-        oak_cli::commands::sync::sync_continue(path).map(|_| ())
-    } else if abort_sync {
-        oak_cli::commands::sync::sync_abort(path)
-    } else {
-        rt.block_on(oak_cli::commands::sync::sync_from_parent(path))
-    }
-}
 
 fn run_close_branch(path: &Path, name: &str) -> oak_core::Result<()> {
     tokio::runtime::Builder::new_current_thread()
@@ -73,20 +55,6 @@ fn init_repo(dir: &Path) {
     let br = oak_core::Branch::new(DEFAULT_BRANCH.to_string(), None, Some("main".to_string()));
     repo.store_branch(&br).unwrap();
     repo.set_current_branch(DEFAULT_BRANCH).unwrap();
-}
-
-/// Helper: open the repo at the given path
-fn open_repo(dir: &Path) -> SqliteRepository {
-    SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap()
-}
-
-/// Helper: write a file relative to the directory
-fn write_file(dir: &Path, name: &str, content: &str) {
-    let path = dir.join(name);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).unwrap();
-    }
-    fs::write(path, content).unwrap();
 }
 
 fn seed_main_commit(repo: &SqliteRepository, path: &str, content: &str) -> oak_core::Hash {
@@ -3049,9 +3017,7 @@ fn test_no_cache_scan_ignores_poisoned_stat_cache_row() {
     let ignore = oak_core::IgnorePatterns::new(temp.path()).unwrap();
 
     // A normal cached scan records the true hash and populates the cache.
-    let entries =
-        oak_cli::commands::commit::scan_working_dir(temp.path(), temp.path(), &repo, &ignore)
-            .unwrap();
+    let entries = oak_cli::commands::commit::scan_working_dir(temp.path(), &repo, &ignore).unwrap();
     let true_hash = entries
         .iter()
         .find(|e| e.path == "merge.rs")
@@ -3074,9 +3040,7 @@ fn test_no_cache_scan_ignores_poisoned_stat_cache_row() {
 
     // A plain cached scan is fooled: it trusts the (mtime, ctime, size) match
     // and emits the foreign blob. This is the corruption, reproduced.
-    let cached =
-        oak_cli::commands::commit::scan_working_dir(temp.path(), temp.path(), &repo, &ignore)
-            .unwrap();
+    let cached = oak_cli::commands::commit::scan_working_dir(temp.path(), &repo, &ignore).unwrap();
     let cached_hash = cached
         .iter()
         .find(|e| e.path == "merge.rs")
@@ -3089,13 +3053,8 @@ fn test_no_cache_scan_ignores_poisoned_stat_cache_row() {
     );
 
     // The no-cache scan must ignore the cache and record on-disk content.
-    let fresh = oak_cli::commands::commit::scan_working_dir_no_cache(
-        temp.path(),
-        temp.path(),
-        &repo,
-        &ignore,
-    )
-    .unwrap();
+    let fresh =
+        oak_cli::commands::commit::scan_working_dir_no_cache(temp.path(), &repo, &ignore).unwrap();
     let fresh_hash = fresh
         .iter()
         .find(|e| e.path == "merge.rs")
@@ -3726,35 +3685,6 @@ fn test_reset_restores_deleted_file() {
     assert_eq!(
         fs::read_to_string(temp.path().join("important.txt")).unwrap(),
         "don't delete me"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// Sync tests
-// ---------------------------------------------------------------------------
-
-#[test]
-fn test_sync_no_parent_fails() {
-    let temp = TempDir::new().unwrap();
-    init_repo(temp.path());
-
-    write_file(temp.path(), "file.txt", "content");
-    oak_cli::commands::commit::run(temp.path()).unwrap();
-
-    // Install a parentless branch directly via the storage API and switch
-    // to it. Under the new branch model the default local branch is
-    // always parented onto `main`, so we have to construct a parentless
-    // branch manually to exercise the "no parent" error path.
-    let repo = open_repo(temp.path());
-    let orphan = oak_core::Branch::new("orphan".to_string(), None, None);
-    repo.store_branch(&orphan).unwrap();
-    repo.set_current_branch("orphan").unwrap();
-    drop(repo);
-
-    let result = run_sync(temp.path(), false, false);
-    assert!(
-        result.is_err(),
-        "Syncing a branch with no parent should fail"
     );
 }
 

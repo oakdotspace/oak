@@ -14,19 +14,12 @@ mod run;
 use cli_args::*;
 use help::*;
 
-fn init_logging(always_enable: bool) {
-    // For server: always enable logging
-    // For CLI: only enable if OAK_LOG is set
-    let should_enable = always_enable || std::env::var("OAK_LOG").is_ok();
-
-    if should_enable {
-        let filter = if let Ok(filter_str) = std::env::var("OAK_LOG") {
-            tracing_subscriber::EnvFilter::new(filter_str)
-        } else {
-            tracing_subscriber::EnvFilter::new("info")
-        };
-
-        tracing_subscriber::fmt().with_env_filter(filter).init();
+/// Logging is on only when `OAK_LOG` is set.
+fn init_logging() {
+    if let Ok(filter) = std::env::var("OAK_LOG") {
+        tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
+            .init();
     }
 }
 
@@ -384,11 +377,11 @@ fn observed_branch_and_head(cwd: &std::path::Path) -> (Option<String>, Option<St
     (branch, head)
 }
 
-/// The local head of `branch`, read back from the repository (read-only).
-fn observed_branch_head(cwd: &std::path::Path, branch: &str) -> Option<String> {
+/// The local head of `main`, read back from the repository (read-only).
+fn observed_main_head(cwd: &std::path::Path) -> Option<String> {
     use oak_core::Repository;
     open_repo_read_only(cwd)?
-        .get_branch_head(branch)
+        .get_branch_head("main")
         .ok()
         .flatten()
         .map(|hash| hash.to_string())
@@ -603,7 +596,7 @@ fn main() {
 
     // CLI commands only log when OAK_LOG is set; there's no long-running
     // process here that wants always-on logging.
-    init_logging(false);
+    init_logging();
 
     // Phase timings: --timings or OAK_TIMINGS.
     if cli.timings || std::env::var_os("OAK_TIMINGS").is_some() {

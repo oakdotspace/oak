@@ -8,8 +8,9 @@ use oak_core::{Hash, MetadataKey, OakError, Repository, Result, SqliteRepository
 use serde::Deserialize;
 
 use super::normalize_remote_url;
-use super::wire::{with_auth, BranchHeadResponse, RepoResponse};
+use super::wire::{BranchHeadResponse, RepoResponse};
 use crate::commands::merge_check::MergeCheckJson;
+use crate::http::with_auth;
 use crate::output;
 use crate::transfer::TransferCounts;
 

@@ -54,9 +54,9 @@ use publication::{
 use publication::{publication_reconciliation_context, validate_successful_publication_ack};
 #[cfg(test)]
 use transport::{
-    select_staged_protocol, server_push_capability, split_ordinary_preload_batches,
-    staged_protocol_required, staged_required_unavailable_error, validate_blob_check_missing,
-    validate_push_operation_caps, PushOperationTotals, ServerPushCapability, BOOTSTRAP_BATCH_SIZE,
+    server_push_capability, split_ordinary_preload_batches, staged_protocol_required,
+    staged_required_unavailable_error, validate_blob_check_missing, validate_push_operation_caps,
+    PushOperationTotals, ServerPushCapability, BOOTSTRAP_BATCH_SIZE,
 };
 #[cfg(test)]
 use wire::{admit_local_blob_descriptor, commit_to_wire};
@@ -288,10 +288,8 @@ pub(crate) async fn run_resolved(
     path: &Path,
     remote_url: &str,
     persist_remote: bool,
-    force: bool,
-    repo_spec: Option<&str>,
 ) -> Result<()> {
-    run_resolved_with_outcome(path, remote_url, persist_remote, force, repo_spec)
+    run_resolved_with_outcome(path, remote_url, persist_remote, false, None)
         .await
         .map(|_| ())
 }

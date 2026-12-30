@@ -11,11 +11,11 @@ use serde_json::{json, Value};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
-fn h(c: char) -> String {
+pub(crate) fn h(c: char) -> String {
     std::iter::repeat_n(c, 64).collect()
 }
 
-fn oak(dir: &Path, args: &[&str]) -> Output {
+pub(crate) fn oak(dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_oak"))
         .args(args)
         .current_dir(dir)
@@ -29,7 +29,7 @@ fn oak(dir: &Path, args: &[&str]) -> Output {
         .expect("oak binary should run")
 }
 
-fn one_json(out: &Output) -> Value {
+pub(crate) fn one_json(out: &Output) -> Value {
     let text = String::from_utf8_lossy(&out.stdout);
     let mut stream = serde_json::Deserializer::from_str(&text).into_iter::<Value>();
     let doc = stream
@@ -92,7 +92,7 @@ impl Respond for Push {
     }
 }
 
-fn branch(name: &str, head: &str, status: &str) -> Value {
+pub(crate) fn branch(name: &str, head: &str, status: &str) -> Value {
     json!({
         "name": name,
         "head": head,
@@ -135,7 +135,7 @@ async fn fixture(branches: Vec<Value>) -> (tempfile::TempDir, MockServer, Arc<Mu
     (temp, server, state)
 }
 
-fn row<'a>(value: &'a Value, name: &str) -> &'a Value {
+pub(crate) fn row<'a>(value: &'a Value, name: &str) -> &'a Value {
     value["results"]
         .as_array()
         .unwrap()

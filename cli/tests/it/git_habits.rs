@@ -1,5 +1,6 @@
 //! Git habits and typos get the Oak way, and nothing pretends to have worked.
 
+use crate::support::stderr;
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -26,10 +27,6 @@ fn ok(dir: &Path, args: &[&str]) -> String {
     let out = oak(dir, args);
     assert!(out.status.success(), "{args:?}: {}", stderr(&out));
     String::from_utf8(out.stdout).unwrap()
-}
-
-fn stderr(out: &Output) -> String {
-    String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
 /// A command that must exit 2 with one line on stderr: that line.

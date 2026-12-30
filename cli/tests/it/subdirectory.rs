@@ -5,12 +5,13 @@
 //! that path-taking commands interpret relative paths as cwd-relative when the
 //! cwd is below the repo root.
 
+use crate::support::{open_repo, write_file};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use oak_core::OakError;
-use oak_core::{Repository, SqliteRepository};
+use oak_core::Repository;
 use tempfile::TempDir;
 
 /// Pin the author component so assertions don't depend on the user.
@@ -32,18 +33,6 @@ fn init_repo(dir: &Path) {
 /// The personal branch `oak init` created for this repo (`<author>-<rand6hex>`).
 fn current_branch(dir: &Path) -> String {
     open_repo(dir).get_current_branch_name().unwrap().unwrap()
-}
-
-fn open_repo(dir: &Path) -> SqliteRepository {
-    SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap()
-}
-
-fn write_file(dir: &Path, name: &str, content: &str) {
-    let path = dir.join(name);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).unwrap();
-    }
-    fs::write(path, content).unwrap();
 }
 
 fn git(args: &[&str], dir: &Path) {

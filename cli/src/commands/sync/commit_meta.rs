@@ -3,6 +3,7 @@
 use oak_core::{Commit, FileChange, Hash, Manifest, OakError, Repository, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::http::with_auth;
 use crate::output;
 
 /// Rebuild display-only file-change metadata for a commit whose authoritative
@@ -263,16 +264,5 @@ pub(super) fn file_change_from_wire(file: oak_core::protocol::FileChangeData) ->
         old_path: file.old_path,
         old_mode: None,
         new_mode: None,
-    }
-}
-
-pub(super) fn with_auth(
-    builder: reqwest::RequestBuilder,
-    api_key: Option<&str>,
-) -> reqwest::RequestBuilder {
-    if let Some(key) = api_key {
-        builder.header("authorization", format!("Bearer {key}"))
-    } else {
-        builder
     }
 }

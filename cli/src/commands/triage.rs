@@ -8,7 +8,6 @@ use oak_core::{
 };
 use serde::Serialize;
 
-use crate::agent_action::{AgentActionDetailInput, AgentActionState, RemoteFreshnessInput};
 use crate::commands::branch::{
     fetch_remote_branches_with_status, RemoteBranchData, RemoteIdentity, RemoteWorkspace,
 };
@@ -110,25 +109,6 @@ pub fn derive_branch_triage(
     repo: &dyn Repository,
     input: BranchTriageInput<'_>,
 ) -> Result<BranchTriageJson> {
-    derive_branch_triage_inner(Some(repo), input, None)
-}
-
-/// The next look at one branch: a local review, or for a branch only on the
-/// remote, its remote record (switch to it to review it).
-fn review_command(branch: &str, remote: bool) -> String {
-    let branch = output::shell_quote(branch);
-    if remote {
-        format!("oak branch show {branch} --remote --json")
-    } else {
-        format!("oak branch review {branch} --merge-preview --json")
-    }
-}
-
-fn derive_branch_triage_inner(
-    repo: Option<&dyn Repository>,
-    input: BranchTriageInput<'_>,
-    contribution_override: Option<ContributionState>,
-) -> Result<BranchTriageJson> {
     let next_detail_command = review_command(input.branch, input.remote);
 
     let mut missing_data = Vec::new();
@@ -146,20 +126,16 @@ fn derive_branch_triage_inner(
     }
 
     let mergeability = mergeability_from_preview(input.merge_preview);
-    let contribution = match (contribution_override, repo) {
-        (Some(state), _) => state,
-        (None, Some(repo)) => contribution_state(
-            repo,
-            input.branch_commit_count,
-            input.changed_files,
-            input.missing_blob_paths,
-            input.local_snapshot_missing,
-            input.branch_manifest,
-            input.against_manifest,
-            input.against_head_missing,
-        )?,
-        (None, None) => ContributionState::Unknown,
-    };
+    let contribution = contribution_state(
+        repo,
+        input.branch_commit_count,
+        input.changed_files,
+        input.missing_blob_paths,
+        input.local_snapshot_missing,
+        input.branch_manifest,
+        input.against_manifest,
+        input.against_head_missing,
+    )?;
     let target_risk = target_risk_from_preview(input.merge_preview);
 
     let unique_paths: Vec<String> = input
@@ -213,11 +189,7 @@ fn derive_branch_triage_inner(
         vcs_merge_safe,
         input.merge_preview,
     );
-    let remote_configured = input.remote
-        || match repo {
-            Some(repo) => repo.get_metadata(MetadataKey::RemoteUrl)?.is_some(),
-            None => false,
-        };
+    let remote_configured = input.remote || repo.get_metadata(MetadataKey::RemoteUrl)?.is_some();
     let recommended_action_detail = recommended_action_detail(RecommendedActionDetailInput {
         branch: input.branch,
         remote: input.remote,
@@ -246,6 +218,17 @@ fn derive_branch_triage_inner(
         unique_contribution,
         missing_data,
     })
+}
+
+/// The next look at one branch: a local review, or for a branch only on the
+/// remote, its remote record (switch to it to review it).
+fn review_command(branch: &str, remote: bool) -> String {
+    let branch = output::shell_quote(branch);
+    if remote {
+        format!("oak branch show {branch} --remote --json")
+    } else {
+        format!("oak branch review {branch} --merge-preview --json")
+    }
 }
 
 /// A local review of the current branch must not recommend closing committed
@@ -297,12 +280,7 @@ fn recommended_action_detail(
 
     let remote_flag = if input.remote { " --remote" } else { "" };
     let branch = output::shell_quote(input.branch);
-    let refresh_errors = if input.remote_degraded {
-        vec!["branch_triage_degraded".to_string()]
-    } else {
-        Vec::new()
-    };
-    let (kind, command, blocking_reason, risk_notes) = match input.action {
+    let (kind, command, blocking_reason, hints) = match input.action {
         RecommendedAction::Close => (
             Kind::CloseBranch,
             format!("oak close {branch}{remote_flag} --reason stale --json"),
@@ -367,23 +345,48 @@ fn recommended_action_detail(
         ),
     };
 
-    crate::agent_action::build(AgentActionDetailInput {
-        remote_branch: input.remote,
+    let remote_configured = input.remote || input.remote_configured;
+    // What the action asks of the server. A review reads the remote only when
+    // the branch lives there.
+    let needs_network = match kind {
+        Kind::CloseBranch => remote_configured,
+        Kind::Merge => true,
+        Kind::ResolveConflict => false,
+        Kind::ReviewBranch => input.remote,
+    };
+    let remote_freshness = if !remote_configured {
+        "not_configured"
+    } else if input.remote_degraded {
+        "degraded"
+    } else if input.remote {
+        "fresh"
+    } else {
+        "unknown"
+    };
+    let confidence = if needs_network && remote_freshness != "fresh" && input.confidence == "high" {
+        "medium"
+    } else {
+        input.confidence
+    };
+    let mut risk_notes = Vec::new();
+    if !remote_configured {
+        risk_notes.push("no_remote_configured".to_string());
+    }
+    if input.remote_degraded {
+        risk_notes.push("remote_refresh_degraded".to_string());
+    }
+    risk_notes.extend(hints);
+
+    output::AgentRecommendedActionJson {
+        kind,
         command,
-        kind: Some(kind),
-        state: AgentActionState::default(),
-        remote: RemoteFreshnessInput {
-            remote_configured: input.remote || input.remote_configured,
-            refresh_requested: input.remote,
-            refresh_supported: true,
-            refresh_errors: &refresh_errors,
-            remote_parent_fetched_at: None,
-            current_branch_push_checked: false,
-        },
+        mutates: kind != Kind::ReviewBranch,
+        needs_network,
+        confidence: confidence.to_string(),
+        remote_freshness: remote_freshness.to_string(),
         blocking_reason,
-        risk_hints: risk_notes,
-        confidence_hint: Some(input.confidence),
-    })
+        risk_notes,
+    }
 }
 
 pub fn prove_superseded_paths(
@@ -840,7 +843,6 @@ pub fn branch_triage_json(
                         let mut row = deferred_row(
                             &branch.name,
                             None,
-                            None,
                             analysis_depth,
                             false,
                             false,
@@ -889,7 +891,6 @@ pub fn branch_triage_json(
         repo.as_ref(),
         &branches,
         against,
-        false,
         analysis_depth,
         only,
         limit,
@@ -971,7 +972,6 @@ pub async fn remote_branch_triage_json(
                 rows.push(deferred_row(
                     branch_name,
                     head.clone(),
-                    None,
                     analysis_depth,
                     true,
                     false,
@@ -988,7 +988,7 @@ pub async fn remote_branch_triage_json(
                 analysis_depth.wants_merge_preview(),
             ) {
                 Ok((comparison, triage)) => {
-                    rows.push(row_from_triage(branch_name, &comparison, triage, None))
+                    rows.push(row_from_triage(branch_name, &comparison, triage))
                 }
                 Err(error) => rows.push(failed_row(
                     branch_name,
@@ -1002,7 +1002,6 @@ pub async fn remote_branch_triage_json(
             rows.push(deferred_row(
                 branch_name,
                 head.clone(),
-                None,
                 analysis_depth,
                 true,
                 true,
@@ -1030,7 +1029,6 @@ fn analyze_branch_rows(
     repo: &dyn Repository,
     branches: &[(String, Option<String>)],
     against: &str,
-    remote: bool,
     analysis_depth: AnalysisDepth,
     only: Option<TriageOnlyFilter>,
     limit: Option<usize>,
@@ -1047,21 +1045,13 @@ fn analyze_branch_rows(
     let mut rows = Vec::with_capacity(branches.len());
     for (index, (branch_name, head)) in branches.iter().enumerate() {
         if index < analyze_count {
-            match analyze_one_branch(
-                repo,
-                branch_name,
-                against,
-                remote,
-                analysis_depth,
-                false,
-                target,
-            ) {
+            match analyze_one_branch(repo, branch_name, against, analysis_depth, target) {
                 Ok(row) => rows.push(row),
                 Err(error) => rows.push(failed_row(
                     branch_name,
                     head.clone(),
                     analysis_depth,
-                    remote,
+                    false,
                     &error,
                 )),
             }
@@ -1069,9 +1059,8 @@ fn analyze_branch_rows(
             rows.push(deferred_row(
                 branch_name,
                 head.clone(),
-                None,
                 analysis_depth,
-                remote,
+                false,
                 true,
                 vec!["analysis_deferred_by_limit".to_string()],
             ));
@@ -1080,44 +1069,27 @@ fn analyze_branch_rows(
     Ok(apply_only_filter(rows, only))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn analyze_one_branch(
     repo: &dyn Repository,
     branch: &str,
     against: &str,
-    remote: bool,
     analysis_depth: AnalysisDepth,
-    deferred: bool,
     target: &RemoteHeadObservation,
 ) -> Result<BranchTriageRow> {
-    if deferred {
-        return Ok(deferred_row(
-            branch,
-            None,
-            None,
-            analysis_depth,
-            remote,
-            true,
-            vec!["analysis_deferred_by_limit".to_string()],
-        ));
-    }
-
     let (comparison, triage) = branch_triage_evidence(
         repo,
         branch,
         against,
-        remote,
         analysis_depth.wants_merge_preview(),
         target,
     )?;
-    Ok(row_from_triage(branch, &comparison, triage, None))
+    Ok(row_from_triage(branch, &comparison, triage))
 }
 
 fn row_from_triage(
     branch: &str,
     comparison: &BranchComparison,
     triage: BranchTriageJson,
-    deferred: Option<bool>,
 ) -> BranchTriageRow {
     BranchTriageRow {
         branch: branch.to_string(),
@@ -1139,7 +1111,7 @@ fn row_from_triage(
         unique_contribution: triage.unique_contribution,
         next_detail_command: triage.next_detail_command,
         missing_data: triage.missing_data,
-        deferred,
+        deferred: None,
         error: None,
     }
 }
@@ -1147,7 +1119,6 @@ fn row_from_triage(
 fn deferred_row(
     branch: &str,
     branch_head: Option<String>,
-    against_head: Option<String>,
     analysis_depth: AnalysisDepth,
     remote: bool,
     limit_deferred: bool,
@@ -1157,7 +1128,7 @@ fn deferred_row(
     BranchTriageRow {
         branch: branch.to_string(),
         branch_head,
-        against_head,
+        against_head: None,
         fork_point: None,
         recommended_action: RecommendedAction::Unknown,
         recommended_action_detail: recommended_action_detail(RecommendedActionDetailInput {
@@ -1347,7 +1318,6 @@ fn remote_analysis_branch(
         .find(|branch| branch.name == name)
         .ok_or_else(|| OakError::BranchNotFound(name.to_string()))?;
     Ok(crate::commands::review::RemoteAnalysisBranch {
-        initialization_target: false,
         name: branch.name.clone(),
         head: branch
             .head
@@ -1460,7 +1430,6 @@ fn failed_row(
     let mut row = deferred_row(
         branch,
         branch_head,
-        None,
         analysis_depth,
         remote,
         false,
@@ -1478,7 +1447,6 @@ fn unreadable_row(
     let mut row = deferred_row(
         &unreadable.name,
         branch_head,
-        None,
         analysis_depth,
         false,
         false,
@@ -1547,7 +1515,6 @@ mod tests {
         let row = deferred_row(
             "remote-feature",
             Some("abc123".to_string()),
-            None,
             AnalysisDepth::Full,
             true,
             false,
@@ -1567,7 +1534,6 @@ mod tests {
         let row = deferred_row(
             "remote-feature",
             Some("abc123".to_string()),
-            None,
             AnalysisDepth::Full,
             true,
             false,
@@ -1578,6 +1544,68 @@ mod tests {
         assert!(!row.analysis_budget_exhausted);
         assert!(row.recommended_action_detail.needs_network);
         assert_eq!(row.recommended_action_detail.remote_freshness, "degraded");
+    }
+
+    fn action_detail(
+        action: RecommendedAction,
+        remote: bool,
+    ) -> output::AgentRecommendedActionJson {
+        recommended_action_detail(RecommendedActionDetailInput {
+            branch: "feature-branch",
+            remote,
+            remote_configured: remote,
+            remote_degraded: false,
+            action,
+            confidence: "medium",
+            reason: "reason",
+            next_detail_command: &review_command("feature-branch", remote),
+        })
+    }
+
+    #[test]
+    fn merge_mutates_over_the_network_and_keeps_the_hinted_confidence() {
+        let action = action_detail(RecommendedAction::ValidateThenMerge, true);
+
+        assert_eq!(action.kind, output::AgentRecommendedActionKindJson::Merge);
+        assert_eq!(action.command, "oak merge feature-branch");
+        assert!(action.mutates);
+        assert!(action.needs_network);
+        assert_eq!(action.confidence, "medium");
+    }
+
+    #[test]
+    fn switch_mutates_without_network() {
+        let action = action_detail(RecommendedAction::Resolve, true);
+
+        assert_eq!(
+            action.kind,
+            output::AgentRecommendedActionKindJson::ResolveConflict
+        );
+        assert!(action.mutates);
+        assert!(!action.needs_network);
+    }
+
+    #[test]
+    fn remote_review_is_read_only_but_networked() {
+        let action = action_detail(RecommendedAction::Review, true);
+
+        assert_eq!(
+            action.kind,
+            output::AgentRecommendedActionKindJson::ReviewBranch
+        );
+        assert!(!action.mutates);
+        assert!(action.needs_network);
+    }
+
+    #[test]
+    fn local_and_remote_close_network_use_depends_on_the_branch() {
+        let local = action_detail(RecommendedAction::Close, false);
+        let remote = action_detail(RecommendedAction::Close, true);
+
+        assert!(local.mutates);
+        assert!(!local.needs_network);
+        assert!(remote.mutates);
+        assert!(remote.needs_network);
     }
 
     #[test]

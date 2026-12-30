@@ -6,10 +6,11 @@ use serde::{Deserialize, Serialize};
 
 use super::commit_meta::{
     commit_metadata, fetch_commit_metadata, fetch_verified_commit, file_change_from_wire,
-    files_for_remote_commit, store_verified_commit, with_auth, CommitInfoEntry, CommitInfoResp,
+    files_for_remote_commit, store_verified_commit, CommitInfoEntry, CommitInfoResp,
     RemoteCommitMeta,
 };
 use crate::commands::{self, access, blob_fetch, credentials};
+use crate::http::with_auth;
 use crate::output;
 
 // ---------------------------------------------------------------------------

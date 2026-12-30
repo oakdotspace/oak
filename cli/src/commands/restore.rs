@@ -720,7 +720,7 @@ fn lstat_difference(
     // hash identical but still differs from the source. Mirror `oak status`
     // (Manifest::diff compares mode) so restore can undo a mode-only change
     // instead of reporting the tree clean. The mode comes from the lstat
-    // above, as `file_permissions::current_file_mode` would read it.
+    // above.
     if md.is_dir() || mode_of(&md).is_some_and(|mode| mode != entry.mode) {
         return Ok(Some(Difference::Changed));
     }
@@ -852,8 +852,8 @@ fn new_files_below(
     Ok(new_files)
 }
 
-/// A file's mode from its lstat, as `file_permissions::current_file_mode`
-/// reads it: a symlink is a symlink, otherwise the execute bits decide.
+/// A file's mode from its lstat, as the working-dir walk (and thus `oak
+/// status`) sees it: a symlink is a symlink, otherwise the execute bits decide.
 #[cfg(unix)]
 pub(crate) fn mode_of(md: &fs::Metadata) -> Option<oak_core::FileMode> {
     use std::os::unix::fs::PermissionsExt;
@@ -866,8 +866,8 @@ pub(crate) fn mode_of(md: &fs::Metadata) -> Option<oak_core::FileMode> {
     })
 }
 
-/// Mode isn't represented in non-Unix working trees (see
-/// `file_permissions::current_file_mode`).
+/// Mode isn't represented in non-Unix working trees, so nothing is ever
+/// reported as a mode change there.
 #[cfg(not(unix))]
 pub(crate) fn mode_of(_md: &fs::Metadata) -> Option<oak_core::FileMode> {
     None

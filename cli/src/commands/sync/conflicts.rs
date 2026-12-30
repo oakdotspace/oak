@@ -273,8 +273,7 @@ pub fn sync_continue_with(path: &Path, allow_markers: bool) -> Result<SyncContin
     // path-keyed stat-cache row from another branch's version of a file
     // (the foreign-blob bug). This path runs once per conflicted pull, so
     // the extra hashing is cheap.
-    let mut entries =
-        crate::commands::commit::scan_working_dir_no_cache(root, root, &repo, &ignore)?;
+    let mut entries = crate::commands::commit::scan_working_dir_no_cache(root, &repo, &ignore)?;
     if !cfg!(unix) {
         // The files on disk are the merge's, modes included.
         let merged = state

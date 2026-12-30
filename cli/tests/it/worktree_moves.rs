@@ -14,11 +14,12 @@
 //!   for a branch only the remote has, the pull just fetches, and the same
 //!   move writes the tree (the pull used to write every file first).
 
+use crate::support::{blob, commit, delete_rows, entry, open_repo, without};
 use std::fs;
 use std::path::Path;
 
 use oak_cli::commands::switch::WorktreePolicy;
-use oak_core::{Commit, FileMode, Hash, ManifestEntry, MetadataKey};
+use oak_core::{Commit, Hash, ManifestEntry, MetadataKey};
 use oak_core::{Repository, SqliteRepository};
 use serde_json::json;
 use tempfile::TempDir;
@@ -47,54 +48,11 @@ fn init_repo(dir: &Path) -> SqliteRepository {
     repo
 }
 
-fn open_repo(dir: &Path) -> SqliteRepository {
-    SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap()
-}
-
-fn entry(path: &str, blob: &Hash) -> ManifestEntry {
-    ManifestEntry {
-        path: path.to_string(),
-        blob_hash: blob.clone(),
-        mode: FileMode::Regular,
-    }
-}
-
 /// Replace (or add) `path` in `entries`.
 fn with(entries: &[ManifestEntry], path: &str, blob: &Hash) -> Vec<ManifestEntry> {
     let mut out = without(entries, path);
     out.push(entry(path, blob));
     out
-}
-
-fn without(entries: &[ManifestEntry], path: &str) -> Vec<ManifestEntry> {
-    entries.iter().filter(|e| e.path != path).cloned().collect()
-}
-
-fn commit(
-    repo: &SqliteRepository,
-    branch: &str,
-    parent: Option<&Hash>,
-    entries: Vec<ManifestEntry>,
-) -> Hash {
-    let root = repo.put_manifest(entries).unwrap();
-    let hash = repo
-        .put_commit(
-            branch.to_string(),
-            parent.cloned(),
-            None,
-            root,
-            "tester".to_string(),
-            None,
-            chrono::Utc::now(),
-            vec![],
-        )
-        .unwrap();
-    repo.set_branch_head(branch, &hash).unwrap();
-    hash
-}
-
-fn blob(repo: &SqliteRepository, content: &str) -> Hash {
-    repo.put_blob(content.as_bytes().to_vec()).unwrap()
 }
 
 fn new_branch(repo: &SqliteRepository, name: &str) {
@@ -104,19 +62,6 @@ fn new_branch(repo: &SqliteRepository, name: &str) {
         Some("main".to_string()),
     ))
     .unwrap();
-}
-
-fn delete_rows(dir: &Path, table: &str, hashes: &[Hash]) {
-    let db = rusqlite::Connection::open(dir.join(".oak/oak.db")).unwrap();
-    for hash in hashes {
-        let deleted = db
-            .execute(
-                &format!("DELETE FROM {table} WHERE hash = ?1"),
-                [hash.as_str()],
-            )
-            .unwrap();
-        assert_eq!(deleted, 1, "{table} row {hash} should exist");
-    }
 }
 
 /// `main` holds eight directories of four files each. `feature`, checked

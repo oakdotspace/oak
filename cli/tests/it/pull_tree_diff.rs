@@ -11,6 +11,7 @@
 //! - a missing blob the update must write still fails, with the pull's own
 //!   message, before any file or ref moves; restricted content is skipped.
 
+use crate::support::{delete_rows, open_repo, without, write_file};
 use std::fs;
 use std::path::Path;
 
@@ -40,18 +41,6 @@ fn init_repo(dir: &Path) {
     repo.set_current_branch(BRANCH).unwrap();
 }
 
-fn open_repo(dir: &Path) -> SqliteRepository {
-    SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap()
-}
-
-fn write_file(dir: &Path, name: &str, content: &str) {
-    let path = dir.join(name);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).unwrap();
-    }
-    fs::write(path, content).unwrap();
-}
-
 fn read(dir: &Path, name: &str) -> String {
     fs::read_to_string(dir.join(name)).unwrap()
 }
@@ -77,23 +66,6 @@ fn with(entries: &[ManifestEntry], path: &str, blob: &Hash) -> Vec<ManifestEntry
         mode: oak_core::FileMode::Regular,
     });
     out
-}
-
-fn without(entries: &[ManifestEntry], path: &str) -> Vec<ManifestEntry> {
-    entries.iter().filter(|e| e.path != path).cloned().collect()
-}
-
-fn delete_rows(dir: &Path, table: &str, hashes: &[Hash]) {
-    let db = rusqlite::Connection::open(dir.join(".oak/oak.db")).unwrap();
-    for hash in hashes {
-        let deleted = db
-            .execute(
-                &format!("DELETE FROM {table} WHERE hash = ?1"),
-                [hash.as_str()],
-            )
-            .unwrap();
-        assert_eq!(deleted, 1, "{table} row {hash} should exist");
-    }
 }
 
 /// An upstream commit on the branch, child of `old_head`, whose tree is

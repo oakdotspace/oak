@@ -155,7 +155,7 @@ pub(crate) fn fetch(cwd: &Path, rt: &Runtime, args: FetchArgs) -> oak_core::Resu
 
     let before = json.then(|| {
         output::route_narration_to_stderr();
-        observed_branch_head(cwd, "main")
+        observed_main_head(cwd)
     });
     let git = remote
         .is_none()
@@ -169,7 +169,7 @@ pub(crate) fn fetch(cwd: &Path, rt: &Runtime, args: FetchArgs) -> oak_core::Resu
         before,
     ) {
         (Ok(()), Some(head_before)) => {
-            let head_after = observed_branch_head(cwd, "main");
+            let head_after = observed_main_head(cwd);
             let (checkout_branch, _) = observed_branch_and_head(cwd);
             print_receipt(
                 "fetch",

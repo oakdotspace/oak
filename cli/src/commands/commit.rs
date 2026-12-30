@@ -32,20 +32,10 @@ use crate::output;
 /// below.
 pub fn scan_working_dir(
     root: &Path,
-    work_tree: &Path,
     repo: &dyn Repository,
     ignore: &IgnorePatterns,
 ) -> Result<Vec<ManifestEntry>> {
-    Ok(scan_working_dir_inner(
-        root,
-        work_tree,
-        repo,
-        ignore,
-        ScanPolicy::commit(),
-        None,
-        None,
-    )?
-    .entries)
+    Ok(scan_working_dir_inner(root, repo, ignore, ScanPolicy::commit(), None, None)?.entries)
 }
 
 /// Scan WITHOUT trusting the stat cache: every file is re-read and re-hashed,
@@ -59,13 +49,11 @@ pub fn scan_working_dir(
 /// guards against from the other direction.
 pub fn scan_working_dir_no_cache(
     root: &Path,
-    work_tree: &Path,
     repo: &dyn Repository,
     ignore: &IgnorePatterns,
 ) -> Result<Vec<ManifestEntry>> {
     Ok(scan_working_dir_inner(
         root,
-        work_tree,
         repo,
         ignore,
         ScanPolicy::no_cache_commit(),
@@ -91,7 +79,6 @@ pub(crate) fn scan_working_dir_for_capture(
 ) -> Result<Vec<ManifestEntry>> {
     Ok(scan_working_dir_inner(
         root,
-        root,
         repo,
         ignore,
         ScanPolicy::capture(),
@@ -109,7 +96,6 @@ fn scan_working_dir_for_capture_after_inventory(
     after_inventory: &dyn Fn(),
 ) -> Result<Vec<ManifestEntry>> {
     Ok(scan_working_dir_inner(
-        root,
         root,
         repo,
         ignore,
@@ -285,19 +271,10 @@ fn carry_unreadable(
 
 fn scan_working_dir_for_changes(
     root: &Path,
-    work_tree: &Path,
     repo: &dyn Repository,
     ignore: &IgnorePatterns,
 ) -> Result<WorkingDirScan> {
-    scan_working_dir_inner(
-        root,
-        work_tree,
-        repo,
-        ignore,
-        ScanPolicy::status(),
-        None,
-        None,
-    )
+    scan_working_dir_inner(root, repo, ignore, ScanPolicy::status(), None, None)
 }
 
 /// Shared implementation. The explicit policy keeps ordinary commit/status
@@ -305,7 +282,6 @@ fn scan_working_dir_for_changes(
 /// avoid even pruning vanished cache rows.
 fn scan_working_dir_inner(
     root: &Path,
-    _work_tree: &Path,
     repo: &dyn Repository,
     ignore: &IgnorePatterns,
     policy: ScanPolicy,
@@ -1220,7 +1196,7 @@ pub struct CommitJson {
     pub paths_sample_omitted: usize,
     /// Files encrypted into this commit, when the repository has encrypted
     /// paths.
-    #[serde(skip_serializing_if = "usize_is_zero")]
+    #[serde(skip_serializing_if = "crate::output::usize_is_zero")]
     pub encrypted_files: usize,
     pub unpushed_commit_count: usize,
     /// Whether the pushed branch still merges into its parent (`--push`).
@@ -1230,10 +1206,6 @@ pub struct CommitJson {
     pub recommended_next_commands: Vec<String>,
     /// Older name for `recommended_next_commands`, kept for existing parsers.
     pub next_commands: Vec<String>,
-}
-
-fn usize_is_zero(value: &usize) -> bool {
-    *value == 0
 }
 
 #[derive(Debug)]
@@ -1377,7 +1349,6 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
     let (scan, old_manifest) = rayon::join(
         || {
             scan_working_dir_inner(
-                &work_tree,
                 &work_tree,
                 repo.as_ref(),
                 &ignore,
@@ -2689,15 +2660,7 @@ pub(crate) fn dirty_paths_in_scope(
     expected_on_disk: &dyn Fn(&ManifestEntry) -> bool,
 ) -> Result<Vec<String>> {
     let ignore = IgnorePatterns::new(work_tree)?;
-    let scan = scan_working_dir_inner(
-        work_tree,
-        work_tree,
-        repo,
-        &ignore,
-        ScanPolicy::status(),
-        None,
-        None,
-    )?;
+    let scan = scan_working_dir_inner(work_tree, repo, &ignore, ScanPolicy::status(), None, None)?;
     let on_disk: HashMap<&str, &ManifestEntry> = scan
         .entries
         .iter()
@@ -2918,11 +2881,9 @@ pub(crate) fn worktree_has_no_unignored_files_without_storing_blobs(
     work_tree: &Path,
 ) -> Result<bool> {
     let ignore = IgnorePatterns::new(work_tree)?;
-    Ok(
-        scan_working_dir_for_changes(work_tree, work_tree, repo, &ignore)?
-            .entries
-            .is_empty(),
-    )
+    Ok(scan_working_dir_for_changes(work_tree, repo, &ignore)?
+        .entries
+        .is_empty())
 }
 
 /// Everything one status pass reads: the working-tree change set plus the
@@ -2955,7 +2916,7 @@ fn load_and_scan<T: Send>(
     std::thread::scope(|scope| {
         let loaded = scope.spawn(load);
         let scan = IgnorePatterns::new(work_tree).and_then(|ignore| {
-            scan_working_dir_inner(work_tree, work_tree, repo, &ignore, policy, None, None)
+            scan_working_dir_inner(work_tree, repo, &ignore, policy, None, None)
         });
         let loaded = loaded
             .join()
@@ -3045,7 +3006,11 @@ pub(crate) fn compute_worktree_changes_vs_manifest(
     work_tree: &Path,
     base_manifest: &Manifest,
 ) -> Result<ChangesWithEphemeralBlobs> {
-    scan_changes_vs_manifest(repo, work_tree, base_manifest, false)
+    // Hashes dirty cache misses without writing their blobs; the bytes come
+    // back in the ephemeral map.
+    let ignore = IgnorePatterns::new(work_tree)?;
+    let scan = scan_working_dir_for_changes(work_tree, repo, &ignore)?;
+    changes_vs_manifest(repo, scan, base_manifest, &index_manifest(base_manifest))
 }
 
 /// [`compute_worktree_changes_vs_manifest`] with a base that still has to be
@@ -3091,37 +3056,6 @@ fn scan_changes_vs_base(
     drop(index);
     let base = base.into_inner().expect("the base was loaded");
     Ok((base, changes, unreadable))
-}
-
-/// Scan the working tree and diff it against `old_manifest` — the shared core
-/// behind status/diff/commit change sets. `store_misses` persists dirty blobs
-/// (the commit path); otherwise hashed-but-unstored bytes come back in the
-/// ephemeral map.
-fn scan_changes_vs_manifest(
-    repo: &dyn Repository,
-    work_tree: &Path,
-    old_manifest: &Manifest,
-    store_misses: bool,
-) -> Result<ChangesWithEphemeralBlobs> {
-    // Status hashes dirty cache misses without writing their blobs.
-    let policy = if store_misses {
-        ScanPolicy::commit()
-    } else {
-        ScanPolicy::status()
-    };
-    scan_changes_vs_manifest_with_policy(repo, work_tree, old_manifest, policy)
-}
-
-fn scan_changes_vs_manifest_with_policy(
-    repo: &dyn Repository,
-    work_tree: &Path,
-    old_manifest: &Manifest,
-    policy: ScanPolicy,
-) -> Result<ChangesWithEphemeralBlobs> {
-    let ignore = IgnorePatterns::new(work_tree)?;
-
-    let scan = scan_working_dir_inner(work_tree, work_tree, repo, &ignore, policy, None, None)?;
-    changes_vs_manifest(repo, scan, old_manifest, &index_manifest(old_manifest))
 }
 
 /// Only the entries two large trees disagree on: what a diff of the whole
@@ -3600,7 +3534,7 @@ mod tests {
             let head = repo.get_head().unwrap().unwrap();
             let tree = repo.get_commit(&head).unwrap().unwrap().manifest_hash;
             let ignore = IgnorePatterns::new(root).unwrap();
-            let files = scan_working_dir_no_cache(root, root, &repo, &ignore).unwrap();
+            let files = scan_working_dir_no_cache(root, &repo, &ignore).unwrap();
             assert_eq!(tree, Manifest::new(files).hash);
             // Every directory of it is stored.
             assert!(repo.get_manifest(&tree).unwrap().is_some());
@@ -3711,7 +3645,7 @@ mod tests {
         let repo = oak_core::SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
         let ignore = IgnorePatterns::empty(&root);
         let scan = || -> BTreeMap<String, (Hash, FileMode)> {
-            scan_working_dir(&root, &root, &repo, &ignore)
+            scan_working_dir(&root, &repo, &ignore)
                 .unwrap()
                 .into_iter()
                 .map(|e| (e.path, (e.blob_hash, e.mode)))
@@ -3775,7 +3709,7 @@ mod tests {
         let repo = oak_core::SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
         let ignore = IgnorePatterns::empty(&root);
         let hash = |content: &[u8]| oak_core::hash_bytes(content);
-        let scan = || scan_working_dir(&root, &root, &repo, &ignore).unwrap()[0].clone();
+        let scan = || scan_working_dir(&root, &repo, &ignore).unwrap()[0].clone();
         assert_eq!(scan().blob_hash, hash(b"one"));
 
         // An unsettled row is not written again while nothing changes.
@@ -3837,7 +3771,7 @@ mod tests {
         fs::write(root.join("edited"), "before").unwrap();
         let repo = oak_core::SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
         let ignore = IgnorePatterns::empty(&root);
-        scan_working_dir(&root, &root, &repo, &ignore).unwrap();
+        scan_working_dir(&root, &repo, &ignore).unwrap();
         let before = repo.load_stat_cache().unwrap();
 
         fs::write(root.join("same"), "same").unwrap();
@@ -3845,14 +3779,14 @@ mod tests {
         fs::write(root.join("new"), "new").unwrap();
         settled_row(&repo, "new", &root.join("new"));
         for _ in 0..2 {
-            scan_working_dir_for_changes(&root, &root, &repo, &ignore).unwrap();
+            scan_working_dir_for_changes(&root, &repo, &ignore).unwrap();
         }
         let after = repo.load_stat_cache().unwrap();
         assert_ne!(after["same"], before["same"]);
         assert_eq!(after["same"].blob_hash, before["same"].blob_hash);
         assert_eq!(after["edited"], before["edited"]);
         assert!(!after.contains_key("new"));
-        let scan = scan_working_dir_for_changes(&root, &root, &repo, &ignore).unwrap();
+        let scan = scan_working_dir_for_changes(&root, &repo, &ignore).unwrap();
         assert!(!scan
             .ephemeral_blobs
             .contains_key(&oak_core::hash_bytes(b"same")));
@@ -3873,7 +3807,7 @@ mod tests {
         fs::write(root.join("moving"), "a file that moves").unwrap();
         let repo = oak_core::SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
         let ignore = IgnorePatterns::empty(&root);
-        let base = Manifest::new(scan_working_dir(&root, &root, &repo, &ignore).unwrap());
+        let base = Manifest::new(scan_working_dir(&root, &repo, &ignore).unwrap());
         let changes = || {
             let load = || Ok(base.clone());
             let (loaded, (changes, _)) =
@@ -4025,8 +3959,7 @@ mod tests {
                 std::fs::remove_file(root.join("link")).unwrap();
             };
             let scan =
-                scan_working_dir_inner(root, root, &repo, &ignore, policy, Some(&remove), None)
-                    .unwrap();
+                scan_working_dir_inner(root, &repo, &ignore, policy, Some(&remove), None).unwrap();
             let paths: Vec<&str> = scan.entries.iter().map(|e| e.path.as_str()).collect();
             assert_eq!(paths, ["kept.txt"]);
             assert!(repo

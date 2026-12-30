@@ -9,6 +9,7 @@
 //! - conflicts, sparse cones, and missing data still fail or pause exactly
 //!   where they must, before any ref or file moves.
 
+use crate::support::{check_out_feature, commit, delete_rows, entry, open_repo, with, without};
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
@@ -38,29 +39,6 @@ fn init_repo(dir: &Path) -> SqliteRepository {
     repo
 }
 
-fn open_repo(dir: &Path) -> SqliteRepository {
-    SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap()
-}
-
-fn entry(path: &str, blob: &Hash) -> ManifestEntry {
-    ManifestEntry {
-        path: path.to_string(),
-        blob_hash: blob.clone(),
-        mode: FileMode::Regular,
-    }
-}
-
-/// Replace (or add) `path` in `entries`.
-fn with(entries: &[ManifestEntry], path: &str, blob: &Hash) -> Vec<ManifestEntry> {
-    let mut out: Vec<ManifestEntry> = entries.iter().filter(|e| e.path != path).cloned().collect();
-    out.push(entry(path, blob));
-    out
-}
-
-fn without(entries: &[ManifestEntry], path: &str) -> Vec<ManifestEntry> {
-    entries.iter().filter(|e| e.path != path).cloned().collect()
-}
-
 /// Eight directories of four files each.
 fn wide(repo: &SqliteRepository) -> Vec<ManifestEntry> {
     let mut entries = Vec::new();
@@ -71,39 +49,6 @@ fn wide(repo: &SqliteRepository) -> Vec<ManifestEntry> {
         }
     }
     entries
-}
-
-fn commit(
-    repo: &SqliteRepository,
-    branch: &str,
-    parent: Option<&Hash>,
-    entries: Vec<ManifestEntry>,
-) -> Hash {
-    let root = repo.put_manifest(entries).unwrap();
-    let hash = repo
-        .put_commit(
-            branch.to_string(),
-            parent.cloned(),
-            None,
-            root,
-            "tester".to_string(),
-            None,
-            chrono::Utc::now(),
-            vec![],
-        )
-        .unwrap();
-    repo.set_branch_head(branch, &hash).unwrap();
-    hash
-}
-
-/// Point the checkout at `feature`'s head and write its tree to disk.
-fn check_out_feature(dir: &Path, repo: &SqliteRepository) {
-    let head = repo.get_branch_head("feature").unwrap().unwrap();
-    repo.set_head(&head).unwrap();
-    let root = repo.get_commit(&head).unwrap().unwrap().manifest_hash;
-    let manifest = repo.get_manifest(&root).unwrap().unwrap();
-    let lock = oak_cli::workdir_lock::WorkdirLock::acquire(&dir.join(".oak")).unwrap();
-    oak_cli::commands::switch::update_working_dir(&lock, dir, repo, &manifest).unwrap();
 }
 
 fn root_of(repo: &SqliteRepository, commit: &Hash) -> Hash {
@@ -122,19 +67,6 @@ fn files_at(repo: &SqliteRepository, root: &Hash) -> HashMap<String, Hash> {
 
 fn subtree(repo: &SqliteRepository, root: &Hash, dir: &str) -> Hash {
     repo.subtree_at_path(root, dir).unwrap().unwrap()
-}
-
-fn delete_rows(dir: &Path, table: &str, hashes: &[Hash]) {
-    let db = rusqlite::Connection::open(dir.join(".oak/oak.db")).unwrap();
-    for hash in hashes {
-        let deleted = db
-            .execute(
-                &format!("DELETE FROM {table} WHERE hash = ?1"),
-                [hash.as_str()],
-            )
-            .unwrap();
-        assert_eq!(deleted, 1, "{table} row {hash} should exist");
-    }
 }
 
 fn read(dir: &Path, path: &str) -> String {

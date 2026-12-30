@@ -3,48 +3,14 @@
 //! several remote branches checkout-free, fenced per branch by its exact head,
 //! with typed partial-failure rows and the final open-branch list.
 
-use std::path::Path;
-use std::process::{Command, Output};
+use crate::close_many::{branch, h, oak, one_json, row};
+
 use std::sync::{Arc, Mutex};
 
 use oak_core::{MetadataKey, Repository, SqliteRepository};
 use serde_json::{json, Value};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
-
-fn h(c: char) -> String {
-    std::iter::repeat_n(c, 64).collect()
-}
-
-fn oak(dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_oak"))
-        .args(args)
-        .current_dir(dir)
-        .env("OAK_NO_UPDATE_CHECK", "1")
-        .env("USER", "tester")
-        .env("HOME", dir.join(".home"))
-        .env_remove("OAK_API_KEY")
-        .env_remove("OAK_REMOTE")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .expect("oak binary should run")
-}
-
-fn one_json(out: &Output) -> Value {
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut stream = serde_json::Deserializer::from_str(&text).into_iter::<Value>();
-    let doc = stream
-        .next()
-        .unwrap_or_else(|| {
-            panic!(
-                "no JSON on stdout; stderr={}",
-                String::from_utf8_lossy(&out.stderr)
-            )
-        })
-        .unwrap();
-    assert!(stream.next().is_none(), "exactly one JSON document: {text}");
-    doc
-}
 
 #[derive(Default)]
 struct RemoteState {
@@ -125,17 +91,6 @@ impl Respond for Push {
     }
 }
 
-fn branch(name: &str, head: &str, status: &str) -> Value {
-    json!({
-        "name": name,
-        "head": head,
-        "description": format!("{name} description"),
-        "parent_branch": "main",
-        "status": status,
-        "created_at": "2026-01-02T00:00:00Z"
-    })
-}
-
 async fn fixture(
     branches: Vec<Value>,
     fail_list_call: Option<u32>,
@@ -173,15 +128,6 @@ async fn fixture(
     repo.set_metadata(MetadataKey::ApiKey, "test-token")
         .unwrap();
     (temp, server, state)
-}
-
-fn row<'a>(value: &'a Value, name: &str) -> &'a Value {
-    value["results"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|row| row["branch"] == name)
-        .unwrap_or_else(|| panic!("no row for {name}: {value}"))
 }
 
 #[tokio::test(flavor = "current_thread")]

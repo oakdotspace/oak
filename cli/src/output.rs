@@ -1371,18 +1371,10 @@ pub struct AgentRecommendedActionJson {
 #[derive(Debug, Serialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentRecommendedActionKindJson {
-    Inspect,
-    Commit,
-    CommitPush,
-    Push,
-    Finish,
-    Start,
-    Pull,
     ResolveConflict,
     CloseBranch,
     ReviewBranch,
     Merge,
-    Noop,
 }
 
 pub fn status_change_counts(changes: &[StatusChangeJson]) -> StatusChangeCountsJson {
@@ -1399,11 +1391,11 @@ pub fn status_change_counts(changes: &[StatusChangeJson]) -> StatusChangeCountsJ
     counts
 }
 
-fn bool_is_false(value: &bool) -> bool {
+pub(crate) fn bool_is_false(value: &bool) -> bool {
     !*value
 }
 
-fn usize_is_zero(value: &usize) -> bool {
+pub(crate) fn usize_is_zero(value: &usize) -> bool {
     *value == 0
 }
 

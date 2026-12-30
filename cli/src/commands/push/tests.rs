@@ -66,11 +66,10 @@ use super::{
     admit_local_blob_descriptor, admit_outgoing_blob, collect_planned_objects, commit_to_wire,
     local_blob_mapping, map_outgoing_blobs, materialize_planned_blob_batch, parse_remote_identity,
     plan_outgoing_commits, prepare_staged_mapping_proofs, publication_reconciliation_context,
-    select_staged_protocol, server_push_capability, split_staged_blob_batches,
-    split_staged_tree_batches_with_limits, staged_protocol_required, validate_blob_check_missing,
-    validate_external_edge_proofs, validate_push_operation_caps,
-    validate_successful_publication_ack, PlannedBlob, PreparedChunk, PushOperationTotals,
-    ServerPushCapability, BOOTSTRAP_BATCH_SIZE,
+    server_push_capability, split_staged_blob_batches, split_staged_tree_batches_with_limits,
+    staged_protocol_required, validate_blob_check_missing, validate_external_edge_proofs,
+    validate_push_operation_caps, validate_successful_publication_ack, PlannedBlob, PreparedChunk,
+    PushOperationTotals, ServerPushCapability, BOOTSTRAP_BATCH_SIZE,
 };
 
 #[test]
@@ -793,13 +792,14 @@ fn ordinary_push_is_not_rejected_by_staged_operation_aggregate_caps() {
         trees: oak_core::protocol::STAGED_MAX_TREE_OBJECTS + 1,
         ..PushOperationTotals::default()
     };
-    assert!(!select_staged_protocol(legacy_ordinary).unwrap());
+    assert!(!staged_protocol_required(legacy_ordinary));
 
     let staged = PushOperationTotals {
         commits: oak_core::protocol::STAGED_ENVELOPE_MAX_COMMITS + 1,
         ..legacy_ordinary
     };
-    assert!(select_staged_protocol(staged).is_err());
+    assert!(staged_protocol_required(staged));
+    assert!(validate_push_operation_caps(staged).is_err());
 }
 
 #[test]
@@ -811,7 +811,8 @@ fn one_commit_multi_gib_or_paged_mapping_selects_staged_async_proof() {
         chunk_refs: 2_048,
         ..PushOperationTotals::default()
     };
-    assert!(select_staged_protocol(large).unwrap());
+    assert!(staged_protocol_required(large));
+    validate_push_operation_caps(large).unwrap();
 
     let small_chunked = PushOperationTotals {
         commits: 1,
@@ -820,7 +821,7 @@ fn one_commit_multi_gib_or_paged_mapping_selects_staged_async_proof() {
         chunk_refs: 1,
         ..PushOperationTotals::default()
     };
-    assert!(!select_staged_protocol(small_chunked).unwrap());
+    assert!(!staged_protocol_required(small_chunked));
 
     let small_inline = PushOperationTotals {
         commits: 1,
@@ -829,7 +830,7 @@ fn one_commit_multi_gib_or_paged_mapping_selects_staged_async_proof() {
         chunk_refs: 0,
         ..PushOperationTotals::default()
     };
-    assert!(!select_staged_protocol(small_inline).unwrap());
+    assert!(!staged_protocol_required(small_inline));
 
     let paged_mapping = PushOperationTotals {
         commits: 1,
@@ -838,7 +839,8 @@ fn one_commit_multi_gib_or_paged_mapping_selects_staged_async_proof() {
         chunk_refs: oak_core::protocol::MAPPING_PROOF_PAGE_CHUNK_REFS + 1,
         ..PushOperationTotals::default()
     };
-    assert!(select_staged_protocol(paged_mapping).unwrap());
+    assert!(staged_protocol_required(paged_mapping));
+    validate_push_operation_caps(paged_mapping).unwrap();
 }
 
 #[test]

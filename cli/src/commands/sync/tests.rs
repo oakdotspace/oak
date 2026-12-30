@@ -244,6 +244,27 @@ fn seed_empty_topic_at_old_main(repo: &SqliteRepository, worktree: &std::path::P
     old_head
 }
 
+#[tokio::test]
+async fn sync_without_a_parent_branch_fails() {
+    let temp = TempDir::new().unwrap();
+    let repo = open_linked_worktree_repo(&temp, "http://127.0.0.1:9");
+    // New branches are always parented onto `main`, so store a parentless
+    // one directly.
+    repo.store_branch(&oak_core::Branch::new("orphan".to_string(), None, None))
+        .unwrap();
+    repo.set_current_branch("orphan").unwrap();
+    drop(repo);
+
+    let error = sync_from_parent(temp.path(), None, None)
+        .await
+        .err()
+        .expect("a branch with no parent has nothing to sync from");
+    assert!(
+        matches!(&error, OakError::BranchNotFound(message) if message.contains("no parent to sync from")),
+        "{error}"
+    );
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn sync_reseeds_clean_empty_branch_to_latest_parent_without_conflict() {
     let temp = TempDir::new().unwrap();
@@ -264,7 +285,7 @@ async fn sync_reseeds_clean_empty_branch_to_latest_parent_without_conflict() {
     mount_main_head(&server, &parent_commit, wire_trees).await;
 
     output::begin_capture();
-    sync_from_parent_for_pull(temp.path(), Some("topic"), Some(&server.uri()))
+    sync_from_parent(temp.path(), Some("topic"), Some(&server.uri()))
         .await
         .expect("empty branch should reseed to latest parent");
     let captured = output::end_capture();
@@ -309,8 +330,7 @@ async fn sync_empty_branch_with_untracked_file_fails_without_deleting_it() {
     mount_main_head(&server, &parent_commit, wire_trees).await;
 
     output::begin_capture();
-    let err = match sync_from_parent_for_pull(temp.path(), Some("topic"), Some(&server.uri())).await
-    {
+    let err = match sync_from_parent(temp.path(), Some("topic"), Some(&server.uri())).await {
         Ok(_) => panic!("untracked file must block empty branch reseed"),
         Err(err) => err,
     };
@@ -347,7 +367,7 @@ async fn sync_empty_branch_reseed_preserves_ignored_untracked_files() {
     mount_main_head(&server, &parent_commit, wire_trees).await;
 
     output::begin_capture();
-    sync_from_parent_for_pull(temp.path(), Some("topic"), Some(&server.uri()))
+    sync_from_parent(temp.path(), Some("topic"), Some(&server.uri()))
         .await
         .expect("ignored untracked files must not block or be deleted by reseed");
     let _ = output::end_capture();
@@ -396,7 +416,7 @@ async fn sync_reseeds_headless_empty_branch_to_latest_parent() {
     mount_main_head(&server, &parent_commit, wire_trees).await;
 
     output::begin_capture();
-    sync_from_parent_for_pull(temp.path(), Some("topic"), Some(&server.uri()))
+    sync_from_parent(temp.path(), Some("topic"), Some(&server.uri()))
         .await
         .expect("headless empty branch should seed from parent");
     let _ = output::end_capture();
@@ -469,8 +489,7 @@ async fn sync_zero_count_branch_does_not_reseed_from_an_unrelated_main_commit() 
     mount_main_head(&server, &parent_commit, wire_trees).await;
 
     output::begin_capture();
-    let err = match sync_from_parent_for_pull(temp.path(), Some("topic"), Some(&server.uri())).await
-    {
+    let err = match sync_from_parent(temp.path(), Some("topic"), Some(&server.uri())).await {
         Ok(_) => panic!("foreign branch work must not be silently reseeded away"),
         Err(err) => err,
     };
@@ -521,8 +540,7 @@ async fn sync_zero_count_branch_with_missing_head_fails_without_reseed() {
     mount_main_head(&server, &parent_commit, wire_trees).await;
 
     output::begin_capture();
-    let err = match sync_from_parent_for_pull(temp.path(), Some("topic"), Some(&server.uri())).await
-    {
+    let err = match sync_from_parent(temp.path(), Some("topic"), Some(&server.uri())).await {
         Ok(_) => panic!("missing branch head row must fail closed"),
         Err(err) => err,
     };
@@ -603,8 +621,7 @@ async fn sync_real_branch_work_fails_closed_on_incomplete_parent_ancestry() {
     mount_main_head(&server, &parent_commit, wire_trees).await;
 
     output::begin_capture();
-    let err = match sync_from_parent_for_pull(temp.path(), Some("topic"), Some(&server.uri())).await
-    {
+    let err = match sync_from_parent(temp.path(), Some("topic"), Some(&server.uri())).await {
         Ok(_) => panic!("real branch work must fail closed when parent ancestry is incomplete"),
         Err(err) => err,
     };
@@ -2484,7 +2501,7 @@ async fn sync_backfills_gap_left_by_head_only_refresh_before_merge_base_use() {
     mount_main_head_with_commits(&server, &new_head, remote, trees).await;
 
     output::begin_capture();
-    let result = sync_from_parent_for_pull(temp.path(), Some("topic"), Some(&server.uri())).await;
+    let result = sync_from_parent(temp.path(), Some("topic"), Some(&server.uri())).await;
     let captured = output::end_capture();
     result.unwrap_or_else(|e| panic!("sync must repair the gap and merge: {e:?}\n{captured}"));
 

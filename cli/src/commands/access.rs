@@ -364,19 +364,11 @@ pub async fn clone_rules(target: &RepoTarget) -> Result<Option<CloneRules>> {
     }))
 }
 
-fn covers(prefix: &str, path: &str) -> bool {
-    prefix.is_empty()
-        || path == prefix
-        || (path.len() > prefix.len()
-            && path.as_bytes()[prefix.len()] == b'/'
-            && path.starts_with(prefix))
-}
-
 /// The deepest boundary covering `path`.
 pub fn owner_of<'a>(boundaries: &'a [Boundary], path: &str) -> Option<&'a Boundary> {
     boundaries
         .iter()
-        .filter(|b| covers(&b.path, path))
+        .filter(|b| oak_core::crypt::covers(&b.path, path))
         .max_by_key(|b| b.path.len())
 }
 

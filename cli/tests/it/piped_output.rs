@@ -8,6 +8,7 @@
 //! (line budgets), so a future change that quietly re-inflates the output
 //! fails CI.
 
+use crate::support::{stderr, stdout};
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -76,14 +77,6 @@ fn oak_with_no_color(dir: &Path, args: &[&str]) -> Output {
         .stdin(std::process::Stdio::null())
         .output()
         .expect("oak binary should run")
-}
-
-fn stdout(out: &Output) -> String {
-    String::from_utf8_lossy(&out.stdout).into_owned()
-}
-
-fn stderr(out: &Output) -> String {
-    String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
 #[test]

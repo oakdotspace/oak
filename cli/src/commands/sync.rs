@@ -37,6 +37,15 @@ pub(crate) use reparent::{
     complete_reparent, local_history_contains, prepare_reparent, ReparentCheck,
 };
 
+/// Where a sync takes the parent's head from.
+#[derive(Clone, Copy)]
+enum SyncParent<'a> {
+    /// The branch's parent (`main`), fetched from the remote.
+    Remote { remote_override: Option<&'a str> },
+    /// A local branch's head, used as-is (the tree-merge test seam).
+    LocalBranch(&'a str),
+}
+
 /// Sync the current branch with changes from its parent branch.
 ///
 /// Async because parents that live only on the server (notably `main`) are
@@ -51,22 +60,7 @@ pub(crate) use reparent::{
 /// Returns `Some` when refreshing `main` proves the current branch was already
 /// squash-merged remotely and local branch rotation completed instead of
 /// creating a sync commit on the old branch.
-pub async fn sync_from_parent(path: &Path) -> Result<()> {
-    sync_from_parent_for_pull(path, None, None)
-        .await
-        .map(|_| ())
-}
-
-/// Where a sync takes the parent's head from.
-#[derive(Clone, Copy)]
-enum SyncParent<'a> {
-    /// The branch's parent (`main`), fetched from the remote.
-    Remote { remote_override: Option<&'a str> },
-    /// A local branch's head, used as-is (the tree-merge test seam).
-    LocalBranch(&'a str),
-}
-
-pub(crate) async fn sync_from_parent_for_pull(
+pub(crate) async fn sync_from_parent(
     path: &Path,
     branch_open_at_pull_start: Option<&str>,
     remote_override: Option<&str>,

@@ -135,23 +135,23 @@ struct SyncStateFactsJson {
 
 pub fn status_checkout(path: &Path) -> Result<()> {
     let snapshot = checkout_snapshot(path)?;
-    print_status_json(&snapshot, "checkout")
+    print_status_json(&snapshot)
 }
 
 pub fn status_checkout_human(path: &Path) -> Result<()> {
     let snapshot = checkout_snapshot(path)?;
-    print_status_human(&snapshot, "checkout");
+    print_status_human(&snapshot);
     Ok(())
 }
 
 pub fn show_checkout(path: &Path) -> Result<()> {
     let snapshot = checkout_snapshot(path)?;
-    print_show_json(&snapshot, "checkout")
+    print_show_json(&snapshot)
 }
 
 pub fn show_checkout_human(path: &Path) -> Result<()> {
     let snapshot = checkout_snapshot(path)?;
-    print_show_human(&snapshot, "checkout");
+    print_show_human(&snapshot);
     Ok(())
 }
 
@@ -573,30 +573,12 @@ fn note_unmarked(
     }
 }
 
-fn take_side_from_markers(content: &str, side: TakeSide) -> Option<String> {
-    take_side_from_markers_with_markers(
-        content,
-        side,
-        OURS_MARKER,
-        BASE_MARKER,
-        SEPARATOR_MARKER,
-        THEIRS_MARKER,
-    )
-}
-
 /// Keep one side of every conflict block. Blocks may be two-way
 /// (`<<<<<<<` / `=======` / `>>>>>>>`) or diff3 — diffy's default, which adds
 /// a `|||||||` base section before the separator. The base section belongs to
 /// neither side and is always dropped. Any marker that could be read as more
 /// than one block boundary makes the whole file malformed (`None`).
-fn take_side_from_markers_with_markers(
-    content: &str,
-    side: TakeSide,
-    ours_marker: &str,
-    base_marker: &str,
-    separator_marker: &str,
-    theirs_marker: &str,
-) -> Option<String> {
+fn take_side_from_markers(content: &str, side: TakeSide) -> Option<String> {
     enum State {
         Normal,
         Ours,
@@ -613,7 +595,7 @@ fn take_side_from_markers_with_markers(
 
     for line in split_lines_keep_endings(content) {
         match (&state, side) {
-            (State::Normal, _) if line.starts_with(ours_marker) => {
+            (State::Normal, _) if line.starts_with(OURS_MARKER) => {
                 saw_conflict = true;
                 closed_block = false;
                 state = match side {
@@ -623,54 +605,54 @@ fn take_side_from_markers_with_markers(
             }
             (State::Normal, _)
                 if closed_block
-                    && (line.starts_with(theirs_marker)
-                        || line.starts_with(base_marker)
-                        || is_separator_line(line, separator_marker)) =>
+                    && (line.starts_with(THEIRS_MARKER)
+                        || line.starts_with(BASE_MARKER)
+                        || is_separator_line(line, SEPARATOR_MARKER)) =>
             {
                 return None;
             }
             (State::Normal, _) => out.push_str(line),
-            (State::Ours, TakeSide::Ours) if is_separator_line(line, separator_marker) => {
+            (State::Ours, TakeSide::Ours) if is_separator_line(line, SEPARATOR_MARKER) => {
                 state = State::SkipTheirs;
             }
             (State::Ours, TakeSide::Ours) | (State::SkipOurs, TakeSide::Theirs)
-                if line.starts_with(base_marker) =>
+                if line.starts_with(BASE_MARKER) =>
             {
                 state = State::Base;
             }
             (State::Ours, TakeSide::Ours) => out.push_str(line),
-            (State::SkipOurs, TakeSide::Theirs) if is_separator_line(line, separator_marker) => {
+            (State::SkipOurs, TakeSide::Theirs) if is_separator_line(line, SEPARATOR_MARKER) => {
                 state = State::Theirs;
             }
             (State::SkipOurs, TakeSide::Theirs) => {}
-            (State::Base, _) if is_separator_line(line, separator_marker) => {
+            (State::Base, _) if is_separator_line(line, SEPARATOR_MARKER) => {
                 state = match side {
                     TakeSide::Ours => State::SkipTheirs,
                     TakeSide::Theirs => State::Theirs,
                 };
             }
             (State::Base, _)
-                if line.starts_with(base_marker) || line.starts_with(theirs_marker) =>
+                if line.starts_with(BASE_MARKER) || line.starts_with(THEIRS_MARKER) =>
             {
                 return None;
             }
             (State::Base, _) => {}
-            (State::Theirs, TakeSide::Theirs) if line.starts_with(theirs_marker) => {
+            (State::Theirs, TakeSide::Theirs) if line.starts_with(THEIRS_MARKER) => {
                 closed_block = true;
                 state = State::Normal;
             }
             (State::Theirs, TakeSide::Theirs)
-                if line.starts_with(base_marker) || is_separator_line(line, separator_marker) =>
+                if line.starts_with(BASE_MARKER) || is_separator_line(line, SEPARATOR_MARKER) =>
             {
                 return None;
             }
             (State::Theirs, TakeSide::Theirs) => out.push_str(line),
-            (State::SkipTheirs, TakeSide::Ours) if line.starts_with(theirs_marker) => {
+            (State::SkipTheirs, TakeSide::Ours) if line.starts_with(THEIRS_MARKER) => {
                 closed_block = true;
                 state = State::Normal;
             }
             (State::SkipTheirs, TakeSide::Ours)
-                if line.starts_with(base_marker) || is_separator_line(line, separator_marker) =>
+                if line.starts_with(BASE_MARKER) || is_separator_line(line, SEPARATOR_MARKER) =>
             {
                 return None;
             }
@@ -701,10 +683,10 @@ fn split_lines_keep_endings(s: &str) -> Vec<&str> {
     lines
 }
 
-fn print_status_json(snapshot: &ConflictSnapshot, context: &str) -> Result<()> {
+fn print_status_json(snapshot: &ConflictSnapshot) -> Result<()> {
     output::print_json(&ConflictStatusJson {
         schema_version: SCHEMA_VERSION,
-        context: context.to_string(),
+        context: "checkout".to_string(),
         in_progress: snapshot.in_progress,
         kind: snapshot.kind.clone(),
         conflict_paths: snapshot.conflict_paths.clone(),
@@ -713,10 +695,10 @@ fn print_status_json(snapshot: &ConflictSnapshot, context: &str) -> Result<()> {
     })
 }
 
-fn print_show_json(snapshot: &ConflictSnapshot, context: &str) -> Result<()> {
+fn print_show_json(snapshot: &ConflictSnapshot) -> Result<()> {
     output::print_json(&ConflictShowJson {
         schema_version: SCHEMA_VERSION,
-        context: context.to_string(),
+        context: "checkout".to_string(),
         in_progress: snapshot.in_progress,
         kind: snapshot.kind.clone(),
         conflict_paths: snapshot.conflict_paths.clone(),
@@ -726,8 +708,8 @@ fn print_show_json(snapshot: &ConflictSnapshot, context: &str) -> Result<()> {
     })
 }
 
-fn print_status_human(snapshot: &ConflictSnapshot, context: &str) {
-    output::print_line(&format!("Context: {context}"));
+fn print_status_human(snapshot: &ConflictSnapshot) {
+    output::print_line("Context: checkout");
     output::print_line(&format!(
         "In progress: {}",
         if snapshot.in_progress { "yes" } else { "no" }
@@ -754,8 +736,8 @@ fn print_status_human(snapshot: &ConflictSnapshot, context: &str) {
     }
 }
 
-fn print_show_human(snapshot: &ConflictSnapshot, context: &str) {
-    output::print_line(&format!("Context: {context}"));
+fn print_show_human(snapshot: &ConflictSnapshot) {
+    output::print_line("Context: checkout");
     output::print_line(&format!(
         "In progress: {}",
         if snapshot.in_progress { "yes" } else { "no" }

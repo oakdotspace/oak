@@ -17,7 +17,8 @@ use super::transport::{
     order_for_packs, outgoing_operation_is_self_contained, remote_missing_staged_blobs,
     split_ordinary_preload_batches,
 };
-use super::wire::{push_wire_body, with_auth, PreloadRequestContext, WireBody, JSON_CONTENT_TYPE};
+use super::wire::{push_wire_body, PreloadRequestContext, WireBody, JSON_CONTENT_TYPE};
+use crate::http::with_auth;
 use crate::output;
 use crate::transfer::{ChunkBusyRetryState, ChunkUploader, TransferSession};
 

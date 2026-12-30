@@ -353,8 +353,6 @@ async fn run_inner(path: &Path, new_description: Option<&str>) -> Result<FinishJ
             &ctx.work_tree,
             &remote_preflight.remote,
             remote_preflight.persist_remote,
-            false,
-            None,
         )
         .await
         .map_err(|e| {

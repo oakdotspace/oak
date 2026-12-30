@@ -82,6 +82,7 @@ mod sparse;
 mod sparse_restricted;
 mod stalled_server;
 mod subdirectory;
+mod support;
 #[cfg(unix)]
 mod terminal_output;
 mod tree_merge;

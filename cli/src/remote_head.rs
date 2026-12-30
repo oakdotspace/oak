@@ -130,15 +130,6 @@ pub fn rfc3339(unix_secs: u64) -> Option<String> {
         .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
 }
 
-/// Network-leg options for [`observe`].
-#[derive(Debug, Clone, Copy, Default)]
-pub struct ObserveOptions<'a> {
-    /// Use this remote instead of the stored one.
-    pub remote_override: Option<&'a str>,
-    /// Route the "Updating 'main'…" narration to the verbose log.
-    pub quiet: bool,
-}
-
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -233,19 +224,18 @@ pub fn on_record(repo: &dyn Repository) -> Result<RemoteHeadObservation> {
 /// On a verified observation local `main` *is* the remote head: when the head
 /// moved, its commit, trees, and missing blobs are fetched and the local ref
 /// advances (no working-tree change), exactly as `oak fetch` does.
-pub async fn observe(
-    repo: &dyn Repository,
-    options: ObserveOptions<'_>,
-) -> Result<RemoteHeadObservation> {
+///
+/// `quiet` routes the "Updating 'main'…" narration to the verbose log.
+pub async fn observe(repo: &dyn Repository, quiet: bool) -> Result<RemoteHeadObservation> {
     let recorded = on_record(repo)?;
-    if options.remote_override.is_none() && !remote_configured(repo)? {
+    if !remote_configured(repo)? {
         return Ok(recorded);
     }
     match sync::fetch_parent_with_bounds(
         repo,
         DEFAULT_BRANCH,
-        options.remote_override,
-        options.quiet,
+        None,
+        quiet,
         AncestryNeed::HeadOnly,
         sync::FetchBounds::HeadProbe,
     )
@@ -449,7 +439,7 @@ mod tests {
     async fn no_remote_is_local_only() {
         let (repo, head) = repo_with_main(true);
         let head = head.unwrap();
-        let seen = observe(&*repo, ObserveOptions::default()).await.unwrap();
+        let seen = observe(&*repo, false).await.unwrap();
         assert_eq!(seen.source, RemoteHeadSource::LocalOnly);
         assert_eq!(seen.head, Some(head));
     }
@@ -497,7 +487,7 @@ mod tests {
         link(&repo, &server.uri());
         record_verified(&*repo, Some(&head)); // a 0 s old cache
 
-        let seen = observe(&*repo, ObserveOptions::default()).await.unwrap();
+        let seen = observe(&*repo, false).await.unwrap();
         let _ = crate::output::end_capture();
         assert_eq!(seen.source, RemoteHeadSource::VerifiedRemote);
         assert_eq!(seen.head, Some(head));
@@ -513,7 +503,7 @@ mod tests {
         link(&repo, "http://127.0.0.1:1");
         record_verified(&*repo, Some(&head));
 
-        let seen = observe(&*repo, ObserveOptions::default()).await.unwrap();
+        let seen = observe(&*repo, false).await.unwrap();
         let _ = crate::output::end_capture();
         assert!(
             matches!(seen.source, RemoteHeadSource::Unverified { .. }),

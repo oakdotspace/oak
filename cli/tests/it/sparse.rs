@@ -4,28 +4,17 @@
 //! from being erased — without needing a live server. The server-side blob
 //! filtering on `pull` is tested with the server.
 
+use crate::support::{open_repo, write_file};
 use std::fs;
 use std::path::Path;
 
 use oak_cli::commands::sparse::SparseAction;
-use oak_core::{MetadataKey, Repository, SqliteRepository};
+use oak_core::{MetadataKey, Repository};
 use tempfile::TempDir;
 
 fn init_repo(dir: &Path) {
     unsafe { std::env::set_var("USER", "tester") };
     oak_cli::commands::init::run(dir, false).unwrap();
-}
-
-fn open_repo(dir: &Path) -> SqliteRepository {
-    SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap()
-}
-
-fn write_file(dir: &Path, name: &str, content: &str) {
-    let path = dir.join(name);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).unwrap();
-    }
-    fs::write(path, content).unwrap();
 }
 
 /// The entries of the current branch's HEAD manifest, sorted by path.

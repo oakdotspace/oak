@@ -1014,7 +1014,10 @@ fn write_record(file: &Path, bytes: &[u8]) -> Result<()> {
     result
 }
 
-fn sync_inode(file: &fs::File) -> Result<()> {
+/// Flush inode data without issuing a whole-device cache flush per path on
+/// macOS. A journal's final sync_all below provides that durability barrier
+/// once, after every affected file and directory has reached the filesystem.
+pub(crate) fn sync_inode(file: &fs::File) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;

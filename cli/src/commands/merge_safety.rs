@@ -319,17 +319,13 @@ pub(crate) struct MergeSafetyJson {
     pub(crate) invariant_violation_count: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) invariant_violations_sample: Vec<String>,
-    #[serde(skip_serializing_if = "is_zero")]
+    #[serde(skip_serializing_if = "crate::output::usize_is_zero")]
     pub(crate) overlap_count: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) overlap_paths_sample: Vec<String>,
     /// Human-readable sentences naming flagged files (bounded sample) and
     /// the tree evidence that produced the classification.
     pub(crate) reasons: Vec<String>,
-}
-
-fn is_zero(value: &usize) -> bool {
-    *value == 0
 }
 
 /// Everything the four-tree assessment needs. All manifests are borrowed;

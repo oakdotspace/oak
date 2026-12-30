@@ -497,34 +497,6 @@ pub async fn clone_repo_sparse_on_branch_with_policy(
     expected_head: Option<&str>,
     integrity_policy: super::integrity::CloneIntegrityPolicy,
 ) -> Result<()> {
-    clone_repo_sparse_on_branch_with_policy_and_output(
-        remote,
-        spec,
-        dest,
-        shallow,
-        sparse,
-        branch,
-        expected_head,
-        integrity_policy,
-        false,
-        false,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn clone_repo_sparse_on_branch_with_policy_and_output(
-    remote: &str,
-    spec: &str,
-    dest: &Path,
-    shallow: bool,
-    sparse: Option<SparseCone>,
-    branch: Option<&str>,
-    expected_head: Option<&str>,
-    integrity_policy: super::integrity::CloneIntegrityPolicy,
-    json: bool,
-    detached: bool,
-) -> Result<()> {
     clone_repo_with_seed(
         remote,
         spec,
@@ -534,8 +506,8 @@ pub async fn clone_repo_sparse_on_branch_with_policy_and_output(
         branch,
         expected_head,
         integrity_policy,
-        json,
-        detached,
+        false,
+        false,
         None,
     )
     .await

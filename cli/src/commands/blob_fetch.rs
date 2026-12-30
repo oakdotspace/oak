@@ -41,6 +41,7 @@ fn shared_client() -> reqwest::Client {
 }
 
 use super::pull::{download_client, max_concurrent_downloads};
+use crate::http::with_auth;
 mod review_budget;
 pub(crate) use review_budget::{AcquisitionCounters, ReviewPreparationBudget};
 
@@ -228,14 +229,6 @@ fn content_removed(hashes: &[String]) -> OakError {
         hashes.len(),
         hashes[0]
     ))
-}
-
-fn with_auth(builder: reqwest::RequestBuilder, api_key: Option<&str>) -> reqwest::RequestBuilder {
-    if let Some(key) = api_key {
-        builder.header("authorization", format!("Bearer {key}"))
-    } else {
-        builder
-    }
 }
 
 // ---------------------------------------------------------------------------

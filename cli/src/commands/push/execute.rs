@@ -36,9 +36,10 @@ use super::transport::{
 };
 use super::wire::{
     admit_commit_file_changes, admit_outgoing_wire_objects, branch_to_push_data, commit_to_wire,
-    forgotten_refusal, push_wire_body, refusal, refusal_from, refused_by_status, with_auth,
-    WireBody, JSON_CONTENT_TYPE,
+    forgotten_refusal, push_wire_body, refusal, refusal_from, refused_by_status, WireBody,
+    JSON_CONTENT_TYPE,
 };
+use crate::http::with_auth;
 use crate::output;
 use crate::transfer::{self, ChunkBusyRetryState, ChunkUploader, TransferSession};
 

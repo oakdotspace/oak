@@ -77,14 +77,6 @@ struct ChangeJson {
     files_removed: usize,
 }
 
-fn covers(prefix: &str, path: &str) -> bool {
-    prefix.is_empty()
-        || path == prefix
-        || (path.len() > prefix.len()
-            && path.as_bytes()[prefix.len()] == b'/'
-            && path.starts_with(prefix))
-}
-
 fn normalize(path: &str) -> Result<String> {
     let path = path.replace('\\', "/");
     let path = path.trim_matches('/').to_string();
@@ -368,7 +360,11 @@ pub fn warn_about_empty_dirs(work_tree: &Path, dirs: &[String]) -> Result<()> {
         return Ok(());
     };
     for dir in dirs {
-        if !manifest.entries.iter().any(|e| covers(dir, &e.path)) {
+        if !manifest
+            .entries
+            .iter()
+            .any(|e| oak_core::crypt::covers(dir, &e.path))
+        {
             output::warning(&format!(
                 "There are no files at '{dir}'. If that's a typo, `oak sparse` changes what is checked out."
             ));
@@ -390,7 +386,7 @@ fn widen(spec: &ViewSpec, add: Vec<String>) -> Result<ViewSpec> {
     let mut include: BTreeSet<String> = spec.include().iter().cloned().collect();
     let mut exclude: BTreeSet<String> = spec.exclude().iter().cloned().collect();
     for p in add {
-        exclude.retain(|e| !covers(&p, e) && !covers(e, &p));
+        exclude.retain(|e| !oak_core::crypt::covers(&p, e) && !oak_core::crypt::covers(e, &p));
         include.insert(p);
     }
     ViewSpec::new(&include, &exclude, spec.spine_files())
@@ -405,9 +401,9 @@ fn narrow(spec: &ViewSpec, drop: Vec<String>) -> Result<ViewSpec> {
     let mut exclude: BTreeSet<String> = spec.exclude().iter().cloned().collect();
     for p in drop {
         let before = include.len();
-        include.retain(|i| !covers(&p, i));
+        include.retain(|i| !oak_core::crypt::covers(&p, i));
         if include.len() == before {
-            if include.iter().any(|i| covers(i, &p)) {
+            if include.iter().any(|i| oak_core::crypt::covers(i, &p)) {
                 exclude.insert(p);
             } else {
                 return Err(OakError::InvalidArgument(format!(

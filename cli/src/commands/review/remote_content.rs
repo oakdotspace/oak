@@ -4,62 +4,6 @@ use super::*;
 use crate::commands::blob_fetch::ReviewPreparationBudget;
 use crate::commands::branch::RemoteIdentity;
 use futures_util::StreamExt;
-use std::collections::BTreeMap;
-
-/// Constructed only after all content read by the remote preview is present.
-pub(super) struct VerifiedContent {
-    base: Manifest,
-}
-
-impl VerifiedContent {
-    pub(super) fn base(&self) -> &Manifest {
-        &self.base
-    }
-}
-
-fn snapshot_requirements(comparison: &BranchComparison) -> BTreeMap<String, (Hash, String)> {
-    let branch = &comparison.branch_manifest;
-    let parent = &comparison.comparison_manifest;
-    let branch_paths: HashMap<_, _> = branch.entries.iter().map(|e| (&e.path, e)).collect();
-    let parent_paths: HashMap<_, _> = parent.entries.iter().map(|e| (&e.path, e)).collect();
-    let mut required = BTreeMap::new();
-    for (manifest, other, head) in [
-        (branch, &parent_paths, comparison.branch_head.as_ref()),
-        (parent, &branch_paths, comparison.against_head.as_ref()),
-    ] {
-        for entry in &manifest.entries {
-            if entry_changed(other.get(&entry.path).copied(), Some(entry)) {
-                if let Some(head) = head {
-                    required
-                        .entry(entry.blob_hash.to_string())
-                        .or_insert_with(|| (head.clone(), entry.path.clone()));
-                }
-            }
-        }
-    }
-    required
-}
-
-/// Snapshot summary evidence is independent of merge-base availability.
-/// This fallback only validates cached M/F bytes; it never fetches or certifies.
-pub(super) fn snapshot_content_verified(
-    repo: &dyn Repository,
-    comparison: &BranchComparison,
-) -> Result<bool> {
-    if !comparison.branch_snapshot_available || !comparison.comparison_snapshot_available {
-        return Ok(false);
-    }
-    for hash in snapshot_requirements(comparison).keys() {
-        oak_core::ensure_empty_blob(repo, &Hash(hash.clone()))?;
-        let Some((_, mut reader)) = repo.blob_reader(&Hash(hash.clone()))? else {
-            return Ok(false);
-        };
-        if !oak_core::hash_reader(&mut reader).is_ok_and(|(found, _)| found.as_str() == hash) {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
 
 fn raw_url(remote: &RemoteIdentity, head: &Hash, path: &str) -> Option<reqwest::Url> {
     // Reject dot components before Url can normalize them into another route.

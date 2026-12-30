@@ -13,11 +13,12 @@
 //!   content with the access hint instead of "incomplete data";
 //! - `oak commit <path>` outside the cone is an error.
 
+use crate::support::{open_repo, write_file};
 use std::fs;
 use std::path::Path;
 
 use oak_cli::commands::sparse::SparseAction;
-use oak_core::{Hash, MetadataKey, OakError, Repository, SqliteRepository};
+use oak_core::{Hash, MetadataKey, OakError, Repository};
 use serde_json::json;
 use tempfile::TempDir;
 use wiremock::matchers::{method, path};
@@ -26,18 +27,6 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 fn init_repo(dir: &Path) {
     unsafe { std::env::set_var("USER", "tester") };
     oak_cli::commands::init::run(dir, false).unwrap();
-}
-
-fn open_repo(dir: &Path) -> SqliteRepository {
-    SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap()
-}
-
-fn write_file(dir: &Path, name: &str, content: &str) {
-    let path = dir.join(name);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).unwrap();
-    }
-    fs::write(path, content).unwrap();
 }
 
 fn read(dir: &Path, name: &str) -> String {

@@ -516,17 +516,6 @@ pub(super) fn push_wire_body(
 }
 
 /// Helper to add auth header to a request builder
-pub(super) fn with_auth(
-    builder: reqwest::RequestBuilder,
-    api_key: Option<&str>,
-) -> reqwest::RequestBuilder {
-    if let Some(key) = api_key {
-        builder.header("authorization", format!("Bearer {key}"))
-    } else {
-        builder
-    }
-}
-
 pub(super) fn branch_to_push_data(
     repo: &dyn oak_core::Repository,
     branch: &oak_core::Branch,

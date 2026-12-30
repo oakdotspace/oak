@@ -15,7 +15,7 @@ use crate::commands::triage::{
     UniqueContributionJson,
 };
 use crate::output;
-use crate::remote_head::{self, ObserveOptions, RemoteHeadObservation, RemoteHeadSource};
+use crate::remote_head::{self, RemoteHeadObservation, RemoteHeadSource};
 
 #[cfg(test)]
 use oak_core::SqliteRepository;
@@ -87,7 +87,7 @@ struct DiffJson {
     /// True when `--hunks` was requested but at least one returned file's
     /// patch fell outside the `--max-bytes` budget (its summary carries
     /// `patch_omitted: true`).
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(skip_serializing_if = "crate::output::bool_is_false")]
     hunks_truncated: bool,
     /// Net-merge mode: paths the merge prediction says would conflict.
     /// These are *excluded* from `changed_files` (the diff covers only
@@ -95,7 +95,7 @@ struct DiffJson {
     /// disappearing.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     conflict_files: Vec<String>,
-    #[serde(skip_serializing_if = "is_zero")]
+    #[serde(skip_serializing_if = "crate::output::usize_is_zero")]
     conflict_file_count: usize,
     /// Omitted when the diff kind does not compute lineage (endpoint
     /// diffs): absent means "not computed", never "computed as all-zero".
@@ -227,20 +227,15 @@ pub(crate) struct MergePreviewJson {
 }
 
 /// [`MergePreviewJson::merge_would_succeed`] from the fields it summarizes.
-pub(crate) fn merge_would_succeed(
-    prediction_available: bool,
-    clean: Option<bool>,
-    invariant_violations: Option<&[String]>,
-    merge_safety: Option<&crate::commands::merge_safety::MergeSafetyJson>,
+fn merge_would_succeed(
+    clean: bool,
+    invariant_violations: &[String],
+    merge_safety: &merge_safety::MergeSafetyJson,
 ) -> Option<bool> {
-    if !prediction_available {
-        return None;
-    }
-    if clean == Some(false) || invariant_violations.is_some_and(|paths| !paths.is_empty()) {
+    if !clean || !invariant_violations.is_empty() {
         return Some(false);
     }
-    let certified = merge_safety.is_some_and(|safety| safety.certified);
-    (clean == Some(true) && invariant_violations.is_some() && certified).then_some(true)
+    merge_safety.certified.then_some(true)
 }
 
 #[derive(Debug, Serialize)]
@@ -280,7 +275,7 @@ struct ReviewMergePreviewJson {
 struct FileSummaryJson {
     path: String,
     /// The path is encrypted: the server holds only its ciphertext.
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(skip_serializing_if = "crate::output::bool_is_false")]
     encrypted: bool,
     status: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -289,7 +284,7 @@ struct FileSummaryJson {
     additions: Option<usize>,
     #[serde(skip_serializing_if = "is_none_or_zero")]
     deletions: Option<usize>,
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(skip_serializing_if = "crate::output::bool_is_false")]
     binary_or_large: bool,
     #[serde(skip_serializing_if = "is_true")]
     stats_available: bool,
@@ -313,7 +308,7 @@ struct FileSummaryJson {
     /// True when `--hunks` was asked for but this file's patch fell
     /// outside the `--max-bytes` budget; fetch it alone with a path
     /// filter.
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(skip_serializing_if = "crate::output::bool_is_false")]
     patch_omitted: bool,
     /// Why `patch_omitted` is set (fb-328): `byte_budget` (the `--max-bytes`
     /// budget ran out; a path-filtered rerun without the cap succeeds),
@@ -336,14 +331,6 @@ struct FileSummaryJson {
     /// `snapshot_difference`. Absent on contribution and predicted-merge rows.
     #[serde(skip_serializing_if = "Option::is_none")]
     basis: Option<&'static str>,
-}
-
-fn is_false(value: &bool) -> bool {
-    !*value
-}
-
-fn is_zero(value: &usize) -> bool {
-    *value == 0
 }
 
 fn is_true(value: &bool) -> bool {
@@ -661,19 +648,9 @@ pub fn branch_review_json(
 /// local refs or replace local branch metadata.
 #[derive(Clone)]
 pub(crate) struct RemoteAnalysisBranch {
-    pub(crate) initialization_target: bool,
     pub(crate) name: String,
     pub(crate) head: Option<Hash>,
     pub(crate) parent: Option<String>,
-}
-
-impl RemoteAnalysisBranch {
-    pub(super) fn is_initialization_target(&self) -> bool {
-        self.initialization_target
-            && self.name == DEFAULT_BRANCH
-            && self.parent.is_none()
-            && self.head.is_none()
-    }
 }
 
 pub(crate) async fn prepare_remote_review_bases_from_snapshots(
@@ -1796,13 +1773,7 @@ pub fn merge_preview_branch_json(
         .and_then(|branch| branch.parent_branch)
         .is_some_and(|parent| parent == DEFAULT_BRANCH);
     let target = if targets_main && !offline {
-        rt.block_on(remote_head::observe(
-            repo.as_ref(),
-            ObserveOptions {
-                remote_override: None,
-                quiet: true,
-            },
-        ))?
+        rt.block_on(remote_head::observe(repo.as_ref(), true))?
     } else {
         remote_head::on_record(repo.as_ref())?
     };
@@ -1986,13 +1957,7 @@ pub(crate) fn merge_preview_for_branch_from(
         && branch_head.is_some()
         && comparison.branch_snapshot_available
     {
-        return first_merge_preview(
-            repo,
-            branch,
-            branch_head,
-            &comparison,
-            "The remote's main has no commits, so this is the first merge onto it.",
-        );
+        return first_merge_preview(repo, branch, branch_head, &comparison);
     }
     merge_preview_from_evidence(
         repo,
@@ -2003,7 +1968,6 @@ pub(crate) fn merge_preview_for_branch_from(
         comparison,
         branch_commit_count,
         target_origin,
-        None,
     )
 }
 
@@ -2011,15 +1975,6 @@ pub(crate) fn merge_preview_for_remote_branch(
     repo: &dyn Repository,
     source: &RemoteAnalysisBranch,
     target: &RemoteAnalysisBranch,
-) -> Result<MergePreviewJson> {
-    merge_preview_for_remote_branch_with_content(repo, source, target, None)
-}
-
-fn merge_preview_for_remote_branch_with_content(
-    repo: &dyn Repository,
-    source: &RemoteAnalysisBranch,
-    target: &RemoteAnalysisBranch,
-    content: Option<&remote_content::VerifiedContent>,
 ) -> Result<MergePreviewJson> {
     let comparison = remote_branch_comparison(repo, source, target)?;
     if source.parent.as_deref() != Some(target.name.as_str()) {
@@ -2036,19 +1991,6 @@ fn merge_preview_for_remote_branch_with_content(
             ],
         ));
     }
-    if target.is_initialization_target()
-        && comparison.branch_snapshot_available
-        && comparison.comparison_snapshot_available
-        && remote_content::snapshot_content_verified(repo, &comparison)?
-    {
-        return first_merge_preview(
-            repo,
-            &source.name,
-            source.head.clone(),
-            &comparison,
-            "The remote explicitly identified an open headless initialization target; the source snapshot and bytes were verified. No fork commit exists.",
-        );
-    }
     merge_preview_from_evidence(
         repo,
         &source.name,
@@ -2061,19 +2003,16 @@ fn merge_preview_for_remote_branch_with_content(
             target: &target.name,
             head: target.head.as_ref(),
         },
-        content,
     )
 }
 
 /// The preview of a repository's first merge: the remote's `main` has no
 /// commits, so every file of the branch is added and nothing can conflict.
-/// `evidence` says how that is known.
 fn first_merge_preview(
     repo: &dyn Repository,
     branch: &str,
     branch_head: Option<Hash>,
     comparison: &BranchComparison,
-    evidence: &str,
 ) -> Result<MergePreviewJson> {
     let files = tree_diff_evidence(repo, comparison, branch, DEFAULT_BRANCH)?.changed_files;
     let lands = !files.is_empty();
@@ -2112,7 +2051,9 @@ fn first_merge_preview(
         invariant_violations_sample: Vec::new(),
         overlap_count: 0,
         overlap_paths_sample: Vec::new(),
-        reasons: vec![evidence.to_string()],
+        reasons: vec![
+            "The remote's main has no commits, so this is the first merge onto it.".to_string(),
+        ],
     });
     preview.caveats = vec!["Point-in-time initialization preview from a live target-state receipt. Publication still checks the current source and target under the server writer lock.".into()];
     preview.recommended_next_commands = merge_next_commands(
@@ -2139,7 +2080,6 @@ fn merge_preview_from_evidence(
     comparison: BranchComparison,
     branch_commit_count: usize,
     target_origin: &merge_safety::TargetDataOrigin<'_>,
-    content: Option<&remote_content::VerifiedContent>,
 ) -> Result<MergePreviewJson> {
     let branch_manifest_result = manifest_for_head(repo, branch_head.as_ref());
     let mut caveats = comparison.caveats.clone();
@@ -2202,8 +2142,6 @@ fn merge_preview_from_evidence(
     let base_manifest = if let Some(base) = virtual_base {
         base_blobs = base.blobs;
         base.manifest
-    } else if let Some(content) = content {
-        content.base().clone()
     } else {
         match crate::commands::merge::resolve_merge_base_from_heads(
             repo,
@@ -2429,12 +2367,7 @@ fn merge_preview_from_evidence(
         merge_would_succeed: if readiness == MergeReadiness::NothingToMerge {
             Some(false)
         } else {
-            merge_would_succeed(
-                true,
-                Some(clean),
-                Some(&assessment.invariant_violations),
-                Some(&assessment.json),
-            )
+            merge_would_succeed(clean, &assessment.invariant_violations, &assessment.json)
         },
         invariant_violations: Some(assessment.invariant_violations),
         merge_safety: Some(assessment.json),
@@ -2922,7 +2855,6 @@ fn compute_branch_diff(
                 return Ok(unavailable_branch_diff(
                     comparison.fork_point.clone(),
                     against,
-                    "contribution_unavailable",
                     extra_caveats,
                 ));
             }
@@ -2939,7 +2871,6 @@ fn compute_branch_diff(
                         return Ok(unavailable_branch_diff(
                             Some(fork.clone()),
                             against,
-                            "contribution_unavailable",
                             extra_caveats,
                         ));
                     }
@@ -2953,12 +2884,7 @@ fn compute_branch_diff(
                 )
             } else {
                 extra_caveats.push(contribution_unavailable_message(branch, against));
-                return Ok(unavailable_branch_diff(
-                    None,
-                    against,
-                    "contribution_unavailable",
-                    extra_caveats,
-                ));
+                return Ok(unavailable_branch_diff(None, against, extra_caveats));
             };
             let changes = diff_manifests_with_content_renames(
                 repo,
@@ -3294,7 +3220,6 @@ fn tree_diff_evidence(
 fn unavailable_branch_diff(
     comparison_head: Option<Hash>,
     against: &str,
-    source: &str,
     extra_caveats: Vec<String>,
 ) -> BranchDiffComputed {
     BranchDiffComputed {
@@ -3302,7 +3227,7 @@ fn unavailable_branch_diff(
         changed_files: Vec::new(),
         identical: Some(identical_files_unavailable(against, extra_caveats.clone())),
         lineage_comparison_head: comparison_head,
-        lineage_comparison_source: source.to_string(),
+        lineage_comparison_source: "contribution_unavailable".to_string(),
         extra_caveats,
         conflict_paths: Vec::new(),
     }
@@ -3663,12 +3588,10 @@ pub(crate) fn remote_branch_comparison(
             }
             Err(err) => return Err(err),
         };
-    let initialization = against.is_initialization_target()
-        && branch.parent.as_deref() == Some(against.name.as_str());
     let (comparison_manifest, comparison_snapshot_available) =
         match manifest_for_head(repo, against_head.as_ref()) {
             Ok(manifest) if against_head.is_some() => (manifest, true),
-            Ok(_) => (Manifest::empty(), initialization),
+            Ok(_) => (Manifest::empty(), false),
             Err(err) if is_local_merge_data_unavailable(&err) => {
                 caveats.push(format!(
                     "Remote against branch '{}' snapshot is incomplete in the immutable cache.",
@@ -3709,7 +3632,7 @@ pub(crate) fn remote_branch_comparison(
         comparison_head: against.head.clone(),
         comparison_source: "remote_branch_list_head".to_string(),
         fork_point,
-        empty_fork_available: initialization,
+        empty_fork_available: false,
         branch_commit_count,
         branch_manifest,
         branch_snapshot_available,
@@ -4628,7 +4551,7 @@ struct AncestryDiagnosticJson {
     /// complete graph would select the same base). `"unknown"`: a gap may
     /// hide a nearer base. `false`: no base exists and nothing is missing.
     below_proven_base: serde_json::Value,
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(skip_serializing_if = "crate::output::bool_is_false")]
     truncated: bool,
     /// False when a verified tip-to-tip path proves the base and only a
     /// bounded sample of irrelevant older ancestry was inspected. Counts
@@ -4757,7 +4680,6 @@ pub(crate) fn branch_triage_evidence(
     repo: &dyn Repository,
     branch: &str,
     against: &str,
-    remote: bool,
     include_merge_preview: bool,
     target: &RemoteHeadObservation,
 ) -> Result<(BranchComparison, BranchTriageJson)> {
@@ -4771,7 +4693,7 @@ pub(crate) fn branch_triage_evidence(
     let triage = branch_triage_json(
         repo,
         branch,
-        remote,
+        false,
         &comparison,
         &tree_evidence.changes,
         &tree_evidence.changed_files,

@@ -46,8 +46,6 @@ pub enum NextCommand {
     Commit,
     /// `oak pull`
     Pull,
-    /// `oak pull --force`
-    PullForce,
     /// `oak pull --continue`
     PullContinue,
     /// `oak pull --abort`
@@ -102,7 +100,6 @@ oak_core::closed_vocabulary! {
         ConflictShowJson => "conflict_show_json",
         Commit => "commit",
         Pull => "pull",
-        PullForce => "pull_force",
         PullContinue => "pull_continue",
         PullAbort => "pull_abort",
         Fetch => "fetch",
@@ -133,7 +130,6 @@ impl NextCommand {
             NextCommand::ConflictShowJson => NextCommandKind::ConflictShowJson,
             NextCommand::Commit => NextCommandKind::Commit,
             NextCommand::Pull => NextCommandKind::Pull,
-            NextCommand::PullForce => NextCommandKind::PullForce,
             NextCommand::PullContinue => NextCommandKind::PullContinue,
             NextCommand::PullAbort => NextCommandKind::PullAbort,
             NextCommand::Fetch => NextCommandKind::Fetch,
@@ -167,7 +163,6 @@ impl NextCommand {
             NextCommand::ConflictShowJson,
             NextCommand::Commit,
             NextCommand::Pull,
-            NextCommand::PullForce,
             NextCommand::PullContinue,
             NextCommand::PullAbort,
             NextCommand::Fetch,
@@ -200,7 +195,6 @@ impl NextCommand {
             NextCommand::ConflictShowJson => "oak conflict show --json".to_string(),
             NextCommand::Commit => "oak commit".to_string(),
             NextCommand::Pull => "oak pull".to_string(),
-            NextCommand::PullForce => "oak pull --force".to_string(),
             NextCommand::PullContinue => "oak pull --continue".to_string(),
             NextCommand::PullAbort => "oak pull --abort".to_string(),
             NextCommand::Fetch => "oak fetch".to_string(),

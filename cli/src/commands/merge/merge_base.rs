@@ -109,26 +109,6 @@ pub(crate) fn resolve_merge_base_from_heads(
     branch_b: &str,
     branch_b_head: Option<&Hash>,
 ) -> Result<MergeBaseResolution> {
-    resolve_merge_base_impl_from_heads(
-        repo,
-        branch_a,
-        branch_a_head,
-        branch_a_parent,
-        branch_b,
-        branch_b_head,
-        true,
-    )
-}
-
-fn resolve_merge_base_impl_from_heads(
-    repo: &dyn Repository,
-    branch_a: &str,
-    branch_a_head: Option<&Hash>,
-    branch_a_parent: Option<&str>,
-    branch_b: &str,
-    branch_b_head: Option<&Hash>,
-    require_blobs: bool,
-) -> Result<MergeBaseResolution> {
     if let Some(base) = virtual_merge_base(repo, branch_a_head, branch_b_head)? {
         return Ok(MergeBaseResolution::Virtual(base));
     }
@@ -158,13 +138,11 @@ fn resolve_merge_base_impl_from_heads(
             },
         ));
     };
-    if require_blobs {
-        let missing = missing_blobs_in_manifest(repo, &manifest, None)?;
-        if !missing.is_empty() {
-            return Ok(MergeBaseResolution::Unavailable(
-                MergeBaseUnavailable::IncompleteBlobData { missing },
-            ));
-        }
+    let missing = missing_blobs_in_manifest(repo, &manifest, None)?;
+    if !missing.is_empty() {
+        return Ok(MergeBaseResolution::Unavailable(
+            MergeBaseUnavailable::IncompleteBlobData { missing },
+        ));
     }
     Ok(MergeBaseResolution::CommonAncestor(manifest))
 }

@@ -14,11 +14,12 @@
 //!   that publish refs before moving the working tree check the blobs that
 //!   move needs first, so they stop before anything moves.
 
+use crate::support::{blob, commit, entry, open_repo, with};
 use std::fs;
 use std::path::Path;
 
 use oak_cli::commands::switch::WorktreePolicy;
-use oak_core::{FileMode, Hash, ManifestEntry, MetadataKey, OakError};
+use oak_core::{Hash, ManifestEntry, MetadataKey, OakError};
 use oak_core::{Repository, SqliteRepository};
 use tempfile::TempDir;
 
@@ -41,52 +42,6 @@ fn init_repo(dir: &Path) -> SqliteRepository {
     .unwrap();
     repo.set_current_branch("feature").unwrap();
     repo
-}
-
-fn open_repo(dir: &Path) -> SqliteRepository {
-    SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap()
-}
-
-fn entry(path: &str, blob: &Hash) -> ManifestEntry {
-    ManifestEntry {
-        path: path.to_string(),
-        blob_hash: blob.clone(),
-        mode: FileMode::Regular,
-    }
-}
-
-/// Replace (or add) `path` in `entries`.
-fn with(entries: &[ManifestEntry], path: &str, blob: &Hash) -> Vec<ManifestEntry> {
-    let mut out: Vec<ManifestEntry> = entries.iter().filter(|e| e.path != path).cloned().collect();
-    out.push(entry(path, blob));
-    out
-}
-
-fn commit(
-    repo: &SqliteRepository,
-    branch: &str,
-    parent: Option<&Hash>,
-    entries: Vec<ManifestEntry>,
-) -> Hash {
-    let root = repo.put_manifest(entries).unwrap();
-    let hash = repo
-        .put_commit(
-            branch.to_string(),
-            parent.cloned(),
-            None,
-            root,
-            "tester".to_string(),
-            None,
-            chrono::Utc::now(),
-            vec![],
-        )
-        .unwrap();
-    repo.set_branch_head(branch, &hash).unwrap();
-    hash
-}
-
-fn blob(repo: &SqliteRepository, content: &str) -> Hash {
-    repo.put_blob(content.as_bytes().to_vec()).unwrap()
 }
 
 /// `main` holds eight directories of four files each. `feature`, checked

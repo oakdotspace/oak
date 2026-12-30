@@ -205,7 +205,7 @@ fn mark_path(mark: &str, tail: &str) -> String {
     }
 }
 
-fn short(hash: &str) -> &str {
+pub(super) fn short(hash: &str) -> &str {
     &hash[..hash.len().min(12)]
 }
 
@@ -843,8 +843,6 @@ pub struct FollowWire {
     pub mark: String,
     #[serde(rename = "move", default)]
     pub mv: Option<MoveWire>,
-    #[serde(default)]
-    pub timed_out: bool,
     /// The mark's newest move when the server answered.
     #[serde(default)]
     pub current_move_id: Option<i64>,

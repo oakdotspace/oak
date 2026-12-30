@@ -230,22 +230,6 @@ fn observe(root: &Path, path: &str, repo: &dyn Repository) -> Result<(State, Opt
     Ok((State::File { hash, mode }, Some(Observed::Bytes(bytes))))
 }
 
-// Flush inode data without issuing a whole-device cache flush per path on
-// macOS. The journal's final sync_all below provides that durability barrier
-// once, after every affected file and directory has reached the filesystem.
-fn sync_inode(file: &fs::File) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::fd::AsRawFd;
-        if unsafe { libc::fsync(file.as_raw_fd()) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-    }
-    #[cfg(not(unix))]
-    file.sync_all()?;
-    Ok(())
-}
-
 /// Sync the regular file at `path`, or name the directory there for the
 /// caller to sync. Like [`state`], never through a symlink above it.
 fn sync_settled(root: &Path, path: &str) -> Result<Option<std::path::PathBuf>> {
@@ -283,7 +267,7 @@ fn sync_settled(root: &Path, path: &str) -> Result<Option<std::path::PathBuf>> {
             return Ok(None);
         };
         if file.metadata()?.is_file() {
-            sync_inode(&file)?;
+            crate::worktree_update::sync_inode(&file)?;
             return Ok(None);
         }
     }
@@ -446,7 +430,7 @@ impl Journal {
         #[cfg(unix)]
         directories.par_iter().try_for_each(|directory| {
             if fs::symlink_metadata(directory).is_ok_and(|md| md.is_dir()) {
-                sync_inode(&fs::File::open(directory)?)?;
+                crate::worktree_update::sync_inode(&fs::File::open(directory)?)?;
             }
             Ok::<_, OakError>(())
         })?;

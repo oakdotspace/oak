@@ -5,6 +5,7 @@
 //! complete refresh. A moved head therefore always links the complete
 //! ancestry; only an already-local, hydrated head skips the ancestry walk.
 //! `QA1_OAK_BIN` replays the tests against another binary (e.g. a release).
+use crate::support::assert_ok;
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -26,15 +27,6 @@ fn oak(dir: &Path, args: &[&str]) -> Output {
     .stdin(std::process::Stdio::null())
     .output()
     .expect("oak binary should run")
-}
-
-fn assert_ok(out: &Output) {
-    assert!(
-        out.status.success(),
-        "stdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
 }
 
 fn info(commit: &Commit) -> Value {

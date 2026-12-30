@@ -2610,7 +2610,6 @@ fn branch_review_marks_missing_branch_snapshot_as_missing_data() {
         "feature",
         "main",
         false,
-        false,
         &crate::remote_head::on_record(&repo).unwrap(),
     )
     .unwrap();
@@ -2891,13 +2890,11 @@ fn remote_comparison_uses_pinned_heads_not_matching_local_refs() {
     let comparison = remote_branch_comparison(
         &repo,
         &RemoteAnalysisBranch {
-            initialization_target: false,
             name: "feature".to_string(),
             head: Some(remote_source.clone()),
             parent: Some("main".to_string()),
         },
         &RemoteAnalysisBranch {
-            initialization_target: false,
             name: "main".to_string(),
             head: Some(remote_target.clone()),
             parent: None,
@@ -2966,13 +2963,11 @@ fn remote_positive_commit_count_with_missing_history_is_an_explicit_lower_bound(
     let comparison = remote_branch_comparison(
         &repo,
         &RemoteAnalysisBranch {
-            initialization_target: false,
             name: "feature".to_string(),
             head: Some(head.clone()),
             parent: Some("main".to_string()),
         },
         &RemoteAnalysisBranch {
-            initialization_target: false,
             name: "main".to_string(),
             head: Some(head),
             parent: None,

@@ -4,10 +4,11 @@
 //! the JSON shapes, concurrency, and error paths are verified end-to-end
 //! without spinning up a real Oak server.
 
+use crate::support::open_repo;
 use std::path::Path;
 
+use oak_core::Repository;
 use oak_core::{hash_bytes, Commit, Hash};
-use oak_core::{Repository, SqliteRepository};
 use serde_json::json;
 use tempfile::TempDir;
 use wiremock::matchers::{body_partial_json, method, path};
@@ -17,10 +18,6 @@ fn init_repo(dir: &Path) {
     // Non-interactive: tests call init in-process, so a real stdin TTY must
     // not trigger the optional setup prompts (CLAUDE.md, etc.).
     oak_cli::commands::init::run(dir, false).unwrap();
-}
-
-fn open_repo(dir: &Path) -> SqliteRepository {
-    SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap()
 }
 
 #[tokio::test]

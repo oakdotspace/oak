@@ -12,6 +12,7 @@ use serde::Deserialize;
 use tokio::task::JoinSet;
 
 use super::{Claim, TransferSession};
+use crate::http::with_auth;
 use crate::output;
 
 const CHUNK_BUSY_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
@@ -333,13 +334,6 @@ pub(crate) fn validate_chunk_check_missing(
         }
     }
     Ok(returned)
-}
-
-fn with_auth(builder: reqwest::RequestBuilder, api_key: Option<&str>) -> reqwest::RequestBuilder {
-    match api_key {
-        Some(key) => builder.header("authorization", format!("Bearer {key}")),
-        None => builder,
-    }
 }
 
 /// How one upload task left its chunks.
