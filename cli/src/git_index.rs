@@ -162,6 +162,13 @@ fn index_lists(index: &[u8], path: &[u8]) -> Option<bool> {
 /// symlink or a submodule, and what `path` opens is inside it). Compared as
 /// file systems that fold names do, so `.OAK` is `.oak`.
 fn covers(path: &[u8], name: &[u8]) -> bool {
+    // Every command in such a checkout looks at every name, and hardly any
+    // can be `.oak`: that starts with its dot, with a character that file
+    // systems ignore (none is ASCII), or with the `o` of its short name.
+    let can_be_dot_name = |first: &u8| matches!(first, b'.' | b'o' | b'O') || !first.is_ascii();
+    if path.first() == Some(&b'.') && !name.first().is_some_and(can_be_dot_name) {
+        return false;
+    }
     let (path, name) = (String::from_utf8_lossy(path), String::from_utf8_lossy(name));
     path.split('/').zip(name.split('/')).all(|(ours, theirs)| {
         oak_core::is_metadata_dir_component(theirs, ours)
@@ -329,6 +336,21 @@ mod tests {
             ],
         );
         assert_eq!(tracks(&dir, ".oak/oak.db"), Some(true));
+    }
+
+    /// What a name starts with rules out only names that can't be `.oak`.
+    #[test]
+    fn the_first_character_rules_out_no_spelling() {
+        for first in (0..=0x2fff).chain([0xfeff]).filter_map(char::from_u32) {
+            for rest in [".oak", "oak", "oak~1", "ak~1", "ak"] {
+                let name = format!("{first}{rest}");
+                let spelling = oak_core::is_metadata_dir_component(&name, ".oak")
+                    || name.len() > 4 && name.as_bytes()[..4].eq_ignore_ascii_case(b"oak~");
+                assert_eq!(covers(b".oak/x", name.as_bytes()), spelling, "{name:?}");
+            }
+        }
+        assert!(covers(b".oak/x", "\u{feff}.oak/x".as_bytes()));
+        assert!(!covers(b".oak/x", b""));
     }
 
     /// A git repository can bring its own `.oak` under a name that only opens
