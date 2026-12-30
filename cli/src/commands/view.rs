@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use oak_core::{MetadataKey, OakError, Repository, Result, SqliteRepository, ViewSpec};
 use serde::Serialize;
 
+use super::push::PushRemoteSource;
 use crate::http::ActiveView;
 use crate::output;
 
@@ -189,7 +190,119 @@ pub fn adjust(
     if next.to_canonical() == current.to_canonical() {
         return Ok(());
     }
-    change(rt, &ctx.work_tree, repo, &active, &current, next, true).map(|_| ())
+    change(
+        rt,
+        &ctx.work_tree,
+        repo,
+        &active,
+        &current,
+        next,
+        Why::Asked,
+        true,
+    )
+    .map(|_| ())
+}
+
+/// Make the checkout again where the server no longer serves it as it is: a
+/// path rule closed a folder to this person, or opened one. A full checkout
+/// becomes a partial one without what they can't read; a partial one holds
+/// commits that were made without the folder, or with it, so it takes the ones
+/// it is served now. Returns whether it was needed. Refuses while there is
+/// work the server doesn't have.
+pub fn renew(rt: &tokio::runtime::Runtime, cwd: &Path, remote: Option<&str>) -> Result<bool> {
+    // A pull from another server says nothing of the checkout's own.
+    if super::push::resolve_push_remote(cwd, remote)?.source != PushRemoteSource::Stored {
+        return Ok(false);
+    }
+    let ctx = crate::resolve::resolve(cwd)?;
+    let repo = SqliteRepository::open(&ctx.db_path()?)?;
+    let Some(target) = super::access::RepoTarget::of_checkout(&repo) else {
+        return Ok(false);
+    };
+    let (active, spec) = match crate::http::view_of_checkout(&repo) {
+        Some(active) => {
+            let Some(base) = main_commit_below_head(&repo)? else {
+                return Ok(false);
+            };
+            if rt.block_on(super::unpushed::on_server(&repo, &base))? {
+                return Ok(false);
+            }
+            let spec = ViewSpec::parse(&active.spec)
+                .map_err(|e| OakError::InvalidArgument(format!("stored view is invalid: {e}")))?;
+            (active, spec)
+        }
+        None => {
+            let rules = rt.block_on(super::access::clone_rules(&target))?;
+            if rules.is_none_or(|rules| rules.hidden == 0) {
+                return Ok(false);
+            }
+            let spec = ViewSpec::new([""], [] as [&str; 0], oak_core::view::DEFAULT_SPINE_FILES)
+                .map_err(|e| OakError::InvalidArgument(e.to_string()))?;
+            let active = ActiveView {
+                repo: target.slug(),
+                spec: spec.to_canonical(),
+            };
+            (active, spec)
+        }
+    };
+    let work_tree = &ctx.work_tree;
+    change(
+        rt,
+        work_tree,
+        repo,
+        &active,
+        &spec,
+        spec.clone(),
+        Why::AccessChanged,
+        true,
+    )
+    .map_err(|error| match error {
+        OakError::DirtyWorkingTree(why) | OakError::InvalidArgument(why) => {
+            OakError::DirtyWorkingTree(format!(
+                "which folders of this repository you can read has changed, so this checkout has \
+                 to be made again: {why}"
+            ))
+        }
+        error => error,
+    })?;
+    crate::http::set_active_view(crate::http::checkout_view(cwd));
+    // Its branch came from the server just now: say so, for the next time.
+    let ctx = crate::resolve::resolve(cwd)?;
+    let repo = ctx.open()?;
+    if let Some(branch) = repo.get_current_branch_name()? {
+        if let Some(head) = repo.get_branch_head(&branch)? {
+            crate::work_state::record_pushed(repo.as_ref(), &ctx, &branch, &head)?;
+        }
+    }
+    Ok(true)
+}
+
+/// The newest commit of `main` the checked-out branch is built on.
+fn main_commit_below_head(repo: &SqliteRepository) -> Result<Option<oak_core::Hash>> {
+    let mut next = match repo.get_current_branch_name()? {
+        Some(branch) => super::commit::resolve_effective_head(repo, &branch)?,
+        None => repo.get_head()?,
+    };
+    while let Some(hash) = next {
+        let Some(links) = repo.get_commit_links(&hash)? else {
+            return Ok(None);
+        };
+        if links.branch_name == oak_core::DEFAULT_BRANCH {
+            return Ok(Some(hash));
+        }
+        next = links.parent_hash;
+    }
+    Ok(None)
+}
+
+/// Why [`change`] makes the checkout again.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Why {
+    /// Someone asked for other directories.
+    Asked,
+    /// [`renew`]: the server serves other commits than the checkout holds, so
+    /// comparing heads with it says nothing.
+    AccessChanged,
 }
 
 /// The directories a view checkout's view excludes.
@@ -379,7 +492,16 @@ fn show_change(
         output::info("The checkout already holds exactly that; nothing to change.");
         return show(work_tree, active, current, None, json);
     }
-    let (view, changed) = change(rt, work_tree, repo, active, current, next.clone(), json)?;
+    let (view, changed) = change(
+        rt,
+        work_tree,
+        repo,
+        active,
+        current,
+        next.clone(),
+        Why::Asked,
+        json,
+    )?;
     let added: Vec<String> = next
         .include()
         .iter()
@@ -392,6 +514,7 @@ fn show_change(
 
 /// `quiet` keeps the clone's own narration out of what a person or a caller
 /// sees.
+#[allow(clippy::too_many_arguments)]
 fn change(
     rt: &tokio::runtime::Runtime,
     work_tree: &Path,
@@ -399,6 +522,7 @@ fn change(
     active: &ActiveView,
     current: &ViewSpec,
     next: ViewSpec,
+    why: Why,
     quiet: bool,
 ) -> Result<(ActiveView, ChangeJson)> {
     let (branch, old_manifest) = head_manifest(&repo)?;
@@ -428,6 +552,8 @@ fn change(
     let local_head = repo.get_branch_head(&branch)?;
     let on_server = on_server.as_ref();
     let unpushed = match on_server {
+        // Asked of every branch below, by what was pushed from here.
+        _ if why == Why::AccessChanged => false,
         Some(b) => b.head.as_deref() != local_head.as_ref().map(|h| h.as_str()),
         None => local_head != repo.get_branch_head(oak_core::DEFAULT_BRANCH)?,
     };
@@ -438,10 +564,37 @@ fn change(
     }
     // The other branches' commits go with the old store too.
     let mut others = super::unpushed::local_work(&repo)?;
-    others.retain(|work| work.branch.as_ref() != Some(&branch));
+    match why {
+        Why::Asked => others.retain(|work| work.branch.as_ref() != Some(&branch)),
+        Why::AccessChanged => {
+            let ctx = crate::resolve::resolve(work_tree)?;
+            let mut left = Vec::new();
+            for work in others {
+                let pushed = match &work.branch {
+                    Some(name) => {
+                        crate::work_state::pushed_from_here(&repo, &ctx, name, &work.head)?
+                    }
+                    None => false,
+                };
+                if !pushed {
+                    left.push(work);
+                }
+            }
+            others = left;
+        }
+    }
     let others =
         super::unpushed::not_held_in(others, &super::worktree::other_checkouts(&repo, work_tree));
     let lost = rt.block_on(super::unpushed::not_on_server(&repo, &others))?;
+    if why == Why::AccessChanged && !lost.is_empty() {
+        // Their history leads to commits the server no longer shows this
+        // user, so a push would be refused too.
+        return Err(OakError::InvalidArgument(format!(
+            "it has commits that were never pushed: {}. Clone the repository again next to it and \
+             copy those changes over (`oak diff BRANCH --stat` lists the files)",
+            super::unpushed::describe(&lost)
+        )));
+    }
     if let Some(first) = lost.iter().find_map(|work| work.branch.as_ref()) {
         return Err(OakError::InvalidArgument(format!(
             "this checkout has commits the server doesn't: {}; push each branch before changing the view (`oak switch {} && oak push`)",

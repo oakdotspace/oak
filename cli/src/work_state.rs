@@ -110,6 +110,31 @@ fn read_checkout_push_receipt(
         .then_some(receipt)
 }
 
+/// Note that the server holds `branch` at `head`.
+pub(crate) fn record_pushed(
+    repo: &dyn oak_core::Repository,
+    ctx: &crate::resolve::RepoContext,
+    branch: &str,
+    head: &oak_core::Hash,
+) -> Result<()> {
+    let Some(remote) = repo.get_metadata(oak_core::MetadataKey::RemoteUrl)? else {
+        return Ok(());
+    };
+    let (owner, name) = commands::read_repo_identity(repo)?;
+    record_checkout_push_success(&ctx.oak_dir, &remote, &owner, &name, branch, head.as_str())
+}
+
+/// Whether the last push of `branch` from this checkout left it at `head`.
+pub(crate) fn pushed_from_here(
+    repo: &dyn oak_core::Repository,
+    ctx: &crate::resolve::RepoContext,
+    branch: &str,
+    head: &oak_core::Hash,
+) -> Result<bool> {
+    let state = branch_publication(repo, ctx, branch, Some(head))?;
+    Ok(matches!(state, BranchPublication::Pushed))
+}
+
 /// For the human `oak status`: whether `branch`, at `head`, is on the server.
 pub(crate) fn branch_publication(
     repo: &dyn oak_core::Repository,

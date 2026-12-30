@@ -155,6 +155,12 @@ pub(crate) async fn not_on_server(
     Ok(unpushed)
 }
 
+/// Does the server know the commit `hash`, as it serves the repo here?
+pub(crate) async fn on_server(repo: &dyn Repository, hash: &Hash) -> Result<bool> {
+    let known = Server::of(repo)?.known(std::slice::from_ref(hash)).await?;
+    Ok(known.contains(hash.as_str()))
+}
+
 struct Server {
     client: reqwest::Client,
     remote: String,

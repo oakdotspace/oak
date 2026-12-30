@@ -89,9 +89,37 @@ pub(crate) fn pull(cwd: &Path, rt: &Runtime, args: PullArgs) -> oak_core::Result
             Err(oak_core::OakError::EncryptedPathLocked { .. }) => {
                 commands::crypt::before_pull(rt, cwd, true).and_then(|()| pull())
             }
+            // The server may have stopped serving the checkout as it is.
+            Err(error) if may_be_stale(&error) => {
+                match commands::view::renew(rt, cwd, remote.as_deref()) {
+                    Ok(true) => {
+                        output::info(
+                        "Which folders you can read has changed, so this checkout was made again.",
+                    );
+                        pull()
+                    }
+                    Err(why @ oak_core::OakError::DirtyWorkingTree(_)) => Err(why),
+                    _ => Err(error),
+                }
+            }
             done => done,
         })
     }
+}
+
+/// Is this how a pull fails in a checkout that a new path rule made stale?
+fn may_be_stale(error: &oak_core::OakError) -> bool {
+    use oak_core::OakError as E;
+    matches!(
+        error,
+        E::Server(_)
+            | E::NoVerifiedCommonAncestor { .. }
+            | E::IncompleteAncestry { .. }
+            | E::IncompleteCommitData { .. }
+            | E::IncompleteManifestData { .. }
+            | E::CommitNotFound(_)
+            | E::ManifestNotFound(_)
+    )
 }
 
 pub(crate) fn fetch(cwd: &Path, rt: &Runtime, args: FetchArgs) -> oak_core::Result<()> {
