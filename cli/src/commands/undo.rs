@@ -2,7 +2,7 @@
 //! [`crate::undo`]). Commits stay: files from before one come back as
 //! uncommitted changes.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -162,11 +162,7 @@ pub fn run(cwd: &Path, paths: &[PathBuf], to: Option<u64>) -> Result<Undone> {
     let from = undo::store(&lock, root, now.clone(), "oak undo", Some(save.id))?;
     let from_id = from.as_ref().map(|from| from.id);
     if elsewhere {
-        if let Some((path, why)) = from
-            .iter()
-            .flat_map(|f| f.state.left_out())
-            .find(|l| l.1 != "ignored")
-        {
+        if let Some((path, why)) = from.iter().flat_map(|f| f.state.left_out()).next() {
             return Err(OakError::InvalidArgument(format!(
                 "undo would leave this branch, and '{path}' can't be saved first ({why}). Commit \
                  it or move it away, then try again"
@@ -190,11 +186,15 @@ pub fn run(cwd: &Path, paths: &[PathBuf], to: Option<u64>) -> Result<Undone> {
         if !now.same_place(target) {
             return Err(OakError::RepoLocked);
         }
+    } else if let Some(from) = from {
+        // What that save had to leave out, this may not touch.
+        now = from.state;
     }
 
-    let changes = Compare::new(repo.as_ref()).changes(&now, target, &matches)?;
-    // What is on disk now is stored by the first save, except what couldn't be.
-    let kept = put_back(&ctx, &lock, repo.as_ref(), &now, &save, &changes)?;
+    let mut compare = Compare::new(repo.as_ref());
+    let changes = compare.changes(&now, target, &matches)?;
+    refuse_unsaved_in_the_way(root, &now, &compare, &changes)?;
+    let kept = put_back(&ctx, &lock, repo.as_ref(), &save, &changes)?;
     if whole && now.paused_pull != target.paused_pull {
         undo::restore_paused_pull(oak_dir, target)?;
     }
@@ -204,9 +204,10 @@ pub fn run(cwd: &Path, paths: &[PathBuf], to: Option<u64>) -> Result<Undone> {
         .into_iter()
         .filter(|(path, _)| !kept.contains(path))
         .partition::<Vec<_>, _>(|(_, becomes)| *becomes == Becomes::Absent);
-    let left_alone = target
+    let left_alone: BTreeSet<String> = target
         .left_out()
-        .filter(|(path, why)| matches(path) && *why != "ignored")
+        .chain(now.left_out())
+        .filter(|(path, _)| matches(path))
         .map(|(path, _)| path.to_string())
         .collect();
     Ok(Undone {
@@ -215,7 +216,7 @@ pub fn run(cwd: &Path, paths: &[PathBuf], to: Option<u64>) -> Result<Undone> {
         branch: now.branch,
         restored: restored.into_iter().map(|(path, _)| path).collect(),
         deleted: deleted.into_iter().map(|(path, _)| path).collect(),
-        left_alone,
+        left_alone: left_alone.into_iter().collect(),
     })
 }
 
@@ -312,7 +313,6 @@ fn put_back(
     ctx: &RepoContext,
     lock: &WorkdirLock,
     repo: &dyn Repository,
-    now: &State,
     save: &Save,
     changes: &BTreeMap<String, Becomes>,
 ) -> Result<Vec<String>> {
@@ -328,9 +328,6 @@ fn put_back(
                     save.id
                 )));
             }
-        }
-        if *becomes != Becomes::Absent {
-            refuse_unsaved_in_the_way(root, path, now, changes, &ignore)?;
         }
     }
     let committed: HashSet<&str> = changes
@@ -425,13 +422,13 @@ fn committed_files(
 }
 
 /// Refuse to write over something the save made just now doesn't hold: an
-/// ignored file, or a folder with one in it.
+/// ignored file, or a folder with one in it. Also where a file that stays has
+/// the name of a folder this needs.
 fn refuse_unsaved_in_the_way(
     root: &Path,
-    path: &str,
     now: &State,
+    compare: &Compare<'_>,
     changes: &BTreeMap<String, Becomes>,
-    ignore: &IgnorePatterns,
 ) -> Result<()> {
     fn first_unsaved(
         root: &Path,
@@ -451,27 +448,42 @@ fn refuse_unsaved_in_the_way(
         }
         Ok(None)
     }
-    let Ok(md) = fs::symlink_metadata(root.join(path)) else {
-        return Ok(());
-    };
-    let in_the_way = if md.is_dir() {
-        first_unsaved(root, path, changes)?
-    } else {
-        // A change is saved, and an unchanged tracked file is in its commit:
-        // what is left is what a scan doesn't see.
-        let saved = now
-            .files
-            .get(path)
-            .is_some_and(|f| *f != SavedFile::Deleted);
-        (!saved && ignore.is_path_or_ancestors_ignored(path)).then(|| path.to_string())
-    };
-    match in_the_way {
-        Some(found) => Err(OakError::InvalidArgument(format!(
-            "'{found}' is in the way of '{path}', and Oak doesn't save it (it is ignored). Move \
-             it away, then try again"
-        ))),
-        None => Ok(()),
+    let ignore = IgnorePatterns::new(root)?;
+    let mut folders: HashSet<&str> = HashSet::new();
+    for (path, _) in changes.iter().filter(|(_, b)| **b != Becomes::Absent) {
+        for (end, _) in path.match_indices('/') {
+            let folder = &path[..end];
+            if !folders.insert(folder) || changes.get(folder) == Some(&Becomes::Absent) {
+                continue;
+            }
+            if fs::symlink_metadata(root.join(folder)).is_ok_and(|md| !md.is_dir()) {
+                return Err(OakError::InvalidArgument(format!(
+                    "'{folder}' is in the way of '{path}'. Move it away, then try again"
+                )));
+            }
+        }
+        let Ok(md) = fs::symlink_metadata(root.join(path)) else {
+            continue;
+        };
+        let in_the_way = if md.is_dir() {
+            first_unsaved(root, path, changes)?
+        } else {
+            // A change is saved, and an unchanged tracked file is in its
+            // commit: what is left is what a scan doesn't see.
+            let saved = match now.files.get(path) {
+                Some(file) => matches!(file, SavedFile::File { .. } | SavedFile::Link { .. }),
+                None => compare.is_committed(now, path),
+            };
+            (!saved && ignore.is_path_or_ancestors_ignored(path)).then(|| path.clone())
+        };
+        if let Some(found) = in_the_way {
+            return Err(OakError::InvalidArgument(format!(
+                "'{found}' is in the way of '{path}', and Oak doesn't save it (it is ignored). \
+                 Move it away, then try again"
+            )));
+        }
     }
+    Ok(())
 }
 
 /// Remove `dir` if it holds nothing but empty folders.

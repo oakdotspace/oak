@@ -158,6 +158,7 @@ pub async fn run(path: &Path, args: WaitArgs) -> Result<()> {
     }
 
     let mut check_due = true;
+    let mut last_check = None;
     let mut backoff = Duration::from_secs(2);
     loop {
         match snap.state.as_str() {
@@ -166,8 +167,8 @@ pub async fn run(path: &Path, args: WaitArgs) -> Result<()> {
             _ => {}
         }
         if check_due {
-            let check = verdict(&remote, &branch, &snap).await;
-            if let Some(check) = check {
+            last_check = verdict(&remote, &branch, &snap).await;
+            if let Some(check) = last_check.clone() {
                 if check.has_conflicts() {
                     return finish(EVENT_CONFLICTS, &snap, Some(check), None, main_moves);
                 }
@@ -175,11 +176,12 @@ pub async fn run(path: &Path, args: WaitArgs) -> Result<()> {
                     return finish(EVENT_MAIN_MOVED, &snap, Some(check), None, main_moves);
                 }
             }
-            check_due = false;
         }
         let remaining = deadline.map(|d| d.saturating_duration_since(Instant::now()));
         if remaining.is_some_and(|r| r.is_zero()) {
-            return finish(EVENT_TIMEOUT, &snap, None, None, main_moves);
+            // With no check in the answer, the branch merges cleanly.
+            let unclean = last_check.filter(|check| check.status != merge_check::STATUS_CLEAN);
+            return finish(EVENT_TIMEOUT, &snap, unclean, None, main_moves);
         }
         let hold = remaining
             .map(|r| r.as_secs().max(1))
@@ -221,7 +223,13 @@ pub async fn run(path: &Path, args: WaitArgs) -> Result<()> {
                 ));
             }
         }
-        check_due = next.target_head != snap.target_head || next.head != snap.head;
+        // A check that failed is made again, or a conflict it would have
+        // found is never told.
+        check_due = next.target_head != snap.target_head
+            || next.head != snap.head
+            || last_check
+                .as_ref()
+                .is_some_and(MergeCheckJson::worth_asking_again);
         snap = next;
     }
 }
@@ -485,6 +493,10 @@ fn report(
         return output::print_json(&out);
     }
     let target = out.target.as_deref().unwrap_or("main");
+    let unknown = out
+        .merge_check
+        .as_ref()
+        .is_some_and(|check| check.status == merge_check::STATUS_UNKNOWN);
     match event {
         EVENT_MERGED => output::print_line(&format!("'{branch}' was merged into {target}")),
         EVENT_CLOSED => output::print_line(&format!("'{branch}' was closed without merging")),
@@ -496,8 +508,14 @@ fn report(
         EVENT_UNPUBLISHED => output::print_line(&format!(
             "'{branch}' has commits here that the server doesn't. Push them first: `oak push`"
         )),
+        EVENT_MAIN_MOVED if unknown => output::print_line(&format!(
+            "{target} moved, and the server couldn't say whether '{branch}' still merges. Run `oak pull` to test against it"
+        )),
         EVENT_MAIN_MOVED => output::print_line(&format!(
             "{target} moved and '{branch}' still merges cleanly. Run `oak pull` to test against it"
+        )),
+        EVENT_TIMEOUT if unknown => output::print_line(&format!(
+            "'{branch}' is still open. The server couldn't say whether it merges into {target}"
         )),
         EVENT_TIMEOUT => output::print_line(&format!(
             "'{branch}' is still open and merges cleanly into {target}"

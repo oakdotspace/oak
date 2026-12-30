@@ -17,6 +17,26 @@ use std::path::Path;
 /// config, which sends it to git.
 const HASH_LEN: usize = 20;
 
+/// `git`, going by where it is told to work and not by a repository named in
+/// the environment, as git hooks, aliases and `git rebase --exec` name theirs.
+pub(crate) fn git_command() -> std::process::Command {
+    let mut command = std::process::Command::new("git");
+    for var in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+        "GIT_PREFIX",
+        "GIT_SHALLOW_FILE",
+    ] {
+        command.env_remove(var);
+    }
+    command
+}
+
 /// Whether the git repository around `dir`, if there is one, tracks what
 /// `path` (inside `<dir>/.oak`) opens: `.oak` may sit beside `.git`, or in a
 /// folder below it. `None` when neither the index nor git can tell. `dir` is

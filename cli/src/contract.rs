@@ -498,6 +498,10 @@ pub fn classify_in(err: &OakError, context: &AdviceContext) -> ErrorContract {
             contract(Code::InterruptedWorktreeUpdate, Exit::WorktreeBlocked)
                 .next(Next::carried(next_commands))
         }
+        // `oak status` stops here too: only the switch gets out of it.
+        OakError::InterruptedSwitch { next_commands, .. } => {
+            contract(Code::DirtyWorktree, Exit::WorktreeBlocked).next(Next::carried(next_commands))
+        }
         // What resolves it depends on the transition (see
         // `local_changes_message`, which states the same commands): a pull
         // merges committed work, so commit-then-pull surfaces a conflict; a
@@ -918,6 +922,10 @@ pub fn sample_errors() -> Vec<OakError> {
             message: s("interrupted"),
             next_commands: vec![s("oak pull --abort"), s("oak pull")],
         },
+        OakError::InterruptedSwitch {
+            message: s("interrupted"),
+            next_commands: vec![s("oak switch work --json")],
+        },
         OakError::LocalChangesWouldBeOverwritten {
             command: s("oak switch -c work"),
             clean_command: Some(s("oak switch -c work --clean")),
@@ -1193,6 +1201,7 @@ mod tests {
         for error in sample_errors() {
             let (code, exit) = match error.kind() {
                 OakErrorKind::InterruptedWorktreeUpdate => ("interrupted_worktree_update", 4),
+                OakErrorKind::InterruptedSwitch => ("dirty_worktree", 4),
                 OakErrorKind::PullPaused => ("pull_paused", 5),
                 OakErrorKind::ConflictUndecided => ("conflict_undecided", 5),
                 OakErrorKind::PathOutsideView => ("path_outside_view", 4),

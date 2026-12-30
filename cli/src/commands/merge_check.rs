@@ -26,6 +26,8 @@ pub(crate) const STATUS_CONFLICTS: &str = "conflicts";
 pub(crate) const STATUS_UNKNOWN: &str = "unknown";
 
 const REASON_OLDER_SERVER: &str = "server_unsupported";
+const REASON_TIMED_OUT: &str = "timed_out";
+const REASON_REQUEST_FAILED: &str = "request_failed";
 
 /// One conflicting path, with the server's conflict kind.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -106,7 +108,7 @@ pub(crate) async fn check(target: MergeCheckTarget<'_>) -> MergeCheckJson {
     let request = fetch_verdict(url, target.token);
     let answer = match tokio::time::timeout(CHECK_TIMEOUT, request).await {
         Ok(answer) => answer,
-        Err(_) => return unknown(target.branch, target.target, target.head, "timed_out"),
+        Err(_) => return unknown(target.branch, target.target, target.head, REASON_TIMED_OUT),
     };
     from_answer(answer, target.branch, target.target, target.head)
 }
@@ -148,7 +150,7 @@ fn from_answer(
         Ok(None) => return unknown(branch, target, head, REASON_OLDER_SERVER),
         Err(error) => {
             output::vlog(&format!("merge check failed for {branch}: {error}"));
-            return unknown(branch, target, head, "request_failed");
+            return unknown(branch, target, head, REASON_REQUEST_FAILED);
         }
     };
     let verdict: Verdict = match serde_json::from_value(body) {
@@ -230,6 +232,14 @@ fn recommended_commands(status: &str, branch: &str) -> Vec<String> {
 impl MergeCheckJson {
     pub(crate) fn has_conflicts(&self) -> bool {
         self.status == STATUS_CONFLICTS
+    }
+
+    /// The server gave no verdict this time, but could the next time.
+    pub(crate) fn worth_asking_again(&self) -> bool {
+        matches!(
+            self.reason.as_deref(),
+            Some(REASON_TIMED_OUT | REASON_REQUEST_FAILED)
+        )
     }
 
     /// Human narration. Silent when clean; a verdict from a server without

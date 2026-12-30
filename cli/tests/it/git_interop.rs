@@ -1109,6 +1109,58 @@ fn export_force_overwrites_the_branch_in_an_existing_repository() {
     );
 }
 
+/// Run from a git hook or `git rebase --exec`, which name their own repository
+/// in the environment, an export or an import still leaves that one alone.
+#[test]
+fn a_repository_named_in_the_environment_is_not_touched() {
+    let sb = Sandbox::new();
+    let dir = sb.path("repo");
+    fs::create_dir_all(&dir).unwrap();
+    sb.oak_json(&dir, &["init", "--json"]);
+    write(&dir, "a.txt", "a\n");
+    sb.oak_ok(&dir, &["commit"]);
+
+    let theirs = one_commit_repo(&sb, "theirs");
+    write(&theirs, "uncommitted.txt", "only copy\n");
+    sb.git(&theirs, &["add", "uncommitted.txt"]);
+    let state = || {
+        let refs = sb.git(&theirs, &["for-each-ref"]);
+        let status = sb.git(&theirs, &["status", "--porcelain", "--branch"]);
+        (
+            refs,
+            status,
+            fs::read_to_string(theirs.join("uncommitted.txt")).ok(),
+        )
+    };
+    let before = state();
+    let git_dir = theirs.join(".git");
+    let envs = [
+        ("GIT_DIR", git_dir.to_str().unwrap()),
+        ("GIT_WORK_TREE", theirs.to_str().unwrap()),
+        (
+            "GIT_INDEX_FILE",
+            &git_dir.join("index").display().to_string(),
+        ),
+    ];
+
+    let out = sb.oak_env(&dir, &["export", "../exported"], &envs);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(state(), before);
+    assert_eq!(
+        fs::read_to_string(sb.path("exported").join("a.txt")).unwrap(),
+        "a\n"
+    );
+
+    let url = format!("file://{}", sb.path("exported").display());
+    let out = sb.oak_env(&sb.path("home"), &["clone", &url, "../imported"], &envs);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(state(), before);
+    assert_eq!(
+        fs::read_to_string(sb.path("imported").join("a.txt")).unwrap(),
+        "a\n"
+    );
+}
+
 /// Commit everything in `dir` as an identity and clock `git fast-import`
 /// can't rebuild from what Oak keeps (a separate committer, non-UTC offsets,
 /// different author and committer times), so an export only reproduces the

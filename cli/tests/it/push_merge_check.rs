@@ -236,6 +236,67 @@ async fn finish_carries_the_verdict() {
     assert_eq!(receipt["merge_check"]["status"], "conflicts");
 }
 
+/// One failed check used to be the last until something moved: the conflict
+/// it would have found was never told, and the timeout said "merges cleanly".
+#[tokio::test(flavor = "multi_thread")]
+async fn branch_wait_asks_again_after_a_check_that_failed() {
+    let server = MockServer::start().await;
+    let temp = TempDir::new().unwrap();
+    oak_cli::commands::init::run(temp.path(), false).unwrap();
+    let repo = SqliteRepository::open(&temp.path().join(".oak/oak.db")).unwrap();
+    for (key, value) in [
+        (MetadataKey::RemoteUrl, server.uri().as_str()),
+        (MetadataKey::RepoOwner, "agents"),
+        (MetadataKey::RepoName, "widget"),
+    ] {
+        repo.set_metadata(key, value).unwrap();
+    }
+    Mock::given(method("GET"))
+        .and(path("/api/agents/widget/branches/theirs/wait"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "state": "open", "head": "1".repeat(64), "target": "main",
+            "target_head": TARGET_HEAD, "timed_out": true,
+        })))
+        .mount(&server)
+        .await;
+    let checks = || path("/api/agents/widget/branches/theirs/conflicts");
+    Mock::given(method("GET"))
+        .and(checks())
+        .respond_with(ResponseTemplate::new(500))
+        .up_to_n_times(2)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(checks())
+        .respond_with(conflicting())
+        .mount(&server)
+        .await;
+    let wait = |timeout: &'static str| {
+        let root = temp.path().to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            std::process::Command::new(env!("CARGO_BIN_EXE_oak"))
+                .args(["branch", "wait", "theirs", "--timeout", timeout])
+                .current_dir(root)
+                .env("OAK_NO_UPDATE_CHECK", "1")
+                .env("OAK_API_KEY", "test-key")
+                .output()
+                .unwrap()
+        })
+    };
+    // No time to ask twice: it says it doesn't know.
+    let out = wait("0").await.unwrap();
+    let said = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        said.contains("couldn't say") && !said.contains("cleanly"),
+        "{said}"
+    );
+
+    let out = wait("60").await.unwrap();
+    assert_eq!(out.status.code(), Some(5), "{out:?}");
+}
+
 /// Once the push has landed, `oak finish` marks the branch ready, reads the
 /// path rules and asks for the verdict all at once, and what it asked for
 /// before the commit is the push's own first read, not one more.

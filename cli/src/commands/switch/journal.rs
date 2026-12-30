@@ -50,16 +50,23 @@ pub(crate) fn ensure_no_pending(oak_dir: &Path) -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e.into()),
     };
-    let instruction = match serde_json::from_slice::<Journal>(&bytes) {
+    let (instruction, next_commands) = match serde_json::from_slice::<Journal>(&bytes) {
         Ok(journal) => {
-            let target = if journal.target_name.is_empty() {
-                journal.target_head.as_ref().map(Hash::as_str).unwrap_or("TARGET")
-            } else { &journal.target_name };
-            format!("Run `oak switch {}` again to recover before modifying or recording this working tree.", crate::output::shell_quote(target))
+            let command = journal.resume_command();
+            (
+                format!("Run `{command}` again to recover before modifying or recording this working tree."),
+                vec![format!("{command} --json")],
+            )
         }
-        Err(_) => "The recovery journal could not be read; preserve it and the working tree for inspection.".into(),
+        Err(_) => (
+            "The recovery journal could not be read; preserve it and the working tree for inspection.".into(),
+            Vec::new(),
+        ),
     };
-    Err(OakError::DirtyWorkingTree(format!("An interrupted switch is pending. {instruction} The recovery journal is .oak/switch-journal.json; do not delete it.")))
+    Err(OakError::InterruptedSwitch {
+        message: format!("An interrupted switch is pending. {instruction} The recovery journal is .oak/switch-journal.json; do not delete it."),
+        next_commands,
+    })
 }
 
 fn state(root: &Path, path: &str, repo: &dyn Repository, store: bool) -> Result<State> {
@@ -277,6 +284,16 @@ fn sync_settled(root: &Path, path: &str) -> Result<Option<std::path::PathBuf>> {
 }
 
 impl Journal {
+    /// The command that finishes this switch.
+    fn resume_command(&self) -> String {
+        let target = if self.target_name.is_empty() {
+            self.target_head.as_ref().map_or("TARGET", Hash::as_str)
+        } else {
+            &self.target_name
+        };
+        format!("oak switch {}", crate::output::shell_quote(target))
+    }
+
     pub(super) fn begin(
         ctx: &crate::resolve::RepoContext,
         repo: &dyn Repository,
@@ -560,7 +577,11 @@ pub(super) fn resume(
         Some(journal.target_name.as_str())
     };
     if name != requested {
-        return Err(OakError::DirtyWorkingTree(format!("An interrupted switch is pending. Resume it with `oak switch {}` before switching elsewhere.", crate::output::shell_quote(requested.unwrap_or("TARGET")))));
+        let command = journal.resume_command();
+        return Err(OakError::InterruptedSwitch {
+            message: format!("An interrupted switch is pending. Resume it with `{command}` before switching elsewhere."),
+            next_commands: vec![format!("{command} --json")],
+        });
     }
     journal.verify(ctx, repo)?;
     let applied =

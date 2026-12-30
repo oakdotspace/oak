@@ -268,7 +268,7 @@ pub(crate) fn undo(cwd: &Path, args: UndoArgs) -> oak_core::Result<()> {
         output::print_line(&format!("  deleted:   {path}"));
     }
     for path in &undone.left_alone {
-        output::warning(&format!("{path} isn't in the save, so undo left it alone"));
+        output::warning(&format!("Undo left {path} alone: a save can't hold it"));
     }
     output::success(&format!("Back to save {}, made {}", save.id, save.made()));
     if let Some(from) = undone.from {

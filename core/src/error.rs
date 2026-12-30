@@ -269,6 +269,14 @@ pub enum OakError {
         next_commands: Vec<String>,
     },
 
+    /// `oak switch` was killed part-way and its journal is still there.
+    /// `next_commands` is the switch that finishes it.
+    #[error("{message}")]
+    InterruptedSwitch {
+        message: String,
+        next_commands: Vec<String>,
+    },
+
     /// `oak pull --continue` found conflicts without markers (a binary, a file
     /// one side deleted) the user has not decided. The message names the
     /// commands that settle each.
@@ -828,6 +836,7 @@ closed_vocabulary! {
         CloneAdmissionTokenTooLarge => "CloneAdmissionTokenTooLarge",
         IntegrityAdmissionBusy => "IntegrityAdmissionBusy",
         InterruptedWorktreeUpdate => "InterruptedWorktreeUpdate",
+        InterruptedSwitch => "InterruptedSwitch",
         Io => "Io",
         Database => "Database",
         Serialization => "Serialization",
@@ -946,6 +955,7 @@ impl OakError {
             }
             OakError::IntegrityAdmissionBusy(_) => OakErrorKind::IntegrityAdmissionBusy,
             OakError::InterruptedWorktreeUpdate { .. } => OakErrorKind::InterruptedWorktreeUpdate,
+            OakError::InterruptedSwitch { .. } => OakErrorKind::InterruptedSwitch,
             OakError::LocalChangesWouldBeOverwritten { .. } => {
                 OakErrorKind::LocalChangesWouldBeOverwritten
             }

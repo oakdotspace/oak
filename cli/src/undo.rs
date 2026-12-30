@@ -10,7 +10,7 @@
 //! differed from its commit. The files themselves are in `.oak/undo/files`,
 //! named by content hash and cloned where the file system can. None of it
 //! goes into the object store, so nothing here can be pushed. Ignored files
-//! are not saved.
+//! are not saved, unless the commit has them.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -19,7 +19,8 @@ use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Duration, Utc};
 use oak_core::{
-    ChangeType, FileMode, Hash, IgnorePatterns, MetadataKey, OakError, Repository, Result,
+    ChangeType, FileChange, FileMode, Hash, IgnorePatterns, MetadataKey, OakError, Repository,
+    Result,
 };
 use serde::{Deserialize, Serialize};
 
@@ -52,7 +53,7 @@ pub(crate) struct Save {
 }
 
 /// The state of a checkout, as far as it isn't committed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct State {
     pub(crate) branch: Option<String>,
     pub(crate) head: Option<Hash>,
@@ -64,7 +65,7 @@ pub(crate) struct State {
     pub(crate) files: BTreeMap<String, SavedFile>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum SavedFile {
     Deleted,
@@ -83,19 +84,6 @@ pub(crate) enum SavedFile {
     /// Not saved, for this reason. Undo doesn't touch the path.
     LeftOut(String),
 }
-
-impl PartialEq for SavedFile {
-    /// The same content and mode, wherever it is stored. A file that was left
-    /// out matches anything: saving it again would leave it out again.
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::LeftOut(_), _) | (_, Self::LeftOut(_)) => true,
-            _ => self.content() == other.content(),
-        }
-    }
-}
-
-impl Eq for SavedFile {}
 
 impl SavedFile {
     fn content(&self) -> Option<(&Hash, FileMode)> {
@@ -123,6 +111,41 @@ impl State {
     /// The same branch, or the same commit with none checked out.
     pub(crate) fn same_place(&self, other: &State) -> bool {
         self.branch == other.branch && (self.branch.is_some() || self.head == other.head)
+    }
+
+    /// Whether saving `now` would add nothing to this save.
+    fn holds(&self, now: &State) -> bool {
+        self.branch == now.branch
+            && self.head == now.head
+            && self.sparse == now.sparse
+            && self.paused_pull == now.paused_pull
+            && self.files.len() == now.files.len()
+            && self.files.iter().all(|(path, saved)| {
+                now.files.get(path).is_some_and(|now| match (saved, now) {
+                    (_, SavedFile::LeftOut(_)) => true,
+                    (SavedFile::LeftOut(_), _) => false,
+                    _ => saved.content() == now.content(),
+                })
+            })
+    }
+}
+
+fn too_large() -> String {
+    format!(
+        "over {} MB, and this file system can't clone files",
+        LARGEST_COPY >> 20
+    )
+}
+
+/// Whether a new save would leave `on_disk` out too, as an earlier one did
+/// because of `why`.
+fn left_out_again(on_disk: &Path, why: &str) -> bool {
+    match fs::symlink_metadata(on_disk) {
+        Ok(md) if md.is_file() => md.len() > LARGEST_COPY && why == too_large(),
+        Ok(md) if md.file_type().is_symlink() => {
+            fs::read_link(on_disk).is_ok_and(|target| target.to_str().is_none())
+        }
+        _ => true,
     }
 }
 
@@ -208,7 +231,10 @@ pub(crate) fn from_scan(
                 // Status calls a tracked file deleted when it is there but
                 // ignored now.
                 if commit::is_tracked_path_now_ignored(path, root, &ignore) {
-                    SavedFile::LeftOut("ignored".to_string())
+                    match tracked_but_ignored(repo, root, change) {
+                        Some(file) => file,
+                        None => continue,
+                    }
                 } else {
                     SavedFile::Deleted
                 }
@@ -228,6 +254,16 @@ pub(crate) fn from_scan(
             SavedFile::LeftOut("can't be read".to_string()),
         );
     }
+    // Whether a file can be cloned shows only when a save tries.
+    if let Some(newest) = ids(oak_dir)?.first().and_then(|id| load(oak_dir, *id).ok()) {
+        for (path, why) in newest.state.left_out() {
+            if let Some(file @ SavedFile::File { .. }) = files.get_mut(path) {
+                if left_out_again(&root.join(path), why) {
+                    *file = SavedFile::LeftOut(why.to_string());
+                }
+            }
+        }
+    }
     let mut paused_pull = BTreeMap::new();
     if crate::paused_pull::is_here(oak_dir)? {
         for name in PULL_FILES {
@@ -246,6 +282,54 @@ pub(crate) fn from_scan(
         sparse: repo.get_metadata(MetadataKey::SparsePaths)?,
         paused_pull,
         files,
+    })
+}
+
+/// A file the commit has and the ignore rules cover now. `None` when it is as
+/// it was committed.
+fn tracked_but_ignored(
+    repo: &dyn Repository,
+    root: &Path,
+    change: &FileChange,
+) -> Option<SavedFile> {
+    let on_disk = root.join(&change.path);
+    let left_out = |why: &str| Some(SavedFile::LeftOut(why.to_string()));
+    let Ok(md) = fs::symlink_metadata(&on_disk) else {
+        return left_out("can't be read");
+    };
+    let committed_mode = change.old_mode.unwrap_or_default();
+    let (hash, mode) = if md.file_type().is_symlink() {
+        let target = fs::read_link(&on_disk).map(|t| t.into_os_string().into_encoded_bytes());
+        let hash = target
+            .map_err(OakError::from)
+            .and_then(|t| repo.worktree_reader_hash(&change.path, &mut t.as_slice()));
+        (hash, FileMode::Symlink)
+    } else if md.is_file() {
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            if md.permissions().mode() & 0o111 != 0 {
+                FileMode::Executable
+            } else {
+                FileMode::Regular
+            }
+        };
+        #[cfg(not(unix))]
+        let mode = committed_mode;
+        let hash = crate::content::hash_file(repo, &change.path, &on_disk);
+        (hash, mode)
+    } else {
+        return left_out("an ignored folder has its name now");
+    };
+    let Ok(hash) = hash else {
+        return left_out("can't be read");
+    };
+    let as_committed = change.old_blob_hash.as_ref() == Some(&hash) && mode == committed_mode;
+    (!as_committed).then(|| SavedFile::File {
+        hash,
+        mode,
+        perm: 0,
+        stored: String::new(),
     })
 }
 
@@ -285,7 +369,8 @@ pub(crate) fn before_discard(
     }
     let scanned = scanned.map_or_else(|| current(oak_dir, root, repo), Ok);
     let saved = scanned.and_then(|state| {
-        if state.is_clean() {
+        if state.is_clean() || already_saved(oak_dir, &state).is_some() {
+            warn_left_out(&state);
             return Ok(None);
         }
         store(lock, root, state, command, None)
@@ -304,11 +389,7 @@ pub(crate) fn before_discard(
 }
 
 pub(crate) fn warn_left_out(state: &State) {
-    // An ignored file is one the user said Oak should leave alone.
-    let left_out: Vec<_> = state
-        .left_out()
-        .filter(|(_, why)| *why != "ignored")
-        .collect();
+    let left_out: Vec<_> = state.left_out().collect();
     for (path, why) in left_out.iter().take(10) {
         crate::output::warning(&format!("Not saved for `oak undo`: {path} ({why})"));
     }
@@ -318,14 +399,14 @@ pub(crate) fn warn_left_out(state: &State) {
 }
 
 /// Whether the newest save already holds `state`.
-pub(crate) fn already_saved(oak_dir: &Path, state: &State) -> Option<Save> {
+fn already_saved(oak_dir: &Path, state: &State) -> Option<Save> {
     let newest = load(oak_dir, *ids(oak_dir).ok()?.first()?).ok()?;
-    if newest.state == *state {
+    if newest.state.holds(state) {
         return Some(newest);
     }
     // Right after an undo the checkout is the save it went back to.
     let back = load(oak_dir, newest.undo_to?).ok()?;
-    (back.state == *state).then_some(back)
+    back.state.holds(state).then_some(back)
 }
 
 /// Write `state` down as the newest save, storing its files. `None` when the
@@ -421,10 +502,7 @@ fn store_file(lock: &WorkdirLock, root: &Path, path: &str, file: &mut SavedFile)
     let temp = files.join(format!("tmp-{}", uuid::Uuid::new_v4()));
     if !clone_file(&on_disk, &temp) {
         if md.len() > LARGEST_COPY {
-            *file = SavedFile::LeftOut(format!(
-                "over {} MB, and this file system can't clone files",
-                LARGEST_COPY >> 20
-            ));
+            *file = SavedFile::LeftOut(too_large());
             return Ok(0);
         }
         if let Err(e) = fs::copy(&on_disk, &temp) {
@@ -467,7 +545,8 @@ fn create_private_dir(path: &Path) -> Result<()> {
 }
 
 /// Drop the saves that are too old, too many or too large together, oldest
-/// first, and every stored file no save names. The newest save stays.
+/// first, and every stored file no save names. The newest save stays, and so
+/// does the one an undo is about to go back to.
 pub(crate) fn clean_up(lock: &WorkdirLock) -> Result<()> {
     clean_up_to(lock, Utc::now(), KEEP_SAVES, KEEP_BYTES)
 }
@@ -482,30 +561,43 @@ fn clean_up_to(
     let mut kept: HashSet<String> = HashSet::new();
     let mut bytes = 0u64;
     let mut full = false;
+    let mut going_back_to = None;
     for (n, id) in ids(oak_dir)?.into_iter().enumerate() {
-        // An unreadable record is of no use to anyone.
-        let save = load(oak_dir, id).ok().filter(|save| {
-            !full && (n == 0 || (n < keep_saves && now - save.at < Duration::days(KEEP_DAYS)))
-        });
+        let save = match load(oak_dir, id) {
+            Ok(save) => save,
+            Err(e @ OakError::Io(_)) => return Err(e),
+            // A damaged record is of no use to anyone. The others are.
+            Err(_) => {
+                fs::remove_file(record_path(oak_dir, id))?;
+                continue;
+            }
+        };
+        if n == 0 {
+            going_back_to = save.undo_to;
+        }
+        let needed = n == 0 || going_back_to == Some(id);
+        let old = n >= keep_saves || now - save.at >= Duration::days(KEEP_DAYS);
         let new: HashSet<String> = save
-            .iter()
-            .flat_map(|save| save.state.files.values())
+            .state
+            .files
+            .values()
             .filter_map(|file| match file {
                 SavedFile::File { stored, .. } if !kept.contains(stored) => Some(stored.clone()),
                 _ => None,
             })
             .collect();
-        bytes += new
+        let size = new
             .iter()
             .filter_map(|name| fs::metadata(stored_path(oak_dir, name)).ok())
             .map(|md| md.len())
             .sum::<u64>();
-        if save.is_none() || (n > 0 && bytes > keep_bytes) {
-            // Older saves than the first one dropped go too.
-            full = n > 0;
+        // Older saves than the first one dropped go too.
+        full |= !needed && (old || bytes + size > keep_bytes);
+        if full && !needed {
             fs::remove_file(record_path(oak_dir, id))?;
             continue;
         }
+        bytes += size;
         kept.extend(new);
     }
     let entries = match fs::read_dir(files_dir(oak_dir)) {
@@ -553,6 +645,14 @@ impl<'a> Compare<'a> {
             repo,
             commits: HashMap::new(),
         }
+    }
+
+    /// Whether the commit of `state`, one [`Self::changes`] compared, has
+    /// `path`.
+    pub(crate) fn is_committed(&self, state: &State, path: &str) -> bool {
+        self.commits
+            .get(&state.head)
+            .is_some_and(|files| files.contains_key(path))
     }
 
     fn read(&mut self, state: &State) -> Result<()> {
@@ -696,5 +796,35 @@ mod tests {
             .unwrap()
             .is_some());
         assert!(store(&lock, &root, first, "test", None).unwrap().is_none());
+    }
+
+    #[test]
+    fn the_save_an_undo_goes_back_to_outlives_the_cleanup_it_starts() {
+        let (_dir, lock, root) = fixture();
+        let oak_dir = lock.oak_dir().to_path_buf();
+        for n in 0..4 {
+            let state = state(&root, "a.txt", &format!("version {n}"));
+            store(&lock, &root, state, "test", None).unwrap().unwrap();
+        }
+        let now = state(&root, "a.txt", "now");
+        store(&lock, &root, now, "oak undo", Some(1)).unwrap();
+        let later = Utc::now() + Duration::days(KEEP_DAYS + 1);
+        clean_up_to(&lock, later, 2, 1).unwrap();
+        assert_eq!(ids(&oak_dir).unwrap(), [5, 1]);
+        assert_eq!(stored_files(&oak_dir), 2);
+    }
+
+    #[test]
+    fn a_damaged_save_does_not_take_the_older_ones_with_it() {
+        let (_dir, lock, root) = fixture();
+        let oak_dir = lock.oak_dir().to_path_buf();
+        for n in 0..4 {
+            let state = state(&root, "a.txt", &format!("version {n}"));
+            store(&lock, &root, state, "test", None).unwrap().unwrap();
+        }
+        fs::write(record_path(&oak_dir, 3), "").unwrap();
+        clean_up(&lock).unwrap();
+        assert_eq!(ids(&oak_dir).unwrap(), [4, 2, 1]);
+        assert_eq!(stored_files(&oak_dir), 3);
     }
 }

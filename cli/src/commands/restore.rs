@@ -462,6 +462,9 @@ pub fn run_reporting(
 pub(super) struct HeadScan {
     manifest: Manifest,
     state: crate::undo::State,
+    /// Every path status shows. `state` has no tracked file that is ignored
+    /// now but still HEAD's, and a discard has to mention those.
+    changed: HashSet<String>,
 }
 
 impl HeadScan {
@@ -489,7 +492,17 @@ impl HeadScan {
         }
         let state = crate::undo::from_scan(oak_dir, root, repo, &scan).ok()?;
         let manifest = std::mem::replace(&mut scan.head_manifest, Manifest::empty());
-        Some(HeadScan { manifest, state })
+        let changed = scan
+            .changes
+            .into_iter()
+            .flat_map(|change| [Some(change.path), change.old_path])
+            .flatten()
+            .collect();
+        Some(HeadScan {
+            manifest,
+            state,
+            changed,
+        })
     }
 
     /// HEAD's files, which the scan has read.
@@ -499,7 +512,7 @@ impl HeadScan {
 
     /// Whether the tracked file `path` can be anything but HEAD's.
     pub(super) fn may_differ(&self, path: &str) -> bool {
-        self.state.files.contains_key(path)
+        self.changed.contains(path)
     }
 
     pub(super) fn into_state(self) -> crate::undo::State {

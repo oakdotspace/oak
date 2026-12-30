@@ -224,3 +224,56 @@ fn a_large_file_diffs_and_exports() {
     assert!(shown.status.success(), "{shown:?}");
     assert!(shown.stdout == second);
 }
+
+/// Every size next to one where files start being handled another way: kept
+/// for a diff, stored as chunks. Alone in a commit and with others.
+#[test]
+fn files_at_each_size_limit_come_back_as_they_were() {
+    const TEXT: usize = oak_core::MAX_TEXT_DIFF_BYTES;
+    const LARGE: usize = oak_core::LARGE_FILE_THRESHOLD as usize;
+    let fx = Fixture::new();
+    let mut files: Vec<(String, Vec<u8>)> = [0, 1, TEXT, TEXT + 1, LARGE - 1, LARGE, LARGE + 1]
+        .into_iter()
+        .map(|len| (format!("{len}.bin"), noise(len as u64, len)))
+        .collect();
+    // The same chunk over and over.
+    files.push(("zeros.bin".to_string(), vec![0; 3 * LARGE + 1]));
+    let check = |what: &str| {
+        for (name, content) in &files {
+            assert!(read(&fx.repo().join(name)) == *content, "{what}: {name}");
+        }
+        assert_eq!(fx.ok(&["status", "--porcelain"]).trim(), "", "{what}");
+    };
+    for (name, content) in &files {
+        fs::write(fx.repo().join(name), content).unwrap();
+    }
+    fx.ok(&["commit"]);
+    check("committed together");
+    let store = SqliteRepository::open(&fx.repo().join(".oak/oak.db")).unwrap();
+    for (name, content) in &files {
+        let (size, mut reader) = store.blob_reader(&hash_bytes(content)).unwrap().unwrap();
+        assert_eq!(size, content.len() as u64, "{name}");
+        let mut stored = Vec::new();
+        std::io::Read::read_to_end(&mut reader, &mut stored).unwrap();
+        assert!(stored == *content, "{name}");
+    }
+
+    // Each grows or shrinks over its limit, in a commit of its own.
+    fx.ok(&["switch", "-c", "resized"]);
+    for (name, content) in &files {
+        let path = fx.repo().join(name);
+        let mut resized = content.clone();
+        match resized.len() {
+            0 | TEXT | LARGE => resized.push(7),
+            len if len == LARGE - 1 => resized.push(7),
+            len => resized.truncate(len - 1),
+        }
+        fs::write(&path, &resized).unwrap();
+        fx.ok(&["commit"]);
+        fs::remove_file(&path).unwrap();
+        fx.ok(&["restore", "--force", name]);
+        assert!(read(&path) == resized, "{name} resized");
+    }
+    fx.ok(&["switch", "topic"]);
+    check("switched back");
+}

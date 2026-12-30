@@ -22,11 +22,13 @@
 //!   - File modes: regular, executable and symlink.
 //!
 //! What can't come across is reported, not guessed at: a commit whose parent
-//! isn't stored locally (a shallow clone) starts the git history there, and a
-//! blob that isn't stored locally (sparse or restricted) fails the export
-//! with the path that needs it.
+//! isn't stored locally (a shallow clone) starts the git history there, a file
+//! version nobody has any more (`oak forget`, retention) is left out of its
+//! commits, and any other blob that isn't stored locally (sparse or
+//! restricted) fails the export with the path that needs it.
 
 use crate::content::Content;
+use crate::git_index::git_command;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{BufWriter, Write};
@@ -179,7 +181,7 @@ fn export_decrypting(
     if !dest.join(".git").exists() {
         fs::create_dir_all(&dest)?;
         run_git(
-            Command::new("git")
+            git_command()
                 .arg("init")
                 .arg("--quiet")
                 .arg(format!("--initial-branch={git_branch}"))
@@ -200,7 +202,7 @@ fn export_decrypting(
         let result = stream_to_fast_import(&oak_repo, &history, &dest, &staging, false, &decrypt)
             .and_then(|()| restore_originals(&oak_repo, &history, &dest, &staging, &git_branch));
         let cleanup = run_git(
-            Command::new("git")
+            git_command()
                 .arg("-C")
                 .arg(&dest)
                 .args(["update-ref", "-d", &staging]),
@@ -223,7 +225,7 @@ fn export_decrypting(
         // Fill the new repository's index and working tree from the branch
         // HEAD already names (`--initial-branch`).
         run_git(
-            Command::new("git")
+            git_command()
                 .arg("-C")
                 .arg(&dest)
                 .args(["reset", "--hard", "--quiet"]),
@@ -242,7 +244,7 @@ fn export_decrypting(
 
 /// Refuse a branch name git can't hold, before anything is written.
 fn check_git_branch_name(name: &str) -> Result<()> {
-    let ok = Command::new("git")
+    let ok = git_command()
         .args(["check-ref-format", "--branch", name])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -465,7 +467,7 @@ fn restore_originals(
         ids.insert(&c.hash, id);
     }
     run_git(
-        Command::new("git").arg("-C").arg(dest).args([
+        git_command().arg("-C").arg(dest).args([
             "update-ref",
             &format!("refs/heads/{branch}"),
             &ids[head].to_string(),
@@ -483,7 +485,7 @@ fn stream_to_fast_import(
     force: bool,
     decrypt: &[String],
 ) -> Result<()> {
-    let mut cmd = Command::new("git");
+    let mut cmd = git_command();
     cmd.arg("-C")
         .arg(dest)
         .args(["fast-import", "--quiet", "--done"]);
@@ -535,6 +537,13 @@ fn write_stream(
     let mut commit_marks: HashMap<Hash, u64> = HashMap::new();
     let mut roots: HashMap<&Hash, &Hash> = HashMap::new();
     let mut left_out = BTreeSet::new();
+    let mut gone = super::known_loss::load_known_lost_blobs(repo);
+    for hash in gone.clone() {
+        if repo.has_blob(&Hash(hash.clone()))? {
+            gone.remove(&hash);
+        }
+    }
+    let mut gone_paths = BTreeSet::new();
 
     for commit in &history.order {
         let parents = history.parents(commit, &kept);
@@ -551,8 +560,8 @@ fn write_stream(
         // files of many.
         let (old, new) =
             oak_core::diff_tree_entries(base, Some(&commit.manifest_hash), &mut fetch)?;
-        let old = exported_files(repo, old, decrypt, &mut left_out)?;
-        let new = exported_files(repo, new, decrypt, &mut left_out)?;
+        let old = exported_files(repo, old, decrypt, &gone, &mut left_out, &mut gone_paths)?;
+        let new = exported_files(repo, new, decrypt, &gone, &mut left_out, &mut gone_paths)?;
         let git_parents: Vec<u64> = parents.iter().map(|p| commit_marks[*p]).collect();
         let mark = write_commit(
             repo,
@@ -579,16 +588,29 @@ fn write_stream(
             Vec::from_iter(left_out).join(", ")
         ));
     }
+    if !gone_paths.is_empty() {
+        const NAMED: usize = 20;
+        let more = gone_paths.len().saturating_sub(NAMED);
+        let named: Vec<String> = gone_paths.into_iter().take(NAMED).collect();
+        output::warning(&format!(
+            "Left out versions the server no longer stores (removed with `oak forget`, expired or lost) of: {}{}. The commits that had them are exported without the file",
+            named.join(", "),
+            if more > 0 { format!(" and {more} more") } else { String::new() },
+        ));
+    }
     Ok(())
 }
 
 /// The files a commit is exported with, of `entries` as stored: without its
-/// encrypted paths except those in `decrypt`, and without what git can't hold.
+/// encrypted paths except those in `decrypt`, without what git can't hold, and
+/// without the versions in `gone`, whose paths it adds to `gone_paths`.
 fn exported_files(
     repo: &dyn Repository,
     entries: Vec<ManifestEntry>,
     decrypt: &[String],
+    gone: &HashSet<String>,
     left_out: &mut BTreeSet<String>,
+    gone_paths: &mut BTreeSet<String>,
 ) -> Result<FileMap> {
     let codec = repo.codec()?;
     let mut entries = repo.decode_entries(entries)?;
@@ -598,6 +620,13 @@ fn exported_files(
         .filter(|e| match codec.as_ref().and_then(|c| c.covering(&e.path)) {
             Some(state) => decrypt.contains(&state.path),
             None => true,
+        })
+        .filter(|e| {
+            let keep = !gone.contains(e.blob_hash.as_str());
+            if !keep {
+                gone_paths.insert(e.path.clone());
+            }
+            keep
         })
         .map(|e| (e.path, (e.blob_hash, e.mode)))
         .collect())

@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use gix::ObjectId;
 use oak_core::{
@@ -9,6 +8,7 @@ use oak_core::{
 };
 use oak_core::{BulkImporter, Repository, SqliteRepository};
 
+use crate::git_index::git_command;
 use crate::output;
 
 /// Heuristic: does this string look like a git remote URL we should hand off
@@ -146,7 +146,7 @@ pub fn run(url: &str, dest: Option<PathBuf>, cwd: &Path) -> Result<()> {
 
         // 1. git clone
         output::info(&format!("Cloning git repository '{url}'..."));
-        let status = Command::new("git")
+        let status = git_command()
             .arg("clone")
             .arg("--no-checkout")
             // `--`: a URL starting with `-` must never be read as an option.
@@ -1865,7 +1865,7 @@ mod tests {
     use gix::objs::tree::EntryKind;
 
     fn git(dir: &Path, args: &[&str]) {
-        let status = Command::new("git")
+        let status = std::process::Command::new("git")
             .args([
                 "-c",
                 "user.name=Oak Test",

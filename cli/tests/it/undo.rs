@@ -11,12 +11,17 @@ use serde_json::Value;
 use tempfile::TempDir;
 
 fn oak(dir: &Path, args: &[&str]) -> Output {
+    oak_env(dir, args, &[])
+}
+
+fn oak_env(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_oak"))
         .args(args)
         .current_dir(dir)
         .env("USER", "undo-test")
         .env("OAK_NO_UPDATE_CHECK", "1")
         .env("OAK_REMOTE", "http://127.0.0.1:9")
+        .envs(env.iter().copied())
         .env_remove("OAK_API_KEY")
         .stdin(Stdio::null())
         .output()
@@ -321,4 +326,231 @@ async fn taking_a_side_can_be_undone_while_the_pull_is_paused() {
     assert_eq!(files(root), conflicted);
     let status = json(root, &["conflict", "status", "--json"]);
     assert!(status.to_string().contains("both.txt"), "{status}");
+}
+
+/// A file system that can't clone files, where a save is a real copy.
+fn oak_without_clones(dir: &Path, args: &[&str]) -> Output {
+    oak_env(dir, args, &[("OAK_TEST_NO_FILE_CLONES", "1")])
+}
+
+#[test]
+fn undo_leaves_a_file_too_large_to_save_where_it_is() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    ok(root, &["init"]);
+    fs::write(root.join("a.txt"), "a").unwrap();
+    ok(root, &["commit"]);
+    fs::write(root.join("a.txt"), "work").unwrap();
+    ok(root, &["undo", "--save"]);
+    fs::write(root.join("a.txt"), "more work").unwrap();
+    // Made since the save, so going back to it would remove it.
+    let large = root.join("large.bin");
+    let size = (100 << 20) + 1;
+    fs::File::create(&large).unwrap().set_len(size).unwrap();
+
+    let out = oak_without_clones(root, &["undo", "--json"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "work");
+    assert_eq!(fs::metadata(&large).unwrap().len(), size);
+    let undone: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(undone["left_alone"], serde_json::json!(["large.bin"]));
+    assert!(!undone["deleted"].to_string().contains("large.bin"));
+}
+
+#[test]
+fn a_file_left_out_of_one_save_is_in_the_next_when_it_can_be() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    ok(root, &["init"]);
+    fs::write(root.join("a.txt"), "a").unwrap();
+    ok(root, &["commit"]);
+    let grown = root.join("grown.bin");
+    fs::File::create(&grown)
+        .unwrap()
+        .set_len((100 << 20) + 1)
+        .unwrap();
+    let save = || {
+        let out = oak_without_clones(root, &["undo", "--save", "--json"]);
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["saved"].clone()
+    };
+    assert_eq!(save(), true);
+    // A hook doesn't pile up saves that leave out the same file.
+    assert_eq!(save(), false);
+
+    fs::write(&grown, "the only copy").unwrap();
+    let out = oak_without_clones(root, &["reset", "-f"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(!grown.exists());
+    ok(root, &["undo"]);
+    assert_eq!(fs::read_to_string(&grown).unwrap(), "the only copy");
+}
+
+#[test]
+fn undo_refuses_before_it_touches_anything_when_a_folder_is_now_an_ignored_file() {
+    let temp = dirty();
+    let root = temp.path();
+    ok(root, &["reset", "-f"]);
+    fs::write(root.join("new.txt"), "made since").unwrap();
+    // `new` was a folder in the save.
+    fs::write(root.join(".oakignore"), "*.log\nnew\n").unwrap();
+    fs::write(root.join("new"), "only copy").unwrap();
+    let error = refused(root, &["undo"]);
+    assert!(error.contains("'new' is in the way"), "{error}");
+}
+
+#[test]
+fn a_save_that_lost_a_file_is_refused_before_anything_changes() {
+    let temp = dirty();
+    let root = temp.path();
+    ok(root, &["reset", "-f"]);
+    for file in fs::read_dir(root.join(".oak/undo/files")).unwrap() {
+        fs::remove_file(file.unwrap().path()).unwrap();
+    }
+    let error = refused(root, &["undo"]);
+    assert!(error.contains("is missing its copy of"), "{error}");
+}
+
+#[test]
+fn a_tracked_file_that_is_ignored_now_comes_back_too() {
+    for committed_rule in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        ok(root, &["init"]);
+        for name in ["local.env", "same.env"] {
+            fs::write(root.join(name), "committed").unwrap();
+        }
+        ok(root, &["commit"]);
+        fs::write(root.join(".oakignore"), "*.env\n").unwrap();
+        if committed_rule {
+            ok(root, &["commit", ".oakignore"]);
+        }
+        fs::write(root.join("local.env"), "only copy").unwrap();
+        let work = files(root);
+
+        ok(root, &["reset", "-f"]);
+        assert_eq!(files(root)["local.env"], "committed");
+        let undone = json(root, &["undo", "--json"]);
+        assert_eq!(files(root), work, "rule committed: {committed_rule}");
+        assert!(!undone.to_string().contains("same.env"), "{undone}");
+    }
+}
+
+#[test]
+fn undo_goes_further_back_past_a_file_it_can_not_save() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let undo = |args: &[&str]| {
+        let out = oak_without_clones(root, args);
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stderr).unwrap()
+    };
+    ok(root, &["init"]);
+    fs::write(root.join("a.txt"), "zero").unwrap();
+    ok(root, &["commit"]);
+    for step in ["one", "two", "three"] {
+        undo(&["undo", "--save"]);
+        fs::write(root.join("a.txt"), step).unwrap();
+    }
+    let large = root.join("large.bin");
+    let size = (100 << 20) + 1;
+    fs::File::create(&large).unwrap().set_len(size).unwrap();
+    for step in ["two", "one", "zero"] {
+        undo(&["undo"]);
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), step);
+        assert!(large.exists());
+    }
+
+    // A discard that throws it away says, each time, that it is gone for good.
+    for _ in 0..2 {
+        fs::File::create(&large).unwrap().set_len(size).unwrap();
+        let said = undo(&["reset", "-f"]);
+        assert!(
+            said.contains("Not saved for `oak undo`: large.bin"),
+            "{said}"
+        );
+        assert!(!large.exists());
+    }
+}
+
+/// Killed at any point, a discard or an undo loses nothing: the commands the
+/// error recommends lead back to where `oak undo` works.
+#[cfg(unix)]
+#[test]
+fn a_command_killed_part_way_can_still_be_undone() {
+    /// `oak undo`, after what its refusal says to run first.
+    fn undo_to(root: &Path, save: &str) {
+        for _ in 0..3 {
+            let out = oak(root, &["undo", "--to", save, "--json"]);
+            if out.status.success() {
+                return;
+            }
+            let error: Value = serde_json::from_slice(&out.stdout).unwrap();
+            let next = &error["error"]["recommended_next_commands"][0];
+            let next: Vec<&str> = next.as_str().unwrap().split(' ').skip(1).collect();
+            ok(root, &next);
+        }
+        panic!("`oak undo --to {save}` still can't run");
+    }
+
+    for command in [
+        &["reset", "-f"][..],
+        &["switch", "-c", "other", "--clean"],
+        &["undo", "--to", "1"],
+        &["undo", "--to", "2"],
+    ] {
+        for point in ["materialize:before", "materialize:1", "materialize:after"] {
+            if (command, point) == (&["undo", "--to", "1"], "materialize:1") {
+                continue; // It writes only what the save holds.
+            }
+            let temp = dirty();
+            let root = temp.path();
+            let work = files(root);
+            let mut clean = None;
+            if command[0] == "undo" {
+                ok(root, &["switch", "-c", "other", "--clean"]);
+                clean = Some(files(root));
+                // Save 2 is what `oak undo` replaced.
+                if command[2] == "2" {
+                    ok(root, &["undo"]);
+                }
+            }
+            let out = oak_env(root, command, &[("OAK_TEST_CRASH_AT", point)]);
+            assert_eq!(out.status.code(), None, "{command:?} {point}: {out:?}");
+
+            undo_to(root, "1");
+            assert_eq!(files(root), work, "{command:?} {point}");
+            if let Some(clean) = clean {
+                undo_to(root, "2");
+                assert_eq!(files(root), clean, "{command:?} {point}");
+            }
+        }
+    }
+}
+
+/// What another program saves while an undo runs stays.
+#[cfg(unix)]
+#[test]
+fn undo_keeps_a_file_saved_while_it_runs() {
+    // One the undo takes from the save, and one from the commit.
+    for saved in ["edited.txt", "same.txt"] {
+        let temp = dirty();
+        let root = temp.path();
+        let mut expected = files(root);
+        ok(root, &["reset", "-f"]);
+        fs::write(root.join("same.txt"), "changed since\n").unwrap();
+        let path = root.join(saved);
+        let env = [
+            ("OAK_TEST_SAVE_AT", "materialize:before"),
+            ("OAK_TEST_SAVE_PATHS", path.to_str().unwrap()),
+        ];
+        let out = oak_env(root, &["undo", "--json"], &env);
+        assert!(out.status.success(), "{out:?}");
+        let said = String::from_utf8(out.stderr).unwrap();
+        assert!(said.contains(&format!("Kept '{saved}'")), "{said}");
+        let undone: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(!undone["restored"].to_string().contains(saved), "{undone}");
+        expected.insert(saved.to_string(), "saved late\n".to_string());
+        assert_eq!(files(root), expected);
+    }
 }

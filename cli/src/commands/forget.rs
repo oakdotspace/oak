@@ -59,9 +59,9 @@ struct ForgetJson {
     found: Found,
 }
 
-/// Trim a leading `./` and slashes the way people write paths.
+/// Trim a leading `./` and slashes the way people write paths. Spaces stay:
+/// without them the path is another file's.
 fn normalize(path: &str) -> String {
-    let path = path.trim();
     path.strip_prefix("./")
         .unwrap_or(path)
         .trim_matches('/')
@@ -168,7 +168,7 @@ fn confirmed(path: &str) -> Result<bool> {
     output::print_raw(&format!("Type {path} to erase it: "));
     let mut answer = String::new();
     std::io::stdin().read_line(&mut answer)?;
-    Ok(answer.trim() == path)
+    Ok(answer.trim_end_matches(['\r', '\n']) == path)
 }
 
 /// `oak forget PATH [--yes]`.
@@ -257,7 +257,8 @@ mod tests {
     fn paths_are_trimmed() {
         assert_eq!(normalize("./config/prod.env"), "config/prod.env");
         assert_eq!(normalize("/config/prod.env"), "config/prod.env");
-        assert_eq!(normalize(" / "), "");
+        assert_eq!(normalize("/"), "");
+        assert_eq!(normalize("notes.txt "), "notes.txt ");
     }
 
     #[test]
