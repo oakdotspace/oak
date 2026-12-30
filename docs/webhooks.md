@@ -85,14 +85,15 @@ X-Oak-Signature-256: sha256=5d61…
 |---|---|
 | `event` | The event name, from the table above. |
 | `owner`, `repo` | The repository. |
-| `branch` | The branch the event is about. For `merge` it's `main`, where the commit landed; the merged branch isn't named. |
+| `branch` | The branch the event is about. For `merge` it's `main`, where the commit landed. |
+| `source_branch` | On `merge`: the branch that landed, when the webhook's readers can see it. |
 | `commit` | The commit it's about; for `merge`, the new squash commit on `main`. |
 | `pusher` | Who did it. |
 | `timestamp` | When the delivery was sent (RFC 3339, UTC). |
 | `mark`, `move_id`, `move_kind`, `from_commit` | On `mark.moved`: the mark, the move, `create`, `forward` or `rollback`, and where it was before. |
 | `mark`, `result`, `headline` | On `mark.checked`: the mark, `passed` or `failed`, and the first line of the mark log the follower wrote. |
-| `description` | The start of the branch's description, up to 500 characters, when the branch has one. Not on `merge`, whose commit has it as its message. |
-| `url` | The branch's page. Left out when `branch` is `main`. |
+| `description` | The start of the branch's description, up to 500 characters, when the branch has one. For `merge`, it's the description the branch landed with. |
+| `url` | The branch's page. For `merge`, the page of the branch that landed. Left out when there is no such branch to show. |
 
 Fields that don't apply are left out rather than sent as `null`. `X-Oak-Delivery-Id` names the event: retries repeat it, and so do the repository's other webhooks. Use it to ignore duplicates.
 
