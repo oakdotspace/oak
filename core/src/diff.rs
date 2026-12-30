@@ -1062,4 +1062,102 @@ mod tests {
             assert_eq!(del_hunk.new_start, block * 20 + 14);
         }
     }
+
+    /// Apply a unified diff the way `patch` does with no fuzz: every line it
+    /// says was there must be there, at the line number it gives.
+    fn apply(old: &str, patch: &str, reverse: bool) -> String {
+        let old = split_lines_keep_newline(old);
+        let (mut out, mut at) = (String::new(), 0);
+        let mut patch = patch.split_terminator('\n').skip(3).peekable();
+        let (gone, new) = if reverse { ('+', '-') } else { ('-', '+') };
+        let mut left = (0, 0);
+        while let Some(line) = patch.next() {
+            if let Some(header) = line.strip_prefix("@@ -") {
+                assert_eq!(left, (0, 0), "a hunk is shorter than it says");
+                let (a, b) = header
+                    .strip_suffix(" @@")
+                    .unwrap()
+                    .split_once(" +")
+                    .unwrap();
+                let range = |text: &str| -> (usize, usize) {
+                    let (start, count) = text.split_once(',').unwrap();
+                    (start.parse().unwrap(), count.parse().unwrap())
+                };
+                let ((start, count), (new_start, new_count)) = match reverse {
+                    false => (range(a), range(b)),
+                    true => (range(b), range(a)),
+                };
+                // An empty range names the line before it.
+                let from = start - usize::from(count > 0);
+                out.extend(old[at..from].iter().copied());
+                at = from;
+                let written = split_lines_keep_newline(&out).len();
+                assert_eq!(written, new_start - usize::from(new_count > 0));
+                left = (count, new_count);
+                continue;
+            }
+            let mut content = line[1..].to_string();
+            if patch.next_if(|next| *next == NO_NEWLINE_MARKER).is_none() {
+                content.push('\n');
+            }
+            let kind = line.chars().next().unwrap();
+            if kind == ' ' || kind == gone {
+                assert_eq!(old[at], content);
+                at += 1;
+                left.0 -= 1;
+            }
+            if kind == ' ' || kind == new {
+                out.push_str(&content);
+                left.1 -= 1;
+            }
+        }
+        assert_eq!(left, (0, 0));
+        out.extend(old[at..].iter().copied());
+        out
+    }
+
+    /// A diff is only right if applying it to the old file gives the new one,
+    /// and backwards, byte for byte.
+    #[test]
+    fn applying_a_diff_gives_the_new_file_and_undoing_it_the_old() {
+        let mut rng = crate::tree::test_support::Rng(0xD1FF);
+        // Lines that look like the format, or like another line ending.
+        const LINES: [&str; 8] = ["a", "b", "", "-a", "+b", "@@ -1,1 +1,1 @@", "a\r", "x\ry"];
+        let mut changed = 0;
+        for _ in 0..5000 {
+            let mut old: Vec<&str> = Vec::new();
+            for _ in 0..rng.below(16) {
+                old.push(LINES[rng.below(8) as usize]);
+            }
+            let mut new = old.clone();
+            for _ in 0..rng.below(4) {
+                let at = rng.below(new.len() as u64 + 1) as usize;
+                if rng.below(2) == 0 && at < new.len() {
+                    new.remove(at);
+                } else {
+                    new.insert(at, LINES[rng.below(8) as usize]);
+                }
+            }
+            let mut text = |lines: &[&str]| {
+                let mut text = lines.join("\n");
+                if !lines.is_empty() && rng.below(3) != 0 {
+                    text.push('\n');
+                }
+                text
+            };
+            let (old, new) = (text(&old), text(&new));
+            let diff = FileDiff::new("f", &old, &new);
+            assert_eq!(diff.has_changes, old != new, "{old:?} {new:?}");
+            if old == new {
+                continue;
+            }
+            changed += 1;
+            for context in 0..4 {
+                let patch = diff.to_unified_with_sides(context, true, true);
+                assert_eq!(apply(&old, &patch, false), new, "{old:?}\n{patch}");
+                assert_eq!(apply(&new, &patch, true), old, "{new:?}\n{patch}");
+            }
+        }
+        assert!(changed > 3000);
+    }
 }

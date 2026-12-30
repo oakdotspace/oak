@@ -183,6 +183,27 @@ mod tests {
         assert_eq!(got, vec![(2, &b"two"[..]), (0, &b"zero"[..])]);
     }
 
+    /// A connection cut anywhere in the body, or one that runs on, must not
+    /// pass for a smaller push.
+    #[test]
+    fn a_body_cut_anywhere_is_refused() {
+        let read = |body: &[u8]| -> std::result::Result<usize, String> {
+            let (json, start) = split(body)?;
+            let push: PushRequest = serde_json::from_slice(json).map_err(|e| e.to_string())?;
+            let framed: FramedFiles = serde_json::from_slice(json).map_err(|e| e.to_string())?;
+            let files = place(&framed.framed, push.blobs.len(), start, body.len())?;
+            Ok(files.len())
+        };
+        let files = vec![(1, b"one".to_vec()), (0, Vec::new()), (2, vec![0; 9])];
+        let mut body = encode(&request(3), &files).unwrap();
+        assert_eq!(read(&body), Ok(3));
+        for cut in 0..body.len() {
+            assert!(read(&body[..cut]).is_err(), "cut at {cut}");
+        }
+        body.push(0);
+        assert!(read(&body).is_err());
+    }
+
     #[test]
     fn a_body_that_does_not_add_up_is_refused() {
         assert!(split(b"{}").is_err());

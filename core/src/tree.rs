@@ -605,22 +605,27 @@ fn validate_tree_path_conflicts(entries: &[ManifestEntry]) -> Result<()> {
         .collect();
     paths.sort();
 
-    for pair in paths.windows(2) {
-        let prev = &pair[0];
-        let next = &pair[1];
-        if prev == next {
-            return Err(OakError::InvalidPath(format!(
-                "cannot build tree with duplicate path {prev:?}"
-            )));
+    // What starts with a path follows it, but not always at once: `a-b` sorts
+    // between the file `a` and `a/c`. `open` holds the earlier paths that the
+    // next one starts with, each a start of the one after it.
+    let mut open: Vec<&str> = Vec::new();
+    for next in &paths {
+        while open.last().is_some_and(|prev| !next.starts_with(prev)) {
+            open.pop();
         }
-        if next
-            .strip_prefix(prev)
-            .is_some_and(|suffix| suffix.starts_with('/'))
-        {
-            return Err(OakError::InvalidPath(format!(
-                "cannot build tree with both file {prev:?} and child path {next:?}"
-            )));
+        for prev in &open {
+            if *prev == next {
+                return Err(OakError::InvalidPath(format!(
+                    "cannot build tree with duplicate path {prev:?}"
+                )));
+            }
+            if next.as_bytes()[prev.len()] == b'/' {
+                return Err(OakError::InvalidPath(format!(
+                    "cannot build tree with both file {prev:?} and child path {next:?}"
+                )));
+            }
         }
+        open.push(next);
     }
 
     Ok(())
@@ -1577,6 +1582,65 @@ mod tests {
             err.to_string().contains("both file"),
             "expected file/directory collision error, got {err}"
         );
+        // Names that sort between a file and what is under it don't hide it.
+        for between in ["src-gen/a", "src.rs", "src b"] {
+            let entries = vec![
+                entry("src/main.rs", "main"),
+                entry(between, "other"),
+                entry("src", "file"),
+            ];
+            let err = build_tree(&entries).expect_err(between);
+            assert!(err.to_string().contains("both file"), "{between}: {err}");
+        }
+    }
+
+    /// Whatever the names, a tree is built exactly when no file is also a
+    /// folder and no path is there twice, and it lists back what went in.
+    #[test]
+    fn build_tree_takes_a_file_list_or_refuses_it_like_a_plain_map() {
+        use super::test_support::{Rng, Store};
+        let mut rng = Rng(0x5EED);
+        // `-`, `.` and a space sort before `/`; the rest after it.
+        const NAMES: [&str; 7] = ["a", "a-", "a.b", "a b", "ab", "A", "\u{e9}"];
+        let (mut built_some, mut refused_some) = (0, 0);
+        for round in 0..4000 {
+            let entries: Vec<ManifestEntry> = (0..rng.below(7))
+                .map(|_| {
+                    let parts: Vec<&str> = (0..1 + rng.below(3))
+                        .map(|_| NAMES[rng.below(NAMES.len() as u64) as usize])
+                        .collect();
+                    entry(&parts.join("/"), &rng.below(3).to_string())
+                })
+                .collect();
+            let paths: std::collections::BTreeSet<&str> =
+                entries.iter().map(|e| e.path.as_str()).collect();
+            let clash = paths.len() != entries.len()
+                || paths.iter().any(|path| {
+                    path.match_indices('/')
+                        .any(|(at, _)| paths.contains(&path[..at]))
+                });
+            match build_tree(&entries) {
+                Err(_) => {
+                    assert!(clash, "round {round}: refused {paths:?}");
+                    refused_some += 1;
+                }
+                Ok(built) => {
+                    assert!(!clash, "round {round}: built {paths:?}");
+                    let mut store = Store::default();
+                    let root = built.root_hash.clone();
+                    store.add_trees(built.trees);
+                    let flat = flatten_tree(&root, &mut |h: &Hash| store.fetch(h)).unwrap();
+                    let key = |e: &ManifestEntry| (e.path.clone(), e.blob_hash.to_string());
+                    let mut got: Vec<_> = flat.iter().map(key).collect();
+                    let mut want: Vec<_> = entries.iter().map(key).collect();
+                    got.sort();
+                    want.sort();
+                    assert_eq!(got, want, "round {round}");
+                    built_some += 1;
+                }
+            }
+        }
+        assert!(built_some > 500 && refused_some > 500);
     }
 
     #[test]

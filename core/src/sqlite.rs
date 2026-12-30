@@ -2781,7 +2781,10 @@ impl Repository for SqliteRepository {
         };
         let size = size as u64;
         if codec == CODEC_CHUNKS {
-            return Ok(Some((size, Box::new(self.chunked_blob_reader(hash)?))));
+            return Ok(Some((
+                size,
+                Box::new(self.chunked_blob_reader(hash, size)?),
+            )));
         }
         if size >= crate::LARGE_FILE_THRESHOLD {
             // Stored whole by a version before 0.141.
@@ -2879,7 +2882,10 @@ impl Repository for SqliteRepository {
                     .try_for_each(|(idx, source)| -> Result<()> {
                         let charge = source_charge(&source);
                         budget_ref.acquire(charge);
-                        let row = EncodedRow::read(source, self)?;
+                        // A failed read gives its share back, or the workers
+                        // waiting for it would keep the batch from ending.
+                        let row = EncodedRow::read(source, self)
+                            .inspect_err(|_| budget_ref.release(charge))?;
                         sender.send((idx, row, charge)).map_err(|_| {
                             OakError::Database("blob batch insert aborted".to_string())
                         })
@@ -2960,7 +2966,10 @@ impl Repository for SqliteRepository {
             None => Ok(None),
             Some((_, size, CODEC_CHUNKS)) => {
                 let mut content = Vec::with_capacity(size as usize);
-                std::io::Read::read_to_end(&mut self.chunked_blob_reader(hash)?, &mut content)?;
+                std::io::Read::read_to_end(
+                    &mut self.chunked_blob_reader(hash, size as u64)?,
+                    &mut content,
+                )?;
                 Ok(Some(Blob {
                     hash: hash.clone(),
                     content,
@@ -6270,6 +6279,80 @@ mod tests {
         );
     }
 
+    /// Large files that can't be read fail the batch. One used to keep its
+    /// share of the memory budget, and the files waiting for that share
+    /// waited forever.
+    #[test]
+    fn a_batch_with_unreadable_large_files_fails_instead_of_hanging() {
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let repo = SqliteRepository::in_memory().unwrap();
+            for _ in 0..20 {
+                let source = || {
+                    BlobSource::from_reader(BLOB_BATCH_BUDGET_BYTES as u64, || {
+                        // Long enough that other workers are waiting by now.
+                        std::hint::black_box(hash_bytes(&vec![0; 1 << 20]));
+                        Err(std::io::Error::other("the file went away").into())
+                    })
+                };
+                let result = repo.put_blob_sources((0..32).map(|_| source()).collect());
+                let _ = done.send(result.map_err(|e| e.to_string()));
+            }
+        });
+        for _ in 0..20 {
+            let result = finished
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("the batch hangs");
+            assert!(result.unwrap_err().contains("went away"));
+        }
+    }
+
+    /// A read that fails midway through a large file is an error, and what
+    /// was read so far is not taken for the file.
+    #[test]
+    fn a_large_file_that_stops_midway_is_not_stored() {
+        struct Stops(usize);
+        impl std::io::Read for Stops {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.0 == 0 {
+                    return Err(std::io::Error::other("the disk went away"));
+                }
+                // Short reads, as from a network drive.
+                let n = buf.len().min(self.0).min(70_001);
+                for (i, byte) in buf[..n].iter_mut().enumerate() {
+                    *byte = ((self.0 - i) * 31 % 251) as u8;
+                }
+                self.0 -= n;
+                Ok(n)
+            }
+        }
+        let repo = SqliteRepository::in_memory().unwrap();
+        let threshold = crate::LARGE_FILE_THRESHOLD as usize;
+        for len in [100, threshold, threshold * 3] {
+            let error = repo.put_blob_reader(&mut Stops(len)).unwrap_err();
+            assert!(error.to_string().contains("disk went away"), "{error}");
+            let conn = repo.conn.lock().unwrap();
+            for table in ["blobs", "blob_chunks"] {
+                let rows: i64 = conn
+                    .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(rows, 0, "{table} after {len} bytes");
+            }
+        }
+        // The next try, with the same bytes and then an end, reads back.
+        let mut whole = Vec::new();
+        let len = threshold * 3;
+        std::io::Read::read_to_end(
+            &mut std::io::Read::take(Stops(len + 1), len as u64),
+            &mut whole,
+        )
+        .unwrap();
+        let mut source = std::io::Read::take(Stops(len + 1), len as u64);
+        let hash = repo.put_blob_reader(&mut source).unwrap();
+        assert_eq!(hash, hash_bytes(&whole));
+        assert!(repo.get_blob(&hash).unwrap().unwrap().content == whole);
+    }
+
     #[test]
     fn test_blob_binary_content() {
         let repo = SqliteRepository::in_memory().unwrap();
@@ -6709,6 +6792,122 @@ mod tests {
             .stored_blob_reader(&crate::hash_bytes(b"absent"))
             .unwrap()
             .is_none());
+    }
+
+    /// A large file with a lost or damaged piece is an error, never a shorter
+    /// or emptier file: what is read is what a checkout writes.
+    #[test]
+    fn a_large_file_with_a_damaged_piece_is_refused_not_cut_short() {
+        let repo = SqliteRepository::in_memory().unwrap();
+        let mut content = vec![0u8; crate::LARGE_FILE_THRESHOLD as usize + 1];
+        blake3::Hasher::new().finalize_xof().fill(&mut content);
+        let hash = repo.put_blob(content.clone()).unwrap();
+        let chunks = repo.get_blob_chunks(&hash).unwrap().unwrap();
+        assert!(chunks.len() > 2);
+        let last = &chunks[chunks.len() - 1].hash;
+        for damage in [
+            format!("DELETE FROM chunks WHERE hash = '{last}'"),
+            format!("UPDATE chunks SET content = X'00', codec = 0 WHERE hash = '{last}'"),
+            format!("DELETE FROM blob_chunks WHERE chunk_hash = '{last}'"),
+            "DELETE FROM blob_chunks".to_string(),
+        ] {
+            let run = |sql: &str| {
+                let conn = repo.conn.lock().unwrap();
+                conn.execute_batch(sql).unwrap();
+            };
+            run(&format!(
+                "PRAGMA foreign_keys = OFF; SAVEPOINT whole; {damage}"
+            ));
+            assert!(repo.get_blob(&hash).is_err(), "{damage}");
+            let read = repo.blob_reader(&hash).and_then(|reader| {
+                let (_, mut reader) = reader.unwrap();
+                Ok(std::io::copy(&mut reader, &mut std::io::sink())?)
+            });
+            assert!(read.is_err(), "{damage}");
+            run("ROLLBACK TO whole; RELEASE whole");
+        }
+        assert!(repo.get_blob(&hash).unwrap().unwrap().content == content);
+
+        // Nor is one recorded from pieces that leave a gap, don't add up, or
+        // aren't here.
+        let other = hash_bytes(b"another file");
+        let size = content.len() as u64;
+        let mut absent = chunks.clone();
+        absent[1].hash = hash_bytes(b"never stored");
+        for (size, chunks) in [
+            (size, &chunks[1..]),
+            (size, &chunks[..chunks.len() - 1]),
+            (size + 1, &chunks[..]),
+            (size, &absent[..]),
+        ] {
+            assert!(repo.store_chunked_blob(&other, size, chunks).is_err());
+            assert!(!repo.has_blob(&other).unwrap());
+        }
+    }
+
+    /// A commit stopped at any of its writes leaves the branch, the head and
+    /// the history as they were.
+    #[test]
+    fn a_commit_that_stops_partway_changes_nothing() {
+        let repo = SqliteRepository::in_memory().unwrap();
+        let blob = repo.put_blob(b"one".to_vec()).unwrap();
+        let commit = |path: &str, parent: Option<Hash>| {
+            repo.put_commit_and_advance_refs(
+                "main".to_string(),
+                parent,
+                None,
+                vec![ManifestEntry {
+                    path: path.to_string(),
+                    blob_hash: blob.clone(),
+                    mode: FileMode::Regular,
+                }],
+                "tester".to_string(),
+                None,
+                chrono::Utc::now(),
+                vec![FileChange {
+                    path: path.to_string(),
+                    change_type: ChangeType::Added,
+                    old_blob_hash: None,
+                    new_blob_hash: Some(blob.clone()),
+                    old_path: None,
+                    old_mode: None,
+                    new_mode: Some(FileMode::Regular),
+                }],
+            )
+        };
+        let first = commit("a", None).unwrap();
+        let run = |sql: &str| repo.conn.lock().unwrap().execute_batch(sql).unwrap();
+        let state = || {
+            let conn = repo.conn.lock().unwrap();
+            ["trees", "commits", "commit_files"].map(|table| {
+                conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap()
+            })
+        };
+        let before = state();
+        for table in [
+            "trees",
+            "commits",
+            "commit_files",
+            "branch_heads",
+            "metadata",
+        ] {
+            run(&format!(
+                "CREATE TEMP TRIGGER stop BEFORE INSERT ON {table}
+                 BEGIN SELECT RAISE(ABORT, 'disk full'); END"
+            ));
+            let error = commit("b/c", Some(first.clone())).unwrap_err();
+            assert!(error.to_string().contains("disk full"), "{table}: {error}");
+            run("DROP TRIGGER stop");
+            assert_eq!(state(), before, "{table}");
+            assert_eq!(repo.get_branch_head("main").unwrap(), Some(first.clone()));
+            let head = repo.get_metadata(MetadataKey::Head).unwrap();
+            assert_eq!(head.as_deref(), Some(first.as_str()), "{table}");
+        }
+        let second = commit("b/c", Some(first)).unwrap();
+        assert_eq!(repo.get_branch_head("main").unwrap(), Some(second));
     }
 
     #[test]

@@ -149,6 +149,19 @@ pub(super) fn write_mapping(conn: &Connection, blob: &Hash, chunks: &[ChunkInfo]
     Ok(())
 }
 
+/// Whether `chunks` make up all `size` bytes of a file, in order.
+fn check_mapping(blob: &Hash, size: u64, chunks: &[ChunkInfo]) -> Result<()> {
+    let end = chunks.iter().try_fold(0, |end, chunk| {
+        (chunk.offset == end).then(|| end + u64::from(chunk.length))
+    });
+    if end != Some(size) {
+        return Err(OakError::Database(format!(
+            "the chunks of blob {blob} do not make up its {size} bytes"
+        )));
+    }
+    Ok(())
+}
+
 /// Record a file whose chunks are all stored. Call it in a transaction: the
 /// `blobs` row is what says the file is here. A file already stored whole
 /// keeps its row.
@@ -158,20 +171,14 @@ pub(super) fn insert_chunked_blob(
     size: u64,
     chunks: &[ChunkInfo],
 ) -> Result<()> {
-    let mut end = 0;
+    check_mapping(blob, size, chunks)?;
     for chunk in chunks {
-        if chunk.offset != end || !has_chunk_row(conn, &chunk.hash)? {
+        if !has_chunk_row(conn, &chunk.hash)? {
             return Err(OakError::Database(format!(
                 "chunk {} of blob {blob} is not stored",
                 chunk.hash
             )));
         }
-        end += u64::from(chunk.length);
-    }
-    if end != size {
-        return Err(OakError::Database(format!(
-            "blob {blob} is {size} bytes, but its chunks hold {end}"
-        )));
     }
     write_mapping(conn, blob, chunks)?;
     conn.prepare_cached(
@@ -305,9 +312,14 @@ impl SqliteRepository {
         tx.commit()
     }
 
-    /// A reader over a file stored as chunks.
-    pub(super) fn chunked_blob_reader(&self, blob: &Hash) -> Result<impl Read + Send + '_> {
+    /// A reader over a file of `size` bytes stored as chunks.
+    pub(super) fn chunked_blob_reader(
+        &self,
+        blob: &Hash,
+        size: u64,
+    ) -> Result<impl Read + Send + '_> {
         let chunks = read_mapping(&self.conn.lock().unwrap(), blob)?;
+        check_mapping(blob, size, &chunks)?;
         Ok(ChunkReader::new(chunks, |hash| self.get_chunk(hash)))
     }
 }

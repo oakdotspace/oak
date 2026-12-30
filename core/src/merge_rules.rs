@@ -242,9 +242,9 @@ mod tests {
             ("a\nc\n", "a\nB2\nc\n"),
             ("a\nb\nmine\nc\n", "a\nB2\nc\n"),
         ] {
-            if let TextMerge::Conflicted(_) = three_way_merge_text("a\nb\nc\n", branch, parent) {
-                assert_eq!(keep_both_sides("a\nb\nc\n", branch, parent), None);
-            }
+            let merged = three_way_merge_text("a\nb\nc\n", branch, parent);
+            assert!(matches!(merged, TextMerge::Conflicted(_)), "{branch:?}");
+            assert_eq!(keep_both_sides("a\nb\nc\n", branch, parent), None);
         }
         // One place to keep both at, and one to decide.
         assert_eq!(
@@ -296,6 +296,37 @@ mod tests {
         let block = "<<<<<<< ours\nx\n||||||| original\n=======\ny\n>>>>>>> theirs\n";
         let merged = keep_both_sides("a\n", &format!("a\n{block}"), "a\n==============\ntheirs\n");
         assert_eq!(merged, Some(format!("a\n{block}==============\ntheirs\n")));
+    }
+
+    /// Keeping both sides never brings back a line one side took out, drops
+    /// one it added, or changes the order either side had.
+    #[test]
+    fn what_a_side_removed_stays_removed() {
+        use crate::merge::test_support::{assert_merged, edit, lines, text};
+        let mut rng = crate::tree::test_support::Rng(0x70_1D);
+        let (mut kept, mut refused) = (0, 0);
+        for round in 0..20_000 {
+            let base = lines(&mut rng);
+            let ours = edit(&mut rng, &base, "ours");
+            let theirs = edit(&mut rng, &base, "theirs");
+            let (b, o, t) = (
+                text(&mut rng, &base),
+                text(&mut rng, &ours),
+                text(&mut rng, &theirs),
+            );
+            if let TextMerge::Clean(_) = three_way_merge_text(&b, &o, &t) {
+                continue;
+            }
+            match keep_both_sides(&b, &o, &t) {
+                Some(merged) => {
+                    let why = format!("round {round}: {b:?} {o:?} {t:?}");
+                    assert_merged(&merged, &base, [&ours, &theirs], &why);
+                    kept += 1;
+                }
+                None => refused += 1,
+            }
+        }
+        assert!(kept > 500 && refused > 500, "{kept} {refused}");
     }
 
     /// When both sides only add, nothing conflicts and every line of either

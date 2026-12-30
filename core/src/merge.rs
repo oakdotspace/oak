@@ -658,12 +658,124 @@ fn whole_file_conflict(base: &str, branch: &str, parent: &str) -> String {
     out
 }
 
+/// Files whose every line is its own, for checking line merges against what
+/// each side did.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use crate::tree::test_support::Rng;
+
+    pub(crate) fn lines(rng: &mut Rng) -> Vec<String> {
+        (0..rng.below(9)).map(|i| format!("base {i}")).collect()
+    }
+
+    /// `base` with lines taken out and new ones, named after `side`, put in.
+    pub(crate) fn edit(rng: &mut Rng, base: &[String], side: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for at in 0..=base.len() {
+            if rng.below(6) == 0 {
+                out.extend((0..1 + rng.below(2)).map(|i| format!("{side} {at}.{i}")));
+            }
+            if at < base.len() && rng.below(7) != 0 {
+                out.push(base[at].clone());
+            }
+        }
+        out
+    }
+
+    pub(crate) fn text(rng: &mut Rng, lines: &[String]) -> String {
+        let mut text = lines.join("\n");
+        if !lines.is_empty() && rng.below(4) != 0 {
+            text.push('\n');
+        }
+        text
+    }
+
+    /// `merged` holds each line a side added and each base line both kept,
+    /// once, in both sides' order, and nothing else.
+    pub(crate) fn assert_merged(merged: &str, base: &[String], sides: [&[String]; 2], why: &str) {
+        let has = |lines: &[String], line: &str| lines.iter().any(|l| l == line);
+        let merged: Vec<&str> = merged.lines().collect();
+        for (side, other) in [(sides[0], sides[1]), (sides[1], sides[0])] {
+            let expected: Vec<&str> = side
+                .iter()
+                .map(String::as_str)
+                .filter(|line| !has(base, line) || has(other, line))
+                .collect();
+            let found: Vec<&str> = merged
+                .iter()
+                .copied()
+                .filter(|line| has(side, line))
+                .collect();
+            assert_eq!(found, expected, "{why}");
+        }
+        for line in merged {
+            assert!(has(sides[0], line) || has(sides[1], line), "{line}: {why}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{hash_string, FileMode};
 
     // --- line-level text merge ---
+
+    /// A clean merge has what both sides did and nothing more; a conflict
+    /// shows every line either side added, and which side is which changes
+    /// neither the answer nor the text.
+    #[test]
+    fn text_merge_keeps_what_each_side_did() {
+        use crate::tree::test_support::Rng;
+        let mut rng = Rng(0x0A4B);
+        let (mut clean, mut conflicted) = (0, 0);
+        for round in 0..20_000 {
+            let lines = test_support::lines(&mut rng);
+            let ours = test_support::edit(&mut rng, &lines, "ours");
+            let theirs = test_support::edit(&mut rng, &lines, "theirs");
+            let base = test_support::text(&mut rng, &lines);
+            let branch = test_support::text(&mut rng, &ours);
+            let parent = test_support::text(&mut rng, &theirs);
+            let why = format!("round {round}: {base:?} {branch:?} {parent:?}");
+
+            let merge = |a: &str, b: &str, c: &str| match three_way_merge_text(a, b, c) {
+                TextMerge::Clean(text) => Ok(text),
+                TextMerge::Conflicted(text) => Err(text),
+            };
+            assert_eq!(
+                merge(&base, &branch, &base).as_deref(),
+                Ok(&*branch),
+                "{why}"
+            );
+            assert_eq!(
+                merge(&base, &base, &parent).as_deref(),
+                Ok(&*parent),
+                "{why}"
+            );
+            assert_eq!(
+                merge(&base, &branch, &branch).as_deref(),
+                Ok(&*branch),
+                "{why}"
+            );
+
+            let other_way = merge(&base, &parent, &branch);
+            match merge(&base, &branch, &parent) {
+                Ok(merged) => {
+                    clean += 1;
+                    test_support::assert_merged(&merged, &lines, [&ours, &theirs], &why);
+                    assert_eq!(other_way.as_ref(), Ok(&merged), "{why}");
+                }
+                Err(merged) => {
+                    conflicted += 1;
+                    assert!(other_way.is_err(), "{why}");
+                    for line in ours.iter().chain(&theirs).filter(|l| !lines.contains(l)) {
+                        assert_eq!(merged.lines().filter(|l| l == line).count(), 1, "{why}");
+                    }
+                }
+            }
+        }
+        assert!(clean > 1000 && conflicted > 1000, "{clean} {conflicted}");
+    }
 
     /// `lines` one-letter lines that follow no pattern.
     fn noise(mut seed: u64, lines: usize) -> String {

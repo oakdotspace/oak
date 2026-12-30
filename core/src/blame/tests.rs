@@ -272,6 +272,67 @@ fn a_squash_merge_keeps_its_lines_and_a_pull_merge_does_not() {
     );
 }
 
+/// Branches that pull `main` over and over: whatever way a line came, it
+/// belongs to the commit that wrote it.
+#[test]
+fn lines_keep_their_commit_through_any_number_of_merges() {
+    use crate::TextMerge;
+    let mut random = Random(11);
+    let mut merges = 0;
+    for round in 0..150 {
+        let mut r = Repo::new();
+        let first = "0 0\n0 1\n0 2\n0 3\n0 4\n0 5\n";
+        let mut commits = vec![r.commit("main", [None, None], None, &[("d/f", first)], vec![])];
+        // Where `main` and the branch are, and the last text both had.
+        let mut heads = [(0, first.to_string()), (0, first.to_string())];
+        let mut base = first.to_string();
+        for _ in 0..12 {
+            let number = commits.len();
+            let side = random.below(3) as usize;
+            let (text, parents) = if side < 2 {
+                let mut lines: Vec<String> = heads[side].1.lines().map(str::to_string).collect();
+                for i in 0..1 + random.below(2) {
+                    let at = random.below(lines.len() as u64 + 1) as usize;
+                    if random.below(3) == 0 && at < lines.len() {
+                        lines.remove(at);
+                    }
+                    let at = at.min(lines.len());
+                    lines.insert(at, format!("{number} {i}"));
+                }
+                (lines.join("\n") + "\n", [Some(heads[side].0), None])
+            } else {
+                let merged = crate::three_way_merge_text(&base, &heads[1].1, &heads[0].1);
+                let TextMerge::Clean(text) = merged else {
+                    continue;
+                };
+                merges += 1;
+                base = heads[0].1.clone();
+                (text, [Some(heads[1].0), Some(heads[0].0)])
+            };
+            let parents = parents.map(|p| p.map(|p: usize| commits[p].clone()));
+            let on_main = side == 0;
+            let commit = r.commit(
+                if on_main { "main" } else { "work" },
+                [parents[0].as_ref(), parents[1].as_ref()],
+                on_main.then_some("landed"),
+                &[("d/f", &text)],
+                vec![],
+            );
+            commits.push(commit);
+            heads[usize::from(!on_main)] = (number, text);
+        }
+        for (head, text) in &heads {
+            let wrote: Vec<&Commit> = text
+                .lines()
+                .map(|line| &commits[line.split(' ').next().unwrap().parse::<usize>().unwrap()])
+                .collect();
+            let blame = r.blame(&commits[*head], "d/f", text);
+            assert_eq!(blame, by(&wrote), "round {round}:\n{text}");
+        }
+    }
+    assert!(merges > 200, "{merges}");
+}
+
 #[test]
 fn renames_are_followed_from_records_and_from_content() {
     for recorded in [true, false] {
