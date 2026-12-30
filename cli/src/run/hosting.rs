@@ -338,7 +338,32 @@ pub(crate) fn mark(cwd: &Path, rt: &Runtime, args: MarkArgs) -> oak_core::Result
                     body,
                     url,
                     move_id,
-                    progress: None,
+                    ..Default::default()
+                },
+                json,
+            ))
+        }
+        MarkCommands::Note {
+            mark: m,
+            text,
+            commit,
+            url,
+        } => {
+            use commands::mark_log;
+            let body = if text == "-" {
+                mark_log::read_body(None, Some(std::path::Path::new("-")))?
+            } else {
+                text
+            };
+            rt.block_on(mark_log::write(
+                target,
+                mark_log::LogArgs {
+                    commit: commit.unwrap_or_default(),
+                    mark: m,
+                    body,
+                    url,
+                    note: true,
+                    ..Default::default()
                 },
                 json,
             ))

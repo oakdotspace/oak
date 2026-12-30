@@ -73,6 +73,8 @@ pub struct MarkWire {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub behind: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_out: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_move_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub followers: Vec<String>,
@@ -214,8 +216,19 @@ fn short8(hash: &str) -> &str {
 }
 
 fn behind_text(m: &MarkWire) -> String {
+    let words = |text: String| match m.paused {
+        true => format!("{text}, paused"),
+        false => text,
+    };
+    // Only the commits that touch its paths, which is what it's waiting for.
+    match (m.not_out, m.behind) {
+        (Some(_), Some(0)) => return words("at main".to_string()),
+        (Some(0), _) => return words("up to date".to_string()),
+        (Some(n), _) => return words(format!("{n} behind")),
+        (None, _) => {}
+    }
     let mut text = match m.behind {
-        Some(0) => "at head".to_string(),
+        Some(0) => "at main".to_string(),
         Some(n) => format!("{n} behind"),
         None => "far behind".to_string(),
     };
@@ -225,10 +238,7 @@ fn behind_text(m: &MarkWire) -> String {
         Some(true) => text.push_str(", its paths changed"),
         _ => {}
     }
-    if m.paused {
-        text.push_str(", paused");
-    }
-    text
+    words(text)
 }
 
 fn parse<T: for<'de> Deserialize<'de>>(value: Value, what: &str) -> Result<T> {
@@ -351,11 +361,14 @@ pub async fn show(target: RepoTarget, mark: &str, json: bool) -> Result<()> {
     }
     if let Ok(mv) = serde_json::from_value::<MoveWire>(value["current_move"].clone()) {
         output::print_line(&format!(
-            "Last move: #{} {} by {} at {}{}",
-            mv.id,
-            mv.kind,
+            "{} by {}, {}{}",
+            match mv.kind.as_str() {
+                "create" => "Created",
+                "rollback" => "Moved back",
+                _ => "Moved",
+            },
             mv.mover,
-            mv.created_at,
+            super::mark_log::local_time(&mv.created_at),
             if mv.note.is_empty() {
                 String::new()
             } else {
@@ -424,15 +437,14 @@ fn report_move(target: &RepoTarget, value: Value, action: &str, json: bool) -> R
     }
     let verb = match mv.kind.as_str() {
         "create" => "Created",
-        "rollback" => "Rolled back",
+        "rollback" => "Moved back",
         _ => "Moved",
     };
     let prep = if mv.kind == "create" { "at" } else { "to" };
     output::success(&format!(
-        "{verb} {} {prep} {} (move #{}, {})",
+        "{verb} {} {prep} {} ({})",
         m.name,
         short(&mv.to),
-        mv.id,
         behind_text(&m)
     ));
     Ok(())
@@ -648,7 +660,7 @@ pub async fn delete(target: RepoTarget, mark: &str, json: bool) -> Result<()> {
     Ok(())
 }
 
-/// `oak mark log MARK`.
+/// `oak mark moves MARK`, kept for scripts; `oak mark log` shows more.
 pub async fn moves(target: RepoTarget, mark: &str, limit: u32, json: bool) -> Result<()> {
     let url = format!(
         "{}?limit={}",
@@ -1373,6 +1385,7 @@ async fn handle_change(
         url: None,
         move_id,
         progress: Some(live.with(|p| p.wire(progress))),
+        note: false,
     };
     if let Err(e) = post_log(
         f.target,
@@ -1584,6 +1597,7 @@ async fn handle_move(
         url: None,
         move_id: Some(mv.id),
         progress: Some(live.with(|p| p.wire(progress))),
+        note: false,
     };
     if let Err(e) = post_log(
         target,

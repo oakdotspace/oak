@@ -34,8 +34,7 @@ A mark is a named pointer on `main` per deployable/release (`server-prod`, `cli`
 ```bash
 oak mark list --json                  # mark, commit, behind count
 oak mark show server-prod --json
-oak mark log server-prod -n 20 --json # check/deploy logs
-oak mark moves server-prod --json     # move history with logs
+oak mark log server-prod -n 20 --json # what happened: moves, checks, deploys, notes
 ```
 
 **Agent norm:** never move, pause, resume, or roll back a deploy/release mark unless explicitly asked.

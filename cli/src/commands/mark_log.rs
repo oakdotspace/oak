@@ -1,10 +1,10 @@
-//! `oak mark log`: a mark's logs. A mark log is what was done with a mark at
-//! one commit (its follower checked it, deployed it, or someone says
-//! something about it), as free text whose first line is the headline. One
-//! per mark and commit; the next one there replaces it.
+//! `oak mark log`: what happened to a mark, newest first (its moves, checks,
+//! deploys, pauses and notes), as the server puts it together; and what was
+//! written at one commit, in full. `oak mark note` adds a note.
 //!
 //! `oak mark follow` writes its "checking", "passed", "deploying", "live" and
-//! "failed" logs through the same code.
+//! "failed" entries through the same code. Each is free text whose first line
+//! is the headline. A run's entry changes while it runs and is kept after.
 
 use std::path::Path;
 use std::time::Duration;
@@ -32,6 +32,19 @@ pub struct LogArgs {
     /// A follower's run as data (`oak mark follow`): its kind, state and
     /// steps. See `mark_live`.
     pub progress: Option<Value>,
+    /// Something said about the mark (`oak mark note`), whatever its words.
+    pub note: bool,
+}
+
+/// A server time in this machine's timezone, to the minute.
+pub fn local_time(at: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(at)
+        .map(|t| {
+            t.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|_| at.to_string())
 }
 
 fn mark_url(target: &RepoTarget, mark: &str) -> String {
@@ -73,6 +86,9 @@ pub async fn post_log_with_timeout(
     if let Some(p) = &args.progress {
         body["progress"] = p.clone();
     }
+    if args.note {
+        body["kind"] = json!("note");
+    }
     send(
         target,
         target
@@ -104,8 +120,8 @@ async fn mark_commit(target: &RepoTarget, mark: &str) -> Result<String> {
         .ok_or_else(|| OakError::Server(format!("{mark} points at a commit you can't see")))
 }
 
-/// `oak mark log MARK [COMMIT] --body TEXT`: write the mark's log at COMMIT
-/// (the mark's commit by default).
+/// `oak mark note MARK TEXT` and `oak mark log MARK [COMMIT] --body TEXT`:
+/// write to the mark's log about COMMIT (the mark's commit by default).
 pub async fn write(target: RepoTarget, mut args: LogArgs, json: bool) -> Result<()> {
     if args.commit.trim().is_empty() {
         args.commit = mark_commit(&target, &args.mark).await?;
@@ -124,7 +140,8 @@ pub async fn write(target: RepoTarget, mut args: LogArgs, json: bool) -> Result<
         }));
     }
     output::success(&format!(
-        "Logged on {} at {}: {}",
+        "{} {} at {}: {}",
+        if args.note { "Noted on" } else { "Logged on" },
         args.mark,
         short(value["commit"].as_str().unwrap_or(&args.commit)),
         value["headline"].as_str().unwrap_or("")
@@ -132,82 +149,146 @@ pub async fn write(target: RepoTarget, mut args: LogArgs, json: bool) -> Result<
     Ok(())
 }
 
-/// The mark's logs: newest first, or the one at `commit`.
-async fn fetch(
-    target: &RepoTarget,
-    mark: &str,
-    commit: Option<&str>,
-    limit: u32,
-) -> Result<Vec<Value>> {
-    let query = match commit {
-        Some(c) => format!("commit={}", oak_core::urlencoding::encode(c)),
-        None => format!("limit={}", limit.clamp(1, 200)),
-    };
-    let url = format!("{}/logs?{query}", mark_url(target, mark));
-    let value = send(
+/// `GET marks/:mark/{tail}`.
+async fn get(target: &RepoTarget, mark: &str, tail: &str) -> Result<Value> {
+    send(
         target,
-        target.request(reqwest::Method::GET, url, REQUEST_TIMEOUT),
+        target.request(
+            reqwest::Method::GET,
+            format!("{}/{tail}", mark_url(target, mark)),
+            REQUEST_TIMEOUT,
+        ),
     )
-    .await?;
-    Ok(value["logs"].as_array().cloned().unwrap_or_default())
+    .await
 }
 
-/// `oak mark log MARK COMMIT`: the mark's log at COMMIT, in full.
+fn items(value: &Value, key: &str) -> Vec<Value> {
+    value[key].as_array().cloned().unwrap_or_default()
+}
+
+/// `oak mark log MARK COMMIT`: what was written at COMMIT, in full.
 pub async fn show(target: RepoTarget, mark: &str, commit: &str, json: bool) -> Result<()> {
-    let logs = fetch(&target, mark, Some(commit), 1).await?;
-    let entry = logs.first();
+    let query = format!("logs?commit={}", oak_core::urlencoding::encode(commit));
+    let logs = items(&get(&target, mark, &query).await?, "logs");
     if json {
         return output::print_json(&json!({
             "schema_version": SCHEMA_VERSION,
             "repo": target.slug(),
             "mark": mark,
-            "log": entry,
-            "recommended_next_commands": Vec::<String>::new(),
-        }));
-    }
-    let Some(entry) = entry else {
-        output::print_line(&format!("{mark} has no log at {}.", short(commit)));
-        return Ok(());
-    };
-    output::print_line(&format!(
-        "{} at {}, by {} at {}",
-        mark,
-        short(entry["commit"].as_str().unwrap_or(commit)),
-        entry["author"].as_str().unwrap_or(""),
-        entry["updated_at"].as_str().unwrap_or("")
-    ));
-    if let Some(u) = entry["url"].as_str() {
-        output::print_line(u);
-    }
-    output::print_line("");
-    output::print_line(entry["body"].as_str().unwrap_or("").trim_end());
-    Ok(())
-}
-
-/// `oak mark log MARK`: the mark's logs, newest first.
-pub async fn list(target: RepoTarget, mark: &str, limit: u32, json: bool) -> Result<()> {
-    let logs = fetch(&target, mark, None, limit).await?;
-    if json {
-        return output::print_json(&json!({
-            "schema_version": SCHEMA_VERSION,
-            "repo": target.slug(),
-            "mark": mark,
+            "log": logs.first(),
             "logs": logs,
             "recommended_next_commands": Vec::<String>::new(),
         }));
     }
     if logs.is_empty() {
-        output::print_line(&format!("{mark} has no logs yet."));
+        output::print_line(&format!(
+            "Nothing was written about {mark} at {}.",
+            short(commit)
+        ));
         return Ok(());
     }
-    for entry in &logs {
+    for (i, entry) in logs.iter().enumerate() {
+        if i > 0 {
+            output::print_line("");
+        }
         output::print_line(&format!(
-            "{}  {}  ({}, {})",
-            short(entry["commit"].as_str().unwrap_or("")),
-            entry["headline"].as_str().unwrap_or(""),
+            "{} at {}, by {}, {}",
+            mark,
+            short(entry["commit"].as_str().unwrap_or(commit)),
             entry["author"].as_str().unwrap_or(""),
-            entry["updated_at"].as_str().unwrap_or("")
+            local_time(entry["updated_at"].as_str().unwrap_or(""))
         ));
+        if let Some(u) = entry["url"].as_str() {
+            output::print_line(u);
+        }
+        output::print_line("");
+        output::print_line(entry["body"].as_str().unwrap_or("").trim_end());
     }
     Ok(())
+}
+
+/// One line of `oak mark log MARK`.
+fn history_line(row: &Value) -> String {
+    let word = |key: &str| row[key].as_str().unwrap_or("").to_string();
+    let status = word("status").replace('_', " ");
+    let mut said = vec![word("text")];
+    if let Some(n) = row["commits"].as_u64().filter(|n| *n > 0) {
+        said.push(format!("{n} commit{}", if n == 1 { "" } else { "s" }));
+    }
+    said.push(word("by"));
+    said.retain(|part| !part.is_empty());
+    let commit = word("commit");
+    format!(
+        "{}  {status:<12}  {:<8}  {}",
+        local_time(&word("at")),
+        &commit[..commit.len().min(8)],
+        said.join("  ")
+    )
+    .trim_end()
+    .to_string()
+}
+
+/// `oak mark log MARK`: everything that happened to it, newest first.
+pub async fn list(target: RepoTarget, mark: &str, limit: u32, json: bool) -> Result<()> {
+    let limit = limit.clamp(1, 200);
+    let history = get(&target, mark, &format!("history?limit={limit}")).await;
+    if json || history.is_err() {
+        // `logs` is what this printed before servers had `history`, and all
+        // an older server has. A mark that isn't there fails here too.
+        let logs = items(
+            &get(&target, mark, &format!("logs?limit={limit}")).await?,
+            "logs",
+        );
+        if json {
+            let mut doc = json!({
+                "schema_version": SCHEMA_VERSION,
+                "repo": target.slug(),
+                "mark": mark,
+                "logs": logs,
+                "recommended_next_commands": Vec::<String>::new(),
+            });
+            if let Ok(history) = &history {
+                doc["history"] = history["history"].clone();
+                doc["next_before"] = history["next_before"].clone();
+            }
+            return output::print_json(&doc);
+        }
+        for entry in &logs {
+            output::print_line(&format!(
+                "{}  {:<8}  {}  {}",
+                local_time(entry["updated_at"].as_str().unwrap_or("")),
+                entry["commit"]
+                    .as_str()
+                    .unwrap_or("")
+                    .get(..8)
+                    .unwrap_or(""),
+                entry["headline"].as_str().unwrap_or(""),
+                entry["author"].as_str().unwrap_or(""),
+            ));
+        }
+        return Ok(());
+    }
+    for row in items(&history?, "history") {
+        output::print_line(&history_line(&row));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_history_line_says_when_what_and_who() {
+        let line = history_line(&json!({
+            "at": "2026-12-24T21:16:00Z", "status": "check_failed",
+            "commit": "3f2a8b1c9d00", "text": "2 tests failed", "commits": 1, "by": "web-deploy",
+        }));
+        assert!(
+            line.ends_with("  check failed  3f2a8b1c  2 tests failed  1 commit  web-deploy"),
+            "{line}"
+        );
+        let paused = history_line(&json!({ "at": "x", "status": "resumed", "by": "zach" }));
+        assert_eq!(paused, "x  resumed                 zach");
+    }
 }

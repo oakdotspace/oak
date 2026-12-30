@@ -302,8 +302,8 @@ oak mark move MARK COMMIT [--note TEXT] --json    # forward along main only (sam
 oak mark rollback MARK COMMIT --json       # owners or admins (pauses if paths set)
 oak mark pause MARK [--note TEXT]          # stop change events (owners)
 oak mark resume MARK                       # restart them (owners)
-oak mark moves MARK [-n 20] --json         # move history with logs
 oak mark log MARK [COMMIT] [-n N] [--body TEXT|--body-file F] [--url U] [--move-id ID] --json
+oak mark note MARK TEXT [--commit C] [--url U] --json  # e.g. why a deploy is held
 oak mark follow MARK|--match 'PAT' [--jobs N] [--check S] [--run S] [--dir D] [--once] [-- ARGS]
 oak mark watch MARK [--log] [--timeout S] [--json] # exit 0 pass/live, 1 fail/timeout
 oak mark delete MARK --yes                 # the mark and its moves (repo admins)
@@ -312,7 +312,7 @@ oak mark delete MARK --yes                 # the mark and its moves (repo admins
 - Commits: `main`, full hash, or unique ≥7-hex prefix. Moving needs owner group (or any writer if unowned) and `write`/`release` API scope. `--follower AGENT` grants `OAK_REPO_ID` and log-writing on a read-only key (cannot move). Create moves are never deployed.
 - `follow --run` checks out each move, runs script with `OAK_COMMIT`, `OAK_MARK`, `OAK_MOVE_ID`, `OAK_MOVE_KIND`, `OAK_LINE`, `OAK_REPO_ID`, and logs `"deploying (move #N …)"` → `"live (move #N)"` / `"failed (move #N)"` + output tail (`--once` handles one event; `--json` sends script stdout to stderr). Scripts emit `::step <name>` for live ~5s progress updates (last 200 lines).
 - `follow --check` handles **change events** on path-scoped marks (`OAK_EVENT=change`, `OAK_COMMIT`, `OAK_INPUTS`, `OAK_MARK_PATHS`), moving the mark on exit `0` unless it was moved or paused meanwhile (then `--run` deploys) or logging `"failed (change)"`. Failed self-move deploys roll back + pause (or pause if no rollback rights). `--match` runs up to `--jobs` marks in `<DIR>/<MARK>` (default `./oak-marks`).
-- **Mark logs:** one per `(mark, commit)`, first line = headline, replaced on rewrite, >64 KiB keeps start + end. Passing is recorded by moving the mark, not by a log (`oak report` / `oak mark report` were removed).
+- **A mark's log:** `log MARK` lists everything that happened (`history` in JSON: `at`, `status`, `commit`, `commits`, `text`, `by`), `log MARK COMMIT` what was written there in full. Nothing is replaced. `--body` is for scripts recording a run (first line = headline, >64 KiB keeps start + end). Passing is recorded by moving the mark, not by a log (`oak report` / `oak mark report` were removed).
 
 ## Sites
 

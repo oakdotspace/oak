@@ -85,7 +85,8 @@ mark follow	json
 mark list	json	
 mark log	json	
 mark move	json	
-mark moves	json	
+mark moves	json-hidden	
+mark note	json	
 mark paths	json	
 mark pause	json	
 mark resume	json	

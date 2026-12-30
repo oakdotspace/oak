@@ -3518,7 +3518,8 @@ pub(super) enum MarkCommands {
         #[arg(long, default_value_t = 50, hide = true)]
         wait: u64,
     },
-    /// Show a mark's moves, newest first, with its log at each
+    /// Show a mark's moves, newest first (`oak mark log` shows more)
+    #[command(hide = true)]
     Moves {
         /// The mark's name.
         mark: String,
@@ -3534,16 +3535,14 @@ pub(super) enum MarkCommands {
         #[arg(short = 'y', long)]
         yes: bool,
     },
-    /// Read a mark's logs, or write what was done with it
+    /// Show what happened to a mark, newest first
     ///
-    /// A mark log is what was done with a mark at one commit: its follower
-    /// checked it or deployed it, or you have something to say about it. It
-    /// is free text, usually markdown, whose first line is the headline. A
-    /// mark has one log per commit, and the next one there replaces it.
+    /// Every move, check, deploy, pause and note, one line each. With COMMIT,
+    /// show what was written at that commit in full, output included.
     ///
-    /// With --body (or --body-file), write MARK's log at COMMIT (the mark's
-    /// commit by default). With only COMMIT, show the log there in full. With
-    /// neither, list the mark's logs, the newest first.
+    /// Scripts that deploy without `oak mark follow` record how it went with
+    /// --body (or --body-file): free text whose first line is the headline.
+    /// To say something yourself, use `oak mark note`.
     #[command(group(clap::ArgGroup::new("content").args(["body", "body_file"])))]
     Log {
         /// The mark's name.
@@ -3562,9 +3561,26 @@ pub(super) enum MarkCommands {
         /// The move it is about.
         #[arg(long, requires = "content")]
         move_id: Option<i64>,
-        /// How many logs to list.
+        /// How many lines to list.
         #[arg(short = 'n', long, default_value_t = 20)]
         limit: u32,
+    },
+    /// Add a note to a mark's log
+    ///
+    /// Such as why a deploy is held back. It shows in `oak mark log` and on
+    /// the mark's page.
+    Note {
+        /// The mark's name.
+        mark: String,
+        /// What to say (`-` reads stdin).
+        text: String,
+        /// The commit it is about (default: the mark's commit): `main`, a
+        /// full hash or a unique prefix.
+        #[arg(long)]
+        commit: Option<String>,
+        /// A link to more.
+        #[arg(long)]
+        url: Option<String>,
     },
     /// Check, move and deploy a mark
     ///

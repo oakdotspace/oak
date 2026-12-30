@@ -237,7 +237,7 @@ fn mark_log_writes_shows_or_lists() {
         .render_long_help()
         .to_string();
     assert!(
-        help.contains("\n  log ") && help.contains("\n  moves "),
+        help.contains("\n  log ") && help.contains("\n  note ") && !help.contains("\n  moves "),
         "{help}"
     );
 }

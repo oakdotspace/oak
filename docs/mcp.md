@@ -55,7 +55,7 @@ Branches and history:
 
 Marks:
 
-- `oak_mark_list`, `oak_mark_show`, `oak_mark_moves` and `oak_mark_log`: the repository's [marks](marks.md), their moves and their [logs](mark-logs.md). Moves and logs come newest first; `before` takes the last answer's `next_before` for older ones
+- `oak_mark_list`, `oak_mark_show`, `oak_mark_log` and `oak_mark_moves`: the repository's [marks](marks.md), everything that happened to one (its [log](marks.md#a-marks-log)) and only its moves. Both come newest first; `before` takes the last answer's `next_before` for older ones
 
 Access:
 

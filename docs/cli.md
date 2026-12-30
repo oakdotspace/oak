@@ -627,16 +627,16 @@ oak mark move MARK COMMIT [--note TEXT] [--json]
 oak mark rollback MARK COMMIT [--note TEXT] [--json]
 oak mark pause MARK [--note TEXT] [--json]
 oak mark resume MARK [--json]
-oak mark moves MARK [-n N] [--json]
 oak mark log MARK [COMMIT] [-n N] [--json]
 oak mark log MARK [COMMIT] (--body TEXT | --body-file FILE) [--url URL] [--move-id ID] [--json]
+oak mark note MARK TEXT [--commit COMMIT] [--url URL] [--json]
 oak mark watch MARK [--log] [--timeout SECONDS] [--json]
 oak mark delete MARK --yes [--json]
 oak mark follow MARK [--check SCRIPT] [--run SCRIPT] [--dir DIR] [--state-file FILE] [--once] [--no-checkout] [--json] [-- ARGS...]
 oak mark follow --match PATTERN [--check SCRIPT] [--run SCRIPT] [--jobs N] [--dir DIR] [--state-file FILE] [--once] [--no-checkout] [--json] [-- ARGS...]
 ```
 
-Named pointers to commits on `main`, one per thing you deploy or release. A mark names the folders it is about (`--path`, or `oak mark paths` later). `follow --check` runs the check whenever `main` changes those folders and moves the mark when it passes; `follow --run` deploys each move. `set` changes its description, who moves it (`--owner-group`, or `--writers` for everyone who can write the repo) and its followers. `pause` stops change events and `resume` starts them again; `list --changed` shows the marks whose folders hold something new at `main`'s head. `watch` follows the mark's check or deploy as it runs, a line per step (`--log` adds the script's output), and exits 0 when it passes or goes live and 1 when it fails or `--timeout` passes; under `--json` each event is a JSON line on stderr and stdout gets one document at the end. `show` includes the run in progress. `log` lists the mark's logs, newest first, shows its log at one commit, or writes what was done with the mark at a commit (the mark's commit by default); see [Mark logs](mark-logs.md). `moves` lists its moves. Every subcommand takes `--repo OWNER/NAME` and `--server URL`. See [Marks](marks.md) for the rules (forward only, rollbacks) and the variables `follow` gives its scripts.
+Named pointers to commits on `main`, one per thing you deploy or release. A mark names the folders it is about (`--path`, or `oak mark paths` later). `follow --check` runs the check whenever `main` changes those folders and moves the mark when it passes; `follow --run` deploys each move. `set` changes its description, who moves it (`--owner-group`, or `--writers` for everyone who can write the repo) and its followers. `pause` stops change events and `resume` starts them again; `list --changed` shows the marks whose folders hold something new at `main`'s head. `watch` follows the mark's check or deploy as it runs, a line per step (`--log` adds the script's output), and exits 0 when it passes or goes live and 1 when it fails or `--timeout` passes; under `--json` each event is a JSON line on stderr and stdout gets one document at the end. `show` includes the run in progress. `log` lists everything that happened to the mark, newest first (moves, checks, deploys, pauses, notes), or shows what was written at one commit in full; with `--body` a script records how a deploy went. `note` adds a note; see [A mark's log](marks.md#a-marks-log). Every subcommand takes `--repo OWNER/NAME` and `--server URL`. See [Marks](marks.md) for the rules (forward only, rollbacks) and the variables `follow` gives its scripts.
 
 ## Reading a remote repository
 

@@ -137,4 +137,4 @@ Paste a Slack incoming webhook URL (`https://hooks.slack.com/services/…`) and 
 
 ## Using webhooks for external CI
 
-A webhook is how you'd drive an external CI system: listen for `push` and `branch.created`, then fetch that commit with an [API key](api-keys.md) (`oak clone acme/web --branch <branch>`). To record what passed, have it move a [mark](marks.md), and say what it did in the mark's [log](mark-logs.md) (`oak mark log`).
+A webhook is how you'd drive an external CI system: listen for `push` and `branch.created`, then fetch that commit with an [API key](api-keys.md) (`oak clone acme/web --branch <branch>`). To record what passed, have it move a [mark](marks.md), and say what it did in the mark's [log](marks.md#a-marks-log) (`oak mark log`).

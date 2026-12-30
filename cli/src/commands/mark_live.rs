@@ -391,6 +391,7 @@ impl Reporter {
                     url: None,
                     move_id,
                     progress: Some(wire),
+                    note: false,
                 };
                 if let Err(e) = post_log_with_timeout(&target, &args, PROGRESS_TIMEOUT).await {
                     if !warned {
