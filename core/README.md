@@ -27,7 +27,7 @@ but the library is imported as `oak_core`:
 
 ```toml
 [dependencies]
-oakvcs-core = "0.140.0"
+oakvcs-core = "0.141.0"
 ```
 
 ```rust
@@ -39,7 +39,7 @@ SQLite repository:
 
 ```toml
 [dependencies]
-oakvcs-core = { version = "0.140.0", default-features = false }
+oakvcs-core = { version = "0.141.0", default-features = false }
 ```
 
 ## License
