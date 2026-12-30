@@ -32,10 +32,9 @@ use std::fs;
 use std::io::{BufWriter, Write};
 use std::path::{Component, Path};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 
 use indicatif::{ProgressBar, ProgressStyle};
-use oak_core::{Commit, FileMode, Hash, OakError, Result};
+use oak_core::{Commit, FileMode, Hash, ManifestEntry, OakError, Result};
 use oak_core::{Repository, SqliteRepository};
 
 use crate::output;
@@ -524,15 +523,6 @@ fn write_stream(
 ) -> Result<()> {
     let kept: HashSet<Hash> = history.order.iter().map(|c| c.hash.clone()).collect();
 
-    // How many exported children diff against each commit (as first parent),
-    // so a commit's file map is dropped once the last one is written.
-    let mut pending_children: HashMap<Hash, usize> = HashMap::new();
-    for commit in &history.order {
-        if let Some(first) = history.parents(commit, &kept).first() {
-            *pending_children.entry((*first).clone()).or_default() += 1;
-        }
-    }
-
     let pb = ProgressBar::new(history.order.len() as u64);
     pb.set_style(
         ProgressStyle::default_bar()
@@ -543,25 +533,26 @@ fn write_stream(
 
     let mut marks = FastImportMarks::default();
     let mut commit_marks: HashMap<Hash, u64> = HashMap::new();
-    let mut files: HashMap<Hash, Arc<FileMap>> = HashMap::new();
-    let empty: Arc<FileMap> = Arc::new(HashMap::new());
+    let mut roots: HashMap<&Hash, &Hash> = HashMap::new();
     let mut left_out = BTreeSet::new();
 
     for commit in &history.order {
-        let mut manifest = repo.get_manifest(&commit.manifest_hash)?.ok_or_else(|| {
-            OakError::Server(format!(
-                "the tree of commit {} isn't stored locally",
-                commit.hash.short()
-            ))
-        })?;
-        leave_out_git_internal_paths(&mut manifest, &mut left_out);
-        let current = file_map(repo, &manifest, decrypt)?;
-
         let parents = history.parents(commit, &kept);
-        let base = match parents.first() {
-            Some(first) => files.get(*first).cloned().unwrap_or_else(|| empty.clone()),
-            None => empty.clone(),
+        let base = parents.first().map(|first| roots[*first]);
+        let mut fetch = |hash: &Hash| {
+            repo.get_tree(hash)?.ok_or_else(|| {
+                OakError::Server(format!(
+                    "the tree of commit {} isn't stored locally",
+                    commit.hash.short()
+                ))
+            })
         };
+        // Only the folders that changed are read: most commits touch a few
+        // files of many.
+        let (old, new) =
+            oak_core::diff_tree_entries(base, Some(&commit.manifest_hash), &mut fetch)?;
+        let old = exported_files(repo, old, decrypt, &mut left_out)?;
+        let new = exported_files(repo, new, decrypt, &mut left_out)?;
         let git_parents: Vec<u64> = parents.iter().map(|p| commit_marks[*p]).collect();
         let mark = write_commit(
             repo,
@@ -570,22 +561,12 @@ fn write_stream(
             refname,
             commit,
             &git_parents,
-            &base,
-            &current,
+            &old,
+            &new,
         )?;
 
         commit_marks.insert(commit.hash.clone(), mark);
-        if let Some(first) = parents.first() {
-            if let Some(n) = pending_children.get_mut(*first) {
-                *n -= 1;
-                if *n == 0 {
-                    files.remove(*first);
-                }
-            }
-        }
-        if pending_children.get(&commit.hash).is_some_and(|n| *n > 0) {
-            files.insert(commit.hash.clone(), Arc::new(current));
-        }
+        roots.insert(&commit.hash, &commit.manifest_hash);
         pb.inc(1);
     }
     writeln!(w, "done")?;
@@ -601,22 +582,24 @@ fn write_stream(
     Ok(())
 }
 
-/// A commit's files by path, without its encrypted paths except those in
-/// `decrypt`.
-fn file_map(
+/// The files a commit is exported with, of `entries` as stored: without its
+/// encrypted paths except those in `decrypt`, and without what git can't hold.
+fn exported_files(
     repo: &dyn Repository,
-    manifest: &oak_core::Manifest,
+    entries: Vec<ManifestEntry>,
     decrypt: &[String],
+    left_out: &mut BTreeSet<String>,
 ) -> Result<FileMap> {
     let codec = repo.codec()?;
-    Ok(manifest
-        .entries
-        .iter()
+    let mut entries = repo.decode_entries(entries)?;
+    leave_out_git_internal_paths(&mut entries, left_out);
+    Ok(entries
+        .into_iter()
         .filter(|e| match codec.as_ref().and_then(|c| c.covering(&e.path)) {
             Some(state) => decrypt.contains(&state.path),
             None => true,
         })
-        .map(|e| (e.path.clone(), (e.blob_hash.clone(), e.mode)))
+        .map(|e| (e.path, (e.blob_hash, e.mode)))
         .collect())
 }
 
@@ -636,9 +619,10 @@ impl Default for FastImportMarks {
 }
 
 /// Write one commit to a fast-import stream: the blobs it adds or changes
-/// against `base` (its first parent's files), then the commit on `refname`
-/// with `parents`, as deletions and modifications of `base`. Returns the
-/// commit's mark.
+/// against its first parent, then the commit on `refname` with `parents`, as
+/// deletions and modifications of the first one's files. `old` holds that
+/// parent's side of every path the two differ in, `new` this commit's.
+/// Returns the commit's mark.
 ///
 /// The server's git sync writes the same git commits so a change to what
 /// is written here changes the ids it has to match.
@@ -650,19 +634,15 @@ fn write_commit(
     refname: &str,
     commit: &Commit,
     parents: &[u64],
-    base: &FileMap,
-    current: &FileMap,
+    old: &FileMap,
+    new: &FileMap,
 ) -> Result<u64> {
     // Blobs this commit adds or changes, written before the commit that
     // names them.
-    let mut changed: Vec<&String> = current
-        .iter()
-        .filter(|(path, entry)| base.get(*path) != Some(entry))
-        .map(|(path, _)| path)
-        .collect();
+    let mut changed: Vec<&String> = new.keys().collect();
     changed.sort();
     for path in &changed {
-        let (hash, _) = &current[*path];
+        let (hash, _) = &new[*path];
         if marks.blobs.contains_key(hash) {
             continue;
         }
@@ -709,13 +689,13 @@ fn write_commit(
     if let Some(merge) = parents.get(1) {
         writeln!(w, "merge :{merge}")?;
     }
-    let mut removed: Vec<&String> = base.keys().filter(|p| !current.contains_key(*p)).collect();
+    let mut removed: Vec<&String> = old.keys().filter(|p| !new.contains_key(*p)).collect();
     removed.sort();
     for path in removed {
         writeln!(w, "D {}", quote_path(path))?;
     }
     for path in &changed {
-        let (hash, mode) = &current[*path];
+        let (hash, mode) = &new[*path];
         writeln!(
             w,
             "M {} :{} {}",
@@ -760,11 +740,8 @@ fn quote_path(path: &str) -> String {
 /// `left_out`. Older versions of Oak could commit the `.git` file a git
 /// worktree or submodule has, and one such commit must not keep the rest of
 /// the history here.
-fn leave_out_git_internal_paths(
-    manifest: &mut oak_core::Manifest,
-    left_out: &mut BTreeSet<String>,
-) {
-    manifest.entries.retain(|entry| {
+fn leave_out_git_internal_paths(entries: &mut Vec<ManifestEntry>, left_out: &mut BTreeSet<String>) {
+    entries.retain(|entry| {
         let internal = is_git_internal_path(&entry.path);
         if internal {
             left_out.insert(entry.path.clone());
@@ -863,7 +840,7 @@ fn collapse_dots(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oak_core::{hash_string, Manifest, ManifestEntry};
+    use oak_core::hash_string;
 
     #[test]
     fn parse_author_name_and_email() {
@@ -929,12 +906,12 @@ mod tests {
         assert_eq!(quote_path("\"q\\"), "\"\\\"q\\\\\"");
     }
 
-    fn manifest_with_path(path: &str) -> Manifest {
-        Manifest::new(vec![ManifestEntry {
+    fn entries_with_path(path: &str) -> Vec<ManifestEntry> {
+        vec![ManifestEntry {
             path: path.to_string(),
             blob_hash: hash_string("content"),
             mode: FileMode::Regular,
-        }])
+        }]
     }
 
     #[test]
@@ -949,10 +926,10 @@ mod tests {
             ".Git/hooks/pre-commit",
             "vendor/.git/config",
         ] {
-            let mut manifest = manifest_with_path(path);
+            let mut entries = entries_with_path(path);
             let mut left_out = BTreeSet::new();
-            leave_out_git_internal_paths(&mut manifest, &mut left_out);
-            assert!(manifest.entries.is_empty(), "{path}");
+            leave_out_git_internal_paths(&mut entries, &mut left_out);
+            assert!(entries.is_empty(), "{path}");
             assert_eq!(Vec::from_iter(left_out), [path]);
         }
     }
@@ -962,5 +939,59 @@ mod tests {
         for path in [".github/workflows/ci.yml", ".gitignore", "src/.gitkeep"] {
             assert!(!is_git_internal_path(path), "{path}");
         }
+    }
+
+    /// Each commit is written from what it changed, not from a list of every
+    /// file it has.
+    #[test]
+    fn export_reads_only_what_each_commit_changed() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path();
+        crate::commands::init::run(root, false).unwrap();
+        for i in 0..20 {
+            fs::create_dir_all(root.join(format!("dir{i}/sub"))).unwrap();
+            fs::write(root.join(format!("dir{i}/sub/file")), format!("{i}")).unwrap();
+        }
+        fs::write(root.join("becomes-folder"), "file").unwrap();
+        crate::commands::commit::run(root).unwrap();
+        fs::write(root.join("dir3/sub/file"), "edited").unwrap();
+        crate::commands::commit::run(root).unwrap();
+        fs::remove_file(root.join("becomes-folder")).unwrap();
+        fs::create_dir(root.join("becomes-folder")).unwrap();
+        fs::write(root.join("becomes-folder/inside"), "file").unwrap();
+        fs::remove_file(root.join("dir4/sub/file")).unwrap();
+        crate::commands::commit::run(root).unwrap();
+
+        let repo = SqliteRepository::open(&root.join(".oak/oak.db")).unwrap();
+        let head = repo.get_head().unwrap().unwrap();
+        let history = collect_history(&repo, &head).unwrap();
+        let (flattens, reads) = (repo.tree_flatten_count(), repo.tree_read_count());
+        let mut stream = Vec::new();
+        write_stream(&repo, &history, "refs/heads/main", &[], &mut stream).unwrap();
+        assert_eq!(repo.tree_flatten_count(), flattens);
+        // The first commit's 41 folders, and then both sides of the changed
+        // ones: the root and two below it, then the root, two and the new one.
+        let reads = repo.tree_read_count() - reads;
+        assert!(reads <= 41 + 6 + 7, "{reads} folders read");
+
+        let stream = String::from_utf8(stream).unwrap();
+        let commits: Vec<Vec<&str>> = stream
+            .split("\ncommit ")
+            .skip(1)
+            .map(|commit| {
+                let changes = commit.lines().take_while(|line| *line != "blob");
+                changes
+                    .filter(|line| line.starts_with("M ") || line.starts_with("D "))
+                    .map(|line| line.rsplit_once(' ').unwrap().1)
+                    .collect()
+            })
+            .collect();
+        assert_eq!(commits.len(), 3);
+        assert_eq!(commits[0].len(), 21);
+        assert_eq!(commits[1], ["dir3/sub/file"]);
+        assert_eq!(
+            commits[2],
+            ["becomes-folder", "dir4/sub/file", "becomes-folder/inside"]
+        );
     }
 }
