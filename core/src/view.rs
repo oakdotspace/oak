@@ -42,12 +42,41 @@ pub const REDACTED_VIEW_MESSAGE: &str = "(also changes paths outside your view)"
 /// Does `prefix` cover `path`? The empty prefix (the repo root) covers
 /// everything; otherwise `path` must equal `prefix` or sit beneath it on a
 /// `/` boundary. Both arguments must already be normalized.
+#[cfg(test)]
 fn prefix_covers(prefix: &str, path: &str) -> bool {
     prefix.is_empty()
         || path == prefix
         || (path.len() > prefix.len()
             && path.as_bytes()[prefix.len()] == b'/'
             && path.starts_with(prefix))
+}
+
+/// Every prefix that covers `path`, `path` itself first and the root last.
+fn ancestors(path: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(path), |p| {
+        (!p.is_empty()).then(|| p.rfind('/').map_or("", |cut| &p[..cut]))
+    })
+}
+
+/// Does some prefix in `sorted` cover `path`? Looks up each directory above
+/// `path`, so a view with many entries costs no more to ask.
+fn any_covers(sorted: &[String], path: &str) -> bool {
+    ancestors(path).any(|p| holds(sorted, p))
+}
+
+/// Does `dir` cover some prefix in `sorted`?
+fn covers_any(sorted: &[String], dir: &str) -> bool {
+    if dir.is_empty() {
+        return !sorted.is_empty();
+    }
+    // Everything under `dir` sorts together, from `dir/` on.
+    let under = format!("{dir}/");
+    let from = sorted.partition_point(|p| *p < under);
+    holds(sorted, dir) || sorted.get(from).is_some_and(|p| p.starts_with(&under))
+}
+
+fn holds(sorted: &[String], path: &str) -> bool {
+    sorted.binary_search_by(|p| p.as_str().cmp(path)).is_ok()
 }
 
 /// How much of a directory a view keeps.
@@ -104,7 +133,7 @@ impl ViewSpec {
         let include: Vec<String> = drop_covered(
             include
                 .into_iter()
-                .filter(|i| !exclude.iter().any(|e| prefix_covers(e, i)))
+                .filter(|i| !any_covers(&exclude, i))
                 .collect(),
         );
         if include.is_empty() {
@@ -112,7 +141,7 @@ impl ViewSpec {
                 "a view must include at least one path".to_string(),
             ));
         }
-        exclude.retain(|e| include.iter().any(|i| prefix_covers(i, e)));
+        exclude.retain(|e| any_covers(&include, e));
 
         let mut spine: Vec<String> = Vec::new();
         for name in spine_files {
@@ -189,15 +218,22 @@ impl ViewSpec {
         hash_bytes(format!("oak-view-v1\n{}", self.to_canonical()).as_bytes())
     }
 
-    fn is_excluded(&self, path: &str) -> bool {
-        self.exclude.iter().any(|e| prefix_covers(e, path))
+    /// Does the view include something at or under `dir`, or `dir` itself,
+    /// before its excludes are taken out? `dir` must be normalized.
+    pub fn reaches(&self, dir: &str) -> bool {
+        any_covers(&self.include, dir) || covers_any(&self.include, dir)
+    }
+
+    /// Is `path` (normalized) at or under an excluded prefix?
+    pub fn is_excluded(&self, path: &str) -> bool {
+        any_covers(&self.exclude, path)
     }
 
     /// Is `path` inside an included prefix and not excluded? Spine files are
     /// not counted; see [`ViewSpec::includes_file`].
     pub fn covers(&self, path: &str) -> bool {
         let path = normalize_prefix(path);
-        self.include.iter().any(|i| prefix_covers(i, &path)) && !self.is_excluded(&path)
+        any_covers(&self.include, &path) && !self.is_excluded(&path)
     }
 
     /// Does the view keep the file at `path`? True when the view
@@ -225,13 +261,13 @@ impl ViewSpec {
         if self.is_excluded(dir) {
             return DirState::Outside;
         }
-        if self.include.iter().any(|i| prefix_covers(i, dir)) {
-            if self.exclude.iter().any(|e| prefix_covers(dir, e)) {
+        if any_covers(&self.include, dir) {
+            if covers_any(&self.exclude, dir) {
                 DirState::Partial
             } else {
                 DirState::Full
             }
-        } else if self.include.iter().any(|i| prefix_covers(dir, i)) {
+        } else if covers_any(&self.include, dir) {
             DirState::Partial
         } else {
             DirState::Outside
@@ -260,7 +296,7 @@ fn drop_covered(mut prefixes: Vec<String>) -> Vec<String> {
     prefixes.sort();
     prefixes.dedup();
     let all = prefixes.clone();
-    prefixes.retain(|p| !all.iter().any(|q| q != p && prefix_covers(q, p)));
+    prefixes.retain(|p| !ancestors(p).skip(1).any(|above| holds(&all, above)));
     prefixes
 }
 
@@ -554,6 +590,36 @@ mod tests {
     use crate::tree::test_support::{mutate, random_entries, Rng, Store};
     use crate::tree::{build_tree, flatten_tree};
     use crate::{hash_string, FileMode, ManifestEntry};
+
+    /// The lookups in a sorted list say what trying every prefix says.
+    #[test]
+    fn prefix_lookups_match_trying_every_prefix() {
+        let mut rng = Rng(7);
+        let names = ["a", "ab", "a-b", "a.b", "b", "é"];
+        let path = |rng: &mut Rng| {
+            let depth = rng.below(4);
+            (0..depth)
+                .map(|_| names[rng.below(names.len() as u64) as usize])
+                .collect::<Vec<_>>()
+                .join("/")
+        };
+        for _ in 0..2_000 {
+            let count = rng.below(8);
+            let raw: Vec<String> = (0..count).map(|_| path(&mut rng)).collect();
+            let kept = drop_covered(raw.clone());
+            for p in &raw {
+                let covered = raw.iter().any(|q| q != p && prefix_covers(q, p));
+                assert_eq!(kept.contains(p), !covered, "{p:?} of {raw:?}");
+            }
+            for _ in 0..8 {
+                let p = path(&mut rng);
+                let over = kept.iter().any(|q| prefix_covers(q, &p));
+                assert_eq!(any_covers(&kept, &p), over, "{p:?} in {kept:?}");
+                let under = kept.iter().any(|q| prefix_covers(&p, q));
+                assert_eq!(covers_any(&kept, &p), under, "{p:?} over {kept:?}");
+            }
+        }
+    }
 
     fn entry(path: &str, content: &str) -> ManifestEntry {
         ManifestEntry {
