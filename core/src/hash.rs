@@ -27,7 +27,10 @@ impl Hash {
     /// embed, so an uppercase alias of a stored hash is never valid.
     pub fn from_hex(hex: &str) -> Result<Self> {
         let len_ok = hex.len() == 40 || hex.len() == 64;
-        let chars_ok = hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        // Looking at every byte whatever comes is quicker than stopping early.
+        let chars_ok = hex
+            .bytes()
+            .fold(true, |ok, b| ok & matches!(b, b'0'..=b'9' | b'a'..=b'f'));
         if !len_ok || !chars_ok {
             return Err(OakError::InvalidHash(hex.to_string()));
         }

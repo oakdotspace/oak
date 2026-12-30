@@ -135,7 +135,10 @@ impl Tree {
             .map_err(|e| OakError::Database(format!("tree content not utf-8: {e}")))?;
         let mut entries = Vec::new();
         if !text.is_empty() {
-            for line in text.split('\n') {
+            let mut rest = Some(text);
+            while let Some(text) = rest {
+                let line;
+                (line, rest) = split_entry(text);
                 let malformed = || OakError::Database(format!("malformed tree entry: {line:?}"));
                 let mut parts = line.splitn(4, '\t');
                 let kind = parts
@@ -297,6 +300,11 @@ fn read_varint(bytes: &[u8]) -> Option<(u64, usize)> {
 /// representable as single path components; rejecting `.`/`..` also closes
 /// path traversal out of the working-tree root on materialization.
 fn entry_name_problem(name: &str) -> Option<&'static str> {
+    // Nearly every name is plain.
+    let plain = |byte: u8| matches!(byte, b' '..=b'~') && byte != b'/';
+    if !matches!(name, "" | "." | "..") && name.bytes().fold(true, |ok, b| ok & plain(b)) {
+        return None;
+    }
     if name.is_empty() {
         Some("empty filename")
     } else if name == "." || name == ".." {
@@ -313,6 +321,25 @@ fn entry_name_problem(name: &str) -> Option<&'static str> {
         Some("'/' in filename")
     } else {
         None
+    }
+}
+
+/// The first line of a tree's canonical text, and what follows it. Most of a
+/// line is its hash, which is skipped rather than searched for the line's end:
+/// a break inside it stays in the line, which then doesn't parse.
+fn split_entry(text: &str) -> (&str, Option<&str>) {
+    const SHORTEST_HASH: usize = 40;
+    let bytes = text.as_bytes();
+    let find = |from: usize, byte: u8| {
+        let found = bytes.get(from..)?.iter().position(|b| *b == byte)?;
+        Some(from + found)
+    };
+    let end = find(0, b'\t')
+        .and_then(|tab| find(tab + 1, b'\t'))
+        .and_then(|tab| find(tab + 1 + SHORTEST_HASH, b'\n'));
+    match end {
+        Some(end) => (&text[..end], Some(&text[end + 1..])),
+        None => (text, None),
     }
 }
 
@@ -2162,6 +2189,42 @@ mod tests {
                 Tree::from_canonical_bytes(hash_string("k"), line.as_bytes()).is_err(),
                 "name {name:?} should be rejected"
             );
+        }
+    }
+
+    /// Lines are told apart whichever length their hashes have, and a break in
+    /// the wrong place is never read over.
+    #[test]
+    fn from_canonical_bytes_splits_lines() {
+        let (short, long) = ("a".repeat(40), "b".repeat(64));
+        let lines = [
+            format!("blob\ta\t{short}\tregular"),
+            format!("blob\tb c\t{long}\texecutable"),
+            format!("tree\tc\u{e9}\t{short}\ttree"),
+            format!("blob\tz\t{long}\tsymlink"),
+        ];
+        let parse = |text: &str| Tree::from_canonical_bytes(hash_string("k"), text.as_bytes());
+        let tree = parse(&lines.join("\n")).unwrap();
+        let names: Vec<&str> = tree.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["a", "b c", "c\u{e9}", "z"]);
+        assert_eq!(
+            String::from_utf8(tree.canonical_bytes()).unwrap(),
+            lines.join("\n")
+        );
+
+        for at in 0..lines[0].len() + 1 {
+            let mut broken = lines.join("\n");
+            broken.insert(at, '\n');
+            assert!(parse(&broken).is_err(), "a break at {at}");
+        }
+        for text in [
+            format!("{}\n", lines[0]),
+            format!("\n{}", lines[0]),
+            format!("{}\n\n{}", lines[0], lines[1]),
+            format!("blob\ta\n{}", lines[0]),
+            format!("blob\ta\t{}\n{}", &short[..10], lines[1]),
+        ] {
+            assert!(parse(&text).is_err(), "{text:?}");
         }
     }
 

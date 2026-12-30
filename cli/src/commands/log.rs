@@ -91,18 +91,22 @@ pub fn run(
                 return Ok(path_filters.is_empty()
                     || repo.commit_lists_path(&commit.hash, &path_filters)?);
             }
+            // The row of a commit with a message says nothing about its files,
+            // so it needn't be known which others it changed.
+            if output::commit_subject(commit).is_some() {
+                if let Some(changed) = filter_entries.changed(repo.as_ref(), commit)? {
+                    return Ok(changed);
+                }
+                list_changes(repo.as_ref(), commit)?;
+                return Ok(touches_paths(commit, &path_filters));
+            }
         }
-        derive_display_files(repo.as_ref(), commit, &mut filter_entries)?;
-        if !path_filters.is_empty()
-            && !commit
-                .files
-                .iter()
-                .any(|change| change_matches_paths(change, &path_filters))
-        {
+        let derived = derive_display_files(repo.as_ref(), commit, &mut filter_entries)?;
+        if !touches_paths(commit, &path_filters) {
             return Ok(false);
         }
         match pickaxe.as_mut() {
-            Some(pickaxe) => Ok(pickaxe.evaluate(commit)?.is_some()),
+            Some(pickaxe) => Ok(pickaxe.evaluate(commit, derived)?.is_some()),
             None => Ok(true),
         }
     };
@@ -269,17 +273,12 @@ pub fn run_json(
     let mut matched_paths: HashMap<String, Vec<String>> = HashMap::new();
     let mut filter_entries = FilterEntries::new(repo.as_ref(), &path_filters)?;
     let mut keep = |commit: &mut Commit| -> Result<bool> {
-        derive_display_files(repo.as_ref(), commit, &mut filter_entries)?;
-        if !path_filters.is_empty()
-            && !commit
-                .files
-                .iter()
-                .any(|change| change_matches_paths(change, &path_filters))
-        {
+        let derived = derive_display_files(repo.as_ref(), commit, &mut filter_entries)?;
+        if !touches_paths(commit, &path_filters) {
             return Ok(false);
         }
         match pickaxe.as_mut() {
-            Some(pickaxe) => match pickaxe.evaluate(commit)? {
+            Some(pickaxe) => match pickaxe.evaluate(commit, derived)? {
                 Some(paths) => {
                     matched_paths.insert(commit.hash.to_string(), paths);
                     Ok(true)
@@ -347,18 +346,24 @@ pub fn run_json(
 /// that display data from the verified trees, including for repositories
 /// imported before this fix. Never rewrite stored commits or their hashes.
 /// A commit that changed nothing under the path filters keeps an empty list.
+/// Whether the list came from the trees.
 fn derive_display_files(
     repo: &dyn Repository,
     commit: &mut Commit,
     filters: &mut FilterEntries,
-) -> Result<()> {
+) -> Result<bool> {
     crate::crypt_state::readable_commit(repo, commit)?;
     if !commit.files.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
-    if filters.read_ahead(repo, commit)? {
-        return Ok(());
+    if filters.changed(repo, commit)? != Some(false) {
+        list_changes(repo, commit)?;
     }
+    Ok(true)
+}
+
+/// Fill in the file changes of a commit that has none recorded.
+fn list_changes(repo: &dyn Repository, commit: &mut Commit) -> Result<()> {
     let parent_root = match &commit.parent_hash {
         Some(hash) => match repo.get_commit_links(hash)? {
             Some(parent) => Some(parent.manifest_hash),
@@ -373,9 +378,6 @@ fn derive_display_files(
         },
         None => None,
     };
-    if filters.unchanged(repo, parent_root.as_ref(), &commit.manifest_hash) {
-        return Ok(());
-    }
     let changes = oak_core::diff_trees(
         parent_root.as_ref(),
         Some(&commit.manifest_hash),
@@ -415,8 +417,8 @@ struct FilterEntries<'a> {
     window: usize,
     /// How many of the commits that come next were read ahead.
     covered: usize,
-    /// Those of them that changed nothing at the filters.
-    unchanged: HashSet<Hash>,
+    /// Whether each of them changed anything at the filters, where known.
+    compared: HashMap<Hash, bool>,
 }
 
 /// The trees last read on the way to one filter, by depth, and what each held
@@ -439,7 +441,7 @@ impl<'a> FilterEntries<'a> {
             walked: 0,
             window: Self::FIRST_WINDOW,
             covered: 0,
-            unchanged: HashSet::new(),
+            compared: HashMap::new(),
         })
     }
 
@@ -450,16 +452,36 @@ impl<'a> FilterEntries<'a> {
     const MAX_WINDOW: usize = 4096;
     const THREADS: usize = 8;
 
-    /// Whether `commit` is known to have changed nothing at the filters.
-    ///
+    /// Whether `commit` changed anything at the filters. `None` when there's
+    /// no telling, such as when a tree isn't stored locally. To be asked once
+    /// for each commit of a walk, in order.
+    fn changed(&mut self, repo: &dyn Repository, commit: &Commit) -> Result<Option<bool>> {
+        if self.filters.is_empty() {
+            return Ok(None);
+        }
+        if let Some(changed) = self.read_ahead(repo, commit)? {
+            return Ok(Some(changed));
+        }
+        let parent = match &commit.parent_hash {
+            Some(hash) => match repo.get_commit_links(hash)? {
+                Some(parent) => Some(parent.manifest_hash),
+                None => return Ok(None),
+            },
+            None => None,
+        };
+        let Some(new) = self.look_up(repo, &commit.manifest_hash) else {
+            return Ok(None);
+        };
+        Ok(match parent {
+            Some(parent) => self.look_up(repo, &parent).map(|old| old != new),
+            None => Some(new.iter().any(Option::is_some)),
+        })
+    }
+
     /// Once a walk has gone on for a while, the commits it comes to next are
     /// compared on several threads: unpacking their trees is most of its
-    /// time. Where that can't tell, the answer is no, and the walk looks for
-    /// itself.
-    fn read_ahead(&mut self, repo: &dyn Repository, commit: &Commit) -> Result<bool> {
-        if self.filters.is_empty() {
-            return Ok(false);
-        }
+    /// time. Where that can't tell, the walk looks for itself.
+    fn read_ahead(&mut self, repo: &dyn Repository, commit: &Commit) -> Result<Option<bool>> {
         let expected = std::mem::replace(&mut self.next, commit.parent_hash.clone());
         if expected.as_ref() != Some(&commit.hash) {
             self.walked = 0;
@@ -469,39 +491,39 @@ impl<'a> FilterEntries<'a> {
         if self.covered == 0 {
             if self.walked < Self::WALK_FIRST {
                 self.walked += 1;
-                return Ok(false);
+                return Ok(None);
             }
             self.compare_ahead(repo, commit)?;
         }
         self.covered = self.covered.saturating_sub(1);
-        Ok(self.unchanged.contains(&commit.hash))
+        Ok(self.compared.get(&commit.hash).copied())
     }
 
     /// Compare `commit` and the commits before it, each with its parent.
     fn compare_ahead(&mut self, repo: &dyn Repository, commit: &Commit) -> Result<()> {
-        self.unchanged.clear();
+        self.compared.clear();
         // Only a history snapshot can be read by more threads.
         let Some(sqlite) = repo.as_sqlite() else {
             return Ok(());
         };
         let filters = self.filters;
         let compare = |commits: Vec<(Hash, Hash)>| {
-            let mut unchanged = Vec::new();
+            let mut compared = Vec::new();
             let Some(repo) = sqlite.another_history() else {
-                return unchanged;
+                return compared;
             };
             let mut trails = vec![Trail::new(); filters.len()];
             let mut newer = None;
             for (hash, root) in commits {
                 let entries = entries_at(&repo, &root, filters, &mut trails);
                 if let Some((child, there)) = newer {
-                    if entries.is_some() && entries == there {
-                        unchanged.push(child);
+                    if let (Some(old), Some(new)) = (&entries, there) {
+                        compared.push((child, *old != new));
                     }
                 }
                 newer = Some((hash, entries));
             }
-            unchanged
+            compared
         };
         let mut last = (commit.hash.clone(), commit.manifest_hash.clone());
         let mut parent = commit.parent_hash.clone();
@@ -527,25 +549,10 @@ impl<'a> FilterEntries<'a> {
                 threads.push(scope.spawn(move || compare(commits)));
             }
             for thread in threads {
-                self.unchanged.extend(thread.join().unwrap_or_default());
+                self.compared.extend(thread.join().unwrap_or_default());
             }
             Ok(())
         })
-    }
-
-    /// Whether both trees hold the same at every filter. False when there's
-    /// no telling, such as when a tree isn't stored locally.
-    fn unchanged(&mut self, repo: &dyn Repository, parent: Option<&Hash>, root: &Hash) -> bool {
-        if self.filters.is_empty() {
-            return false;
-        }
-        let Some(new) = self.look_up(repo, root) else {
-            return false;
-        };
-        match parent {
-            Some(parent) => self.look_up(repo, parent) == Some(new),
-            None => new.iter().all(Option::is_none),
-        }
     }
 
     fn look_up(&mut self, repo: &dyn Repository, root: &Hash) -> Option<Vec<FilterEntry>> {
@@ -794,6 +801,15 @@ fn change_matches_paths(change: &FileChange, filters: &[String]) -> bool {
     hit(&change.path) || change.old_path.as_deref().is_some_and(hit)
 }
 
+/// Does this commit list a change that touches any of the path filters?
+fn touches_paths(commit: &Commit, filters: &[String]) -> bool {
+    filters.is_empty()
+        || commit
+            .files
+            .iter()
+            .any(|change| change_matches_paths(change, filters))
+}
+
 /// Compile a `-G` pattern, mapping a bad pattern to a usage error (exit
 /// code 2) that carries the regex crate's own diagnostic.
 pub(crate) fn compile_search_regex(pattern: &str) -> Result<Regex> {
@@ -807,13 +823,11 @@ pub(crate) fn compile_search_regex(pattern: &str) -> Result<Regex> {
 /// composed with `oak log <path>` filters. `search` and `regex` are mutually
 /// exclusive (enforced at the CLI boundary).
 ///
-/// Blob hashes come from the commit's and parent's manifests — the same
-/// source `oak log`'s TUI diff uses — so the pickaxe works even when the
-/// recorded `FileChange` rows carry no blob hashes. Holding the evaluator
-/// across a newest→oldest walk makes it cheap per step: commit N's parent
-/// manifest *is* the next-older commit's own manifest, so each manifest is
-/// loaded and indexed once (hash-keyed cache) instead of twice, and lookups
-/// are map hits instead of per-file linear scans.
+/// Blob hashes come from the commit's and parent's trees, so the pickaxe works
+/// even when the recorded `FileChange` rows carry none. Only the changed paths
+/// are looked up; a commit that changed many has both manifests indexed
+/// instead. On a newest→oldest walk commit N's parent manifest *is* the
+/// next-older commit's own, so its index is kept for that.
 ///
 /// Binary and oversized blobs are skipped by *both* pickaxes with the same
 /// gate every diff-rendering path uses ([`oak_core::is_binary`] via
@@ -838,7 +852,24 @@ struct Pickaxe<'a> {
     /// manifest hash; becomes the *commit* index of the next-older commit
     /// in a newest→oldest walk.
     cached_index: Option<(Hash, HashMap<String, Hash>)>,
+    /// For `-S`, what was found in each blob: a walk comes to most of them
+    /// twice, as the new side of one commit and the old side of a later one.
+    counts: HashMap<Hash, TermCount>,
 }
+
+/// How often the searched term is in a blob.
+#[derive(Clone, Copy)]
+enum TermCount {
+    /// The blob isn't stored locally.
+    Unknown,
+    /// Binary or too large, which is never searched.
+    Skipped,
+    Times(usize),
+}
+
+/// The blobs on both sides of a change, old first. `None` where the file isn't
+/// there.
+type BlobPair = (Option<Hash>, Option<Hash>);
 
 impl<'a> Pickaxe<'a> {
     fn new(
@@ -856,6 +887,7 @@ impl<'a> Pickaxe<'a> {
             collect_paths,
             skipped_unhydrated: 0,
             cached_index: None,
+            counts: HashMap::new(),
         }
     }
 
@@ -863,56 +895,107 @@ impl<'a> Pickaxe<'a> {
     /// Returns the matched (path-filtered) paths, or `None` for no match.
     /// Unless `collect_paths` is set, the first matching file
     /// short-circuits and the vec holds just that path.
-    fn evaluate(&mut self, commit: &Commit) -> Result<Option<Vec<String>>> {
-        let index = self.commit_index(commit)?;
-        let (parent_manifest_hash, parent_index) = match &commit.parent_hash {
-            Some(parent_hash) => match self.repo.get_commit(parent_hash)? {
-                Some(parent) => {
-                    let parent_index = self.load_index(&parent.manifest_hash)?;
-                    (Some(parent.manifest_hash), parent_index)
-                }
-                None => (None, HashMap::new()),
-            },
-            None => (None, HashMap::new()),
+    /// `derived` says that the commit's file list came from its trees.
+    fn evaluate(&mut self, commit: &Commit, derived: bool) -> Result<Option<Vec<String>>> {
+        let changes: Vec<&FileChange> = commit
+            .files
+            .iter()
+            .filter(|change| change_matches_paths(change, self.filters))
+            .collect();
+        let blobs: Vec<BlobPair> = if derived {
+            changes
+                .iter()
+                .map(|change| (change.old_blob_hash.clone(), change.new_blob_hash.clone()))
+                .collect()
+        } else {
+            self.recorded_blobs(commit, &changes)?
         };
 
         let mut matched = Vec::new();
-        for change in &commit.files {
-            if !change_matches_paths(change, self.filters) {
-                continue;
-            }
-            let new_bytes = blob_bytes(self.repo, &index, &change.path)?;
-            let old_path = change.old_path.as_deref().unwrap_or(&change.path);
-            let old_bytes = blob_bytes(self.repo, &parent_index, old_path)?;
+        for (change, (old, new)) in changes.into_iter().zip(blobs) {
             // Either blob unhydrated → the diff is unknowable; skip the
             // file (counted, so the caller can say so) rather than diff
             // real content against phantom emptiness.
-            let (Some(old_bytes), Some(new_bytes)) = (old_bytes, new_bytes) else {
-                self.skipped_unhydrated += 1;
-                continue;
+            let matches = match self.search {
+                Some(term) => match (self.count(term, old)?, self.count(term, new)?) {
+                    (TermCount::Unknown, _) | (_, TermCount::Unknown) => None,
+                    (TermCount::Times(old), TermCount::Times(new)) => Some(old != new),
+                    _ => Some(false),
+                },
+                None => match (blob_bytes(self.repo, old)?, blob_bytes(self.repo, new)?) {
+                    (Some(old), Some(new)) => Some(self.lines_match(&change.path, &old, &new)),
+                    _ => None,
+                },
             };
-            if old_bytes == new_bytes {
-                continue;
-            }
-            if oak_core::binary_or_large_notice(&change.path, &old_bytes, &new_bytes).is_some() {
-                continue;
-            }
-            if self.file_matches(&change.path, &old_bytes, &new_bytes) {
-                matched.push(change.path.clone());
-                if !self.collect_paths {
-                    break;
+            match matches {
+                None => self.skipped_unhydrated += 1,
+                Some(false) => {}
+                Some(true) => {
+                    matched.push(change.path.clone());
+                    if !self.collect_paths {
+                        break;
+                    }
                 }
             }
         }
+        Ok((!matched.is_empty()).then_some(matched))
+    }
 
+    /// The blobs of changes as the trees of `commit` and its parent have them.
+    fn recorded_blobs(
+        &mut self,
+        commit: &Commit,
+        changes: &[&FileChange],
+    ) -> Result<Vec<BlobPair>> {
+        /// More changes than this are cheaper to look up in an index.
+        const FEW: usize = 16;
+        let parent = match &commit.parent_hash {
+            Some(hash) => self.repo.get_commit_links(hash)?,
+            None => None,
+        };
+        let parent = parent.map(|parent| parent.manifest_hash);
+        fn old_path(change: &FileChange) -> &str {
+            change.old_path.as_deref().unwrap_or(&change.path)
+        }
+        // Encrypted paths can't be looked up by name.
+        if changes.len() <= FEW && self.repo.codec()?.is_none() {
+            let blob_at = |root: &Hash, path: &str| {
+                let entry = entry_at(self.repo, root, path, &mut Trail::new())?;
+                Some(entry.and_then(|(kind, _, hash)| {
+                    (kind == oak_core::TreeEntryKind::Blob).then_some(hash)
+                }))
+            };
+            let blobs: Option<Vec<BlobPair>> = changes
+                .iter()
+                .map(|change| {
+                    let old = match &parent {
+                        Some(root) => blob_at(root, old_path(change))?,
+                        None => None,
+                    };
+                    Some((old, blob_at(&commit.manifest_hash, &change.path)?))
+                })
+                .collect();
+            if let Some(blobs) = blobs {
+                return Ok(blobs);
+            }
+        }
+        let new = self.commit_index(commit)?;
+        let old = match &parent {
+            Some(root) => self.load_index(root)?,
+            None => HashMap::new(),
+        };
+        let blobs = changes
+            .iter()
+            .map(|change| {
+                (
+                    old.get(old_path(change)).cloned(),
+                    new.get(&change.path).cloned(),
+                )
+            })
+            .collect();
         // Hand the parent's index to the next (older) step of the walk.
-        self.cached_index = parent_manifest_hash.map(|hash| (hash, parent_index));
-
-        Ok(if matched.is_empty() {
-            None
-        } else {
-            Some(matched)
-        })
+        self.cached_index = parent.map(|root| (root, old));
+        Ok(blobs)
     }
 
     /// One warning-worthy sentence when unhydrated blobs were skipped, so a
@@ -927,25 +1010,44 @@ impl<'a> Pickaxe<'a> {
         })
     }
 
-    /// Does one changed file match? `-S`: the term's occurrence count
-    /// differs between the two sides. `-G`: an added or removed diff line
-    /// matches the regex — unlike `-S`, a term that merely *moves* (same
-    /// total count) still matches, because the move shows up as removed +
-    /// added lines.
-    fn file_matches(&self, path: &str, old_bytes: &[u8], new_bytes: &[u8]) -> bool {
-        let old_content = String::from_utf8_lossy(old_bytes);
-        let new_content = String::from_utf8_lossy(new_bytes);
-        if let Some(term) = self.search {
-            return old_content.matches(term).count() != new_content.matches(term).count();
+    /// `-S`: a changed file matches when the term's occurrence count differs
+    /// between the two sides. This is one side's.
+    fn count(&mut self, term: &str, blob: Option<Hash>) -> Result<TermCount> {
+        if let Some(count) = blob.as_ref().and_then(|hash| self.counts.get(hash)) {
+            return Ok(*count);
         }
-        if let Some(regex) = self.regex {
-            let diff = FileDiff::new(path, &old_content, &new_content);
-            return diff.lines.iter().any(|line| match line {
+        let count = match blob_bytes(self.repo, blob.clone())? {
+            None => TermCount::Unknown,
+            Some(bytes) if oak_core::binary_or_large_notice("", &[], &bytes).is_some() => {
+                TermCount::Skipped
+            }
+            Some(bytes) => TermCount::Times(text(&bytes).matches(term).count()),
+        };
+        if let Some(hash) = blob {
+            self.counts.insert(hash, count);
+        }
+        Ok(count)
+    }
+
+    /// `-G`: a changed file matches when an added or removed diff line matches
+    /// the regex — unlike `-S`, a term that merely *moves* (same total count)
+    /// still matches, because the move shows up as removed + added lines.
+    fn lines_match(&self, path: &str, old_bytes: &[u8], new_bytes: &[u8]) -> bool {
+        let Some(regex) = self.regex else {
+            return false;
+        };
+        if old_bytes == new_bytes
+            || oak_core::binary_or_large_notice(path, old_bytes, new_bytes).is_some()
+        {
+            return false;
+        }
+        FileDiff::new(path, &text(old_bytes), &text(new_bytes))
+            .lines
+            .iter()
+            .any(|line| match line {
                 DiffLine::Added(s) | DiffLine::Removed(s) => regex.is_match(s),
                 DiffLine::Context(_) => false,
-            });
-        }
-        false
+            })
     }
 
     /// The commit's own manifest index: reused from the previous walk step
@@ -973,24 +1075,28 @@ impl<'a> Pickaxe<'a> {
     }
 }
 
-/// The content of the blob `path` points at within an indexed manifest, or
-/// the start of one too large to compare.
+/// Content as text. Nearly all of it is valid, which is quicker to check than
+/// to convert.
+fn text(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.into(),
+        Err(_) => String::from_utf8_lossy(bytes),
+    }
+}
+
+/// The content on one side of a change, or the start of one too large to
+/// compare.
 ///
-/// Distinguishes two very different absences: a path missing from the
-/// manifest is a *real* empty side (the added/deleted half of a change) and
-/// yields `Some(empty)`; a path whose blob is recorded but not hydrated
-/// locally yields `None` — its content is unknown, and treating it as empty
-/// would make every line of the other side look changed (pickaxe false
-/// positives on lazily-hydrated clones).
-fn blob_bytes(
-    repo: &dyn Repository,
-    index: &HashMap<String, Hash>,
-    path: &str,
-) -> Result<Option<Vec<u8>>> {
-    let Some(blob_hash) = index.get(path) else {
-        return Ok(Some(Vec::new()));
-    };
-    repo.readable_start(blob_hash, oak_core::MAX_TEXT_DIFF_BYTES)
+/// Distinguishes two very different absences: no blob is a *real* empty side
+/// (the added/deleted half of a change) and yields `Some(empty)`; a blob that
+/// is recorded but not hydrated locally yields `None` — its content is
+/// unknown, and treating it as empty would make every line of the other side
+/// look changed (pickaxe false positives on lazily-hydrated clones).
+fn blob_bytes(repo: &dyn Repository, blob: Option<Hash>) -> Result<Option<Vec<u8>>> {
+    match blob {
+        None => Ok(Some(Vec::new())),
+        Some(hash) => repo.readable_start(&hash, oak_core::MAX_TEXT_DIFF_BYTES),
+    }
 }
 
 fn resolve_effective_head(repo: &dyn Repository, name: &str) -> Result<Option<Hash>> {
@@ -1757,14 +1863,14 @@ mod pickaxe_tests {
 
     fn regex_matches(repo: &dyn Repository, commit: &Commit, regex: &Regex) -> bool {
         Pickaxe::new(repo, None, Some(regex), &[], false)
-            .evaluate(commit)
+            .evaluate(commit, false)
             .unwrap()
             .is_some()
     }
 
     fn term_matches(repo: &dyn Repository, commit: &Commit, term: &str) -> bool {
         Pickaxe::new(repo, Some(term), None, &[], false)
-            .evaluate(commit)
+            .evaluate(commit, false)
             .unwrap()
             .is_some()
     }
@@ -1815,7 +1921,7 @@ mod pickaxe_tests {
         let regex = Regex::new("visible_now").unwrap();
         let mut pickaxe = Pickaxe::new(&repo, None, Some(&regex), &[], false);
         assert!(
-            pickaxe.evaluate(&commit).unwrap().is_none(),
+            pickaxe.evaluate(&commit, false).unwrap().is_none(),
             "-G must skip a file whose old blob is unhydrated, not match everything in it"
         );
         assert_eq!(
@@ -1838,9 +1944,74 @@ mod pickaxe_tests {
         assert!(regex_matches(&repo, &commit, &regex));
         assert!(term_matches(&repo, &commit, "visible_now"));
         let mut hydrated = Pickaxe::new(&repo, None, Some(&regex), &[], false);
-        hydrated.evaluate(&commit).unwrap();
+        hydrated.evaluate(&commit, false).unwrap();
         assert_eq!(hydrated.skipped_unhydrated, 0);
         assert!(hydrated.hydration_caveat().is_none());
+    }
+
+    /// However a change's blobs are found, the answer is the same, and a
+    /// commit that changed one file doesn't have the whole tree read.
+    #[test]
+    fn a_search_reads_only_the_folders_a_commit_changed() {
+        let temp = TempDir::new().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        let commit = |text: &str, parent: Option<Hash>, files: Vec<FileChange>| {
+            let mut entries: Vec<_> = (0..40)
+                .map(|i| {
+                    let content = format!("file {i}").into_bytes();
+                    entry(&format!("d{i}/f.txt"), repo.put_blob(content).unwrap())
+                })
+                .collect();
+            entries[7].blob_hash = repo.put_blob(text.as_bytes().to_vec()).unwrap();
+            let manifest = repo.put_manifest(entries).unwrap();
+            let hash = repo
+                .put_commit(
+                    "main".to_string(),
+                    parent,
+                    None,
+                    manifest,
+                    "tester".to_string(),
+                    None,
+                    chrono::Utc::now(),
+                    files,
+                )
+                .unwrap();
+            repo.get_commit(&hash).unwrap().unwrap()
+        };
+        let parent = commit("one", None, Vec::new());
+        let child = commit(
+            "one two",
+            Some(parent.hash.clone()),
+            vec![modified("d7/f.txt")],
+        );
+        let mut listed = child.clone();
+        listed.files.clear();
+        list_changes(&repo, &mut listed).unwrap();
+        // Enough changes to have the manifests indexed.
+        let mut many = child.clone();
+        many.files = (0..40).map(|i| modified(&format!("d{i}/f.txt"))).collect();
+
+        for (term, matches) in [("two", true), ("one", false)] {
+            let regex = Regex::new(term).unwrap();
+            for (search, regex) in [(Some(term), None), (None, Some(&regex))] {
+                // The line with "two" is a changed one, and holds "one" too.
+                let matches = matches || regex.is_some();
+                let expected = matches.then(|| vec!["d7/f.txt".to_string()]);
+                for (commit, derived) in [(&child, false), (&listed, true), (&many, false)] {
+                    let before = repo.tree_read_count();
+                    let found = Pickaxe::new(&repo, search, regex, &[], true)
+                        .evaluate(commit, derived)
+                        .unwrap();
+                    assert_eq!(found, expected, "{term}");
+                    let reads = repo.tree_read_count() - before;
+                    match (commit.files.len(), derived) {
+                        (1, false) => assert_eq!(reads, 4),
+                        (1, true) => assert_eq!(reads, 0),
+                        _ => assert!(reads >= 40, "{reads}"),
+                    }
+                }
+            }
+        }
     }
 
     /// A path absent from the parent manifest is a *real* empty side (the
@@ -1990,14 +2161,14 @@ mod pickaxe_tests {
         let regex = Regex::new("needle").unwrap();
         let mut collecting = Pickaxe::new(&repo, None, Some(&regex), &[], true);
         assert_eq!(
-            collecting.evaluate(&commit).unwrap().unwrap(),
+            collecting.evaluate(&commit, false).unwrap().unwrap(),
             vec!["a.txt".to_string(), "c.txt".to_string()],
             "--json rows list every matched path"
         );
 
         let mut short_circuiting = Pickaxe::new(&repo, None, Some(&regex), &[], false);
         assert_eq!(
-            short_circuiting.evaluate(&commit).unwrap().unwrap(),
+            short_circuiting.evaluate(&commit, false).unwrap().unwrap(),
             vec!["a.txt".to_string()],
             "without collect_paths the first hit short-circuits"
         );
@@ -2219,6 +2390,31 @@ mod path_filter_tests {
             history.log(&repo, &["busy.txt/x"], None),
             Vec::<usize>::new()
         );
+    }
+
+    /// A compact log needs no more than whether a commit changed the path, which
+    /// takes no diff of the trees.
+    #[test]
+    fn whether_a_path_changed_is_told_without_listing_changes() {
+        let history = history();
+        let repo = history.open();
+        let filters = ["a/b/deep.txt".to_string()];
+        let mut entries = FilterEntries::new(&repo, &filters).unwrap();
+        let head = history.commits.last().map(|commit| commit.hash.clone());
+        let mut told = Vec::new();
+        walk_ancestry_filtered(&repo, head, None, false, |commit| {
+            told.push(entries.changed(&repo, commit)?);
+            Ok(false)
+        })
+        .unwrap();
+        let expected: Vec<_> = (0..COMMITS)
+            .rev()
+            .map(|i| Some(history.changed[i].contains(&"a/b/deep.txt")))
+            .collect();
+        assert_eq!(told, expected);
+        // At most one root for each commit, and the folders that changed.
+        let reads = repo.tree_read_count() as usize;
+        assert!(reads < COMMITS * 3 / 2, "{reads}");
     }
 
     /// A commit whose trees aren't stored can't be judged, nor can its child.

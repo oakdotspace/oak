@@ -3006,14 +3006,13 @@ impl Repository for SqliteRepository {
 
     fn get_blob_size(&self, hash: &Hash) -> Result<Option<u64>> {
         let conn = self.conn.lock().unwrap();
-        conn.query_row(
-            "SELECT size FROM blobs WHERE hash = ?1",
-            params![hash.as_str()],
-            |row| row.get::<_, i64>(0),
-        )
-        .optional()
-        .map(|size| size.map(|size| size as u64))
-        .map_err(|error| OakError::Database(error.to_string()))
+        conn.prepare_cached("SELECT size FROM blobs WHERE hash = ?1")
+            .and_then(|mut stmt| {
+                stmt.query_row(params![hash.as_str()], |row| row.get::<_, i64>(0))
+                    .optional()
+            })
+            .map(|size| size.map(|size| size as u64))
+            .map_err(|error| OakError::Database(error.to_string()))
     }
 
     /// Write a manifest as a tree. The hash of `manifest` is already the tree
