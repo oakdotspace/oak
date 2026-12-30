@@ -350,13 +350,8 @@ fn desc_without_a_description_names_the_command() {
 
 #[test]
 fn an_unreachable_server_is_one_plain_line() {
-    // Bound and dropped, so nothing listens there.
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let server = format!("http://127.0.0.1:{port}");
+    // Not a port just freed: another test's server may have it by now.
+    let server = "http://127.0.0.1:9";
     let temp = repo();
     let dir = temp.path();
     ok(dir, &["switch", "-c", "work"]);
@@ -364,7 +359,7 @@ fn an_unreachable_server_is_one_plain_line() {
         use oak_core::{MetadataKey, Repository};
         let repo = oak_core::SqliteRepository::open(&dir.join(".oak/oak.db")).unwrap();
         for (key, value) in [
-            (MetadataKey::RemoteUrl, server.as_str()),
+            (MetadataKey::RemoteUrl, server),
             (MetadataKey::RepoOwner, "acme"),
             (MetadataKey::RepoName, "app"),
         ] {
@@ -384,7 +379,7 @@ fn an_unreachable_server_is_one_plain_line() {
         &["whoami"],
     ] {
         let out = command(dir, args)
-            .env("OAK_REMOTE", &server)
+            .env("OAK_REMOTE", server)
             .env("OAK_API_KEY", "oak_test")
             .output()
             .unwrap();

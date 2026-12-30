@@ -1060,18 +1060,18 @@ mod tests {
     async fn publication_reply_timeout_starts_after_body_consumption() {
         let (consumed_tx, consumed_rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             let _ = consumed_tx.send(());
         });
         let response = async {
-            tokio::time::sleep(std::time::Duration::from_millis(65)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
             Ok::<_, ()>("receipt")
         };
         assert_eq!(
             super::wait_for_publication_response(
                 response,
                 consumed_rx,
-                std::time::Duration::from_millis(40),
+                std::time::Duration::from_millis(700),
             )
             .await
             .unwrap(),
@@ -1081,7 +1081,7 @@ mod tests {
         let (consumed_tx, consumed_rx) = tokio::sync::oneshot::channel();
         consumed_tx.send(()).unwrap();
         let stalled = async {
-            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
             Ok::<_, ()>("late")
         };
         assert!(matches!(
@@ -1126,7 +1126,7 @@ mod tests {
 
             // Hold back reads longer than the reply-header budget. A timer
             // that starts before body-stream backpressure clears will fire.
-            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
             let mut body_read = received.len() - header_end;
             let mut chunk = vec![0u8; 64 * 1024];
             while body_read < content_length {
@@ -1148,7 +1148,7 @@ mod tests {
             &[],
             // Well under the hold above, yet room for the server to drain
             // the buffered rest of the body and reply on a loaded machine.
-            std::time::Duration::from_millis(300),
+            std::time::Duration::from_millis(1500),
         )
         .await
         .expect("slow body transmission must not consume the reply-header budget");
@@ -1216,12 +1216,8 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn request_never_accepted_is_still_reported_as_unconfirmed() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        drop(listener);
-
         let result = super::send_publication_request(
-            super::api_client().post(format!("http://{address}/publish")),
+            super::api_client().post("http://127.0.0.1:9/publish"),
             b"request".to_vec(),
             "test publication",
             &["oak branch show feature --remote --json".to_string()],

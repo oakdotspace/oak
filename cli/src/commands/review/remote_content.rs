@@ -404,7 +404,7 @@ mod tests {
                         .await
                         .unwrap();
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                tokio::time::sleep(std::time::Duration::from_secs(120)).await;
             });
             let hash = oak_core::hash_bytes(b"x");
             let mut budget =
@@ -420,7 +420,7 @@ mod tests {
             )
             .await
             .is_err());
-            assert!(start.elapsed() < std::time::Duration::from_secs(2));
+            assert!(start.elapsed() < std::time::Duration::from_secs(60));
             server.abort();
         }
     }

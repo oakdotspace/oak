@@ -336,11 +336,8 @@ async fn desc_json_unconfirmed_sync_is_unknown_without_blind_retry() {
 #[tokio::test]
 async fn desc_json_unreachable_server_is_never_reported_synced() {
     let fixture = Fixture::new();
-    // Bind then drop: nothing listens on this port.
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let remote = format!("http://{}", listener.local_addr().unwrap());
-    drop(listener);
-    fixture.link(&remote, "qa", "widget");
+    // Not a port just freed: another test's server may have it by now.
+    fixture.link("http://127.0.0.1:9", "qa", "widget");
     let dir = fixture.repo_dir.path().to_path_buf();
     let home = fixture.home.path().to_path_buf();
     let output = tokio::task::spawn_blocking(move || {
@@ -727,13 +724,10 @@ async fn repo_list_commands_keep_user_text_out_of_flag_position() {
 
 #[tokio::test]
 async fn repo_list_transport_error_redacts_remote_userinfo() {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
-    let remote = format!("http://agent:s3cret-userinfo@127.0.0.1:{port}");
+    let remote = "http://agent:s3cret-userinfo@127.0.0.1:9";
     let fixture = Fixture::new();
     let output = tokio::task::spawn_blocking(move || {
-        fixture.run(&["repo", "list", "--json", "--server", &remote])
+        fixture.run(&["repo", "list", "--json", "--server", remote])
     })
     .await
     .unwrap();
@@ -741,7 +735,7 @@ async fn repo_list_transport_error_redacts_remote_userinfo() {
     let all = String::from_utf8_lossy(&output.stdout).to_string()
         + &String::from_utf8_lossy(&output.stderr);
     assert!(!all.contains("s3cret-userinfo"), "{all}");
-    assert!(all.contains(&format!("127.0.0.1:{port}")), "{all}");
+    assert!(all.contains("127.0.0.1:9"), "{all}");
 }
 
 #[test]

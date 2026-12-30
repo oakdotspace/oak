@@ -156,7 +156,7 @@ fn tree(root: &Path) -> Vec<String> {
 }
 
 fn wait_gone(path: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while path.symlink_metadata().is_ok() {
         assert!(Instant::now() < deadline, "{} remains", path.display());
         std::thread::sleep(Duration::from_millis(20));

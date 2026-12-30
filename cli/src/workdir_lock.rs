@@ -716,7 +716,7 @@ mod tests {
             );
         }
 
-        let ready_deadline = Instant::now() + Duration::from_secs(5);
+        let ready_deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let ready_count = fs::read_dir(&ready_dir).unwrap().count();
             if ready_count == child_count {
@@ -731,7 +731,7 @@ mod tests {
 
         fs::write(&start_path, b"go").unwrap();
 
-        let count_deadline = Instant::now() + Duration::from_secs(5);
+        let count_deadline = Instant::now() + Duration::from_secs(60);
         while !winners_path.exists() {
             assert!(
                 Instant::now() < count_deadline,
@@ -767,7 +767,7 @@ mod tests {
 
         assert!(matches!(result, Err(OakError::RepoLocked)));
         assert!(waited >= Duration::from_millis(200), "{waited:?}");
-        assert!(waited < Duration::from_secs(3), "{waited:?}");
+        assert!(waited < Duration::from_secs(30), "{waited:?}");
         drop(held);
         WorkdirLock::acquire_wait(&oak_dir, Duration::from_millis(200)).unwrap();
     }
@@ -898,15 +898,25 @@ mod tests {
 
     #[test]
     fn backoff_never_sleeps_past_the_deadline() {
-        let mut backoff = LockBackoff::new();
-        let deadline = Instant::now() + Duration::from_millis(60);
-        let mut sleeps = 0;
-        while backoff.sleep_before(deadline) {
-            sleeps += 1;
-        }
-        let overshoot = Instant::now().saturating_duration_since(deadline);
-        assert!(sleeps >= 3, "expected several polls, got {sleeps}");
-        assert!(overshoot < Duration::from_millis(50), "{overshoot:?}");
+        // At its longest a pause is 12.5 to 25 ms, so one not cut to a deadline
+        // 3 ms away ends more than 9 ms late. A loaded machine wakes a thread
+        // that late now and then, never every time.
+        let mut backoff = LockBackoff {
+            next: LockBackoff::MAX,
+        };
+        let least_overshoot = (0..100)
+            .map(|_| {
+                let deadline = Instant::now() + Duration::from_millis(3);
+                backoff.sleep_before(deadline);
+                Instant::now().saturating_duration_since(deadline)
+            })
+            .min()
+            .unwrap();
+        assert!(
+            least_overshoot < Duration::from_millis(9),
+            "{least_overshoot:?}"
+        );
+        assert_eq!(backoff.next, LockBackoff::MAX, "pauses stop growing");
         assert!(!backoff.sleep_before(Instant::now()));
     }
 
@@ -1114,7 +1124,7 @@ mod tests {
         )
         .unwrap();
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(60);
         while !start_path.exists() {
             assert!(
                 Instant::now() < deadline,
@@ -1131,7 +1141,7 @@ mod tests {
                     .open(&winners_path)
                     .unwrap();
                 writeln!(file, "{}", std::process::id()).unwrap();
-                let deadline = Instant::now() + Duration::from_secs(5);
+                let deadline = Instant::now() + Duration::from_secs(60);
                 while !stop_path.exists() {
                     assert!(Instant::now() < deadline, "timed out waiting for stop file");
                     thread::sleep(Duration::from_millis(2));

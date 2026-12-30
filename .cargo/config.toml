@@ -11,6 +11,10 @@ XDG_CONFIG_HOME = { value = "", force = true }
 # override, or an in-process call) gets a throwaway config dir instead of the
 # real login, and never migrates ~/.oak. See cli/src/config_dir.rs.
 OAK_TEST_ISOLATE_REAL_HOME = { value = "1", force = true }
+# `oak status` and `oak push` leave a process behind that asks the server about
+# other branches. In a test it outlives its fake server, whose port may by then
+# be another test's. Tests about that check unset this.
+OAK_NO_OVERLAP_CHECK = { value = "1", force = true }
 
 # Link the C runtime into Windows builds. A clean Windows doesn't have the
 # VCRUNTIME140.dll they would otherwise need.

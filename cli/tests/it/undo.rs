@@ -235,7 +235,9 @@ fn saves_are_private_and_keep_a_files_permissions() {
     let saves = root.join(".oak/undo");
     assert_eq!(mode(&saves), 0o700);
     assert_eq!(mode(&saves.join("1.json")), 0o600);
-    for file in fs::read_dir(saves.join("files")).unwrap() {
+    let files: Vec<_> = fs::read_dir(saves.join("files")).unwrap().collect();
+    assert!(!files.is_empty());
+    for file in files {
         assert_eq!(mode(&file.unwrap().path()), 0o600);
     }
 

@@ -161,8 +161,8 @@ fn test_init_generates_suffixed_personal_branch() {
 fn test_init_fails_if_already_exists() {
     let temp = TempDir::new().unwrap();
     init_repo(temp.path());
-    let result = oak_cli::commands::init::run(temp.path(), false);
-    assert!(result.is_err());
+    let error = oak_cli::commands::init::run(temp.path(), false).unwrap_err();
+    assert!(error.to_string().contains("already exists"), "{error}");
 }
 
 #[test]
@@ -3193,31 +3193,18 @@ async fn test_merge_no_parent_fails() {
     let temp = TempDir::new().unwrap();
     init_repo(temp.path());
 
-    write_file(temp.path(), "file.txt", "content");
-    oak_cli::commands::commit::run(temp.path()).unwrap();
-
-    // The default local branch is parented onto `main`, but local merges
-    // into `main` are rejected (only the server can squash-merge onto
-    // main). So `oak merge` from the default branch should fail.
-    let result = oak_cli::commands::merge::run(temp.path(), None, false).await;
-    assert!(
-        result.is_err(),
-        "Merging the default branch (parented onto main) should fail locally"
-    );
-
-    // Also exercise the literal "no parent" path: install a parentless
-    // branch directly via the storage API and confirm merge rejects it.
+    // Every branch the CLI makes has a parent, so store one without. The
+    // folder stays empty: files would be refused first, as uncommitted.
     let repo = open_repo(temp.path());
     let orphan = oak_core::Branch::new("orphan".to_string(), None, None);
     repo.store_branch(&orphan).unwrap();
     repo.set_current_branch("orphan").unwrap();
     drop(repo);
 
-    let result = oak_cli::commands::merge::run(temp.path(), None, false).await;
-    assert!(
-        result.is_err(),
-        "Merging a parentless branch should also fail"
-    );
+    let error = oak_cli::commands::merge::run(temp.path(), None, false)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("has no parent"), "{error}");
 }
 
 // ============================================================
@@ -3238,8 +3225,8 @@ fn test_commit_on_closed_branch_fails() {
 
     // Try to commit - should fail
     write_file(temp.path(), "file2.txt", "more content");
-    let result = oak_cli::commands::commit::run(temp.path());
-    assert!(result.is_err(), "Committing to a closed branch should fail");
+    let error = oak_cli::commands::commit::run(temp.path()).unwrap_err();
+    assert!(error.to_string().contains("is closed"), "{error}");
 }
 
 #[test]
@@ -3512,8 +3499,12 @@ fn test_switch_rejects_uncommitted_changes() {
     write_file(temp.path(), "dirty.txt", "uncommitted");
 
     // Switch should fail with uncommitted changes
-    let result = oak_cli::commands::switch::run(temp.path(), Some(DEFAULT_BRANCH), false);
-    assert!(result.is_err(), "switch should reject uncommitted changes");
+    let error =
+        oak_cli::commands::switch::run(temp.path(), Some(DEFAULT_BRANCH), false).unwrap_err();
+    assert!(error.to_string().contains("uncommitted changes"), "{error}");
+    let current = open_repo(temp.path()).get_current_branch_name().unwrap();
+    assert_eq!(current.as_deref(), Some("feature"));
+    assert!(temp.path().join("dirty.txt").exists());
 }
 
 #[test]
@@ -3524,8 +3515,9 @@ fn test_switch_nonexistent_fails() {
     write_file(temp.path(), "file.txt", "content");
     oak_cli::commands::commit::run(temp.path()).unwrap();
 
-    let result = oak_cli::commands::switch::run(temp.path(), Some("nonexistent"), false);
-    assert!(result.is_err());
+    let error =
+        oak_cli::commands::switch::run(temp.path(), Some("nonexistent"), false).unwrap_err();
+    assert!(error.to_string().contains("nonexistent"), "{error}");
 }
 
 #[test]
@@ -3572,11 +3564,8 @@ fn test_resolve_finds_oak_dir() {
 #[test]
 fn test_resolve_fails_without_oak_dir() {
     let temp = TempDir::new().unwrap();
-    let result = oak_cli::resolve::resolve(temp.path());
-    assert!(
-        result.is_err(),
-        "resolve should fail without .oak directory"
-    );
+    let resolved = oak_cli::resolve::resolve(temp.path());
+    assert!(matches!(resolved, Err(oak_core::OakError::RepoNotFound)));
 }
 
 // ============================================================

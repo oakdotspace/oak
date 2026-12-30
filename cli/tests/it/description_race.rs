@@ -38,7 +38,7 @@ async fn stale_pull_cannot_replace_newer_successfully_published_description() {
     let remote = server.uri();
     let pull = oak_cli::commands::pull::fetch_current_branch(&root, &remote, false, false);
     let edit = async {
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
             loop {
                 if !server.received_requests().await.unwrap().is_empty() {
                     break;
