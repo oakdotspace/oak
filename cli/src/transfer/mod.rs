@@ -153,7 +153,6 @@ pub(crate) struct TransferSession {
     uploaded: AtomicU64,
     bytes: AtomicU64,
     encrypted: AtomicU64,
-    concurrency: usize,
     upload_slots: Arc<tokio::sync::Semaphore>,
     /// HTTP/1.1 pool for chunk bytes.
     upload_client: reqwest::Client,
@@ -176,7 +175,6 @@ impl TransferSession {
             uploaded: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
             encrypted: AtomicU64::new(0),
-            concurrency,
             upload_slots: Arc::new(tokio::sync::Semaphore::new(concurrency)),
             upload_client: uploader::upload_client(concurrency),
             control_client: crate::http::dedicated_http1_api_client(4),

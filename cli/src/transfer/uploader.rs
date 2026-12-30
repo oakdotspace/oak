@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use oak_core::protocol::{ChunkCheckServerResponse, ChunkUploadInfo};
 use oak_core::{OakError, Result};
 use serde::Deserialize;
@@ -16,10 +17,12 @@ use crate::output;
 const CHUNK_BUSY_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
 const CHUNK_BUSY_MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Chunks negotiated per `chunks/check` request. With FastCDC's 4 MiB
-/// maximum this keeps at most [`NEGOTIATION_PAGE_BYTES`] of chunk bytes
-/// resident while a page is checked and uploaded.
+/// Chunks negotiated per `chunks/check` request.
 const NEGOTIATION_PAGE_CHUNKS: usize = 32;
+/// Chunks held in memory while they are checked and uploaded. Three pages, so
+/// neither an upload nor a check waits for another page to finish: each is at
+/// most [`NEGOTIATION_PAGE_BYTES`], and about 40 MB for a large file.
+const MAX_CHUNKS_AHEAD: usize = 3 * NEGOTIATION_PAGE_CHUNKS;
 const NEGOTIATION_PAGE_BYTES: usize = 128 * 1024 * 1024;
 
 /// Chunks below this size are sent in bulk through `chunks/batch` instead of
@@ -32,27 +35,15 @@ const BATCH_MAX_CHUNKS: usize = 256;
 /// Direct (presigned) uploads become durable only once `chunks/uploaded`
 /// acknowledges them. Finished uploads are acknowledged in groups: a group is
 /// sent when [`CONFIRM_GROUP_CHUNKS`] uploads are waiting, when the oldest
-/// waiting upload finished [`CONFIRM_LINGER`] ago, or when no upload of the
-/// page is still running — whichever comes first — with at most
-/// [`CONFIRMS_IN_FLIGHT`] requests open.
+/// waiting upload finished [`CONFIRM_LINGER`] ago, or when no upload is still
+/// running — whichever comes first — with at most [`CONFIRMS_IN_FLIGHT`]
+/// requests open. Uploads go on meanwhile: the server reads back and moves
+/// each confirmed chunk, which costs about as long as uploading it. `upload`
+/// returns only once every acknowledgement has returned.
 ///
-/// A page's last acknowledgements (at most [`CONFIRMS_IN_FLIGHT`] groups) are
-/// still in flight while the next page is negotiated and uploaded: the server
-/// reads back and moves each confirmed chunk, which costs about as long as
-/// uploading it, and waiting for that at every page boundary left the uplink
-/// idle. They hold only hashes, so memory is unaffected; `upload` returns
-/// only once every acknowledgement has returned.
-///
-/// The bound on work an interruption can lose: uploads still in flight, plus
-/// finished uploads that waited less than the linger (2 s) or whose
-/// acknowledgement request had not returned — never more than one
-/// negotiation page (32 chunks, at most 128 MiB) plus the previous page's
-/// last [`CONFIRMS_IN_FLIGHT`] groups *per uploader*. Pages of one uploader
-/// run one after another, but headless preload runs up to three uploaders at
-/// once, so a push interrupted during preload fan-out loses up to three times
-/// that. Peak memory is about one page of chunk bytes per concurrent uploader
-/// (≈3 × 128 MiB under preload) plus encoded request bodies, independent of
-/// blob size.
+/// What an interruption can lose: uploads still in flight, plus finished ones
+/// that waited less than the linger (2 s) or whose acknowledgement had not
+/// returned. Memory is bounded per uploader, whatever the size of the blob.
 const CONFIRM_GROUP_CHUNKS: usize = 16;
 const CONFIRM_LINGER: std::time::Duration = if cfg!(test) {
     std::time::Duration::from_millis(200)
@@ -420,31 +411,123 @@ impl ChunkUploader<'_> {
             open: HashSet::new(),
         };
         let mut elsewhere: Vec<String> = Vec::new();
+        let mut chunks = chunks.into_iter().fuse();
+        let api = format!("{}/api/{}", self.remote, self.endpoint_path);
+
+        // Set on the first failure: uploads still waiting for a slot do not
+        // start, while those already in flight finish and are acknowledged,
+        // so a retry skips everything that reached the server.
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut failure: Option<OakError> = None;
+        let mut checks = FuturesUnordered::new();
+        // Chunks read whose bytes are still held here.
+        let mut ahead = 0usize;
+        let mut read_all = false;
+        let mut uploads: JoinSet<Result<Uploaded>> = JoinSet::new();
+        let mut unconfirmed: Vec<(String, u64)> = Vec::new();
+        let mut oldest_unconfirmed: Option<tokio::time::Instant> = None;
         let mut confirms: Confirms = JoinSet::new();
-        let mut page: HashMap<String, Vec<u8>> = HashMap::new();
-        let mut page_bytes = 0usize;
-        for chunk in chunks {
-            let (hash, data) = chunk?;
-            match claims.claim(&hash) {
-                Claim::Done => continue,
-                Claim::Elsewhere => {
-                    elsewhere.push(hash);
-                    continue;
+        loop {
+            // One page a turn, so finished requests are handled in between.
+            let more = !read_all
+                && failure.is_none()
+                && ahead <= MAX_CHUNKS_AHEAD - NEGOTIATION_PAGE_CHUNKS;
+            if more {
+                match next_page(&mut chunks, &mut claims, &mut elsewhere) {
+                    Ok(page) if page.is_empty() => read_all = true,
+                    Ok(page) => {
+                        ahead += page.len();
+                        checks.push(self.check_page(&api, page));
+                    }
+                    Err(error) => {
+                        failure = Some(error);
+                        stop.store(true, Ordering::Relaxed);
+                    }
                 }
-                Claim::Mine => {}
             }
-            page_bytes += data.len();
-            page.insert(hash, data);
-            if page.len() >= NEGOTIATION_PAGE_CHUNKS || page_bytes >= NEGOTIATION_PAGE_BYTES {
-                self.upload_page(std::mem::take(&mut page), &mut claims, &mut confirms)
-                    .await?;
-                page_bytes = 0;
+            let last_uploads = uploads.is_empty() && checks.is_empty();
+            while !unconfirmed.is_empty()
+                && confirms.len() < CONFIRMS_IN_FLIGHT
+                && (unconfirmed.len() >= CONFIRM_GROUP_CHUNKS
+                    || last_uploads
+                    || oldest_unconfirmed.is_some_and(|since| since.elapsed() >= CONFIRM_LINGER))
+            {
+                let take = unconfirmed.len().min(CONFIRM_GROUP_CHUNKS);
+                let group: Vec<(String, u64)> = unconfirmed.drain(..take).collect();
+                oldest_unconfirmed = (!unconfirmed.is_empty()).then(tokio::time::Instant::now);
+                confirms.spawn(confirm_uploaded(
+                    self.session.control_client.clone(),
+                    self.retry.clone(),
+                    api.clone(),
+                    self.api_key.map(str::to_string),
+                    group,
+                ));
+            }
+            let linger_due = oldest_unconfirmed.map(|since| since + CONFIRM_LINGER);
+            tokio::select! {
+                biased;
+                Some(checked) = checks.next() => {
+                    match checked {
+                        Ok(page) => {
+                            ahead -= page.held.len();
+                            for hash in &page.held {
+                                claims.held(hash);
+                            }
+                            if failure.is_none() {
+                                self.start_uploads(&api, page, &stop, &mut uploads);
+                            }
+                        }
+                        Err(error) => {
+                            failure.get_or_insert(error);
+                            stop.store(true, Ordering::Relaxed);
+                        }
+                    }
+                },
+                Some(joined) = uploads.join_next() => match joined {
+                    Ok(Ok(Uploaded::Recorded { hashes, bytes })) => {
+                        ahead -= hashes.len();
+                        for hash in &hashes {
+                            claims.held(hash);
+                        }
+                        self.session.record_uploaded(hashes.len() as u64, bytes);
+                    }
+                    Ok(Ok(Uploaded::AwaitingConfirmation { hash, size })) => {
+                        ahead -= 1;
+                        unconfirmed.push((hash, size));
+                        oldest_unconfirmed.get_or_insert_with(tokio::time::Instant::now);
+                    }
+                    Ok(Ok(Uploaded::Skipped)) => {}
+                    Ok(Err(error)) => {
+                        failure.get_or_insert(error);
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                    Err(join_error) => {
+                        failure.get_or_insert(OakError::Http(format!(
+                            "chunk upload task failed: {join_error}"
+                        )));
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                },
+                Some(joined) = confirms.join_next() => {
+                    if let Some(error) = self.confirmed(joined, &mut claims) {
+                        failure.get_or_insert(error);
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                },
+                _ = async {
+                    match linger_due {
+                        Some(due) => tokio::time::sleep_until(due).await,
+                        None => std::future::pending().await,
+                    }
+                }, if linger_due.is_some() && confirms.len() < CONFIRMS_IN_FLIGHT => {}
+                // Room for another page: start its check first.
+                _ = std::future::ready(()), if more && !read_all && failure.is_none() => {}
+                // Nothing is being checked, uploaded or acknowledged.
+                else => break,
             }
         }
-        if !page.is_empty() {
-            self.upload_page(page, &mut claims, &mut confirms).await?;
-        }
-        if let Some(error) = self.drain_confirms(&mut confirms, &mut claims).await {
+        drop(checks);
+        if let Some(error) = failure {
             return Err(error);
         }
         self.session.wait_for(&elsewhere).await
@@ -474,54 +557,13 @@ impl ChunkUploader<'_> {
         }
     }
 
-    /// Wait for every acknowledgement in flight; the first failure, if any.
-    async fn drain_confirms(
-        &self,
-        confirms: &mut Confirms,
-        claims: &mut Claims<'_>,
-    ) -> Option<OakError> {
-        let mut failure = None;
-        while let Some(joined) = confirms.join_next().await {
-            if let Some(error) = self.confirmed(joined, claims) {
-                failure.get_or_insert(error);
-            }
-        }
-        failure
-    }
-
-    /// `/chunks/check`, then presigned direct-to-storage PUTs for large
-    /// chunks (server-proxied when the server has no object storage),
-    /// length-framed `/chunks/batch` for small ones, and `/chunks/uploaded`
-    /// acknowledgements for the presigned uploads as they finish.
-    async fn upload_page(
-        &self,
-        mut page: HashMap<String, Vec<u8>>,
-        claims: &mut Claims<'_>,
-        confirms: &mut Confirms,
-    ) -> Result<()> {
-        let hashes: Vec<String> = page.keys().cloned().collect();
-        // Uncompressed sizes (for quota) and exact PUT body lengths after
-        // `chunk_encode` (for signed `Content-Length` on presigned R2 URLs).
-        let mut sizes: Vec<u64> = Vec::with_capacity(hashes.len());
-        let mut encoded_sizes: Vec<u64> = Vec::with_capacity(hashes.len());
-        let mut encoded_large: HashMap<String, Vec<u8>> = HashMap::new();
-        for hash in &hashes {
-            let Some(data) = page.get(hash) else {
-                sizes.push(0);
-                encoded_sizes.push(0);
-                continue;
-            };
-            let raw_len = data.len() as u64;
-            sizes.push(raw_len);
-            if data.len() >= SMALL_CHUNK_THRESHOLD {
-                let encoded = oak_core::chunk_encode(data);
-                encoded_sizes.push(encoded.len() as u64);
-                encoded_large.insert(hash.clone(), encoded);
-            } else {
-                encoded_sizes.push(raw_len);
-            }
-        }
-        let api = format!("{}/api/{}", self.remote, self.endpoint_path);
+    /// Ask the server which chunks of `page` it is missing.
+    async fn check_page(&self, api: &str, page: Vec<PageChunk>) -> Result<CheckedPage> {
+        let hashes: Vec<String> = page.iter().map(|chunk| chunk.hash.clone()).collect();
+        // Uncompressed sizes (for quota) and exact PUT body lengths (for
+        // signed `Content-Length` on presigned R2 URLs).
+        let sizes: Vec<u64> = page.iter().map(|chunk| chunk.size).collect();
+        let encoded_sizes: Vec<u64> = page.iter().map(|chunk| chunk.body.len() as u64).collect();
 
         output::vlog(&format!(
             "push: POST {api}/chunks/check ({} hashes)",
@@ -560,181 +602,137 @@ impl ChunkUploader<'_> {
         let missing = validate_chunk_check_missing(&hashes, check.missing, "chunk check response")?;
         self.session
             .record_negotiated(hashes.len() as u64, (hashes.len() - missing.len()) as u64);
-        {
-            let wanted: HashSet<&str> = missing.iter().map(|info| info.hash.as_str()).collect();
-            for hash in hashes.iter().filter(|hash| !wanted.contains(hash.as_str())) {
-                claims.held(hash);
+        let mut urls: HashMap<String, Option<String>> = missing
+            .into_iter()
+            .map(|info| (info.hash, info.upload_url))
+            .collect();
+        let mut checked = CheckedPage {
+            held: Vec::new(),
+            missing: Vec::new(),
+        };
+        for chunk in page {
+            match urls.remove(&chunk.hash) {
+                Some(url) => checked.missing.push((chunk, url)),
+                None => checked.held.push(chunk.hash),
             }
         }
-        if missing.is_empty() {
-            output::vlog("push: all chunks of this page already on server");
-            return Ok(());
-        }
+        Ok(checked)
+    }
 
-        // Partition missing chunks by size. Tiny objects (below the FastCDC
-        // floor) would each pay a fixed round trip as a presigned PUT; they
-        // ship in bulk to `/chunks/batch` instead, which records them
-        // server-side. Large chunks keep the presigned-direct path, where the
-        // per-request round trip amortizes over megabytes.
-        struct PendingLargeChunk {
-            hash: String,
-            upload_url: Option<String>,
-            data: Vec<u8>,
-            encoded: Option<Vec<u8>>,
-        }
-        let mut small_batches: Vec<Vec<(String, Vec<u8>)>> = Vec::new();
-        let mut current: Vec<(String, Vec<u8>)> = Vec::new();
-        let mut current_bytes = 0usize;
-        let mut large: Vec<PendingLargeChunk> = Vec::new();
-        for info in missing {
-            let Some(data) = page.remove(&info.hash) else {
-                continue;
-            };
-            if data.len() >= SMALL_CHUNK_THRESHOLD {
-                let encoded = encoded_large.remove(&info.hash);
-                large.push(PendingLargeChunk {
-                    hash: info.hash,
-                    upload_url: info.upload_url,
-                    data,
-                    encoded,
-                });
-                continue;
-            }
-            // 8 bytes of framing per entry: two u32 length prefixes.
-            let entry_bytes = 8 + info.hash.len() + data.len();
-            if !current.is_empty()
-                && (current_bytes + entry_bytes > BATCH_MAX_BYTES
-                    || current.len() == BATCH_MAX_CHUNKS)
-            {
-                small_batches.push(std::mem::take(&mut current));
-                current_bytes = 0;
-            }
-            current_bytes += entry_bytes;
-            current.push((info.hash, data));
-        }
-        if !current.is_empty() {
-            small_batches.push(current);
-        }
-        drop(page);
-        drop(encoded_large);
-
-        output::vlog(&format!(
-            "push: uploading {} large chunk(s) + {} small-chunk batch(es) (concurrency={})",
-            large.len(),
-            small_batches.len(),
-            self.session.concurrency,
-        ));
-        let t_upload = std::time::Instant::now();
-
-        // Set on the first failure: uploads still waiting for a slot do not
-        // start, while those already in flight finish and are acknowledged,
-        // so a retry skips everything that reached the server.
-        let stop = Arc::new(AtomicBool::new(false));
-        let mut uploads: JoinSet<Result<Uploaded>> = JoinSet::new();
-        for chunk in large {
-            uploads.spawn(upload_large_chunk(
-                self.session.clone(),
-                stop.clone(),
-                self.retry.clone(),
-                api.clone(),
-                self.api_key.map(str::to_string),
-                chunk.hash,
-                chunk.upload_url,
-                chunk.data,
-                chunk.encoded,
-            ));
-        }
-        for batch in small_batches {
+    /// Start uploading what the server is missing: presigned
+    /// direct-to-storage PUTs for large chunks (server-proxied when the
+    /// server has no object storage), length-framed `/chunks/batch` for small
+    /// ones, which would each pay a fixed round trip as a PUT.
+    fn start_uploads(
+        &self,
+        api: &str,
+        page: CheckedPage,
+        stop: &Arc<AtomicBool>,
+        uploads: &mut JoinSet<Result<Uploaded>>,
+    ) {
+        let mut spawn_batch = |batch| {
             uploads.spawn(upload_small_batch(
                 self.session.clone(),
                 stop.clone(),
                 self.retry.clone(),
-                api.clone(),
+                api.to_string(),
                 self.api_key.map(str::to_string),
                 batch,
             ));
-        }
-
-        // Acknowledge presigned uploads in groups while the page uploads
-        // (see `CONFIRM_GROUP_CHUNKS`), not once after the whole page. The
-        // page is done once every upload has finished and every finished
-        // upload's acknowledgement is sent; the last ones may still be in
-        // flight when the next page starts.
-        let mut unconfirmed: Vec<(String, u64)> = Vec::new();
-        let mut oldest_unconfirmed: Option<tokio::time::Instant> = None;
-        let mut failure: Option<OakError> = None;
-        loop {
-            while !unconfirmed.is_empty()
-                && confirms.len() < CONFIRMS_IN_FLIGHT
-                && (unconfirmed.len() >= CONFIRM_GROUP_CHUNKS
-                    || uploads.is_empty()
-                    || oldest_unconfirmed.is_some_and(|since| since.elapsed() >= CONFIRM_LINGER))
+        };
+        let mut large = Vec::new();
+        let mut current: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut current_bytes = 0usize;
+        for (chunk, upload_url) in page.missing {
+            if chunk.is_large() {
+                large.push((chunk, upload_url));
+                continue;
+            }
+            // 8 bytes of framing per entry: two u32 length prefixes.
+            let entry_bytes = 8 + chunk.hash.len() + chunk.body.len();
+            if !current.is_empty()
+                && (current_bytes + entry_bytes > BATCH_MAX_BYTES
+                    || current.len() == BATCH_MAX_CHUNKS)
             {
-                let take = unconfirmed.len().min(CONFIRM_GROUP_CHUNKS);
-                let group: Vec<(String, u64)> = unconfirmed.drain(..take).collect();
-                oldest_unconfirmed = (!unconfirmed.is_empty()).then(tokio::time::Instant::now);
-                confirms.spawn(confirm_uploaded(
-                    self.session.control_client.clone(),
-                    self.retry.clone(),
-                    api.clone(),
-                    self.api_key.map(str::to_string),
-                    group,
-                ));
+                spawn_batch(std::mem::take(&mut current));
+                current_bytes = 0;
             }
-            if uploads.is_empty() && unconfirmed.is_empty() {
-                break;
-            }
-            let linger_due = oldest_unconfirmed.map(|since| since + CONFIRM_LINGER);
-            tokio::select! {
-                Some(joined) = uploads.join_next() => match joined {
-                    Ok(Ok(Uploaded::Recorded { hashes, bytes })) => {
-                        for hash in &hashes {
-                            claims.held(hash);
-                        }
-                        self.session.record_uploaded(hashes.len() as u64, bytes);
-                    }
-                    Ok(Ok(Uploaded::AwaitingConfirmation { hash, size })) => {
-                        unconfirmed.push((hash, size));
-                        oldest_unconfirmed.get_or_insert_with(tokio::time::Instant::now);
-                    }
-                    Ok(Ok(Uploaded::Skipped)) => {}
-                    Ok(Err(error)) => {
-                        failure.get_or_insert(error);
-                        stop.store(true, Ordering::Relaxed);
-                    }
-                    Err(join_error) => {
-                        failure.get_or_insert(OakError::Http(format!(
-                            "chunk upload task failed: {join_error}"
-                        )));
-                        stop.store(true, Ordering::Relaxed);
-                    }
-                },
-                Some(joined) = confirms.join_next() => {
-                    if let Some(error) = self.confirmed(joined, claims) {
-                        failure.get_or_insert(error);
-                        stop.store(true, Ordering::Relaxed);
-                    }
-                },
-                _ = async {
-                    match linger_due {
-                        Some(due) => tokio::time::sleep_until(due).await,
-                        None => std::future::pending().await,
-                    }
-                }, if linger_due.is_some() && confirms.len() < CONFIRMS_IN_FLIGHT => {}
-                else => break,
-            }
+            current_bytes += entry_bytes;
+            current.push((chunk.hash, chunk.body));
         }
-        if let Some(error) = failure {
-            // Let what's in flight land, so a retry skips it.
-            self.drain_confirms(confirms, claims).await;
-            return Err(error);
+        if !current.is_empty() {
+            spawn_batch(current);
         }
-        output::vlog(&format!(
-            "push: chunk uploads done in {:.3}s",
-            t_upload.elapsed().as_secs_f64()
-        ));
-        Ok(())
+        for (chunk, upload_url) in large {
+            uploads.spawn(upload_large_chunk(
+                self.session.clone(),
+                stop.clone(),
+                self.retry.clone(),
+                api.to_string(),
+                self.api_key.map(str::to_string),
+                chunk,
+                upload_url,
+            ));
+        }
     }
+}
+
+/// A chunk on its way to the server.
+struct PageChunk {
+    hash: String,
+    /// Content bytes, before compression.
+    size: u64,
+    /// What is sent: [`oak_core::chunk_encode`]'s form of a large chunk, the
+    /// content itself of a small one.
+    body: Vec<u8>,
+}
+
+impl PageChunk {
+    fn is_large(&self) -> bool {
+        self.size >= SMALL_CHUNK_THRESHOLD as u64
+    }
+}
+
+/// A page after the server said what it holds.
+struct CheckedPage {
+    held: Vec<String>,
+    missing: Vec<(PageChunk, Option<String>)>,
+}
+
+/// Read the next page of chunks this uploader has to settle and compress
+/// them, side by side. Empty when there are none left.
+fn next_page(
+    chunks: &mut impl Iterator<Item = Result<(String, Vec<u8>)>>,
+    claims: &mut Claims<'_>,
+    elsewhere: &mut Vec<String>,
+) -> Result<Vec<PageChunk>> {
+    use rayon::prelude::*;
+    let mut page: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut page_bytes = 0usize;
+    while page.len() < NEGOTIATION_PAGE_CHUNKS && page_bytes < NEGOTIATION_PAGE_BYTES {
+        let Some(chunk) = chunks.next() else { break };
+        let (hash, data) = chunk?;
+        match claims.claim(&hash) {
+            Claim::Done => {}
+            Claim::Elsewhere => elsewhere.push(hash),
+            Claim::Mine => {
+                page_bytes += data.len();
+                page.push((hash, data));
+            }
+        }
+    }
+    Ok(page
+        .into_par_iter()
+        .map(|(hash, data)| PageChunk {
+            hash,
+            size: data.len() as u64,
+            body: if data.len() >= SMALL_CHUNK_THRESHOLD {
+                oak_core::chunk_encode(&data)
+            } else {
+                data
+            },
+        })
+        .collect())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -744,10 +742,8 @@ async fn upload_large_chunk(
     retry: Arc<ChunkBusyRetryState>,
     api: String,
     api_key: Option<String>,
-    hash: String,
+    chunk: PageChunk,
     upload_url: Option<String>,
-    data: Vec<u8>,
-    encoded: Option<Vec<u8>>,
 ) -> Result<Uploaded> {
     let _permit = session
         .upload_slots
@@ -758,17 +754,14 @@ async fn upload_large_chunk(
     if stop.load(Ordering::Relaxed) {
         return Ok(Uploaded::Skipped);
     }
-    let size = data.len() as u64;
+    let PageChunk { hash, size, body } = chunk;
     let started = std::time::Instant::now();
     let short = &hash[..hash.len().min(8)];
     let rate = |seconds: f64| (size as f64 / 1024.0) / seconds.max(0.001);
 
     if let Some(url) = upload_url {
-        // Direct to object storage via a presigned URL. Use the pre-encoded
-        // bytes whose exact length was sent in `encoded_sizes` and signed into
-        // the URL's `Content-Length` header.
-        let body = encoded.unwrap_or_else(|| oak_core::chunk_encode(&data));
-        drop(data);
+        // Direct to object storage via a presigned URL, which signs the exact
+        // length sent in `encoded_sizes`.
         let response = send_presigned_chunk_put(&session.upload_client, &url, body, &retry).await?;
         if !response.status().is_success() {
             let detail =
@@ -786,7 +779,8 @@ async fn upload_large_chunk(
     }
 
     // No object storage — upload through the server, which verifies and
-    // records the chunk before it answers.
+    // records the chunk before it answers. It takes the content itself.
+    let data = oak_core::chunk_decode(body, &oak_core::Hash(hash.clone()));
     let request = with_auth(
         session
             .upload_client
@@ -946,6 +940,8 @@ mod tests {
         confirm_delay_ms: u64,
         /// When each check arrived, and when each confirmation was answered.
         check_times: Vec<std::time::Instant>,
+        /// Answer every check this much later.
+        check_delay_ms: u64,
         confirm_answered: Vec<std::time::Instant>,
         /// Per hash, the `sizes` and `encoded_sizes` entries each check
         /// declared for it, in arrival order.
@@ -982,7 +978,9 @@ mod tests {
                     })
                 })
                 .collect();
-            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "missing": missing }))
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "missing": missing }))
+                .set_delay(std::time::Duration::from_millis(state.check_delay_ms))
         }
     }
 
@@ -1124,14 +1122,14 @@ mod tests {
         uploader.upload(chunks.iter().cloned().map(Ok)).await
     }
 
-    /// The next page is negotiated and uploaded while the previous page's
-    /// last acknowledgements are still in flight, and `upload` returns only
+    /// A page past the ones read ahead is negotiated and uploaded while
+    /// acknowledgements are still in flight, and `upload` returns only
     /// once they have all been answered.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_next_page_uploads_while_the_last_acknowledgements_are_in_flight() {
         let (server, fake) = fake_server().await;
         fake.state.lock().unwrap().confirm_delay_ms = 1500;
-        let chunks: Vec<(String, Vec<u8>)> = (0..NEGOTIATION_PAGE_CHUNKS as u8 * 2)
+        let chunks: Vec<(String, Vec<u8>)> = (0..NEGOTIATION_PAGE_CHUNKS as u8 * 4)
             .map(|i| chunk(i, SMALL_CHUNK_THRESHOLD + i as usize))
             .collect();
 
@@ -1140,23 +1138,78 @@ mod tests {
         let returned = std::time::Instant::now();
 
         let state = fake.state.lock().unwrap();
-        assert_eq!(state.check_times.len(), 2, "two negotiation pages");
+        assert_eq!(state.check_times.len(), 4, "four negotiation pages");
         assert_eq!(state.confirmed.len(), chunks.len());
         assert_eq!(counts.chunks_uploaded, chunks.len() as u64);
-        // A confirmation sent before the second check was answered after it.
-        let check = state.check_times[1];
+        // A confirmation sent before the last check was answered after it.
+        let check = state.check_times[3];
         let delay = std::time::Duration::from_millis(state.confirm_delay_ms);
         assert!(
             state
                 .confirm_answered
                 .iter()
                 .any(|answered| *answered - delay < check && *answered > check),
-            "the second page waited for the first page's acknowledgements"
+            "the last page waited for the acknowledgements before it"
         );
         assert!(state
             .confirm_answered
             .iter()
             .all(|answered| *answered <= returned));
+    }
+
+    /// Pages the server already holds are checked side by side, so a push of
+    /// a large file after a small edit costs few round trips.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn checks_of_unchanged_pages_overlap() {
+        let (server, fake) = fake_server().await;
+        let chunks: Vec<(String, Vec<u8>)> = (0..NEGOTIATION_PAGE_CHUNKS as u8 * 6)
+            .map(|i| chunk(i, 1000 + i as usize))
+            .collect();
+        let delay = std::time::Duration::from_millis(1000);
+        {
+            let mut state = fake.state.lock().unwrap();
+            state.check_delay_ms = delay.as_millis() as u64;
+            state
+                .confirmed
+                .extend(chunks.iter().map(|(hash, _)| hash.clone()));
+        }
+
+        let (result, counts) = upload(&server, &chunks).await;
+        result.unwrap();
+
+        let state = fake.state.lock().unwrap();
+        assert_eq!(counts.chunks_uploaded, 0);
+        assert_eq!(state.check_times.len(), 6);
+        // Three at a time: the last starts after one full round, not five.
+        assert!(state.check_times[5] - state.check_times[0] < delay * 3);
+        assert!(
+            state.check_times[3] - state.check_times[0] >= delay,
+            "more than three pages were held at once"
+        );
+    }
+
+    /// One slow upload does not hold up the pages after it: the next page is
+    /// checked and sent while the slow one is still running.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_slow_upload_does_not_hold_up_the_next_page() {
+        let (server, fake) = fake_server().await;
+        let chunks: Vec<(String, Vec<u8>)> = (0..NEGOTIATION_PAGE_CHUNKS as u8 * 3)
+            .map(|i| chunk(i, SMALL_CHUNK_THRESHOLD + i as usize))
+            .collect();
+        let slow = std::time::Duration::from_secs(4);
+        fake.state.lock().unwrap().slow_put = Some((chunks[0].0.clone(), slow.as_millis() as u64));
+
+        let (result, counts) = upload(&server, &chunks).await;
+        result.unwrap();
+
+        let state = fake.state.lock().unwrap();
+        assert_eq!(counts.chunks_uploaded, chunks.len() as u64);
+        assert_eq!(state.puts.len(), chunks.len(), "every chunk is sent once");
+        assert_eq!(state.check_times.len(), 3, "three negotiation pages");
+        assert!(
+            state.check_times[2] - state.check_times[0] < slow,
+            "a later page waited for the slow upload"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
