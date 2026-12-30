@@ -26,6 +26,7 @@ use oak_core::{OakError, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use super::api_call::{follow_pages, next_header};
 use crate::http::bounded_body;
 use crate::output;
 
@@ -176,8 +177,8 @@ impl OrgTarget {
             self.remote,
             oak_core::urlencoding::encode(&self.org)
         );
-        if tail.is_empty() {
-            base
+        if tail.is_empty() || tail.starts_with('?') {
+            format!("{base}{tail}")
         } else {
             format!("{base}/{tail}")
         }
@@ -235,11 +236,23 @@ async fn call_with(
     token: Option<&str>,
     req: reqwest::RequestBuilder,
 ) -> Result<Value> {
+    Ok(call_page(remote, org_hint, token, req).await?.0)
+}
+
+/// [`call_with`], with where the next page of a list starts when a header
+/// said so.
+async fn call_page(
+    remote: &str,
+    org_hint: &str,
+    token: Option<&str>,
+    req: reqwest::RequestBuilder,
+) -> Result<(Value, Option<String>)> {
     let response = send_with(req, token)
         .send()
         .await
         .map_err(|e| OakError::Http(format!("groups request failed: {e}")))?;
     let status = response.status();
+    let next = next_header(&response);
     let body = bounded_body(response).await?;
     if status == reqwest::StatusCode::UNAUTHORIZED {
         return Err(OakError::AuthRequired {
@@ -265,7 +278,7 @@ async fn call_with(
             _ => OakError::Server(message),
         });
     }
-    Ok(value)
+    Ok((value, next))
 }
 
 /// A request to `/api/orgs/:org/groups/<tail>`. A server from before groups
@@ -349,17 +362,14 @@ fn agents_unsupported() -> OakError {
 
 async fn list_agents(target: &OrgTarget) -> Result<Vec<Agent>> {
     let client = crate::http::api_client();
-    let url = format!(
-        "{}/api/orgs/{}/service-accounts",
-        target.remote,
-        oak_core::urlencoding::encode(&target.org)
-    );
-    let value = call_with(
-        &target.remote,
-        &target.org,
-        target.token.as_deref(),
-        client.get(url),
-    )
+    let value = follow_pages(None, |query| {
+        let page = client.get(format!(
+            "{}/api/orgs/{}/service-accounts?{query}",
+            target.remote,
+            oak_core::urlencoding::encode(&target.org)
+        ));
+        async move { call_page(&target.remote, &target.org, target.token.as_deref(), page).await }
+    })
     .await?;
     serde_json::from_value(value).map_err(|_| OakError::Server("invalid agents response".into()))
 }
@@ -369,14 +379,18 @@ fn parse_group(value: Value) -> Result<Group> {
 }
 
 async fn list_groups(target: &OrgTarget) -> Result<Vec<Group>> {
-    let value = call(target, reqwest::Method::GET, "", None).await?;
-    // A server from before groups lists them under `teams`.
-    let list = if value["groups"].is_array() {
-        &value["groups"]
-    } else {
-        &value["teams"]
-    };
-    serde_json::from_value(list.clone())
+    let value = follow_pages(Some("groups"), |query| async move {
+        let mut page = call(target, reqwest::Method::GET, &format!("?{query}"), None).await?;
+        // A server from before groups lists them under `teams`.
+        if !page["groups"].is_array() {
+            if let Some(teams) = page.get_mut("teams").map(Value::take) {
+                page["groups"] = teams;
+            }
+        }
+        Ok((page, None))
+    })
+    .await?;
+    serde_json::from_value(value["groups"].clone())
         .map_err(|_| OakError::Server("invalid groups response".into()))
 }
 
@@ -600,14 +614,23 @@ pub async fn run(remote: String, org: &str, action: GroupAction, json_output: bo
                     &target,
                     reqwest::Method::PUT,
                     &tail,
-                    Some(json!({ "maintainer": maintainer })),
+                    // Without the flag, someone in it already keeps their role.
+                    Some(if maintainer {
+                        json!({ "maintainer": true })
+                    } else {
+                        json!({})
+                    }),
                 )
                 .await?,
             )?;
             if !json_output {
                 output::success(&format!(
                     "@{username} is {} of @group/{slug}",
-                    if maintainer {
+                    if group
+                        .maintainers
+                        .iter()
+                        .any(|m| m.eq_ignore_ascii_case(&username))
+                    {
                         "a maintainer"
                     } else {
                         "a member"

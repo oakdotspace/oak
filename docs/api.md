@@ -145,7 +145,7 @@ Outside the JSON API, `https://oak.space/{owner}/{name}/docs/llms.txt` is the sa
 | `POST` | `/orgs/{slug}/groups` | Create a group: `{"slug", "parent"?, "description"?}`. |
 | `PATCH` | `/orgs/{slug}/groups/{group}` | Change a group's `description` or `parent`. |
 | `DELETE` | `/orgs/{slug}/groups/{group}` | Delete a group with no sub-groups that owns no path rules. |
-| `PUT` | `/orgs/{slug}/groups/{group}/members/{username}` | Add someone, or set `{"maintainer": true}`. |
+| `PUT` | `/orgs/{slug}/groups/{group}/members/{username}` | Add someone. `{"maintainer": true}` or `false` sets whether they maintain the group; left out, someone in it already keeps their role. |
 | `DELETE` | `/orgs/{slug}/groups/{group}/members/{username}` | Remove someone. |
 | `PUT` | `/orgs/{slug}/groups/{group}/agents/{name}` | Put one of the organization's agents on a custom group. |
 | `DELETE` | `/orgs/{slug}/groups/{group}/agents/{name}` | Take it off. |

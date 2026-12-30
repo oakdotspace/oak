@@ -31,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::access::RepoTarget;
+use super::api_call::follow_pages;
 use super::mark_live::{LineSplitter, Live, Reporter, RunTimes};
 use super::mark_log::{post_log, LogArgs};
 use crate::http::bounded_body;
@@ -249,10 +250,12 @@ fn parse<T: for<'de> Deserialize<'de>>(value: Value, what: &str) -> Result<T> {
 /// `oak mark list`; with `changed`, only marks whose paths hold something
 /// different at main's head than at the mark's commit.
 pub async fn list(target: RepoTarget, changed: bool, json: bool) -> Result<()> {
-    let value = send(
-        &target,
-        target.request(reqwest::Method::GET, target.url("marks"), REQUEST_TIMEOUT),
-    )
+    let value = follow_pages(Some("marks"), |query| {
+        let url = format!("{}?{query}", target.url("marks"));
+        let page = target.request(reqwest::Method::GET, url, REQUEST_TIMEOUT);
+        let target = &target;
+        async move { Ok((send(target, page).await?, None)) }
+    })
     .await?;
     let mut marks: Vec<MarkWire> = parse(value["marks"].clone(), "marks")?;
     if changed {

@@ -3,7 +3,7 @@
 
 use std::process::{Command, Output};
 
-use wiremock::matchers::{body_partial_json, method, path};
+use wiremock::matchers::{body_json, body_partial_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn boundary(id: i64, dir: &str, team: &str) -> serde_json::Value {
@@ -234,6 +234,25 @@ async fn group_commands_work_against_a_server_from_before_groups() {
         json_of(&out)["group"]["maintainers"],
         serde_json::json!(["bob", "dave"])
     );
+
+    // Without the flag nothing is said about their role, so bob keeps it.
+    Mock::given(method("PUT"))
+        .and(path("/api/orgs/acme/teams/web/members/bob"))
+        .and(body_json(serde_json::json!({})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "slug": "web", "parent": "eng", "description": "",
+            "members": ["bob", "carol"], "maintainers": ["bob"],
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let out = oak(args(&[
+        "group", "add", "web", "bob", "--org", "acme", "--server", &uri,
+    ]))
+    .await;
+    assert!(out.status.success(), "{out:?}");
+    let said = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("@bob is a maintainer"), "{said}");
 
     let out = oak(args(&[
         "group", "remove", "web", "zed", "--org", "acme", "--server", &uri,

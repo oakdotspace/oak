@@ -194,7 +194,11 @@ pub async fn run(remote: &str, org: Option<&str>, action: OrgAction, json_out: b
         OrgAction::Members => {
             let org = need_org()?;
             let value = api
-                .get(&org_path(org, "members"), "listing members")
+                .get_all(
+                    &org_path(org, "members"),
+                    Some("members"),
+                    "listing members",
+                )
                 .await?;
             let members = value["members"].clone();
             print(json_out, json!({ "org": org, "members": members }), || {
@@ -283,7 +287,9 @@ pub async fn run(remote: &str, org: Option<&str>, action: OrgAction, json_out: b
         }
         OrgAction::AgentList => {
             let org = need_org()?;
-            let agents = api.get(&org_path(org, "agents"), "listing agents").await?;
+            let agents = api
+                .get_all(&org_path(org, "agents"), None, "listing agents")
+                .await?;
             print(json_out, json!({ "org": org, "agents": agents }), || {
                 let agents = agents.as_array().cloned().unwrap_or_default();
                 if agents.is_empty() {
@@ -390,8 +396,9 @@ pub async fn run(remote: &str, org: Option<&str>, action: OrgAction, json_out: b
         OrgAction::AgentKeys { name } => {
             let org = need_org()?;
             let keys = api
-                .get(
+                .get_all(
                     &org_path(org, &format!("agents/{}/keys", seg(&name))),
+                    None,
                     "listing the agent's keys",
                 )
                 .await?;

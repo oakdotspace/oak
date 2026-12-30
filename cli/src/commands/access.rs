@@ -18,6 +18,7 @@ use oak_core::{Hash, OakError, Repository, Result, SqliteRepository};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::api_call::follow_pages;
 use crate::http::bounded_body;
 use crate::output;
 
@@ -25,8 +26,6 @@ use crate::output;
 /// `boundary` and `owner_team`).
 pub const SCHEMA_VERSION: u32 = 2;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
-/// Most boundaries read from one response.
-const MAX_BOUNDARIES: usize = 10_000;
 
 /// One ownership boundary, as the server describes it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -296,38 +295,47 @@ pub async fn fetch_boundaries(
     target: &RepoTarget,
     timeout: Duration,
 ) -> Result<Option<Vec<Boundary>>> {
-    let response = target
-        .get(target.url("boundaries"), timeout)
-        .send()
-        .await
-        .map_err(|e| OakError::Http(format!("reading path rules: {e}")))?;
-    let status = response.status();
-    let body = bounded_body(response).await?;
-    if status == reqwest::StatusCode::NOT_FOUND {
+    let Some(mut list) = boundary_list(target, timeout).await? else {
         return Ok(None);
-    }
-    if !status.is_success() {
-        return Err(server_error(target, status, &body));
-    }
-    #[derive(Deserialize)]
-    struct List {
-        boundaries: Vec<Boundary>,
-    }
+    };
     // The server sends the owner under both of its names; serde takes an alias
     // beside the name it stands for as one field given twice.
-    let mut value: Value = serde_json::from_slice(&body)
-        .map_err(|_| OakError::Server("invalid path rules response".to_string()))?;
-    for rule in value["boundaries"].as_array_mut().into_iter().flatten() {
+    for rule in list["boundaries"].as_array_mut().into_iter().flatten() {
         if let Some(rule) = rule.as_object_mut() {
             if rule.contains_key("owner_group") {
                 rule.remove("owner_team");
             }
         }
     }
-    let mut list: List = serde_json::from_value(value)
-        .map_err(|_| OakError::Server("invalid path rules response".to_string()))?;
-    list.boundaries.truncate(MAX_BOUNDARIES);
-    Ok(Some(list.boundaries))
+    serde_json::from_value(list["boundaries"].take())
+        .map(Some)
+        .map_err(|_| OakError::Server("invalid path rules response".to_string()))
+}
+
+/// `GET /api/:owner/:name/boundaries` with every page's rules, or `None` when
+/// the server has none to offer.
+async fn boundary_list(target: &RepoTarget, timeout: Duration) -> Result<Option<Value>> {
+    let list = follow_pages(Some("boundaries"), |query| async move {
+        let response = target
+            .get(format!("{}?{query}", target.url("boundaries")), timeout)
+            .send()
+            .await
+            .map_err(|e| OakError::Http(format!("reading path rules: {e}")))?;
+        let status = response.status();
+        let body = bounded_body(response).await?;
+        // Gone after the first page, what was read is not the whole list.
+        if status == reqwest::StatusCode::NOT_FOUND && !query.contains("&after=") {
+            return Ok((Value::Null, None));
+        }
+        if !status.is_success() {
+            return Err(server_error(target, status, &body));
+        }
+        serde_json::from_slice(&body)
+            .map(|page| (page, None))
+            .map_err(|_| OakError::Server("invalid path rules response".to_string()))
+    })
+    .await?;
+    Ok(Some(list).filter(|list| !list.is_null()))
 }
 
 /// What a clone needs to know of a repo's path rules.
@@ -341,24 +349,11 @@ pub struct CloneRules {
 /// `None` when the repo has no path rules to offer. Partial checkouts (views)
 /// come with path rules, so it doesn't serve those either.
 pub async fn clone_rules(target: &RepoTarget) -> Result<Option<CloneRules>> {
-    let response = target
-        .get(target.url("boundaries"), REQUEST_TIMEOUT)
-        .send()
-        .await
-        .map_err(|e| OakError::Http(format!("reading path rules: {e}")))?;
-    let status = response.status();
-    let body = bounded_body(response).await?;
-    if status == reqwest::StatusCode::NOT_FOUND {
-        return Ok(None);
-    }
-    if !status.is_success() {
-        return Err(server_error(target, status, &body));
-    }
-    let value: Value = serde_json::from_slice(&body)
-        .map_err(|_| OakError::Server("invalid path rules response".to_string()))?;
-    Ok(Some(CloneRules {
-        hidden: value["hidden_directories"].as_u64().unwrap_or(0),
-        encrypted: value["boundaries"]
+    let list = boundary_list(target, REQUEST_TIMEOUT).await?;
+    Ok(list.map(|list| CloneRules {
+        // Every page counts all of the hidden directories.
+        hidden: list["hidden_directories"].as_u64().unwrap_or(0),
+        encrypted: list["boundaries"]
             .as_array()
             .is_some_and(|rules| rules.iter().any(|rule| rule["encrypted"] == true)),
     }))

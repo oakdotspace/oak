@@ -216,8 +216,9 @@ pub async fn transfer(target: RepoTarget, to: &str, json_out: bool) -> Result<()
 pub async fn access_list(target: RepoTarget, json_out: bool) -> Result<()> {
     let api = target.api();
     let value = api
-        .get(
+        .get_all(
             &format!("{}/{}/access", seg(&target.owner), seg(&target.repo)),
+            Some("grants"),
             "reading the repository's access",
         )
         .await?;
