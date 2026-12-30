@@ -3104,26 +3104,18 @@ async fn check_push_moved_seed(dirty: bool, dirty_during_prepare: bool) {
     let theirs_content = b"merged on main\n";
     let theirs_blob = oak_core::hash_bytes(theirs_content);
     let (root, wire_trees) = {
-        let scratch_dir = TempDir::new().unwrap();
-        let scratch = SqliteRepository::open(&scratch_dir.path().join("scratch.db")).unwrap();
-        let root = scratch
-            .put_manifest(vec![ManifestEntry {
-                path: "main.txt".to_string(),
-                blob_hash: theirs_blob.clone(),
-                mode: FileMode::Regular,
-            }])
-            .unwrap();
-        let mut fetch = |h: &oak_core::Hash| -> oak_core::Result<oak_core::Tree> {
-            scratch
-                .get_tree(h)?
-                .ok_or_else(|| OakError::ManifestNotFound(h.to_string()))
-        };
-        let trees = oak_core::collect_tree_objects(&root, &mut fetch).unwrap();
-        let wire: Vec<serde_json::Value> = trees
+        let built = oak_core::build_tree(&[ManifestEntry {
+            path: "main.txt".to_string(),
+            blob_hash: theirs_blob.clone(),
+            mode: FileMode::Regular,
+        }])
+        .unwrap();
+        let wire: Vec<serde_json::Value> = built
+            .trees
             .iter()
             .map(|t| serde_json::to_value(oak_core::protocol::tree_to_wire(t)).unwrap())
             .collect();
-        (root, wire)
+        (built.root_hash, wire)
     };
     let seed_timestamp = chrono::DateTime::from_timestamp(1_700_001_000, 0).unwrap();
     let seed = Commit::with_timestamp(

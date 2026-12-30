@@ -618,9 +618,6 @@ closed_vocabulary! {
         FinishPhaseFailed => "finish_phase_failed",
         CommitPhaseFailed => "commit_phase_failed",
         DescriptionStale => "description_stale",
-        PullRequired => "pull_required",
-        HeadMoved => "head_moved",
-        RevisionConflict => "revision_conflict",
     }
 }
 

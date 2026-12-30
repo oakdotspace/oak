@@ -254,18 +254,8 @@ impl FileDiff {
         }
     }
 
-    /// Format the diff as a unified diff string with context lines (like git diff)
-    pub fn to_unified(&self) -> String {
-        self.to_unified_with_context(DEFAULT_CONTEXT_LINES)
-    }
-
-    /// Format the diff as a unified diff string with a custom number of context lines
-    pub fn to_unified_with_context(&self, context: usize) -> String {
-        self.to_unified_with_sides(context, true, true)
-    }
-
-    /// Like [`FileDiff::to_unified_with_context`], but naming a side that
-    /// does not exist (an added file's old side, a deleted file's new side)
+    /// Format the diff as a unified diff string with `context` lines around
+    /// each change (like git diff), naming a side that does not exist (an added file's old side, a deleted file's new side)
     /// as `/dev/null`, so applicators create or delete the file instead of
     /// leaving an empty one behind. See [`unified_side_headers`].
     pub fn to_unified_with_sides(
@@ -544,7 +534,7 @@ mod tests {
         let old = "line1\nline2\n";
         let new = "line1\nline2\nline3\n";
         let diff = FileDiff::new("test.txt", old, new);
-        let output = diff.to_unified();
+        let output = diff.to_unified_with_sides(DEFAULT_CONTEXT_LINES, true, true);
         assert!(output.contains("diff --oak"));
         assert!(output.contains("@@"));
         assert!(output.contains("+line3"));
@@ -571,7 +561,7 @@ mod tests {
             + "\n";
 
         let diff = FileDiff::new("test.txt", &old, &new);
-        let output = diff.to_unified();
+        let output = diff.to_unified_with_sides(DEFAULT_CONTEXT_LINES, true, true);
 
         // Should have hunk header
         assert!(output.contains("@@"));
@@ -664,7 +654,7 @@ mod tests {
             + "\n";
 
         let diff = FileDiff::new("test.txt", &old, &new);
-        let output = diff.to_unified();
+        let output = diff.to_unified_with_sides(DEFAULT_CONTEXT_LINES, true, true);
 
         // Should have two hunk headers (changes are far enough apart)
         let hunk_count = output.matches("@@").count() / 2; // Each @@ appears twice per hunk header
@@ -678,7 +668,7 @@ mod tests {
     fn test_diff_empty_files() {
         let diff = FileDiff::new("empty.txt", "", "");
         assert!(!diff.has_changes);
-        let output = diff.to_unified();
+        let output = diff.to_unified_with_sides(DEFAULT_CONTEXT_LINES, true, true);
         assert!(output.is_empty());
     }
 
@@ -686,7 +676,7 @@ mod tests {
     fn test_diff_new_file_from_empty() {
         let diff = FileDiff::new("new.txt", "", "hello\nworld\n");
         assert!(diff.has_changes);
-        let output = diff.to_unified();
+        let output = diff.to_unified_with_sides(DEFAULT_CONTEXT_LINES, true, true);
         assert!(output.contains("+hello"));
         assert!(output.contains("+world"));
     }
@@ -695,7 +685,7 @@ mod tests {
     fn test_diff_delete_entire_file() {
         let diff = FileDiff::new("gone.txt", "hello\nworld\n", "");
         assert!(diff.has_changes);
-        let output = diff.to_unified();
+        let output = diff.to_unified_with_sides(DEFAULT_CONTEXT_LINES, true, true);
         assert!(output.contains("-hello"));
         assert!(output.contains("-world"));
     }
@@ -704,7 +694,7 @@ mod tests {
     fn test_diff_single_line_change() {
         let diff = FileDiff::new("f.txt", "one line\n", "different line\n");
         assert!(diff.has_changes);
-        let output = diff.to_unified();
+        let output = diff.to_unified_with_sides(DEFAULT_CONTEXT_LINES, true, true);
         assert!(output.contains("-one line"));
         assert!(output.contains("+different line"));
     }
@@ -730,7 +720,7 @@ mod tests {
     // that is missing, duplicated, or attached to the wrong line.
 
     fn hunk_body(path: &str, old: &str, new: &str, context: usize) -> String {
-        let unified = FileDiff::new(path, old, new).to_unified_with_context(context);
+        let unified = FileDiff::new(path, old, new).to_unified_with_sides(context, true, true);
         let header = format!("diff --oak a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n");
         unified
             .strip_prefix(&header)
@@ -818,7 +808,7 @@ mod tests {
         assert_eq!(hunks.len(), 2, "two far-apart edits stay two hunks");
         assert!(hunks[0].missing_newline_at.is_empty());
         assert_eq!(hunks[1].missing_newline_at.len(), 2);
-        let rendered = diff.to_unified();
+        let rendered = diff.to_unified_with_sides(DEFAULT_CONTEXT_LINES, true, true);
         assert_eq!(rendered.matches("\n@@ ").count(), 2);
         assert!(rendered.ends_with(
             "-line20\n\\ No newline at end of file\n+change2\n\\ No newline at end of file\n"
@@ -904,7 +894,9 @@ mod tests {
         ] {
             let diff = FileDiff::new("f.txt", old, new);
             assert!(diff.missing_newline_at.is_empty(), "{old:?} -> {new:?}");
-            assert!(!diff.to_unified().contains(NO_NEWLINE_MARKER));
+            assert!(!diff
+                .to_unified_with_sides(DEFAULT_CONTEXT_LINES, true, true)
+                .contains(NO_NEWLINE_MARKER));
         }
     }
 
@@ -918,7 +910,10 @@ mod tests {
                 from_hunks.push('\n');
             }
         }
-        assert_eq!(from_hunks, diff.to_unified());
+        assert_eq!(
+            from_hunks,
+            diff.to_unified_with_sides(DEFAULT_CONTEXT_LINES, true, true)
+        );
     }
 
     #[test]
@@ -962,7 +957,7 @@ mod tests {
         let old = "line1\nline2\nline3\nline4\nline5\n";
         let new = "line1\nline2\nchanged\nline4\nline5\n";
         let diff = FileDiff::new("f.txt", old, new);
-        let output = diff.to_unified_with_context(1);
+        let output = diff.to_unified_with_sides(1, true, true);
         // With context of 1, should show line2 and line4 as context
         assert!(output.contains(" line2"));
         assert!(output.contains("-line3"));

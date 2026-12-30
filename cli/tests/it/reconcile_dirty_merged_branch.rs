@@ -166,12 +166,10 @@ async fn fixture() -> Fx {
     repo.set_metadata(MetadataKey::ApiKey, "test-token")
         .unwrap();
 
-    let mut read_tree = |h: &Hash| -> oak_core::Result<oak_core::Tree> {
-        repo.get_tree(h)?
-            .ok_or_else(|| oak_core::OakError::ManifestNotFound(h.to_string()))
-    };
-    let trees: Vec<Value> = oak_core::collect_tree_objects(&head_root, &mut read_tree)
+    let snapshot = repo.get_manifest(&head_root).unwrap().unwrap();
+    let trees: Vec<Value> = oak_core::build_tree(&snapshot.entries)
         .unwrap()
+        .trees
         .iter()
         .map(|t| serde_json::to_value(oak_core::protocol::tree_to_wire(t)).unwrap())
         .collect();

@@ -1911,7 +1911,7 @@ fn render_change_lines_with_options(
     let diff = FileDiff::new(path, &old_str, &new_str);
 
     if diff.has_changes {
-        // Same shape as `FileDiff::to_unified_with_context`, taken straight
+        // Same shape as `FileDiff::to_unified_with_sides`, taken straight
         // from the hunks (no render-then-resplit): the `diff --oak` header,
         // rename/mode headers, `---`/`+++`, then each hunk through the one
         // shared body renderer so prefixes and the no-newline marker cannot

@@ -109,47 +109,6 @@ pub fn staged_tree_metadata_bytes(tree: &TreeData) -> usize {
 }
 
 // ---------------------------------------------------------------------------
-// Repository metadata
-// ---------------------------------------------------------------------------
-
-/// Repository info response.
-#[derive(Serialize, Deserialize)]
-pub struct RepoResponse {
-    pub name: String,
-    pub description: Option<String>,
-    pub head: Option<String>,
-    pub is_public: bool,
-    pub owner: Option<String>,
-    pub emoji: Option<String>,
-    pub updated_at: Option<String>,
-    /// Content-addressing format of the repository (`"v2"` when upgraded;
-    /// omitted for `"v1"` repositories for backwards compatibility).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hash_format: Option<String>,
-}
-
-/// List of repositories response.
-#[derive(Serialize, Deserialize)]
-pub struct RepoListResponse {
-    pub repos: Vec<RepoResponse>,
-}
-
-/// Create repository request.
-#[derive(Serialize, Deserialize)]
-pub struct CreateRepoRequest {
-    pub name: String,
-    pub description: Option<String>,
-    #[serde(default)]
-    pub is_public: bool,
-    /// Slug of the organization to create the repo under. When provided, the repo
-    /// is owned by the organization and the caller must have write access to it.
-    /// Mutually exclusive with personal ownership — if omitted, the repo is
-    /// owned by the authenticated user. (Ignored by org-less servers.)
-    #[serde(default)]
-    pub organization_slug: Option<String>,
-}
-
-// ---------------------------------------------------------------------------
 // Shared object carriers
 // ---------------------------------------------------------------------------
 
@@ -302,37 +261,6 @@ pub struct PushResponse {
 // Pull
 // ---------------------------------------------------------------------------
 
-/// Pull query parameters.
-#[derive(Serialize, Deserialize)]
-pub struct PullQuery {
-    pub since: Option<String>,
-    pub branch_name: Option<String>,
-    /// Force pull: skip conflict check and return all commits from remote HEAD.
-    #[serde(default)]
-    pub force: bool,
-    /// Highest branch_renames.id the client has already applied. Server
-    /// returns events with id > since_rename_id so the client can replay
-    /// any renames performed by other clones since its last pull.
-    #[serde(default)]
-    pub since_rename_id: i64,
-    /// Shallow-clone depth. When set (and no `branch_name` is given — i.e. the
-    /// clone case), the server returns only the most recent `depth` commits on
-    /// the default branch instead of the full reachable history. `oak clone`
-    /// fetches the full history by default (no `depth`); `oak clone --shallow`
-    /// sends `depth=1`. Ignored on branch-scoped pulls. A value of `0` is
-    /// treated as "no limit" (same as unset).
-    pub depth: Option<u32>,
-    /// Explicit opt-in to structured operator-adjudicated known-loss reports.
-    /// Omitted for legacy peers so adding the protocol does not change their
-    /// pull behavior.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub known_loss_protocol: Option<String>,
-    /// Explicit opt-in to retention-expired reports
-    /// ([`RETENTION_PROTOCOL`]). Omitted for legacy peers.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retention_protocol: Option<String>,
-}
-
 /// Branch pull data (branch-like container metadata).
 #[derive(Serialize, Deserialize)]
 pub struct BranchPullData {
@@ -470,20 +398,6 @@ pub fn files_added_from_trees(root: &str, trees: &[TreeData]) -> Option<Vec<File
     }
     files.sort_unstable_by(|left, right| left.path.cmp(&right.path));
     Some(files)
-}
-
-/// Whether `files` is exactly what [`files_added_from_trees`] rebuilds.
-pub fn files_are_added_tree(files: &[FileChangeData], rebuilt: &[FileChangeData]) -> bool {
-    files.len() == rebuilt.len()
-        && files.iter().zip(rebuilt).all(|(file, built)| {
-            file.path == built.path
-                && file.change_type == built.change_type
-                && file.old_blob_hash.is_none()
-                && file.new_blob_hash == built.new_blob_hash
-                && file.old_path.is_none()
-                && file.old_mode.is_none()
-                && file.new_mode.is_none()
-        })
 }
 
 /// Undo what `compact=v1` left out of a pull response: single-chunk files
@@ -679,24 +593,6 @@ fn is_false(value: &bool) -> bool {
 }
 
 #[derive(Serialize, Deserialize)]
-pub struct BlobInfoRequest {
-    pub hashes: Vec<String>,
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct BlobInfoResponse {
-    /// One entry per hash that the server has. Missing hashes are
-    /// silently omitted — callers should diff the returned set against
-    /// the requested set to detect unknown hashes.
-    pub blobs: Vec<BlobData>,
-    /// Requested hashes withheld because path-based permissions deny this
-    /// caller their content — as opposed to hashes the server doesn't know.
-    /// Older servers omit the field.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub restricted: Vec<String>,
-}
-
-#[derive(Serialize, Deserialize)]
 pub struct CommitInfoRequest {
     pub hashes: Vec<String>,
     /// Return only verified commit DTOs, without recursively materializing
@@ -725,23 +621,6 @@ pub const CHUNK_BATCH_PROTOCOL: &str = "bounded_v1";
 pub const CHUNK_BATCH_MAX_HASHES: usize = 10_000;
 
 #[derive(Serialize, Deserialize)]
-pub struct ChunkCheckRequest {
-    pub hashes: Vec<String>,
-    /// Sizes of each chunk in `hashes`, in parallel order. When provided, the
-    /// server enforces the organization storage quota up front by summing the
-    /// sizes of chunks the organization doesn't already have. Older clients
-    /// that omit this field skip the up-front check (the server-mediated
-    /// `upload_chunk` path still enforces the quota on receipt).
-    #[serde(default)]
-    pub sizes: Option<Vec<u64>>,
-    /// Opt in to the bounded batch contract. New clients page requests to the
-    /// advertised limit and send the exact `bounded_v1` token; old clients
-    /// omit the field so a compatibility server can retain its legacy limits.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub chunk_batch_protocol: Option<String>,
-}
-
-#[derive(Serialize, Deserialize)]
 pub struct ChunkUploadInfo {
     pub hash: String,
     /// Presigned PUT URL for direct upload (None without object storage, in
@@ -753,18 +632,6 @@ pub struct ChunkUploadInfo {
 #[derive(Serialize, Deserialize)]
 pub struct ChunkCheckServerResponse {
     pub missing: Vec<ChunkUploadInfo>,
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct ChunkDownloadRequest {
-    pub hashes: Vec<String>,
-    /// See [`ChunkCheckRequest::chunk_batch_protocol`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub chunk_batch_protocol: Option<String>,
-    /// [`PACK_RANGES_PROTOCOL`] from a client that reads
-    /// [`ChunkDownloadResponse::pack_ranges`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pack_ranges: Option<String>,
 }
 
 /// What a client sends as `pack_ranges` in a chunk download request to say it
@@ -818,7 +685,7 @@ pub struct ChunkDownloadResponse {
     pub restricted: Vec<String>,
     /// Requested chunks the server keeps packed with others, as ranges to
     /// download once each. Only sent to a client that asked
-    /// ([`ChunkDownloadRequest::pack_ranges`]); those chunks are then not in
+    /// ([`PACK_RANGES_PROTOCOL`]); those chunks are then not in
     /// `chunks`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pack_ranges: Vec<PackRange>,
@@ -828,16 +695,6 @@ pub struct ChunkDownloadResponse {
     /// Ranges that couldn't be read are left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pack_batch_url: Option<String>,
-}
-
-// ---------------------------------------------------------------------------
-// Errors
-// ---------------------------------------------------------------------------
-
-/// Generic JSON error body.
-#[derive(Serialize, Deserialize)]
-pub struct ErrorResponse {
-    pub error: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -1064,7 +921,6 @@ mod tests {
         assert_eq!(paths, ["a-b", "a/x", "z"]);
         assert!(files.iter().all(|file| file.change_type == "added"));
         assert_eq!(files[1].new_blob_hash.as_deref(), Some("b1"));
-        assert!(files_are_added_tree(&files, &files));
         assert!(files_added_from_trees("missing", &compact_trees()).is_none());
         let mut trees = compact_trees();
         trees.pop();
@@ -1077,30 +933,6 @@ mod tests {
         trees[0].entries = vec![own];
         let root = trees[0].hash.clone();
         assert!(files_added_from_trees(&root, &trees).is_none());
-    }
-
-    /// A list that differs anywhere from the one the trees give has to be
-    /// sent in full: left out, it would be rebuilt as something else.
-    #[test]
-    fn a_file_list_the_trees_do_not_give_is_never_left_out() {
-        let rebuilt = files_added_from_trees("root", &compact_trees()).unwrap();
-        assert!(files_are_added_tree(&rebuilt, &rebuilt));
-        assert!(!files_are_added_tree(&rebuilt[1..], &rebuilt));
-        type Edit = fn(&mut FileChangeData);
-        let changes: [(&str, Edit); 7] = [
-            ("path", |f| f.path = "other".into()),
-            ("change type", |f| f.change_type = "modified".into()),
-            ("old content", |f| f.old_blob_hash = Some("b0".into())),
-            ("new content", |f| f.new_blob_hash = Some("b0".into())),
-            ("old path", |f| f.old_path = Some("before".into())),
-            ("old mode", |f| f.old_mode = Some("regular".into())),
-            ("new mode", |f| f.new_mode = Some("executable".into())),
-        ];
-        for (what, change) in changes {
-            let mut files = rebuilt.clone();
-            change(&mut files[1]);
-            assert!(!files_are_added_tree(&files, &rebuilt), "{what}");
-        }
     }
 
     fn compact_response() -> PullResponse {
@@ -1321,57 +1153,6 @@ mod tests {
             response.missing_content[0].reason_code,
             "operator_adjudicated_loss"
         );
-    }
-
-    #[test]
-    fn pull_known_loss_protocol_is_explicit_and_omitted_for_legacy_requests() {
-        let mut query = PullQuery {
-            since: None,
-            branch_name: None,
-            force: false,
-            since_rename_id: 0,
-            depth: None,
-            known_loss_protocol: None,
-            retention_protocol: None,
-        };
-        let legacy = serde_json::to_value(&query).unwrap();
-        assert!(legacy.get("known_loss_protocol").is_none());
-        assert!(legacy.get("retention_protocol").is_none());
-
-        query.known_loss_protocol = Some("report_v1".to_string());
-        query.retention_protocol = Some(RETENTION_PROTOCOL.to_string());
-        let opted_in = serde_json::to_value(&query).unwrap();
-        assert_eq!(opted_in["known_loss_protocol"], "report_v1");
-        assert_eq!(opted_in["retention_protocol"], "expired_v1");
-    }
-
-    #[test]
-    fn chunk_batch_protocol_is_append_only_and_explicit() {
-        let legacy_check: ChunkCheckRequest = serde_json::from_value(serde_json::json!({
-            "hashes": [],
-            "sizes": []
-        }))
-        .unwrap();
-        assert_eq!(legacy_check.chunk_batch_protocol, None);
-        let legacy_download: ChunkDownloadRequest =
-            serde_json::from_value(serde_json::json!({ "hashes": [] })).unwrap();
-        assert_eq!(legacy_download.chunk_batch_protocol, None);
-
-        let check = serde_json::to_value(ChunkCheckRequest {
-            hashes: vec!["ab".repeat(32)],
-            sizes: Some(vec![1]),
-            chunk_batch_protocol: Some("bounded_v1".to_string()),
-        })
-        .unwrap();
-        assert_eq!(check["chunk_batch_protocol"], "bounded_v1");
-        let download = serde_json::to_value(ChunkDownloadRequest {
-            hashes: vec!["ab".repeat(32)],
-            chunk_batch_protocol: Some("bounded_v1".to_string()),
-            pack_ranges: Some(PACK_RANGES_PROTOCOL.to_string()),
-        })
-        .unwrap();
-        assert_eq!(download["chunk_batch_protocol"], "bounded_v1");
-        assert_eq!(download["pack_ranges"], "v1");
     }
 
     fn sample_tree() -> Tree {
@@ -1663,13 +1444,13 @@ mod tests {
         assert!(serialized["branch"].get("head").is_none());
 
         // v2 commit & tree round-trip through format-aware wire helpers.
-        let v2_blob = crate::Blob::new_with_format(crate::HashFormat::V2, b"hello v2".to_vec());
+        let v2_blob = crate::hash_format::hash_blob(crate::HashFormat::V2, b"hello v2");
         let v2_tree = Tree::new_with_format(
             crate::HashFormat::V2,
             vec![TreeEntry {
                 name: "a.txt".to_string(),
                 kind: TreeEntryKind::Blob,
-                hash: v2_blob.hash.clone(),
+                hash: v2_blob.clone(),
                 mode: FileMode::Regular,
                 size: Some(8),
             }],
@@ -1695,7 +1476,7 @@ mod tests {
                 path: "a.txt".to_string(),
                 change_type: ChangeType::Added,
                 old_blob_hash: None,
-                new_blob_hash: Some(v2_blob.hash),
+                new_blob_hash: Some(v2_blob),
                 old_path: None,
                 old_mode: None,
                 new_mode: Some(FileMode::Regular),

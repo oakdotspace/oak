@@ -216,23 +216,15 @@ async fn pull_skips_rename_when_target_exists_as_orphan_branch_head() {
 // ---------------------------------------------------------------------------
 
 /// Build the wire-shaped tree objects (and root hash) for a server-side
-/// snapshot, using a scratch repo so the hashes are the real content
-/// addresses the client will verify against.
+/// snapshot, with the real content addresses the client will verify against.
 fn wire_tree_fixture(entries: Vec<ManifestEntry>) -> (String, Vec<serde_json::Value>) {
-    let tmp = TempDir::new().unwrap();
-    let scratch = SqliteRepository::open(&tmp.path().join("scratch.db")).unwrap();
-    let root = scratch.put_manifest(entries).unwrap();
-    let mut fetch = |h: &Hash| -> oak_core::Result<oak_core::Tree> {
-        scratch
-            .get_tree(h)?
-            .ok_or_else(|| OakError::ManifestNotFound(h.to_string()))
-    };
-    let trees = oak_core::collect_tree_objects(&root, &mut fetch).unwrap();
-    let wire = trees
+    let built = oak_core::build_tree(&entries).unwrap();
+    let wire = built
+        .trees
         .iter()
         .map(|t| serde_json::to_value(oak_core::protocol::tree_to_wire(t)).unwrap())
         .collect();
-    (root.to_string(), wire)
+    (built.root_hash.to_string(), wire)
 }
 
 /// Workdir-shaped local repo on branch `tester` with one commit adding

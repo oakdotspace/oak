@@ -61,11 +61,11 @@ pub use merge::{
 pub use merge_rules::{keep_both_sides, MergeRules, ATTRIBUTES_FILE};
 pub use sparse::SparseCone;
 pub use tree::{
-    build_tree, check_depth, collect_tree_objects, diff_tree_entries, diff_tree_entries_within,
-    diff_trees, diff_trees_within, edit_tree, flatten_tree, flatten_tree_within,
-    is_metadata_dir_component, normalize_path, resolve_path, subtree_at_path, validate_entry_name,
-    validate_tree_path, validate_worktree_path, windows_name_problem, worktree_path_problem,
-    BuiltTree, Listing, ListingLimit, Tree, TreeEntry, TreeEntryKind, MAX_TREE_DEPTH,
+    build_tree, check_depth, diff_tree_entries, diff_tree_entries_within, diff_trees,
+    diff_trees_within, edit_tree, flatten_tree, flatten_tree_within, is_metadata_dir_component,
+    normalize_path, resolve_path, subtree_at_path, validate_entry_name, validate_tree_path,
+    validate_worktree_path, windows_name_problem, worktree_path_problem, BuiltTree, Listing,
+    ListingLimit, Tree, TreeEntry, TreeEntryKind, MAX_TREE_DEPTH,
 };
 pub use view::{
     derive_view_commit, graft_tree, prune_tree, DerivedViewCommit, ViewSpec, VIEW_PROTOCOL,
@@ -105,17 +105,6 @@ impl Blob {
     pub fn new(content: Vec<u8>) -> Self {
         let hash = hash_bytes(&content);
         let size = content.len() as u64;
-        Blob {
-            hash,
-            content,
-            size,
-        }
-    }
-
-    /// Create a blob hashed under an explicit [`HashFormat`].
-    pub fn new_with_format(format: HashFormat, content: Vec<u8>) -> Self {
-        let size = content.len() as u64;
-        let hash = hash_format::hash_blob(format, &content);
         Blob {
             hash,
             content,

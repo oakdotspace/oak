@@ -248,13 +248,6 @@ impl Tree {
         }
         Ok(())
     }
-
-    /// Whether every blob entry carries a size.
-    pub fn has_entry_sizes(&self) -> bool {
-        self.entries
-            .iter()
-            .all(|entry| entry.kind != TreeEntryKind::Blob || entry.size.is_some())
-    }
 }
 
 fn write_varint(out: &mut Vec<u8>, mut value: u64) {
@@ -858,37 +851,6 @@ where
         }
     }
     Ok(())
-}
-
-/// Collect every tree object reachable from `root` (the root tree itself plus
-/// all transitively reachable subtrees), keyed by hash.
-///
-/// Used by push/pull to gather every tree that a commit references for wire
-/// transfer. Empty-tree sentinel is excluded — receivers materialize it
-/// themselves via `Tree::empty()`.
-pub fn collect_tree_objects<F>(root: &Hash, fetch: &mut F) -> Result<Vec<Tree>>
-where
-    F: FnMut(&Hash) -> Result<Tree>,
-{
-    if root == &Tree::empty_hash() {
-        return Ok(Vec::new());
-    }
-    let mut out: Vec<Tree> = Vec::new();
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut stack: Vec<Hash> = vec![root.clone()];
-    while let Some(h) = stack.pop() {
-        if !seen.insert(h.0.clone()) {
-            continue;
-        }
-        let tree = fetch(&h)?;
-        for entry in &tree.entries {
-            if entry.kind == TreeEntryKind::Tree && !seen.contains(&entry.hash.0) {
-                stack.push(entry.hash.clone());
-            }
-        }
-        out.push(tree);
-    }
-    Ok(out)
 }
 
 /// Resolve a slash-separated path within the tree rooted at `root`.
@@ -2051,9 +2013,8 @@ mod tests {
 
         let encoded = tree.encode_entry_sizes().unwrap();
         let mut decoded = Tree::new(bare).unwrap();
-        assert!(!decoded.has_entry_sizes());
+        assert!(decoded.entries.iter().all(|entry| entry.size.is_none()));
         decoded.apply_entry_sizes(&encoded).unwrap();
-        assert!(decoded.has_entry_sizes());
         let sizes: Vec<Option<u64>> = decoded.entries.iter().map(|entry| entry.size).collect();
         assert_eq!(sizes, vec![Some(0), Some(u64::MAX), None]);
     }

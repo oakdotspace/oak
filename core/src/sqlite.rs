@@ -2494,13 +2494,6 @@ impl BulkImporter {
         self.flush_batch()
     }
 
-    /// Hash and insert a blob's content into the open batch.
-    pub fn put_blob(&mut self, content: Vec<u8>) -> Result<Hash> {
-        let blob = PreparedBlob::new(content, true)?;
-        self.put_prepared_blob(&blob)?;
-        Ok(blob.hash)
-    }
-
     /// Build a tree from manifest entries and insert all subtrees into the
     /// open batch. Subtrees already inserted in this importer session are
     /// skipped without a roundtrip; subtrees already present on disk from
@@ -6817,7 +6810,9 @@ mod tests {
         let mut importer = repo.bulk_importer(2).unwrap();
         // Two commits, each with the same single-file manifest. Forces the
         // tree cache to short-circuit the second commit's subtree inserts.
-        let blob_hash = importer.put_blob(b"hello".to_vec()).unwrap();
+        let blob = PreparedBlob::new(b"hello".to_vec(), true).unwrap();
+        importer.put_prepared_blob(&blob).unwrap();
+        let blob_hash = blob.hash;
         let entries = vec![ManifestEntry {
             path: "a.txt".to_string(),
             blob_hash: blob_hash.clone(),
@@ -7102,7 +7097,9 @@ mod tests {
 
         let commit_hash = {
             let mut importer = repo.bulk_importer(100).unwrap();
-            let blob_hash = importer.put_blob(b"ephemeral".to_vec()).unwrap();
+            let blob = PreparedBlob::new(b"ephemeral".to_vec(), true).unwrap();
+            importer.put_prepared_blob(&blob).unwrap();
+            let blob_hash = blob.hash;
             let entries = vec![ManifestEntry {
                 path: "x.txt".to_string(),
                 blob_hash,

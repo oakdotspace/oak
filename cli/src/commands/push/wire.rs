@@ -13,8 +13,7 @@ use super::planning::PlannedBlob;
 use crate::transfer::{self, TransferSession};
 
 /// Minimal client-side view of `GET /api/{owner}/{name}` — the push flow only
-/// needs the repo head, so it deserializes leniently rather than pulling in the
-/// full `protocol::RepoResponse`.
+/// needs the repo head, so it reads only these fields of the answer.
 #[derive(Deserialize)]
 pub(super) struct RepoResponse {
     pub(super) head: Option<String>,

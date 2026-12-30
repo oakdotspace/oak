@@ -86,17 +86,6 @@ pub enum Op {
     Rotate,
 }
 
-impl Op {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Op::Create => "create",
-            Op::Grant => "grant",
-            Op::Revoke => "revoke",
-            Op::Rotate => "rotate",
-        }
-    }
-}
-
 /// What one entry says.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

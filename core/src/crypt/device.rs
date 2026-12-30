@@ -15,7 +15,7 @@
 //! signature instead ([`super::keylist::pq_key_signed_bytes`]), which whoever
 //! wraps a key to the device checks.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::str::FromStr;
 
 use age::secrecy::ExposeSecret;
@@ -308,11 +308,6 @@ impl DeviceIdentity {
     }
 }
 
-/// The paths a device identity is stored in.
-pub fn files(dir: &Path) -> [PathBuf; 4] {
-    [ED25519_FILE, X25519_FILE, PQ_FILE, INFO_FILE].map(|name| dir.join(name))
-}
-
 /// Fill `out` with random bytes from the operating system.
 pub fn random(out: &mut [u8]) -> Result<()> {
     getrandom::fill(out)
@@ -385,7 +380,8 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            for file in files(&dir) {
+            for file in [ED25519_FILE, X25519_FILE, PQ_FILE, INFO_FILE] {
+                let file = dir.join(file);
                 let mode = std::fs::metadata(&file).unwrap().permissions().mode();
                 assert_eq!(mode & 0o777, 0o600, "{}", file.display());
             }

@@ -33,13 +33,11 @@ fn tree_fixture(
     repo: &SqliteRepository,
     entries: Vec<ManifestEntry>,
 ) -> (Hash, Vec<serde_json::Value>) {
+    let built = oak_core::build_tree(&entries).unwrap();
     let root = repo.put_manifest(entries).unwrap();
-    let mut fetch = |h: &Hash| -> Result<oak_core::Tree> {
-        repo.get_tree(h)?
-            .ok_or_else(|| OakError::ManifestNotFound(h.to_string()))
-    };
-    let trees = oak_core::collect_tree_objects(&root, &mut fetch).unwrap();
-    let wire = trees
+    assert_eq!(root, built.root_hash);
+    let wire = built
+        .trees
         .iter()
         .map(|t| serde_json::to_value(oak_core::protocol::tree_to_wire(t)).unwrap())
         .collect();
