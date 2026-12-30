@@ -276,6 +276,46 @@ pub(super) struct ObservedPushBoundaries {
     pub(super) encrypted_paths: Option<String>,
 }
 
+/// The two reads of [`fetch_push_boundaries`]: the repo, and `branch_name` in it.
+fn boundary_requests(
+    client: &reqwest::Client,
+    remote: &str,
+    endpoint_path: &str,
+    branch_name: Option<&str>,
+    api_key: Option<&str>,
+) -> (reqwest::RequestBuilder, Option<reqwest::RequestBuilder>) {
+    let repo_url = format!("{remote}/api/{endpoint_path}");
+    let branch = branch_name.map(|name| {
+        let branch = crate::commands::branch_api_segment(name);
+        with_auth(client.get(format!("{repo_url}/branches/{branch}")), api_key)
+    });
+    (with_auth(client.get(repo_url), api_key), branch)
+}
+
+/// Ask for a push's boundaries now, for a push of `branch_name` soon to follow
+/// ([`crate::http::ahead`]). A head that moves in between is the same race as
+/// one that moves after the push has asked: the server refuses a push that
+/// doesn't extend the head it has.
+pub(crate) fn ask_push_boundaries_ahead(
+    repo: &dyn Repository,
+    remote: &str,
+    endpoint_path: &str,
+    branch_name: &str,
+) {
+    let api_key = crate::commands::credentials::effective_token_for_repository(remote, repo);
+    let (head, branch) = boundary_requests(
+        &crate::http::api_client(),
+        remote,
+        endpoint_path,
+        Some(branch_name),
+        api_key.as_deref(),
+    );
+    crate::http::ahead::start(head);
+    if let Some(branch) = branch {
+        crate::http::ahead::start(branch);
+    }
+}
+
 /// Resolve the server boundaries a push plans against: the repo head and,
 /// for a branch-scoped push, the branch head, fetched concurrently. Both
 /// requests are read-only. Shared by push and `push --plan`.
@@ -295,21 +335,12 @@ pub(super) async fn fetch_push_boundaries(
         }
     ));
     let t0 = std::time::Instant::now();
-    let repo_head_fut =
-        with_auth(client.get(format!("{remote}/api/{endpoint_path}")), api_key).send();
+    let (repo_request, branch_request) =
+        boundary_requests(client, remote, endpoint_path, branch_name, api_key);
+    let repo_head_fut = crate::http::ahead::send(repo_request);
     let branch_head_fut = async {
-        match branch_name {
-            Some(name) => {
-                let branch = crate::commands::branch_api_segment(name);
-                Some(
-                    with_auth(
-                        client.get(format!("{remote}/api/{endpoint_path}/branches/{branch}")),
-                        api_key,
-                    )
-                    .send()
-                    .await,
-                )
-            }
+        match branch_request {
+            Some(request) => Some(crate::http::ahead::send(request).await),
             None => None,
         }
     };

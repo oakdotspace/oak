@@ -399,7 +399,18 @@ pub async fn run(
         if let (Some(_), Ok(remote)) =
             (&intended_head, super::push::resolve_push_remote(path, None))
         {
-            super::push::ask_capabilities_ahead(ctx.open()?.as_ref(), &remote.url);
+            let repo = ctx.open()?;
+            super::push::ask_capabilities_ahead(repo.as_ref(), &remote.url);
+            // The new branch has no head there, before its description is
+            // stored and after.
+            if let Ok((owner, name)) = super::read_repo_identity(repo.as_ref()) {
+                super::push::ask_push_boundaries_ahead(
+                    repo.as_ref(),
+                    &remote.url,
+                    &format!("{owner}/{name}"),
+                    &branch,
+                );
+            }
         }
         // Metadata visibility and content publication are separate outcomes.
         // A headless row is not a cloneable branch.

@@ -27,6 +27,7 @@ use execute::push_async_with_endpoint_outcome;
 pub use execute::push_branch_metadata;
 #[cfg(test)]
 use execute::{publish_inherited_branch_head, PreparedChunk};
+pub(crate) use planning::ask_push_boundaries_ahead;
 #[cfg(test)]
 use planning::{
     collect_planned_objects, collect_planned_objects_with_known, plan_outgoing_commits,

@@ -262,6 +262,16 @@ async fn run_inner(path: &Path, new_description: Option<&str>) -> Result<FinishJ
     )
     .await?;
 
+    if was_dirty || unpushed_before > 0 {
+        // The push below asks for these first; the commit can go on meanwhile.
+        crate::commands::push::ask_push_boundaries_ahead(
+            repo.as_ref(),
+            &remote_preflight.remote,
+            &format!("{}/{}", remote_preflight.owner, remote_preflight.repo_name),
+            &branch_name,
+        );
+    }
+
     let mut completed_phases = vec!["preflight".to_string()];
 
     if let Some(new_description) = new_description {
@@ -491,50 +501,52 @@ async fn run_inner(path: &Path, new_description: Option<&str>) -> Result<FinishJ
 
     let head_after = crate::commands::commit::resolve_effective_head(repo.as_ref(), &branch_name)?
         .map(|h| h.to_string());
+    let branch_url = branch_web_url(repo.as_ref(), &branch_name)?;
     // Everything is published: say the branch is ready, at the head just
     // published. Best effort: the work is safe either way, and `oak ready`
     // retries.
-    let mut recommended_next_commands = Vec::new();
-    let (ready, ready_error) = match head_after.as_deref() {
-        // A branch with no commits has nothing to merge.
-        Some(head) if unpushed > 0 => {
-            let remote = super::branch::RemoteIdentity {
-                remote_url: remote_preflight.remote.trim_end_matches('/').to_string(),
-                owner: remote_preflight.owner.clone(),
-                repo_name: remote_preflight.repo_name.clone(),
-                token: finish_auth_token(repo.as_ref(), &remote_preflight.remote),
-            };
-            match super::ready::mark_remote(&remote, &branch_name, true, Some(head)).await {
-                Ok(Some(receipt)) => (receipt.ready, None),
-                // An older server has no ready marks: nothing to say.
-                Ok(None) => (false, None),
-                Err(e) => {
-                    recommended_next_commands.push("oak ready --json".to_string());
-                    (false, Some(e.to_string()))
+    let mark_ready = async {
+        match head_after.as_deref() {
+            // A branch with no commits has nothing to merge.
+            Some(head) if unpushed > 0 => {
+                let remote = super::branch::RemoteIdentity {
+                    remote_url: remote_preflight.remote.trim_end_matches('/').to_string(),
+                    owner: remote_preflight.owner.clone(),
+                    repo_name: remote_preflight.repo_name.clone(),
+                    token: finish_auth_token(repo.as_ref(), &remote_preflight.remote),
+                };
+                match super::ready::mark_remote(&remote, &branch_name, true, Some(head)).await {
+                    Ok(Some(receipt)) => (receipt.ready, None),
+                    // An older server has no ready marks: nothing to say.
+                    Ok(None) => (false, None),
+                    Err(e) => (false, Some(e.to_string())),
                 }
             }
+            _ => (false, None),
         }
-        _ => (false, None),
     };
-    let branch_url = branch_web_url(repo.as_ref(), &branch_name)?;
-    let impact = match super::access::branch_changed_paths(repo.as_ref(), &ctx.work_tree) {
-        Ok(paths) => super::access::impact_for(repo.as_ref(), &paths).await,
-        Err(_) => None,
+    let impact = async {
+        let paths = super::access::branch_changed_paths(repo.as_ref(), &ctx.work_tree).ok()?;
+        super::access::impact_for(repo.as_ref(), &paths).await
     };
-    let merge_check = match head_after.as_deref() {
-        Some(head) => {
-            crate::commands::push::merge_check_for_head(
-                &ctx.work_tree,
-                &remote_preflight.remote,
-                &remote_preflight.owner,
-                &remote_preflight.repo_name,
-                &branch_name,
-                head,
-            )
-            .await
-        }
-        None => None,
+    let merge_check = async {
+        crate::commands::push::merge_check_for_head(
+            &ctx.work_tree,
+            &remote_preflight.remote,
+            &remote_preflight.owner,
+            &remote_preflight.repo_name,
+            &branch_name,
+            head_after.as_deref()?,
+        )
+        .await
     };
+    // None of the three depends on another's answer. `impact` reads the
+    // checkout before it asks, so it goes last: the others are on their way.
+    let ((ready, ready_error), merge_check, impact) = tokio::join!(mark_ready, merge_check, impact);
+    let mut recommended_next_commands = Vec::new();
+    if ready_error.is_some() {
+        recommended_next_commands.push("oak ready --json".to_string());
+    }
     output::success(&format!("Finished branch '{branch_name}'"));
     if ready {
         output::item("Marked it ready to merge");

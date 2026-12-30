@@ -1,6 +1,9 @@
 //! `oak push` reports conflicts with the branch's parent in the command that
 //! published them. The check is advisory: publication has already landed, so
 //! no answer from the review API may change the push's exit code.
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
 use oak_core::{MetadataKey, Repository, SqliteRepository};
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -231,4 +234,111 @@ async fn finish_carries_the_verdict() {
     let receipt = pushed.receipt();
     assert_eq!(receipt["phase"], "complete");
     assert_eq!(receipt["merge_check"]["status"], "conflicts");
+}
+
+/// Once the push has landed, `oak finish` marks the branch ready, reads the
+/// path rules and asks for the verdict all at once, and what it asked for
+/// before the commit is the push's own first read, not one more.
+#[tokio::test]
+async fn finish_asks_its_last_questions_together() {
+    const ANSWER_AFTER: Duration = Duration::from_secs(4);
+    let temp = TempDir::new().unwrap();
+    oak_cli::commands::init::run(temp.path(), false).unwrap();
+    std::fs::write(temp.path().join("hello.txt"), "work\n").unwrap();
+    let repo = SqliteRepository::open(&temp.path().join(".oak/oak.db")).unwrap();
+    let branch = repo.get_current_branch_name().unwrap().unwrap();
+    let server = MockServer::start().await;
+    for (key, value) in [
+        (MetadataKey::RemoteUrl, server.uri().as_str()),
+        (MetadataKey::RepoOwner, "agents"),
+        (MetadataKey::RepoName, "widget"),
+    ] {
+        repo.set_metadata(key, value).unwrap();
+    }
+
+    let asked: Arc<Mutex<Vec<(String, Instant)>>> = Arc::default();
+    let base = "/api/agents/widget";
+    let on_branch = format!("{base}/branches/{branch}");
+    let slow = |body: Value| {
+        ResponseTemplate::new(200)
+            .set_delay(ANSWER_AFTER)
+            .set_body_json(body)
+    };
+    let pushed = json!({ "success": true, "new_head": null, "message": "Pushed" });
+    for (verb, at, answer) in [
+        (
+            "GET",
+            base.to_string(),
+            ResponseTemplate::new(200).set_body_json(json!({ "head": null })),
+        ),
+        ("GET", on_branch.clone(), ResponseTemplate::new(404)),
+        (
+            "POST",
+            format!("{base}/push"),
+            ResponseTemplate::new(200).set_body_json(pushed),
+        ),
+        (
+            "POST",
+            format!("{on_branch}/ready"),
+            slow(json!({ "ready": true })),
+        ),
+        (
+            "GET",
+            format!("{base}/boundaries"),
+            slow(json!({ "boundaries": [] })),
+        ),
+        (
+            "GET",
+            format!("{on_branch}/conflicts"),
+            slow(preview_body(json!(true), json!([]), Value::Null)),
+        ),
+    ] {
+        let (asked, name) = (asked.clone(), format!("{verb} {at}"));
+        Mock::given(method(verb))
+            .and(path(at))
+            .respond_with(move |_: &wiremock::Request| {
+                asked.lock().unwrap().push((name.clone(), Instant::now()));
+                answer.clone()
+            })
+            .mount(&server)
+            .await;
+    }
+
+    let root = temp.path().to_path_buf();
+    let output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_oak"))
+            .args(["finish", "--desc", "work", "--json"])
+            .current_dir(root)
+            .env("OAK_NO_UPDATE_CHECK", "1")
+            .env("OAK_API_KEY", "test-key")
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(output.status.success(), "{output:?}");
+
+    let asked = asked.lock().unwrap();
+    let times = |name: &str| -> Vec<Instant> {
+        let named = asked.iter().filter(|(asked, _)| asked == name);
+        named.map(|(_, at)| *at).collect()
+    };
+    assert_eq!(times(&format!("GET {on_branch}")).len(), 1, "{asked:?}");
+    assert_eq!(times(&format!("GET {base}")).len(), 2, "{asked:?}");
+    let last: Vec<Instant> = ["POST ready", "GET boundaries", "GET conflicts"]
+        .iter()
+        .map(|name| {
+            let (verb, what) = name.split_once(' ').unwrap();
+            let of = if what == "boundaries" {
+                base
+            } else {
+                on_branch.as_str()
+            };
+            let at = times(&format!("{verb} {of}/{what}"));
+            assert_eq!(at.len(), 1, "{name}: {asked:?}");
+            at[0]
+        })
+        .collect();
+    let apart = *last.iter().max().unwrap() - *last.iter().min().unwrap();
+    assert!(apart < ANSWER_AFTER, "one waited for another: {apart:?}");
 }
