@@ -163,7 +163,13 @@ pub async fn run(path: &Path, args: WaitArgs) -> Result<()> {
     loop {
         match snap.state.as_str() {
             "merged" => return finish(EVENT_MERGED, &snap, None, None, main_moves),
-            "closed" => return finish(EVENT_CLOSED, &snap, None, None, main_moves),
+            "closed" => {
+                let event = match endpoint {
+                    Endpoint::Legacy if landed(&ctx, &repo, &branch).await => EVENT_MERGED,
+                    _ => EVENT_CLOSED,
+                };
+                return finish(event, &snap, None, None, main_moves);
+            }
             _ => {}
         }
         if check_due {
@@ -367,9 +373,24 @@ async fn get_branch(remote: &RemoteIdentity, branch: &str) -> Result<BranchRow> 
         .map_err(|e| OakError::Http(format!("unexpected branch answer: {e}")))
 }
 
+/// Whether main has the branch's merge, for a server that only says it is
+/// closed.
+async fn landed(ctx: &crate::resolve::RepoContext, repo: &dyn Repository, branch: &str) -> bool {
+    let landed = match crate::workdir_lock::WorkdirLock::acquire_leaving_worktree(&ctx.oak_dir) {
+        Ok(_lock) => super::merge::landed_on_main(repo, branch).await,
+        Err(error) => Err(error),
+    };
+    landed.unwrap_or_else(|error| {
+        output::warning(&format!(
+            "'{branch}' is closed, but main couldn't be checked for its merge: {error}"
+        ));
+        false
+    })
+}
+
 /// The same picture from plain branch reads, for a server without the wait
-/// endpoint. It can't tell merged from closed, so a closed branch reads as
-/// `closed`.
+/// endpoint. It can't tell merged from closed, so both read as `closed`
+/// (see [`landed`]).
 async fn legacy_snapshot(remote: &RemoteIdentity, branch: &str) -> Result<Snapshot> {
     let row = get_branch(remote, branch).await?;
     let target = row.parent_branch.filter(|p| p != branch);

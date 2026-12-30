@@ -763,6 +763,57 @@ pub async fn send_idempotent_with_retry_until(
     )))
 }
 
+const DOWNLOAD_ATTEMPTS: u32 = 3;
+
+/// Download one stored object of at most `max` bytes, with its response
+/// headers. An overloaded server, and a connection that is refused or cut
+/// part-way, get another try: a transfer of thousands of objects would
+/// otherwise fail over one of them. One that went silent doesn't, having
+/// already been waited for.
+pub(crate) async fn download(
+    client: &reqwest::Client,
+    url: &str,
+    max: u64,
+    what: &str,
+) -> oak_core::Result<(Vec<u8>, reqwest::header::HeaderMap)> {
+    let mut attempt = 1;
+    loop {
+        let started = std::time::Instant::now();
+        let mut wait = std::time::Duration::from_millis(200) * attempt;
+        let error = match client.get(url).send().await {
+            Ok(response) if response.status().is_success() => {
+                let headers = response.headers().clone();
+                match bytes_capped(response, max, what).await {
+                    Ok(bytes) => return Ok((bytes, headers)),
+                    Err(error @ OakError::Http(_)) => error,
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(response) => {
+                let again = retryable_idempotent_status(response.status());
+                wait = wait.max(retry_after(&response)).min(IDEMPOTENT_MAX_BACKOFF);
+                let error = OakError::Server(format!(
+                    "Failed to download {what}: {}",
+                    error_text(response).await
+                ));
+                if !again {
+                    return Err(error);
+                }
+                error
+            }
+            Err(error) => OakError::Http(error.to_string()),
+        };
+        if attempt == DOWNLOAD_ATTEMPTS || started.elapsed() >= stall_read_timeout() {
+            return Err(error);
+        }
+        crate::output::vlog(&format!(
+            "downloading {what} failed ({error}); trying again"
+        ));
+        tokio::time::sleep(crate::test_waits::scaled(wait)).await;
+        attempt += 1;
+    }
+}
+
 /// Built-in origins the CLI may retarget a repo's remote to automatically
 /// when the old host redirects there. Anything else requires an explicit
 /// `oak push --server <origin>` from the user.
@@ -1281,6 +1332,83 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
+    }
+
+    /// Answers one connection per entry of `replies`, then closes it. Returns
+    /// the address and, when done, how many were asked for.
+    async fn raw_server(
+        replies: Vec<&'static [u8]>,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/object", listener.local_addr().unwrap());
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = asked.clone();
+        tokio::spawn(async move {
+            for reply in replies {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut request = Vec::new();
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let mut chunk = [0; 1024];
+                    let read = socket.read(&mut chunk).await.unwrap();
+                    request.extend_from_slice(&chunk[..read]);
+                }
+                socket.write_all(reply).await.unwrap();
+            }
+        });
+        (url, asked)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_download_that_is_cut_or_refused_for_now_is_tried_again() {
+        let (url, _) = raw_server(vec![
+            b"HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            // Half of what it promised, which must never pass for all of it.
+            b"HTTP/1.1 200 OK\r\ncontent-length: 8\r\nconnection: close\r\n\r\nhalf",
+            b"HTTP/1.1 200 OK\r\ncontent-length: 8\r\nconnection: close\r\n\r\nall here",
+        ])
+        .await;
+        let (bytes, _) = super::download(&super::api_client(), &url, 8, "a chunk")
+            .await
+            .unwrap();
+        assert_eq!(bytes, b"all here");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_download_that_cannot_work_is_not_tried_again() {
+        let refused: [(&'static [u8], &str); 3] = [
+            (
+                b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                "404",
+            ),
+            (
+                b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                "403",
+            ),
+            (
+                b"HTTP/1.1 200 OK\r\ncontent-length: 9\r\nconnection: close\r\n\r\ntoo large",
+                "larger than the 8 bytes expected",
+            ),
+        ];
+        for (reply, why) in refused {
+            let (url, asked) = raw_server(vec![reply; 3]).await;
+            let error = super::download(&super::api_client(), &url, 8, "a chunk")
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(why), "{error}");
+            assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1, "{why}");
+        }
+        // And one that keeps failing gives up.
+        let busy = b"HTTP/1.1 503 Busy\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+        let (url, asked) = raw_server(vec![busy; 9]).await;
+        let error = super::download(&super::api_client(), &url, 8, "a chunk")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("503"), "{error}");
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 3);
     }
 
     /// Test builds must never hand one runtime a keep-alive connection whose

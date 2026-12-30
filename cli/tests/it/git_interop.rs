@@ -245,6 +245,31 @@ fn import_then_export_reproduces_the_same_git_commits() {
         .is_symlink());
 }
 
+/// Git wrote these files with CRLF itself; nobody edited them.
+#[test]
+#[ignore = "BUG: an import from a git checkout with core.autocrlf shows every text file as modified"]
+fn importing_a_checkout_git_wrote_with_crlf_starts_clean() {
+    let sb = Sandbox::new();
+    let work = sb.path("work");
+    fs::create_dir(&work).unwrap();
+    sb.git(&work, &["init", "-q", "-b", "main"]);
+    write(&work, "a.txt", "one\ntwo\n");
+    sb.git(&work, &["add", "a.txt"]);
+    sb.git(&work, &["commit", "-q", "-m", "a"]);
+    sb.git(&work, &["config", "core.autocrlf", "true"]);
+    fs::remove_file(work.join("a.txt")).unwrap();
+    sb.git(&work, &["checkout", "-q", "--", "a.txt"]);
+    assert_eq!(fs::read(work.join("a.txt")).unwrap(), b"one\r\ntwo\r\n");
+
+    sb.oak_json(&work, &["init", "--import-git", "--json"]);
+    let status = sb.oak_json(&work, &["status", "--json"]);
+    assert_eq!(
+        status["working_changes"]["changes"],
+        serde_json::json!([]),
+        "{status}"
+    );
+}
+
 #[test]
 fn oak_checkpoint_descends_from_original_raw_git_commit() {
     let sb = Sandbox::new();

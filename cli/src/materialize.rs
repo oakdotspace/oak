@@ -61,6 +61,10 @@ pub struct ApplyOpts<'a> {
     /// materializations sweep all empty dirs (Oak doesn't track empty dirs);
     /// fast-forwards prune only the parents of files they deleted.
     pub clean_empty_dirs: bool,
+    /// Untracked files the user agreed to discard, which may be removed first
+    /// where they stand in for a tracked folder, or in a folder that stands
+    /// in for a tracked file.
+    pub in_the_way: &'a [String],
 }
 
 impl Default for ApplyOpts<'static> {
@@ -72,6 +76,7 @@ impl Default for ApplyOpts<'static> {
             missing_blobs: MissingBlobs::Error,
             remove_missing_paths: None,
             clean_empty_dirs: true,
+            in_the_way: &[],
         }
     }
 }
@@ -215,10 +220,21 @@ pub(crate) fn apply_manifest_unrecorded(
     // The planner refuses these before any record or write
     // (`worktree_update::classify`); this is the backstop for callers that
     // reach the materializer without a plan.
-    if let Some(obstruction) = obstructions.first() {
-        return Err(OakError::DirtyWorkingTree(obstruction.message(root)));
+    let agreed: HashSet<&str> = opts.in_the_way.iter().map(String::as_str).collect();
+    for obstruction in &obstructions {
+        if !obstruction.holds_only(root, &agreed)? {
+            return Err(OakError::DirtyWorkingTree(obstruction.message(root)));
+        }
     }
     crash.reached("materialize:before");
+    for obstruction in &obstructions {
+        let path = root.join(obstruction.path());
+        if fs::symlink_metadata(&path)?.is_dir() {
+            remove_checked_dir(&staging, &path)?;
+        } else {
+            remove_checked(&staging, &path)?;
+        }
+    }
     for path in blockers {
         remove_checked(&staging, &root.join(path))?;
     }
@@ -320,6 +336,7 @@ pub(crate) fn apply_manifest_unrecorded(
 
     crate::commands::restricted::clear_restricted_blobs(repo, materialized_restricted)?;
 
+    let written: Vec<&str> = materialized.iter().copied().collect();
     let mut case_renames = CaseRenames::new(target).only(materialized);
     match opts.delete {
         DeleteScope::Untracked => {
@@ -388,6 +405,7 @@ pub(crate) fn apply_manifest_unrecorded(
             }
             crash.reached("materialize:deleted");
             case_renames.respell(root, lock.oak_dir(), &mut cache_upserts, &mut report);
+            respell_shared_folders(root, old, &written);
             if opts.clean_empty_dirs {
                 activity.set_message("Pruning empty directories...");
                 prune_emptied_dirs(root, &ignore, &report.deleted)?;
@@ -1131,6 +1149,32 @@ impl Obstruction {
         }
     }
 
+    /// Whether everything here is one of the files in `agreed`.
+    fn holds_only(&self, root: &Path, agreed: &HashSet<&str>) -> Result<bool> {
+        fn all_below(dir: &Path, root: &Path, agreed: &HashSet<&str>) -> Result<bool> {
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                let fine = if entry.file_type()?.is_dir() {
+                    all_below(&path, root, agreed)?
+                } else {
+                    crate::pathutil::tree_path(path.strip_prefix(root).unwrap())
+                        .is_some_and(|path| agreed.contains(path.as_ref()))
+                };
+                if !fine {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        match self {
+            Obstruction::Directory(path) => all_below(&root.join(path), root, agreed),
+            Obstruction::ModifiedInDirectory(path) | Obstruction::NotADirectory(path) => {
+                Ok(agreed.contains(path.as_str()))
+            }
+        }
+    }
+
     fn message(&self, root: &Path) -> String {
         match self {
             Obstruction::Directory(path) => format!(
@@ -1626,6 +1670,46 @@ fn respell_path(
         dir = wanted;
     }
     Ok(respelled)
+}
+
+/// Give a folder the dropped files of `old` shared with `written` ones, under
+/// two spellings, the spelling that is left. [`CaseRenames`] does so only
+/// where a dropped file is itself a written one. Failing leaves the folder
+/// intact under the old spelling, for the next status to report.
+fn respell_shared_folders(root: &Path, old: &Manifest, written: &[&str]) {
+    let mut dropped: HashMap<String, &str> = HashMap::new();
+    for entry in &old.entries {
+        let mut path = entry.path.as_str();
+        while let Some((folder, _)) = path.rsplit_once('/') {
+            if dropped.insert(folder.to_lowercase(), folder) == Some(folder) {
+                break;
+            }
+            path = folder;
+        }
+    }
+    let mut renamed = HashMap::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    for path in written {
+        let mut path = *path;
+        while let Some((folder, _)) = path.rsplit_once('/') {
+            if !seen.insert(folder) {
+                break;
+            }
+            match dropped.get(&folder.to_lowercase()) {
+                Some(spelled) if *spelled != folder => {
+                    // As if to a file in it, so its last part is a folder too.
+                    let _ = respell_path(
+                        root,
+                        &format!("{spelled}/."),
+                        &format!("{folder}/."),
+                        &mut renamed,
+                    );
+                }
+                _ => {}
+            }
+            path = folder;
+        }
+    }
 }
 
 /// Rename the entry `old` in `dir` to `new`, another spelling of the same

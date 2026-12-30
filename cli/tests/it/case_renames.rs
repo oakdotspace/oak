@@ -18,6 +18,15 @@ use oak_core::{FileMode, Hash, ManifestEntry, MetadataKey, OakError};
 use oak_core::{Repository, SqliteRepository};
 use tempfile::TempDir;
 
+/// Whether the file system at `dir` takes two names that differ by case for
+/// one.
+fn folds(dir: &Path) -> bool {
+    fs::write(dir.join("probe"), "").unwrap();
+    let folds = dir.join("PROBE").exists();
+    fs::remove_file(dir.join("probe")).unwrap();
+    folds
+}
+
 /// The tracked files before the rename.
 const OLD: [(&str, &str); 3] = [
     ("Case.txt", "x\n"),
@@ -640,7 +649,7 @@ fn edited_kept_spellings_still_refuse_whole_tree_commits() {
 #[test]
 fn names_that_fold_together_are_never_committed_as_deleted() {
     type Case<'a> = (&'a [(&'a str, &'a str)], &'a [&'a str]);
-    // Each tree, with paths that would commit one of the pair.
+    // Each tree, with paths that would commit an edit to one of the pair.
     let cases: [Case; 3] = [
         (
             &[
@@ -651,8 +660,9 @@ fn names_that_fold_together_are_never_committed_as_deleted() {
             &[".", "README", "readme"],
         ),
         (
+            // Only the folder is shared, so no edit is in doubt.
             &[("Docs/a", "a\n"), ("docs/b", "b\n"), ("plain.txt", "p\n")],
-            &[".", "Docs", "docs"],
+            &[],
         ),
         (
             &[
@@ -667,12 +677,7 @@ fn names_that_fold_together_are_never_committed_as_deleted() {
     for (twins, unsafe_paths) in cases {
         let temp = TempDir::new().unwrap();
         let dir = temp.path();
-        let folds = {
-            fs::write(dir.join("probe"), "").unwrap();
-            let folds = dir.join("PROBE").exists();
-            fs::remove_file(dir.join("probe")).unwrap();
-            folds
-        };
+        let folds = folds(dir);
         let repo = init_repo(dir);
         let base = commit(&repo, "dev", None, &[("plain.txt", "p\n")]);
         commit(&repo, "dev", Some(&base), twins);
@@ -682,23 +687,32 @@ fn names_that_fold_together_are_never_committed_as_deleted() {
         let (code, receipt, _) = oak_json(dir, &["switch", "dev", "--json"]);
         assert_eq!(code, 0, "{receipt}");
         fs::write(dir.join("plain.txt"), "edited\n").unwrap();
-
-        let (code, receipt, _) = oak_json(dir, &["commit", "--json"]);
-        if folds {
-            assert_ne!(code, 0, "{receipt}");
-            assert_eq!(receipt["error"]["code"], "dirty_worktree", "{receipt}");
-            for path in unsafe_paths {
-                let (code, receipt, _) = oak_json(dir, &["commit", path, "--json"]);
-                assert_ne!(code, 0, "{path}: {receipt}");
+        let shared = unsafe_paths.last().map(|path| dir.join(path));
+        if let Some(shared) = shared.filter(|_| folds) {
+            let as_written = fs::read(&shared).unwrap();
+            fs::write(&shared, "someone's edit\n").unwrap();
+            for args in [vec!["commit"]]
+                .into_iter()
+                .chain(unsafe_paths.iter().map(|path| vec!["commit", path]))
+            {
+                let (code, receipt, _) = oak_json(dir, &[args.as_slice(), &["--json"]].concat());
+                assert_eq!(code, 4, "{args:?}: {receipt}");
                 assert_eq!(
                     receipt["error"]["code"], "dirty_worktree",
-                    "{path}: {receipt}"
+                    "{args:?}: {receipt}"
                 );
             }
             // The way out it names: committing the work itself.
             let (code, receipt, _) = oak_json(dir, &["commit", "plain.txt", "--json"]);
             assert_eq!(code, 0, "{receipt}");
+            assert_eq!(fs::read_to_string(&shared).unwrap(), "someone's edit\n");
+            // Without the edit there is nothing left to commit.
+            fs::write(&shared, as_written).unwrap();
+            let (code, receipt, _) = oak_json(dir, &["commit", "--json"]);
+            assert_eq!(code, 0, "{receipt}");
+            assert_eq!(receipt["committed"], false, "{receipt}");
         } else {
+            let (code, receipt, _) = oak_json(dir, &["commit", "--json"]);
             assert_eq!(code, 0, "{receipt}");
         }
 
@@ -722,5 +736,176 @@ fn names_that_fold_together_are_never_committed_as_deleted() {
             })
             .collect();
         assert_eq!(committed, want);
+    }
+}
+
+/// A checkout of `dev`, which tracks `twins`, with `feature` beside it.
+fn checkout_of_twins(dir: &Path, twins: &[(&str, &str)], feature: &[(&str, &str)]) {
+    let repo = init_repo(dir);
+    let base = commit(&repo, "dev", None, &[("plain.txt", "p\n")]);
+    let twins = commit(&repo, "dev", Some(&base), twins);
+    commit(&repo, "feature", Some(&twins), feature);
+    // Written by a move from the snapshot before them.
+    repo.store_branch(&oak_core::Branch::new("before".to_string(), None, None))
+        .unwrap();
+    commit(&repo, "before", Some(&base), &[("plain.txt", "p\n")]);
+    repo.set_current_branch("before").unwrap();
+    let head = repo.get_branch_head("before").unwrap().unwrap();
+    repo.set_head(&head).unwrap();
+    let root = repo.get_commit(&head).unwrap().unwrap().manifest_hash;
+    let manifest = repo.get_manifest(&root).unwrap().unwrap();
+    let lock = oak_cli::workdir_lock::WorkdirLock::acquire(&dir.join(".oak")).unwrap();
+    oak_cli::commands::switch::update_working_dir(&lock, dir, &repo, &manifest).unwrap();
+    drop((lock, repo));
+    let (code, receipt, _) = oak_json(dir, &["switch", "dev", "--json"]);
+    assert_eq!(code, 0, "{receipt}");
+}
+
+fn assert_nothing_changed(dir: &Path) {
+    let (code, status, _) = oak_json(dir, &["status", "--json"]);
+    assert_eq!(code, 0, "{status}");
+    assert_eq!(
+        status["working_changes"]["changes"],
+        serde_json::json!([]),
+        "{status}"
+    );
+}
+
+#[test]
+fn a_checkout_of_names_that_fold_together_is_clean_and_can_leave() {
+    let twins: [&[(&str, &str)]; 3] = [
+        &[
+            ("README", "upper\n"),
+            ("plain.txt", "p\n"),
+            ("readme", "lower\n"),
+        ],
+        &[("Docs/a", "a\n"), ("docs/b", "b\n"), ("plain.txt", "p\n")],
+        &[
+            ("Docs/only", "only\n"),
+            ("Docs/same", "upper\n"),
+            ("docs/same", "lower\n"),
+            ("plain.txt", "p\n"),
+        ],
+    ];
+    for twins in twins {
+        // To a snapshot without them, to one that dropped either, and to one
+        // that changed either.
+        let shared: Vec<&(&str, &str)> = twins.iter().filter(|f| f.0 != "plain.txt").collect();
+        let mut targets: Vec<Vec<(&str, &str)>> = vec![vec![("plain.txt", "p\n")]];
+        for one in &shared {
+            targets.push(twins.iter().filter(|f| f != one).copied().collect());
+            targets.push(
+                twins
+                    .iter()
+                    .map(|f| if f == *one { (f.0, "changed\n") } else { *f })
+                    .collect(),
+            );
+        }
+        for target in targets {
+            let temp = TempDir::new().unwrap();
+            let dir = temp.path();
+            checkout_of_twins(dir, twins, &target);
+            assert_nothing_changed(dir);
+            oak(dir, &["reset", "-f"]);
+            assert_nothing_changed(dir);
+
+            let (code, receipt, _) = oak_json(dir, &["switch", "feature", "--json"]);
+            assert_eq!(code, 0, "{twins:?} -> {target:?}: {receipt}");
+            assert_nothing_changed(dir);
+            for (path, _) in &target {
+                assert!(dir.join(path).exists(), "{twins:?} -> {target:?}: {path}");
+            }
+            let (code, receipt, _) = oak_json(dir, &["switch", "dev", "--json"]);
+            assert_eq!(code, 0, "{target:?} -> {twins:?}: {receipt}");
+            assert_nothing_changed(dir);
+        }
+    }
+}
+
+#[test]
+fn an_edit_under_a_name_that_folds_is_never_taken_for_the_other_file() {
+    let twins = [
+        ("README", "upper\n"),
+        ("plain.txt", "p\n"),
+        ("readme", "lower\n"),
+    ];
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path();
+    checkout_of_twins(dir, &twins, &[("plain.txt", "p\n")]);
+    fs::write(dir.join("readme"), "someone's edit\n").unwrap();
+    let (_, status, _) = oak_json(dir, &["status", "--json"]);
+    assert_ne!(
+        status["working_changes"]["changes"],
+        serde_json::json!([]),
+        "{status}"
+    );
+    let (code, receipt, _) = oak_json(dir, &["switch", "feature", "--json"]);
+    assert_eq!(code, 4, "{receipt}");
+    assert_eq!(
+        fs::read_to_string(dir.join("readme")).unwrap(),
+        "someone's edit\n"
+    );
+    oak(dir, &["reset", "-f"]);
+    assert_nothing_changed(dir);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir.join("readme"), fs::Permissions::from_mode(0o755)).unwrap();
+        let (_, status, _) = oak_json(dir, &["status", "--json"]);
+        assert_ne!(
+            status["working_changes"]["changes"],
+            serde_json::json!([]),
+            "{status}"
+        );
+    }
+}
+
+#[test]
+fn renaming_a_file_by_case_alone_is_still_a_change() {
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path();
+    // `Docs/a` and `docs/b` share a folder here; `a` is nobody's twin.
+    let twins = [("Docs/a", "a\n"), ("docs/b", "b\n"), ("plain.txt", "p\n")];
+    checkout_of_twins(dir, &twins, &[("plain.txt", "p\n")]);
+    fs::rename(dir.join("Docs/a"), dir.join("Docs/A")).unwrap();
+    let (_, status, _) = oak_json(dir, &["status", "--json"]);
+    assert_ne!(
+        status["working_changes"]["changes"],
+        serde_json::json!([]),
+        "{status}"
+    );
+}
+
+/// `main` gains a `readme` beside the `README` edited here.
+#[tokio::test(flavor = "current_thread")]
+async fn a_pulled_name_that_folds_onto_an_edited_file_never_replaces_the_edit() {
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path();
+    let folds = folds(dir);
+    let repo = init_repo(dir);
+    let base = commit(&repo, "dev", None, &[("README", "upper\n")]);
+    let ours = [("README", "upper\n"), ("feature.txt", "f\n")];
+    commit(&repo, "feature", Some(&base), &ours);
+    let theirs = [("README", "upper\n"), ("readme", "lower\n")];
+    commit(&repo, "dev", Some(&base), &theirs);
+    check_out_feature(dir, &repo);
+    drop(repo);
+    fs::write(dir.join("README"), "someone's edit\n").unwrap();
+
+    let pulled = oak_cli::commands::sync::sync_from_local_branch(dir, "dev").await;
+    assert_eq!(
+        fs::read_to_string(dir.join("README")).unwrap(),
+        "someone's edit\n"
+    );
+    match pulled {
+        Err(OakError::LocalChangesWouldBeOverwritten { paths, .. }) if folds => {
+            assert_eq!(paths.len(), 1, "{paths:?}");
+            assert_eq!(paths[0].0, "README");
+        }
+        pulled => {
+            pulled.unwrap();
+            assert!(!folds);
+        }
     }
 }

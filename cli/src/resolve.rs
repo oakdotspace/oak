@@ -38,6 +38,20 @@ impl RepoContext {
         }
     }
 
+    /// Open for `oak status`, which should still answer where the database
+    /// can't be opened for writing: that is when someone asks what they have.
+    pub(crate) fn open_to_look(&self) -> Result<Box<dyn Repository>> {
+        self.open().or_else(|error| {
+            if !matches!(error, OakError::DiskFull { .. } | OakError::Database(_)) {
+                return Err(error);
+            }
+            match SqliteRepository::open_unwritable(&self.db_path()?) {
+                Ok(repo) => Ok(Box::new(repo) as Box<dyn Repository>),
+                Err(_) => Err(error),
+            }
+        })
+    }
+
     pub(crate) fn open_for_switch(&self) -> Result<Box<dyn Repository>> {
         let db = self.oak_dir.join("oak.db");
         // SQLite opens an emptied file as a new database, and the checkout

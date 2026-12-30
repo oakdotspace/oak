@@ -509,6 +509,11 @@ pub(crate) fn classify(repo: &dyn Repository, root: &Path, plan: &Plan<'_>) -> R
                         Some((hash, mode)) if is_entry(&hash, mode, entry) => {
                             Side::File { hash, mode }
                         }
+                        // Another tracked file this filesystem gives the
+                        // same name.
+                        Some(_) if crate::folded::holds_head_twin(root, repo, &entry.path)? => {
+                            committed
+                        }
                         // An uncommitted edit.
                         Some(_) => {
                             overlap = Some(OverlapKind::Modified);
@@ -558,6 +563,17 @@ pub(crate) fn classify(repo: &dyn Repository, root: &Path, plan: &Plan<'_>) -> R
                             };
                             overlap_at = Some(actual);
                             side
+                        }
+                        // Tracked, but edited since: the edit would go.
+                        Some(actual)
+                            if !dropped_paths.contains(actual.as_str())
+                                && !plan.replaced_is_disk
+                                && md.is_file()
+                                && !crate::folded::holds_head_twin(root, repo, &actual)? =>
+                        {
+                            overlap = Some(OverlapKind::Modified);
+                            overlap_at = Some(actual);
+                            Side::Unknown
                         }
                         _ => Side::Missing,
                     },
@@ -621,10 +637,15 @@ pub(crate) fn classify(repo: &dyn Repository, root: &Path, plan: &Plan<'_>) -> R
             continue;
         };
         match on_disk {
-            Some((hash, mode)) if !is_entry(&hash, mode, entry) => out.overlap.push(Overlap {
-                path: entry.path.clone(),
-                kind: OverlapKind::ModifiedRemovedByUpdate,
-            }),
+            Some((hash, mode))
+                if !is_entry(&hash, mode, entry)
+                    && !crate::folded::holds_head_twin(root, repo, &entry.path)? =>
+            {
+                out.overlap.push(Overlap {
+                    path: entry.path.clone(),
+                    kind: OverlapKind::ModifiedRemovedByUpdate,
+                })
+            }
             None if !plan.replaced_is_disk => out.overlap.push(Overlap {
                 path: entry.path.clone(),
                 kind: OverlapKind::NotAFile,
@@ -680,7 +701,7 @@ fn tracked_at_head(repo: &dyn Repository, path: &str) -> Result<bool> {
 }
 
 /// Whether content with `hash` and `mode` on disk is exactly `entry`.
-fn is_entry(hash: &Hash, mode: FileMode, entry: &ManifestEntry) -> bool {
+pub(crate) fn is_entry(hash: &Hash, mode: FileMode, entry: &ManifestEntry) -> bool {
     // Off unix there is no executable bit to compare.
     *hash == entry.blob_hash && (mode == entry.mode || !cfg!(unix))
 }
@@ -947,7 +968,7 @@ pub(crate) fn begin(
 
 /// The tracked mode of what `md` (an lstat) describes; `None` for anything
 /// that is not a file or a symlink.
-fn entry_mode(md: &fs::Metadata) -> Option<FileMode> {
+pub(crate) fn entry_mode(md: &fs::Metadata) -> Option<FileMode> {
     if md.file_type().is_symlink() {
         return Some(FileMode::Symlink);
     }
@@ -965,7 +986,12 @@ fn entry_mode(md: &fs::Metadata) -> Option<FileMode> {
 }
 
 /// The hash of the file or symlink at `full`, as it would be stored at `path`.
-fn entry_hash(repo: &dyn Repository, path: &str, full: &Path, mode: FileMode) -> Result<Hash> {
+pub(crate) fn entry_hash(
+    repo: &dyn Repository,
+    path: &str,
+    full: &Path,
+    mode: FileMode,
+) -> Result<Hash> {
     if mode == FileMode::Symlink {
         return repo.worktree_hash(path, &crate::commands::commit::symlink_target_bytes(full)?);
     }
@@ -1361,14 +1387,14 @@ enum Probe {
 /// `case.txt` reach the same file, and a case-only rename is exactly the
 /// difference between the two sides of an update. Directory listings are
 /// cached per pass.
-struct Disk<'a> {
+pub(crate) struct Disk<'a> {
     root: &'a Path,
     repo: &'a dyn Repository,
     listings: std::cell::RefCell<HashMap<PathBuf, HashSet<OsString>>>,
 }
 
 impl<'a> Disk<'a> {
-    fn new(root: &'a Path, repo: &'a dyn Repository) -> Self {
+    pub(crate) fn new(root: &'a Path, repo: &'a dyn Repository) -> Self {
         Self {
             root,
             repo,
@@ -1397,7 +1423,7 @@ impl<'a> Disk<'a> {
     /// instead of guessing a folding rule, ask the filesystem whether the
     /// spelling resolves at all, and if it does, find the listed entry it
     /// resolves to by identity (same device and inode).
-    fn actual_spelling(&self, path: &str) -> Option<String> {
+    pub(crate) fn actual_spelling(&self, path: &str) -> Option<String> {
         let mut dir = self.root.to_path_buf();
         let mut actual = Vec::new();
         let mut differs = false;
@@ -3056,6 +3082,22 @@ mod tests {
         assert_eq!(recovered.action, "cleared");
         assert_eq!(read_file(&f, "a.txt").as_deref(), Some("new a\n"));
         assert_eq!(read_file(&f, "dir/added.txt").as_deref(), Some("added\n"));
+    }
+
+    /// A pull that dies after noting its conflicts, with its record still
+    /// there: the files are the merge being resolved.
+    #[test]
+    fn a_paused_pull_keeps_its_files_when_its_record_is_cleared() {
+        let f = fixture();
+        torn_rollback(&f);
+        fs::write(f.oak_dir.join("SYNC_HEAD"), "head\n").unwrap();
+        let before = listing(&f);
+        let recovered = run_recovery(&f).unwrap().unwrap();
+        assert!(recovered.pull_paused);
+        assert_eq!(recovered.action, "cleared");
+        assert_eq!(listing(&f), before);
+        assert_eq!(read_file(&f, "a.txt").as_deref(), Some("new a\n"));
+        assert!(!f.oak_dir.join(FILE).exists());
     }
 
     /// Reviewer item 1: an update whose refs move first is finished, never

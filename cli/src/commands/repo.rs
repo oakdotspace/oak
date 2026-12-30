@@ -2534,6 +2534,11 @@ fn write_working_directory(
     // every file again.
     crate::commands::commit::refresh_stat_cache_after_materialize(repo, cache_upserts)?;
 
+    crate::folded::warn_sharing_a_name(&crate::folded::sharing_a_name(
+        repo_dir,
+        manifest.entries.iter().map(|entry| entry.path.as_str()),
+        &alone,
+    ));
     if !restricted_skipped.is_empty() {
         output::warning(&super::restricted::withheld_summary(
             restricted_skipped.len(),
@@ -2635,6 +2640,87 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// What the clone's warning lists: files, and only where one of them
+    /// really is missing.
+    #[cfg(unix)]
+    #[test]
+    fn a_clone_names_the_files_that_share_a_name() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().join("work");
+        let paths = ["Docs/a", "README", "docs/a", "docs/b", "plain", "readme"];
+        let files = paths.map(|path| (path, path, FileMode::Regular));
+        let (repo, head) = unwritten_clone(&root, &files);
+        write_working_directory(&repo, &head, &root, None).unwrap();
+        let unclear = std::collections::HashSet::from(["docs/a", "docs/b", "readme"]);
+        let pairs = crate::folded::sharing_a_name(&root, paths.into_iter(), &unclear);
+        let folds = !std::fs::read_dir(&root)
+            .unwrap()
+            .any(|entry| entry.unwrap().file_name() == "readme");
+        let both = [("Docs/a", "docs/a"), ("README", "readme")];
+        assert_eq!(pairs, if folds { &both[..] } else { &[] });
+    }
+
+    /// The branch moved between the file list a clone wrote from and the
+    /// commit it ends on.
+    #[cfg(unix)]
+    #[test]
+    fn files_written_early_for_another_tree_do_not_stay() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().join("work");
+        let (repo, head) = unwritten_clone(
+            &root,
+            &[
+                ("content", "new", FileMode::Regular),
+                ("mode", "same", FileMode::Executable),
+                ("same", "same", FileMode::Regular),
+            ],
+        );
+        let was = [
+            ("content", "old"),
+            ("gone", "old"),
+            ("mode", "same"),
+            ("same", "same"),
+        ];
+        let entries = was
+            .iter()
+            .map(|(path, content)| ManifestEntry {
+                path: path.to_string(),
+                blob_hash: oak_core::hash_bytes(content.as_bytes()),
+                mode: FileMode::Regular,
+            })
+            .collect();
+        let early = crate::early_files::EarlyFiles::plan(&root, entries, None, &|_| false)
+            .unwrap()
+            .unwrap();
+        for content in ["old", "same"] {
+            early.write(
+                &oak_core::hash_bytes(content.as_bytes()),
+                content.as_bytes(),
+            );
+        }
+        assert!(root.join("gone").exists());
+
+        write_working_directory(&repo, &head, &root, Some(&early)).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(root.join("content")).unwrap(),
+            "new"
+        );
+        assert!(!root.join("gone").exists());
+        let executable = |path: &str| {
+            let mode = std::fs::metadata(root.join(path)).unwrap().permissions();
+            mode.mode() & 0o111 != 0
+        };
+        assert!(executable("mode"));
+        assert!(!executable("same"));
+        // The rows recorded for them are the final files'.
+        repo.set_head(&head).unwrap();
+        assert!(
+            crate::commands::commit::worktree_is_clean_without_storing_blobs(&repo, &root).unwrap()
+        );
     }
 
     #[cfg(unix)]

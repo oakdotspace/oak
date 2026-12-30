@@ -50,7 +50,7 @@ use server::{
     MergeResponse,
 };
 pub(crate) use server::{
-    merge_refusal, merge_to_main_via_server, merge_to_main_with_reply,
+    landed_on_main, merge_refusal, merge_to_main_via_server, merge_to_main_with_reply,
     next_open_personal_branch_name, MergeReply,
 };
 

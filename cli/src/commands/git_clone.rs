@@ -847,6 +847,7 @@ pub(crate) fn write_files_git_never_checked_out(
             missing_blobs: crate::materialize::MissingBlobs::Skip,
             remove_missing_paths: None,
             clean_empty_dirs: false,
+            ..crate::materialize::ApplyOpts::default()
         },
     )?;
     let mut written: Vec<String> = candidates.into_iter().collect();

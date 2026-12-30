@@ -1640,9 +1640,39 @@ impl SqliteRepository {
         Self::open_history(self.history.as_ref()?).ok()
     }
 
+    /// [`SqliteRepository::open_read_only`] where nothing can be written, not
+    /// even the files SQLite keeps beside the database: a full disk, or a
+    /// folder this user may only read. Fails when a write-ahead log is there,
+    /// which only an ordinary open can read.
+    pub fn open_unwritable(db_path: &Path) -> Result<Self> {
+        let mut wal = db_path.as_os_str().to_owned();
+        wal.push("-wal");
+        if std::fs::metadata(&wal).is_ok_and(|wal| wal.len() > 0) {
+            return Err(OakError::Database(
+                "changes to the database haven't been written into it yet".into(),
+            ));
+        }
+        let path = db_path
+            .to_str()
+            .ok_or_else(|| OakError::Database("the path isn't UTF-8".into()))?
+            .replace('%', "%25")
+            .replace('?', "%3f")
+            .replace('#', "%23");
+        let conn = Connection::open_with_flags(
+            format!("file:{path}?immutable=1"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+        )
+        .map_err(|e| OakError::Database(e.to_string()))?;
+        Self::read_only(conn, "")
+    }
+
     fn open_read_only_with(db_path: &Path, pragmas: &str) -> Result<Self> {
         let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|e| OakError::Database(e.to_string()))?;
+        Self::read_only(conn, pragmas)
+    }
+
+    fn read_only(conn: Connection, pragmas: &str) -> Result<Self> {
         conn.busy_timeout(std::time::Duration::from_millis(100))
             .map_err(|e| OakError::Database(e.to_string()))?;
         conn.execute_batch(pragmas)

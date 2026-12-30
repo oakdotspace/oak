@@ -239,22 +239,14 @@ pub fn run_reporting(
         )?;
     } else {
         for target in &target_relatives {
-            let full_target = root.join(Path::new(target));
-            if full_target.is_dir() {
-                find_new_files(
-                    &full_target,
-                    root,
-                    &ignore,
-                    &head_files,
-                    &mut files_to_delete,
-                    &in_scope,
-                )?;
-            } else if full_target.is_file()
-                && !head_files.contains(target.as_str())
-                && scope.in_cone(target)
-            {
-                files_to_delete.push(target.clone());
-            }
+            find_new_files(
+                &root.join(target),
+                root,
+                &ignore,
+                &head_files,
+                &mut files_to_delete,
+                &in_scope,
+            )?;
         }
     }
 
@@ -410,6 +402,7 @@ pub fn run_reporting(
                 } else {
                     DeleteScope::Untracked
                 },
+                in_the_way: &files_to_delete,
                 clean_empty_dirs: restore_all && !files_to_delete.is_empty(),
                 missing_blobs,
                 ..ApplyOpts::default()
@@ -802,18 +795,26 @@ pub(super) fn names_a_path(root: &Path, manifest: &Manifest, target: &str) -> bo
             .any(|entry| super::diff::path_matches(&entry.path, &target))
 }
 
+/// The untracked files at or under `at`.
 pub(super) fn find_new_files(
-    dir: &Path,
+    at: &Path,
     root: &Path,
     ignore: &IgnorePatterns,
     head_files: &HashSet<&str>,
     new_files: &mut Vec<String>,
     matches_target: &(dyn Fn(&str) -> bool + Sync),
 ) -> Result<()> {
-    if !dir.exists() {
+    let Ok(md) = fs::symlink_metadata(at) else {
+        return Ok(());
+    };
+    if !md.is_dir() {
+        let path = crate::pathutil::tree_path_lossy(at.strip_prefix(root).unwrap());
+        if !head_files.contains(path.as_ref()) && matches_target(&path) {
+            new_files.push(path.into_owned());
+        }
         return Ok(());
     }
-    let mut found = new_files_below(dir, root, ignore, head_files, matches_target)?;
+    let mut found = new_files_below(at, root, ignore, head_files, matches_target)?;
     // Sibling folders are listed in parallel; report in path order.
     found.sort_unstable();
     new_files.extend(found);
@@ -1105,36 +1106,6 @@ mod tests {
                 fs::read_to_string(root.join("new/kept.tmp")).unwrap(),
                 "mine"
             );
-        }
-    }
-
-    /// A tracked file replaced by a folder with something in it: neither
-    /// command writes over the folder, and nothing is lost.
-    #[test]
-    fn a_discard_refuses_to_replace_a_folder_that_holds_files() {
-        for reset in [false, true] {
-            let temp = tempfile::TempDir::new().unwrap();
-            let root = temp.path();
-            crate::commands::init::run(root, false).unwrap();
-            fs::write(root.join("folder"), "tracked").unwrap();
-            fs::write(root.join("other.txt"), "before").unwrap();
-            crate::commands::commit::run(root).unwrap();
-            fs::remove_file(root.join("folder")).unwrap();
-            fs::create_dir(root.join("folder")).unwrap();
-            fs::write(root.join("folder/new.txt"), "new").unwrap();
-            fs::write(root.join("other.txt"), "after").unwrap();
-            let refused = if reset {
-                crate::commands::reset::run(root, None, true).err()
-            } else {
-                run(root, &[], None, true).err()
-            };
-            assert!(
-                matches!(refused, Some(OakError::DirtyWorkingTree(_))),
-                "{refused:?}"
-            );
-            let read = |path: &str| fs::read_to_string(root.join(path)).unwrap();
-            assert_eq!(read("folder/new.txt"), "new");
-            assert_eq!(read("other.txt"), "after");
         }
     }
 

@@ -225,48 +225,6 @@ pub(crate) fn decode_chunk_batch(body: &[u8]) -> Result<ChunkBatch> {
     Ok(out)
 }
 
-/// Fetch one chunk's raw (possibly zstd-compressed) bytes from its single-chunk
-/// CDN GET URL, retrying a few times on transient failure. This is the fallback
-/// path when a bulk batch request fails (e.g. the CDN returns a 5xx): rather than aborting the whole pull, each chunk
-/// in the failed batch is fetched individually, which the Worker serves one R2
-/// read at a time. Returns the raw bytes; the caller `chunk_decode`s them.
-async fn fetch_chunk_via_url(client: &reqwest::Client, url: &str) -> Result<Vec<u8>> {
-    const ATTEMPTS: usize = 3;
-    let mut last_err = String::new();
-    for attempt in 0..ATTEMPTS {
-        if attempt > 0 {
-            let wait = std::time::Duration::from_millis(200 * attempt as u64);
-            tokio::time::sleep(crate::test_waits::scaled(wait)).await;
-        }
-        match client.get(url).send().await {
-            Ok(resp) if resp.status().is_success() => {
-                match crate::http::bytes_capped(resp, crate::http::chunk_download_cap(0), "chunk")
-                    .await
-                {
-                    Ok(b) => return Ok(b),
-                    // Too large is not transient: don't retry it.
-                    Err(e @ OakError::Server(_)) => return Err(e),
-                    Err(e) => last_err = e.to_string(),
-                }
-            }
-            Ok(resp) => {
-                let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                last_err = format!("{status}: {body}");
-                // A 404 means the object is genuinely absent (not transient), so
-                // retrying won't help — give up on this chunk immediately.
-                if status == reqwest::StatusCode::NOT_FOUND {
-                    break;
-                }
-            }
-            Err(e) => last_err = e.to_string(),
-        }
-    }
-    Err(OakError::Server(format!(
-        "single-chunk fallback GET failed: {last_err}"
-    )))
-}
-
 /// Commit the bulk-import transaction roughly every this many bytes of
 /// chunk/blob content, so a large clone doesn't hold its entire dataset in
 /// the WAL before the first commit. Flushing is cheap under
@@ -1004,34 +962,22 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
                             .map_err(|e| OakError::Http(e.to_string()))?;
 
                         let t_chunk = std::time::Instant::now();
-                        let chunk_resp = client
-                            .get(&download_url)
-                            .send()
-                            .await
-                            .map_err(|e| OakError::Http(e.to_string()))?;
-
-                        if !chunk_resp.status().is_success() {
-                            return Err(OakError::Server(format!(
-                                "Failed to download file content: {}",
-                                crate::http::error_text(chunk_resp).await
-                            )));
-                        }
+                        let (chunk_bytes, headers) = crate::http::download(
+                            &client,
+                            &download_url,
+                            crate::http::chunk_download_cap(chunk_size),
+                            "a chunk",
+                        )
+                        .await?;
 
                         // The CDN sets cf-cache-status (HIT/MISS/…) — surfacing it
                         // tells us whether a slow clone is paying cold edge→R2
                         // fetches per chunk (the case the batch endpoint fixes).
-                        let cache_status = chunk_resp
-                            .headers()
+                        let cache_status = headers
                             .get("cf-cache-status")
                             .and_then(|v| v.to_str().ok())
                             .unwrap_or("-")
                             .to_string();
-                        let chunk_bytes = crate::http::bytes_capped(
-                            chunk_resp,
-                            crate::http::chunk_download_cap(chunk_size),
-                            "chunk",
-                        )
-                        .await?;
                         let dt = t_chunk.elapsed().as_secs_f64();
                         output::vlog(&format!(
                             "pull: chunk {} ({} B) cf-cache={} in {:.3}s ({:.0} KiB/s)",
@@ -1183,8 +1129,15 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
                                         ));
                                         continue;
                                     };
-                                    match fetch_chunk_via_url(&client, durl).await {
-                                        Ok(bytes) => {
+                                    match crate::http::download(
+                                        &client,
+                                        durl,
+                                        crate::http::chunk_download_cap(0),
+                                        "a chunk",
+                                    )
+                                    .await
+                                    {
+                                        Ok((bytes, _)) => {
                                             pb.inc(*sizes.get(hash).unwrap_or(&0) as u64);
                                             decoded.push((hash.clone(), bytes));
                                         }
@@ -2351,9 +2304,7 @@ async fn run_once(
                 let envelope = output::JsonErrorEnvelope::from_error(&error).error;
                 parent_sync_error_code = Some(envelope.code.to_string());
                 parent_sync_local_changes = envelope.local_changes;
-                if parent_sync_local_changes.is_some() {
-                    parent_sync_next_commands = envelope.recommended_next_commands;
-                }
+                parent_sync_next_commands = envelope.recommended_next_commands;
                 deferred_error = Some(error);
                 ParentSyncState::Failed
             }
@@ -3564,16 +3515,6 @@ pub(crate) async fn pull_async_with_stats(
         match super::commit::worktree_is_clean_without_storing_blobs(repo, work_tree) {
             Ok(true) => {}
             Ok(false) => return Err(OakError::DirtyWorkingTree(dirty_pull_message(force))),
-            // The snapshot the files came from isn't stored, even with what
-            // this pull fetched, so nothing says which files hold edits.
-            Err(OakError::ManifestNotFound(_)) if force => {
-                return Err(OakError::DirtyWorkingTree(
-                    "can't tell which files have uncommitted changes, because this checkout's \
-                     history is incomplete, so nothing was overwritten. Clone the repository into \
-                     a new folder and copy the files you changed into it"
-                        .to_string(),
-                ))
-            }
             Err(error) => return Err(error),
         }
     }

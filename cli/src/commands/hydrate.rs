@@ -140,6 +140,7 @@ pub(crate) fn write_unwritten_files(
             missing_blobs: MissingBlobs::Skip,
             remove_missing_paths: None,
             clean_empty_dirs: false,
+            ..ApplyOpts::default()
         },
     )?;
     let mut written: Vec<String> = candidates.into_iter().collect();

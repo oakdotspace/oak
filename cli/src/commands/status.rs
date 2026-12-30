@@ -17,7 +17,7 @@ pub fn run(path: &Path, reconcile: bool) -> Result<()> {
         Err(OakError::RepoNotFound) => return not_a_repo(path),
         Err(e) => return Err(e),
     };
-    let repo = ctx.open()?;
+    let repo = ctx.open_to_look()?;
 
     if reconcile && has_linked_remote(repo.as_ref())? {
         if let Some(plan) = crate::commands::merge::plan_remote_merge_reconcile(
@@ -127,7 +127,7 @@ pub fn run(path: &Path, reconcile: bool) -> Result<()> {
 /// Show status as one JSON document on stdout.
 pub fn run_json(path: &Path, compact: bool) -> Result<()> {
     let ctx = crate::resolve::resolve(path)?;
-    let repo = ctx.open()?;
+    let repo = ctx.open_to_look()?;
     status_json(repo.as_ref(), &ctx, compact)
 }
 
@@ -156,7 +156,7 @@ fn status_json(
 /// Show status as stable compact rows on stdout, independent of TTY/color state.
 pub fn run_porcelain(path: &Path) -> Result<()> {
     let ctx = crate::resolve::resolve(path)?;
-    let repo = ctx.open()?;
+    let repo = ctx.open_to_look()?;
     let scan =
         crate::commands::commit::scan_status_noting_unreadable(repo.as_ref(), &ctx.work_tree)?;
 

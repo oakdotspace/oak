@@ -117,7 +117,7 @@ pub enum OakError {
     #[error("No commits in branch")]
     NoEdits,
 
-    #[error("Manifest not found: {0}")]
+    #[error("Manifest not found: {0}. Run 'oak fetch' to repair local history.")]
     ManifestNotFound(String),
 
     #[error(

@@ -1121,34 +1121,43 @@ mod tests {
     /// once they have all been answered.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_next_page_uploads_while_the_last_acknowledgements_are_in_flight() {
-        let (server, fake) = fake_server().await;
-        fake.state.lock().unwrap().confirm_delay_ms = 1500;
         let chunks: Vec<(String, Vec<u8>)> = (0..NEGOTIATION_PAGE_CHUNKS as u8 * 4)
             .map(|i| chunk(i, SMALL_CHUNK_THRESHOLD + i as usize))
             .collect();
+        // A busy machine can take longer than an acknowledgement to get to
+        // the last page, so a later answer decides.
+        let mut in_flight = false;
+        for confirm_delay_ms in [500, 5_000, 30_000] {
+            let (server, fake) = fake_server().await;
+            fake.state.lock().unwrap().confirm_delay_ms = confirm_delay_ms;
+            let (result, counts) = upload(&server, &chunks).await;
+            result.unwrap();
+            let returned = std::time::Instant::now();
 
-        let (result, counts) = upload(&server, &chunks).await;
-        result.unwrap();
-        let returned = std::time::Instant::now();
-
-        let state = fake.state.lock().unwrap();
-        assert_eq!(state.check_times.len(), 4, "four negotiation pages");
-        assert_eq!(state.confirmed.len(), chunks.len());
-        assert_eq!(counts.chunks_uploaded, chunks.len() as u64);
-        // A confirmation sent before the last check was answered after it.
-        let check = state.check_times[3];
-        let delay = std::time::Duration::from_millis(state.confirm_delay_ms);
-        assert!(
-            state
+            let state = fake.state.lock().unwrap();
+            assert_eq!(state.check_times.len(), 4, "four negotiation pages");
+            assert_eq!(state.confirmed.len(), chunks.len());
+            assert_eq!(counts.chunks_uploaded, chunks.len() as u64);
+            assert!(state
                 .confirm_answered
                 .iter()
-                .any(|answered| *answered - delay < check && *answered > check),
+                .all(|answered| *answered <= returned));
+            // A confirmation sent before the last check was answered after
+            // it.
+            let check = state.check_times[3];
+            let delay = std::time::Duration::from_millis(confirm_delay_ms);
+            in_flight = state
+                .confirm_answered
+                .iter()
+                .any(|answered| *answered - delay < check && *answered > check);
+            if in_flight {
+                break;
+            }
+        }
+        assert!(
+            in_flight,
             "the last page waited for the acknowledgements before it"
         );
-        assert!(state
-            .confirm_answered
-            .iter()
-            .all(|answered| *answered <= returned));
     }
 
     /// Pages the server already holds are checked side by side, so a push of

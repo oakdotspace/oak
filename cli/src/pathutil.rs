@@ -86,7 +86,7 @@ fn slashed(path: Cow<'_, str>) -> Cow<'_, str> {
 /// input lies outside the repo — callers that need to reject out-of-repo
 /// inputs should use [`repo_relative_str`] instead.
 pub fn repo_relative(cwd: &Path, work_tree: &Path, input: &Path) -> PathBuf {
-    let canonical = canonicalize_lenient(&absolutize(cwd, input));
+    let canonical = canonicalize_in(work_tree, &absolutize(cwd, input));
     canonical
         .strip_prefix(work_tree)
         .map(|r| r.to_path_buf())
@@ -99,7 +99,7 @@ pub fn repo_relative(cwd: &Path, work_tree: &Path, input: &Path) -> PathBuf {
 /// path is meaningless.
 pub fn repo_relative_str(cwd: &Path, work_tree: &Path, input: &str) -> oak_core::Result<String> {
     let abs = absolutize(cwd, Path::new(input));
-    let canonical = canonicalize_lenient(&abs);
+    let canonical = canonicalize_in(work_tree, &abs);
     let stripped = canonical.strip_prefix(work_tree).map_err(|_| {
         oak_core::OakError::Config(format!("path '{input}' is not inside the repository"))
     })?;
@@ -112,6 +112,22 @@ fn absolutize(cwd: &Path, p: &Path) -> PathBuf {
     } else {
         cwd.join(p)
     }
+}
+
+/// [`canonicalize_lenient`], except that a symlink in `work_tree` is itself,
+/// not what it points at: it is a tracked file of its own, and `oak restore
+/// LINK` must not discard edits to another file.
+fn canonicalize_in(work_tree: &Path, p: &Path) -> PathBuf {
+    if std::fs::symlink_metadata(p).is_ok_and(|md| md.file_type().is_symlink()) {
+        if let (Some(parent), Some(leaf)) = (p.parent(), p.file_name()) {
+            if let Ok(parent) = canonicalize(parent) {
+                if parent.starts_with(work_tree) {
+                    return parent.join(leaf);
+                }
+            }
+        }
+    }
+    canonicalize_lenient(p)
 }
 
 /// Canonicalize `p` if it exists; otherwise canonicalize its parent and
@@ -181,6 +197,30 @@ mod tests {
             err.to_string().contains("not inside the repository"),
             "unexpected error: {err}"
         );
+    }
+
+    /// A link that dangles, points out of the repository, or at a tracked
+    /// folder is the link; what lies beyond one is where it leads.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_in_the_repo_is_named_as_itself() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let base = canonicalize(temp.path()).unwrap();
+        let root = base.join("repo");
+        std::fs::create_dir_all(root.join("dir")).unwrap();
+        std::fs::write(root.join("dir/file"), "").unwrap();
+        for (link, to) in [("gone", "nowhere"), ("out", ".."), ("in", "dir")] {
+            symlink(to, root.join(link)).unwrap();
+            assert_eq!(repo_relative_str(&root, &root, link).unwrap(), link);
+        }
+        let through = repo_relative_str(&root, &root, "in/file").unwrap();
+        assert_eq!(through, "dir/file");
+        // A way into the repository from outside is still followed.
+        symlink(root.join("dir"), base.join("way-in")).unwrap();
+        let way_in = repo_relative_str(&base, &root, "way-in").unwrap();
+        assert_eq!(way_in, "dir");
     }
 
     #[test]

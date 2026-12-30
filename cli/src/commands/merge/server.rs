@@ -769,7 +769,7 @@ pub(super) async fn recover_already_closed_branch(
 
 /// Whether main's history, refreshed from the server, has the squash commit of
 /// `branch_name`, by its head there or here.
-async fn landed_on_main(repo: &dyn Repository, branch_name: &str) -> Result<bool> {
+pub(crate) async fn landed_on_main(repo: &dyn Repository, branch_name: &str) -> Result<bool> {
     let Some(main) =
         sync::fetch_parent_from_server(repo, "main", sync::AncestryNeed::Complete).await?
     else {

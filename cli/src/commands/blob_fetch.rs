@@ -1118,22 +1118,11 @@ async fn ensure_blobs_local_with_legacy_branch(
                             .acquire_owned()
                             .await
                             .map_err(|e| OakError::Http(e.to_string()))?;
-                        let resp = client
-                            .get(&url)
-                            .send()
-                            .await
-                            .map_err(|e| OakError::Http(e.to_string()))?;
-                        if !resp.status().is_success() {
-                            return Err(OakError::Server(format!(
-                                "chunk download failed ({}): {}",
-                                resp.status(),
-                                resp.text().await.unwrap_or_default()
-                            )));
-                        }
-                        let bytes = crate::http::bytes_capped(
-                            resp,
+                        let (bytes, _) = crate::http::download(
+                            &client,
+                            &url,
                             crate::http::chunk_download_cap(declared),
-                            "chunk",
+                            "a chunk",
                         )
                         .await?;
                         let chunks = super::pull::check_chunks(vec![(hash, bytes)]).await?;
@@ -1750,6 +1739,75 @@ mod tests {
                     .as_deref(),
                 Some("during the download")
             );
+        }
+    }
+
+    /// One download the store refuses for a moment doesn't fail the command,
+    /// whether a file has its own address or is a range of packed files.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_download_refused_once_is_tried_again() {
+        let content = b"downloaded\n".to_vec();
+        let hash = oak_core::hash_bytes(&content);
+        let info = serde_json::json!({
+            "hash": hash.as_str(), "content": [], "size": content.len(),
+            "chunks": [{"hash": hash.as_str(), "offset": 0, "size": content.len()}],
+        });
+        for (pull, packed) in [(true, false), (true, true), (false, false), (false, true)] {
+            let temp = TempDir::new().unwrap();
+            let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+            let server = MockServer::start().await;
+            let url = format!("{}/object", server.uri());
+            let listing = if packed {
+                serde_json::json!({"chunks": [], "pack_ranges": [{
+                    "download_url": url, "len": content.len(),
+                    "files": [{"hash": hash.as_str(), "offset": 0, "len": content.len()}],
+                }]})
+            } else {
+                serde_json::json!({"chunks": [{"hash": hash.as_str(), "download_url": url}]})
+            };
+            for (at, answer) in [
+                ("blobs/info", serde_json::json!({"blobs": [info]})),
+                ("chunks/download", listing),
+            ] {
+                Mock::given(method("POST"))
+                    .and(urlpath(format!("/api/oak/oak/{at}")))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+                    .mount(&server)
+                    .await;
+            }
+            Mock::given(urlpath("/object"))
+                .respond_with(ResponseTemplate::new(502))
+                .with_priority(1)
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(urlpath("/object"))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(content.clone()))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let result = if pull {
+                super::super::pull::fetch_and_store_blobs(
+                    &repo,
+                    &[serde_json::from_value(info.clone()).unwrap()],
+                    &crate::http::api_client(),
+                    &server.uri(),
+                    "oak",
+                    "oak",
+                    None,
+                )
+                .await
+                .map(|_| ())
+            } else {
+                let hashes = std::slice::from_ref(&hash);
+                ensure_blobs_local(&repo, &server.uri(), "oak", "oak", None, hashes)
+                    .await
+                    .map(|_| ())
+            };
+            result.unwrap_or_else(|error| panic!("pull {pull}, packed {packed}: {error}"));
+            assert_eq!(repo.get_blob(&hash).unwrap().unwrap().content, content);
         }
     }
 

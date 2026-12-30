@@ -13,19 +13,13 @@ pub(crate) type RangeFiles = Vec<(String, Vec<u8>)>;
 
 /// Fetch one range and cut it into its files.
 pub(crate) async fn fetch(client: &reqwest::Client, range: &PackRange) -> Result<RangeFiles> {
-    let response = client
-        .get(&range.download_url)
-        .send()
-        .await
-        .map_err(|e| OakError::Http(e.to_string()))?;
-    if !response.status().is_success() {
-        return Err(OakError::Server(format!(
-            "Failed to download a range of packed files ({}): {}",
-            response.status(),
-            crate::http::error_text(response).await
-        )));
-    }
-    let bytes = crate::http::bytes_capped(response, range.len, "packed files").await?;
+    let (bytes, _) = crate::http::download(
+        client,
+        &range.download_url,
+        range.len,
+        "a range of packed files",
+    )
+    .await?;
     cut(range, &bytes)
 }
 

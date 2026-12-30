@@ -1411,6 +1411,35 @@ pub fn run_with_options(path: &Path, opts: CommitOptions) -> Result<()> {
         ));
     }
 
+    // Files sharing a name here are committed as they were, unless edited.
+    {
+        let (mut old, mut new) =
+            differing_entries(&old_manifest, &index_manifest(&old_manifest), &entries);
+        if let Some(cone) = &cone {
+            old.entries.retain(|entry| cone.covers(&entry.path));
+        }
+        let looked_changed: HashSet<String> = new.iter().map(|e| e.path.clone()).collect();
+        let settled = settle_twins(
+            repo.as_ref(),
+            &work_tree,
+            &old_manifest,
+            &mut old.entries,
+            &mut new,
+        )?;
+        if !settled.is_empty() {
+            let changed: HashSet<&str> = new.iter().map(|e| e.path.as_str()).collect();
+            entries
+                .retain(|e| !looked_changed.contains(&e.path) || changed.contains(e.path.as_str()));
+            entries.extend(
+                old_manifest
+                    .entries
+                    .iter()
+                    .filter(|entry| settled.contains(&entry.path))
+                    .cloned(),
+            );
+        }
+    }
+
     // Only its entries are read: what the commit stores is built below, so
     // its tree isn't hashed here as well.
     entries.sort_by(|a, b| a.path.cmp(&b.path));
@@ -2640,9 +2669,11 @@ pub fn worktree_is_clean_without_storing_blobs(
         branch_name.as_deref().unwrap_or("HEAD"),
     )?;
     let index = index_manifest(&old_manifest);
-    Ok(changes_vs_manifest(repo, scan, &old_manifest, &index)?
-        .0
-        .is_empty())
+    Ok(
+        changes_vs_manifest(repo, work_tree, scan, &old_manifest, &index)?
+            .0
+            .is_empty(),
+    )
 }
 
 /// Working-tree paths that differ from HEAD anywhere `in_scope` covers,
@@ -2661,32 +2692,22 @@ pub(crate) fn dirty_paths_in_scope(
 ) -> Result<Vec<String>> {
     let ignore = IgnorePatterns::new(work_tree)?;
     let scan = scan_working_dir_inner(work_tree, repo, &ignore, ScanPolicy::status(), None, None)?;
-    let on_disk: HashMap<&str, &ManifestEntry> = scan
-        .entries
-        .iter()
-        .map(|entry| (entry.path.as_str(), entry))
-        .collect();
+    let (mut old, mut new) =
+        differing_entries(head_manifest, &index_manifest(head_manifest), &scan.entries);
+    old.entries.retain(|entry| in_scope(&entry.path));
+    settle_twins(repo, work_tree, head_manifest, &mut old.entries, &mut new)?;
     let mut dirty = Vec::new();
-    let mut tracked: HashSet<&str> = HashSet::new();
-    for entry in &head_manifest.entries {
-        tracked.insert(entry.path.as_str());
-        if !in_scope(&entry.path) {
-            continue;
-        }
-        match on_disk.get(entry.path.as_str()) {
-            Some(disk) if disk.blob_hash != entry.blob_hash || disk.mode != entry.mode => {
-                dirty.push(entry.path.clone());
-            }
-            Some(_) => {}
-            None if expected_on_disk(entry) => dirty.push(entry.path.clone()),
-            None => {}
-        }
-    }
-    for entry in &scan.entries {
-        if in_scope(&entry.path) && !tracked.contains(entry.path.as_str()) {
+    let on_disk: HashSet<&str> = new.iter().map(|entry| entry.path.as_str()).collect();
+    for entry in &old.entries {
+        if on_disk.contains(entry.path.as_str()) || expected_on_disk(entry) {
             dirty.push(entry.path.clone());
         }
     }
+    dirty.extend(
+        new.iter()
+            .filter(|entry| in_scope(&entry.path))
+            .map(|entry| entry.path.clone()),
+    );
     dirty.sort();
     dirty.dedup();
     Ok(dirty)
@@ -3010,7 +3031,13 @@ pub(crate) fn compute_worktree_changes_vs_manifest(
     // back in the ephemeral map.
     let ignore = IgnorePatterns::new(work_tree)?;
     let scan = scan_working_dir_for_changes(work_tree, repo, &ignore)?;
-    changes_vs_manifest(repo, scan, base_manifest, &index_manifest(base_manifest))
+    changes_vs_manifest(
+        repo,
+        work_tree,
+        scan,
+        base_manifest,
+        &index_manifest(base_manifest),
+    )
 }
 
 /// [`compute_worktree_changes_vs_manifest`] with a base that still has to be
@@ -3052,7 +3079,7 @@ fn scan_changes_vs_base(
     let scan = scan?;
     let unreadable = scan.unreadable.clone();
     let manifest = base.get().expect("the index is of this manifest");
-    let changes = changes_vs_manifest(repo, scan, manifest, &index)?;
+    let changes = changes_vs_manifest(repo, work_tree, scan, manifest, &index)?;
     drop(index);
     let base = base.into_inner().expect("the base was loaded");
     Ok((base, changes, unreadable))
@@ -3098,10 +3125,56 @@ fn differing_entries(
     (old, new)
 }
 
+/// Leave out of `old` and `new`, what a scan and `tracked` disagree on, the
+/// files that only look changed because this filesystem folds their names
+/// (see [`crate::folded`]). Returns the tracked ones left out.
+fn settle_twins(
+    repo: &dyn Repository,
+    work_tree: &Path,
+    tracked: &Manifest,
+    old: &mut Vec<ManifestEntry>,
+    new: &mut Vec<ManifestEntry>,
+) -> Result<HashSet<String>> {
+    // Of files sharing a name all but one are missing from the scan, yet
+    // there when asked for.
+    let scanned: HashSet<&str> = new.iter().map(|entry| entry.path.as_str()).collect();
+    if !old.iter().any(|entry| {
+        !scanned.contains(entry.path.as_str())
+            && fs::symlink_metadata(work_tree.join(&entry.path)).is_ok()
+    }) {
+        return Ok(HashSet::new());
+    }
+    let suspects: Vec<&str> = old.iter().map(|entry| entry.path.as_str()).collect();
+    let settled = crate::folded::as_committed(work_tree, repo, tracked, &suspects)?;
+    if settled.is_empty() {
+        return Ok(settled);
+    }
+    let mut by_name: HashMap<String, Vec<&str>> = HashMap::new();
+    for path in &settled {
+        by_name.entry(path.to_lowercase()).or_default().push(path);
+    }
+    new.retain(|entry| {
+        !by_name
+            .get(&entry.path.to_lowercase())
+            .is_some_and(|sharing| {
+                sharing.iter().any(|path| {
+                    entry.path == **path
+                        || crate::entry_identity::same_entry(
+                            &work_tree.join(&entry.path),
+                            &work_tree.join(path),
+                        )
+                })
+            })
+    });
+    old.retain(|entry| !settled.contains(&entry.path));
+    Ok(settled)
+}
+
 /// The status change set of a finished working-tree scan against
 /// `old_manifest`, whose [`index_manifest`] is `old_index`.
 fn changes_vs_manifest(
     repo: &dyn Repository,
+    work_tree: &Path,
     mut scan: WorkingDirScan,
     old_manifest: &Manifest,
     old_index: &PathIndex<'_>,
@@ -3133,7 +3206,14 @@ fn changes_vs_manifest(
             (&comparison_old, &comparison_index, &comparison_scan)
         }
     };
-    let (old_side, new_side) = differing_entries(old_side, old_index, new_side);
+    let (mut old_side, mut new_side) = differing_entries(old_side, old_index, new_side);
+    settle_twins(
+        repo,
+        work_tree,
+        old_manifest,
+        &mut old_side.entries,
+        &mut new_side,
+    )?;
     free_entries(std::mem::take(&mut scan.entries));
     let renames = RenameConfig::default();
     let mut changes = old_side.diff_entries_with_content_renames(

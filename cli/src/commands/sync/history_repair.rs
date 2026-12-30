@@ -81,7 +81,8 @@ pub(crate) async fn link_branch_history(
 
 /// [`link_branch_history`] for the checked-out branch, then its merge base
 /// with `main_head` in full, so comparing the branch with `main` works
-/// offline. What `oak fetch` runs to repair a clone.
+/// offline. A head stored without its snapshot, which every command that looks
+/// at the files needs, is fetched too. What `oak fetch` runs to repair a clone.
 pub(crate) async fn repair_current_branch(
     repo: &SqliteRepository,
     remote_override: Option<&str>,
@@ -95,7 +96,66 @@ pub(crate) async fn repair_current_branch(
     };
     let from = HistoryRemote::of(repo, remote_override)?;
     link_branch_history(repo, &from, std::slice::from_ref(&head)).await?;
+    if let Some(root) = fetch_snapshot_if_missing(repo, &from, &head).await? {
+        let entries = repo.get_manifest(&root)?.map_or(Vec::new(), |m| m.entries);
+        let cone = merge::active_cone(repo)?;
+        let wanted = merge::missing_blobs(repo, &entries, cone.as_ref())?;
+        fetch_files(repo, &from, &wanted, "in the branch's last commit").await?;
+    }
     fetch_merge_base(repo, &from, &head, main_head, BaseFiles::All).await
+}
+
+/// Fetch the trees of `commit`, which is stored, when its root isn't. Returns
+/// the root if it had to.
+async fn fetch_snapshot_if_missing(
+    repo: &SqliteRepository,
+    from: &HistoryRemote,
+    commit: &Hash,
+) -> Result<Option<Hash>> {
+    let Some(links) = repo.get_commit_links(commit)? else {
+        return Ok(None);
+    };
+    if repo.has_tree(&links.manifest_hash)? {
+        return Ok(None);
+    }
+    blob_fetch::ensure_commits_local(
+        repo,
+        &from.remote,
+        &from.owner,
+        &from.repo_name,
+        from.api_key.as_deref(),
+        std::slice::from_ref(commit),
+    )
+    .await?;
+    Ok(Some(links.manifest_hash))
+}
+
+/// Fetch the files `wanted`. One the server can't provide is left for the
+/// command that reads it to report. `what` says which version of them it is.
+async fn fetch_files(
+    repo: &SqliteRepository,
+    from: &HistoryRemote,
+    wanted: &[Hash],
+    what: &str,
+) -> Result<()> {
+    match blob_fetch::ensure_blobs_local_allowing_restricted(
+        repo,
+        &from.remote,
+        &from.owner,
+        &from.repo_name,
+        from.api_key.as_deref(),
+        wanted,
+    )
+    .await
+    {
+        Err(OakError::Server(reason)) => {
+            output::warning(&format!(
+                "Could not fetch every file as it was {what}: {reason}"
+            ));
+            Ok(())
+        }
+        result => result.map(|_| ()),
+    }
 }
 
 /// The first commits missing on each path from `heads` back to `main`.
@@ -197,24 +257,7 @@ pub(crate) async fn fetch_merge_base(
         };
         wanted.extend(merge::missing_blobs(repo, &entries, cone.as_ref())?);
     }
-    match blob_fetch::ensure_blobs_local_allowing_restricted(
-        repo,
-        &from.remote,
-        &from.owner,
-        &from.repo_name,
-        from.api_key.as_deref(),
-        &wanted,
-    )
-    .await
-    {
-        Err(OakError::Server(reason)) => {
-            output::warning(&format!(
-                "Could not fetch every file as it was where the branch and main meet: {reason}"
-            ));
-            Ok(())
-        }
-        result => result.map(|_| ()),
-    }
+    fetch_files(repo, from, &wanted, "where the branch and main meet").await
 }
 
 /// Run `merge`, a merge of `branch` with `main`. When it needs a snapshot or a

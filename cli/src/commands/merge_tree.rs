@@ -433,8 +433,11 @@ impl WorktreeDiff {
         let (old_side, new_side) = if old_root == new_root {
             (Vec::new(), Vec::new())
         } else {
-            let (old_side, new_side) =
+            let (mut old_side, mut new_side) =
                 oak_core::diff_tree_entries(Some(old_root), Some(new_root), fetch)?;
+            if cfg!(any(target_os = "macos", windows)) {
+                keep_twins(new_root, &mut old_side, &mut new_side, fetch)?;
+            }
             (
                 repo.decode_entries(old_side)?,
                 repo.decode_entries(new_side)?,
@@ -572,6 +575,48 @@ impl WorktreeDiff {
             }
         }
     }
+}
+
+/// Where names fold, removing `README` removes the `readme` the new snapshot
+/// keeps, and the folder `Docs` may be left spelled `docs`: plan those files
+/// too, so they are written again.
+fn keep_twins<F>(
+    new_root: &Hash,
+    old_side: &mut Vec<ManifestEntry>,
+    new_side: &mut Vec<ManifestEntry>,
+    fetch: &mut F,
+) -> Result<()>
+where
+    F: FnMut(&Hash) -> Result<Tree>,
+{
+    let mut written: HashSet<String> = new_side.iter().map(|e| e.path.clone()).collect();
+    let mut twins = crate::folded::Twins::new(new_root);
+    let mut kept = Vec::new();
+    let mut folders: HashSet<&str> = HashSet::new();
+    for entry in old_side.iter() {
+        if written.contains(&entry.path) {
+            continue;
+        }
+        let mut again = twins.of(&entry.path, fetch)?;
+        let mut path = entry.path.as_str();
+        while let Some((folder, _)) = path.rsplit_once('/') {
+            if !folders.insert(folder) {
+                break;
+            }
+            again.extend(twins.respelling(folder, fetch)?);
+            path = folder;
+        }
+        for twin in again {
+            if written.insert(twin.path.clone()) {
+                kept.push(twin);
+            }
+        }
+    }
+    old_side.extend(kept.iter().cloned());
+    new_side.extend(kept);
+    old_side.sort_by(|a, b| a.path.cmp(&b.path));
+    new_side.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(())
 }
 
 /// Record a whole-tree reset to `new_root` whose refs move first: call this

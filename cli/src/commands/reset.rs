@@ -119,8 +119,21 @@ pub fn run_reporting(
     }
     let found = super::restore::differences(root, repo.as_ref(), &to_check)?;
     let mut paths_to_reset: HashSet<&str> = HashSet::new();
+    // Names this filesystem can't tell apart: whichever file is there is as
+    // committed. Naming the path still writes that very file.
+    let settled = if target_relative.is_none() {
+        let changed: Vec<&str> = to_check
+            .iter()
+            .zip(&found)
+            .filter(|(_, difference)| difference.is_some())
+            .map(|(entry, _)| entry.path.as_str())
+            .collect();
+        crate::folded::as_committed(root, repo.as_ref(), &manifest, &changed)?
+    } else {
+        HashSet::new()
+    };
     for (entry, difference) in to_check.iter().zip(found) {
-        if let Some(difference) = difference {
+        if let Some(difference) = difference.filter(|_| !settled.contains(&entry.path)) {
             files_to_reset.push(difference.line(&entry.path));
             paths_to_reset.insert(&entry.path);
         }
@@ -129,44 +142,14 @@ pub fn run_reporting(
     // Check for untracked files
     use super::restore::find_new_files;
 
-    let search_dir = match &target_relative {
-        Some(target) => {
-            let full_target = root.join(Path::new(target));
-            if full_target.is_dir() {
-                full_target
-            } else if full_target.is_file() {
-                if !head_files.contains(target.as_str()) && scope.in_cone(target) {
-                    files_to_delete.push(target.clone());
-                }
-                root.to_path_buf()
-            } else {
-                root.to_path_buf()
-            }
-        }
-        None => root.to_path_buf(),
-    };
-
-    if target_relative.is_none()
-        || search_dir != *root
-        || target_relative
-            .as_ref()
-            .map(|t| root.join(Path::new(t)).is_dir())
-            .unwrap_or(false)
-    {
-        let search_start = if target_relative.is_some() && search_dir != *root {
-            &search_dir
-        } else {
-            root
-        };
-        find_new_files(
-            search_start,
-            root,
-            &ignore,
-            &head_files,
-            &mut files_to_delete,
-            &in_scope,
-        )?;
-    }
+    find_new_files(
+        &root.join(target_relative.as_deref().unwrap_or_default()),
+        root,
+        &ignore,
+        &head_files,
+        &mut files_to_delete,
+        &in_scope,
+    )?;
 
     // Tracked paths that ignore rules now cover are in a state reset cannot
     // clear: they're on disk, but the status scan skips them, so `oak status`
@@ -271,6 +254,7 @@ pub fn run_reporting(
                 } else {
                     DeleteScope::Untracked
                 },
+                in_the_way: &files_to_delete,
                 clean_empty_dirs: target_relative.is_none() && !files_to_delete.is_empty(),
                 missing_blobs,
                 ..ApplyOpts::default()

@@ -474,7 +474,9 @@ pub fn classify_in(err: &OakError, context: &AdviceContext) -> ErrorContract {
         }
         OakError::CommitNotFound(_) => contract(Code::CommitNotFound, Exit::Failure),
         OakError::BlobNotFound(_) => contract(Code::BlobNotFound, Exit::Failure),
-        OakError::ManifestNotFound(_) => contract(Code::ManifestNotFound, Exit::Failure),
+        OakError::ManifestNotFound(_) => {
+            contract(Code::ManifestNotFound, Exit::Failure).next(repair_history())
+        }
         OakError::GroupNotFound(_) => contract(Code::GroupNotFound, Exit::Failure),
         OakError::RestrictedContent(_) => contract(Code::RestrictedContent, Exit::Failure),
 

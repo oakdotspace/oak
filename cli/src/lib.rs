@@ -11,6 +11,7 @@ pub mod crypt_state;
 mod dir_listing;
 mod early_files;
 mod entry_identity;
+mod folded;
 mod git_index;
 pub mod http;
 pub(crate) mod late_edits;

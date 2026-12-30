@@ -311,3 +311,159 @@ fn wait_with_timeout(mut child: std::process::Child, limit: Duration) -> Output 
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+
+/// SQLite can't make its own files beside the database here, as on a full
+/// disk.
+#[test]
+fn status_answers_in_a_checkout_that_cannot_be_written_to() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::TempDir::new().unwrap();
+    // Characters a database address would give a meaning of its own.
+    let root = temp.path().join("100%25 done? #1");
+    fs::create_dir(&root).unwrap();
+    success(&root, &["init", "--json"]);
+    fs::write(root.join("kept.txt"), "kept\n").unwrap();
+    fs::write(root.join("edited.txt"), "before\n").unwrap();
+    success(&root, &["commit"]);
+    fs::write(root.join("edited.txt"), "after\n").unwrap();
+
+    let mode = |mode| {
+        fs::set_permissions(root.join(".oak"), fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(0o555);
+    // Permissions don't stop root.
+    let writable = fs::write(root.join(".oak/probe"), "").is_ok();
+    let short = oak(&root, &["status"]);
+    let json = oak(&root, &["status", "--json"]);
+    let commit = oak(&root, &["commit", "--json"]);
+    mode(0o755);
+
+    assert!(short.status.success(), "{short:?}");
+    let short = String::from_utf8_lossy(&short.stdout).into_owned();
+    assert!(short.contains("edited.txt"), "{short}");
+    assert!(!short.contains("kept.txt"), "{short}");
+    assert!(json.status.success(), "{json:?}");
+    let json: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(
+        json["working_changes"]["changes"],
+        serde_json::json!([{"path": "edited.txt", "status": "modified"}])
+    );
+    // Only looking works.
+    assert_eq!(commit.status.success(), writable, "{commit:?}");
+    success(&root, &["commit"]);
+    assert_eq!(working_changes(&root), []);
+}
+
+/// Files that took a folder's place, folders that took a file's or a link's,
+/// and a folder replaced by a link to where it was moved.
+#[test]
+fn a_discard_puts_back_folders_and_files_that_replaced_each_other() {
+    let undone: &[&[&str]] = &[
+        &["reset", "-f"],
+        &["restore", "-f"],
+        &["restore", "-f", "folder", "file", "link", "moved"],
+    ];
+    for args in undone {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().join("repo");
+        let elsewhere = temp.path().join("elsewhere");
+        fs::create_dir_all(root.join("folder/deep")).unwrap();
+        fs::create_dir(root.join("moved")).unwrap();
+        success(&root, &["init"]);
+        for path in ["folder/deep/a", "folder/b", "file", "moved/c"] {
+            fs::write(root.join(path), path).unwrap();
+        }
+        std::os::unix::fs::symlink("file", root.join("link")).unwrap();
+        success(&root, &["commit"]);
+
+        fs::remove_dir_all(root.join("folder")).unwrap();
+        fs::write(root.join("folder"), "a file now").unwrap();
+        for path in ["file", "link"] {
+            fs::remove_file(root.join(path)).unwrap();
+            fs::create_dir_all(root.join(path).join("deep")).unwrap();
+            fs::write(root.join(path).join("deep/new"), "new").unwrap();
+        }
+        fs::rename(root.join("moved"), &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join("moved")).unwrap();
+        fs::write(elsewhere.join("c"), "edited elsewhere").unwrap();
+
+        success(&root, args);
+
+        assert_eq!(working_changes(&root), [], "{args:?}");
+        for path in ["folder/deep/a", "folder/b", "file", "moved/c"] {
+            assert_eq!(fs::read_to_string(root.join(path)).unwrap(), path);
+        }
+        assert_eq!(fs::read_link(root.join("link")).unwrap(), Path::new("file"));
+        assert!(!root.join("moved").is_symlink(), "{args:?}");
+        // What the link led to was never this checkout's.
+        assert_eq!(
+            fs::read_to_string(elsewhere.join("c")).unwrap(),
+            "edited elsewhere"
+        );
+
+        success(&root, &["undo"]);
+        assert_eq!(
+            fs::read_to_string(root.join("folder")).unwrap(),
+            "a file now"
+        );
+        for path in ["file", "link"] {
+            assert_eq!(
+                fs::read_to_string(root.join(path).join("deep/new")).unwrap(),
+                "new"
+            );
+        }
+        assert_eq!(fs::read_link(root.join("moved")).unwrap(), elsewhere);
+    }
+}
+
+/// `oak status` doesn't mention an ignored file, so nobody agreed to lose it.
+#[test]
+fn a_discard_stops_at_an_ignored_file_where_a_tracked_one_was() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let root = temp.path();
+    success(root, &["init"]);
+    fs::write(root.join(".oakignore"), "*.log\n").unwrap();
+    fs::write(root.join("file"), "file").unwrap();
+    success(root, &["commit"]);
+    fs::remove_file(root.join("file")).unwrap();
+    fs::create_dir(root.join("file")).unwrap();
+    fs::write(root.join("file/new"), "new").unwrap();
+    fs::write(root.join("file/kept.log"), "kept").unwrap();
+
+    for command in ["reset", "restore"] {
+        let out = oak(root, &[command, "-f"]);
+        assert_eq!(out.status.code(), Some(4), "{out:?}");
+        assert_eq!(names(&root.join("file")), ["kept.log", "new"]);
+    }
+}
+
+#[test]
+fn naming_a_symlink_never_means_the_file_it_points_at() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let root = temp.path();
+    success(root, &["init"]);
+    fs::write(root.join("file"), "file").unwrap();
+    std::os::unix::fs::symlink("file", root.join("link")).unwrap();
+    success(root, &["commit"]);
+    let relink = |to: &str| {
+        fs::remove_file(root.join("link")).unwrap();
+        std::os::unix::fs::symlink(to, root.join("link")).unwrap();
+    };
+
+    fs::write(root.join("file"), "my edit").unwrap();
+    for command in ["reset", "restore"] {
+        success(root, &[command, "-f", "link"]);
+        assert_eq!(fs::read_to_string(root.join("file")).unwrap(), "my edit");
+        relink("nowhere");
+        success(root, &[command, "-f", "link"]);
+        assert_eq!(fs::read_link(root.join("link")).unwrap(), Path::new("file"));
+        assert_eq!(fs::read_to_string(root.join("file")).unwrap(), "my edit");
+    }
+
+    relink("nowhere");
+    success(root, &["commit", "link"]);
+    assert_eq!(
+        working_changes(root),
+        [("modified".to_string(), "file".to_string())]
+    );
+}
