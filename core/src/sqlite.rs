@@ -1610,6 +1610,17 @@ impl SqliteRepository {
         Ok(())
     }
 
+    /// [`store_encoded_blobs`](Self::store_encoded_blobs) for chunks of large
+    /// files.
+    pub fn store_encoded_chunks(&self, chunks: &[EncodedBlob]) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        for chunk in chunks {
+            let codec = if chunk.zstd { CODEC_ZSTD } else { CODEC_RAW };
+            large_blobs::insert_chunk(&conn, &chunk.hash, &chunk.stored, chunk.size, codec)?;
+        }
+        Ok(())
+    }
+
     /// Inspect an existing repository in one SQLite read transaction. Does not
     /// create a database, migrate schema, chmod, or change journal mode. Normal
     /// SQLite locking remains enabled (WAL coordination sidecars may be used).

@@ -63,21 +63,26 @@ pub(super) fn encode_chunks(content: &[u8], compress: bool) -> Result<Vec<Stored
 }
 
 pub(super) fn insert_chunks(conn: &Connection, chunks: &[StoredChunk]) -> Result<()> {
-    let mut insert = conn
-        .prepare_cached(
-            "INSERT OR IGNORE INTO chunks (hash, content, size, codec) VALUES (?1, ?2, ?3, ?4)",
-        )
-        .map_err(db)?;
     for chunk in chunks {
-        insert
-            .execute(params![
-                chunk.info.hash.as_str(),
-                chunk.content,
-                i64::from(chunk.info.length),
-                chunk.codec
-            ])
-            .map_err(db)?;
+        let info = &chunk.info;
+        let size = u64::from(info.length);
+        insert_chunk(conn, &info.hash, &chunk.content, size, chunk.codec)?;
     }
+    Ok(())
+}
+
+pub(super) fn insert_chunk(
+    conn: &Connection,
+    hash: &Hash,
+    stored: &[u8],
+    size: u64,
+    codec: i64,
+) -> Result<()> {
+    conn.prepare_cached(
+        "INSERT OR IGNORE INTO chunks (hash, content, size, codec) VALUES (?1, ?2, ?3, ?4)",
+    )
+    .and_then(|mut insert| insert.execute(params![hash.as_str(), stored, size as i64, codec]))
+    .map_err(db)?;
     Ok(())
 }
 

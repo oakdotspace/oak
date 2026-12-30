@@ -614,7 +614,7 @@ enum Arrived {
     /// A file that is one chunk, kept as its blob.
     File(oak_core::EncodedBlob),
     /// A chunk of a larger file.
-    Chunk(Hash, Vec<u8>),
+    Chunk(oak_core::EncodedBlob),
 }
 
 /// What decoding a download needs to know.
@@ -626,30 +626,15 @@ struct Arrivals {
 
 impl Arrivals {
     fn check(&self, hash: String, stored: Vec<u8>) -> Result<Arrived> {
-        let hash = Hash(hash);
-        let Some(&size) = self.files.get(hash.as_str()) else {
-            let content = oak_core::chunk_decode(stored, &hash);
-            return Ok(Arrived::Chunk(hash, content));
-        };
-        let content = oak_core::chunk_decode(stored.clone(), &hash);
-        if content.len() as u64 != size || oak_core::hash_bytes(&content) != hash {
-            return Err(OakError::InvalidHash(format!(
-                "chunk {hash} does not match content hash {}",
-                oak_core::hash_bytes(&content)
-            )));
+        let size = self.files.get(&hash).copied();
+        let (encoded, content) = check_stored(Hash(hash), stored, size)?;
+        if size.is_none() {
+            return Ok(Arrived::Chunk(encoded));
         }
         if let Some(early) = &self.early {
-            early.write(&hash, &content);
+            early.write(&encoded.hash, content.as_ref().unwrap_or(&encoded.stored));
         }
-        let zstd = stored != content;
-        // Kept as it came, unless it came larger than it is.
-        let keep = stored.len() <= content.len();
-        Ok(Arrived::File(oak_core::EncodedBlob {
-            hash,
-            size,
-            zstd: zstd && keep,
-            stored: if keep { stored } else { content },
-        }))
+        Ok(Arrived::File(encoded))
     }
 
     async fn check_all(self: &Arc<Self>, files: Vec<(String, Vec<u8>)>) -> Result<Vec<Arrived>> {
@@ -670,22 +655,76 @@ impl Arrivals {
     }
 }
 
+/// Stored bytes as they came, checked against `hash` (and `size`, when it is
+/// known) and kept in that form unless it is larger than the content. The
+/// content comes with them when it isn't what is kept.
+fn check_stored(
+    hash: Hash,
+    stored: Vec<u8>,
+    size: Option<u64>,
+) -> Result<(oak_core::EncodedBlob, Option<Vec<u8>>)> {
+    let content = oak_core::chunk_decode(stored.clone(), &hash);
+    let actual = oak_core::hash_bytes(&content);
+    let length = content.len() as u64;
+    if actual != hash || size.is_some_and(|size| size != length) {
+        return Err(OakError::InvalidHash(format!(
+            "chunk {hash} does not match content hash {actual}"
+        )));
+    }
+    let zstd = stored != content && stored.len() <= content.len();
+    Ok(if zstd {
+        let encoded = oak_core::EncodedBlob {
+            hash,
+            size: length,
+            zstd,
+            stored,
+        };
+        (encoded, Some(content))
+    } else {
+        let encoded = oak_core::EncodedBlob {
+            hash,
+            size: length,
+            zstd,
+            stored: content,
+        };
+        (encoded, None)
+    })
+}
+
+/// Check downloaded chunks of large files, several at once and off the task
+/// that waits for the network, ready for `store_encoded_chunks`.
+pub(crate) async fn check_chunks(
+    chunks: Vec<(String, Vec<u8>)>,
+) -> Result<Vec<oak_core::EncodedBlob>> {
+    tokio::task::spawn_blocking(move || {
+        use rayon::prelude::*;
+        chunks
+            .into_par_iter()
+            .map(|(hash, stored)| Ok(check_stored(Hash(hash), stored, None)?.0))
+            .collect()
+    })
+    .await
+    .map_err(|e| OakError::Http(format!("Download task panicked: {e}")))?
+}
+
 /// Keep what arrived; returns its content's bytes.
 fn store_arrived(repo: &SqliteRepository, arrived: Vec<Arrived>) -> Result<u64> {
     let mut bytes = 0;
     let mut files = Vec::with_capacity(arrived.len());
+    let mut chunks = Vec::new();
     for item in arrived {
         match item {
             Arrived::File(file) => {
                 bytes += file.size;
                 files.push(file);
             }
-            Arrived::Chunk(hash, content) => {
-                bytes += content.len() as u64;
-                repo.store_chunk(&hash, &content)?;
+            Arrived::Chunk(chunk) => {
+                bytes += chunk.size;
+                chunks.push(chunk);
             }
         }
     }
+    repo.store_encoded_chunks(&chunks)?;
     repo.store_encoded_blobs(&files)?;
     Ok(bytes)
 }
@@ -1225,11 +1264,11 @@ pub(crate) async fn fetch_and_store_blobs_with_stats(
         let mut still_missing: Vec<&String> = Vec::new();
         for h in &all_missing_hashes {
             let hash = Hash(h.clone());
-            // A file was checked when it arrived, and is its blob now.
+            // Checked when it arrived. A file is its blob now.
             let present = if arrivals.files.contains_key(h) {
                 repo.has_blob(&hash)?
             } else {
-                chunk_is_present_and_valid(repo, &hash)?
+                repo.has_chunk(&hash)?
             };
             if !present {
                 still_missing.push(h);
@@ -1376,7 +1415,10 @@ pub(crate) fn store_large_from_chunks(
         let data = repo.get_chunk(&chunk.hash)?.ok_or_else(|| {
             OakError::Server(format!("Missing chunk after download: {}", chunk.hash))
         })?;
-        validate_fetched_chunk(expected, chunk, &data)?;
+        // Its content is checked with the whole file's.
+        if data.len() as u64 != u64::from(chunk.length) {
+            validate_fetched_chunk(expected, chunk, &data)?;
+        }
         hasher.update(&data);
     }
     if hasher.finalize().to_hex().as_str() == expected.as_str() {
@@ -4331,6 +4373,71 @@ mod verify_blob_content_tests {
         assert_eq!(mapping.len(), 1);
         assert_eq!(mapping[0].hash, blob.hash);
         assert_eq!(mapping[0].length, content.len() as u32);
+    }
+}
+
+#[cfg(test)]
+mod arrived_chunk_tests {
+    use super::*;
+
+    #[test]
+    fn a_chunk_is_kept_as_it_came_and_a_damaged_one_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        let content = b"compresses well ".repeat(40_000);
+        let hash = oak_core::hash_bytes(&content);
+        let sent = oak_core::chunk_encode(&content);
+        assert!(sent.len() < content.len());
+
+        let (chunk, _) = check_stored(hash.clone(), sent.clone(), None).unwrap();
+        assert!(chunk.zstd);
+        assert_eq!(chunk.stored, sent, "not compressed a second time");
+        assert_eq!(chunk.size, content.len() as u64);
+        repo.store_encoded_chunks(&[chunk]).unwrap();
+        assert_eq!(repo.get_chunk(&hash).unwrap().unwrap(), content);
+
+        let mut damaged = content;
+        damaged[7] ^= 1;
+        assert!(check_stored(hash.clone(), damaged, None).is_err());
+        let mut damaged = sent;
+        let middle = damaged.len() / 2;
+        damaged[middle] ^= 1;
+        assert!(check_stored(hash, damaged, None).is_err());
+    }
+
+    /// The chunks of a large file are not hashed one by one again, so the
+    /// hash of the whole has to catch one that changed in the local store.
+    #[test]
+    fn a_large_file_is_not_recorded_over_a_chunk_that_changed() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = SqliteRepository::open(&temp.path().join("oak.db")).unwrap();
+        let part = |byte: u8| vec![byte; oak_core::LARGE_FILE_THRESHOLD as usize / 4];
+        let parts: Vec<Vec<u8>> = (0..5).map(part).collect();
+        let whole = oak_core::hash_bytes(&parts.concat());
+        let mut offset = 0;
+        let mut mapping = Vec::new();
+        let mut chunks = Vec::new();
+        for content in parts {
+            let hash = oak_core::hash_bytes(&content);
+            mapping.push(ChunkInfo {
+                hash: hash.clone(),
+                offset,
+                length: content.len() as u32,
+            });
+            offset += content.len() as u64;
+            chunks.push(check_stored(hash, content, None).unwrap().0);
+        }
+        // `store_encoded_chunks` trusts its caller: put one in with a byte off.
+        let good = std::mem::replace(&mut chunks[3].stored, part(9));
+        repo.store_encoded_chunks(&chunks).unwrap();
+        assert!(!store_large_from_chunks(&repo, &whole, &mapping).unwrap());
+        assert!(!repo.has_blob(&whole).unwrap());
+
+        repo.delete_chunk(&mapping[3].hash).unwrap();
+        chunks[3].stored = good;
+        repo.store_encoded_chunks(&chunks[3..4]).unwrap();
+        assert!(store_large_from_chunks(&repo, &whole, &mapping).unwrap());
+        assert!(repo.has_blob(&whole).unwrap());
     }
 }
 

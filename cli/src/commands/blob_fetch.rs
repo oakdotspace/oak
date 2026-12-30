@@ -1103,16 +1103,17 @@ async fn ensure_blobs_local_with_legacy_branch(
             }));
             restricted_chunks.append(&mut dl.restricted);
 
-            let mut tasks: JoinSet<Result<(String, Vec<u8>, tokio::sync::OwnedSemaphorePermit)>> =
-                JoinSet::new();
+            type Checked = (
+                Vec<oak_core::EncodedBlob>,
+                tokio::sync::OwnedSemaphorePermit,
+            );
+            let mut tasks: JoinSet<Result<Checked>> = JoinSet::new();
 
             for chunk in dl.chunks {
                 if let Some(content) = chunk.content {
-                    // Inline content — store immediately, no task needed. R2 chunks
-                    // may be zstd-compressed; decode (raw passes through).
-                    let chunk_hash = Hash(chunk.hash);
-                    let content = oak_core::chunk_decode(content, &chunk_hash);
-                    repo.store_chunk(&chunk_hash, &content)?;
+                    // Inline content — store immediately, no task needed.
+                    let chunks = vec![(chunk.hash, content)];
+                    repo.store_encoded_chunks(&super::pull::check_chunks(chunks).await?)?;
                 } else if let Some(url) = chunk.download_url {
                     let client = dl_client.clone();
                     let sem = semaphore.clone();
@@ -1142,7 +1143,8 @@ async fn ensure_blobs_local_with_legacy_branch(
                             "chunk",
                         )
                         .await?;
-                        Ok((hash, bytes, permit))
+                        let chunks = super::pull::check_chunks(vec![(hash, bytes)]).await?;
+                        Ok((chunks, permit))
                     });
                 } else {
                     return Err(OakError::Server(format!(
@@ -1154,12 +1156,6 @@ async fn ensure_blobs_local_with_legacy_branch(
 
             // Chunks the server keeps packed together, a range or a batch of
             // small ranges per download.
-            let mut range_tasks: JoinSet<
-                Result<(
-                    crate::pack_ranges::RangeFiles,
-                    tokio::sync::OwnedSemaphorePermit,
-                )>,
-            > = JoinSet::new();
             let batch_url = dl.pack_batch_url.map(Arc::<str>::from);
             let range_client = crate::pack_ranges::client_for(
                 &dl.pack_ranges,
@@ -1171,7 +1167,7 @@ async fn ensure_blobs_local_with_legacy_branch(
                 let client = range_client.clone();
                 let batch_url = batch_url.clone();
                 let sem = semaphore.clone();
-                range_tasks.spawn(async move {
+                tasks.spawn(async move {
                     let permit = sem
                         .acquire_owned()
                         .await
@@ -1179,30 +1175,17 @@ async fn ensure_blobs_local_with_legacy_branch(
                     let files =
                         crate::pack_ranges::fetch_group(&client, group, batch_url.as_deref())
                             .await?;
-                    Ok((files, permit))
+                    Ok((super::pull::check_chunks(files).await?, permit))
                 });
             }
 
             // Each download keeps its permit until it is stored, so no more than
-            // that many wait in memory. Both kinds share the permits, so they
-            // are stored in whichever order they finish.
-            loop {
-                let (files, _permit) = tokio::select! {
-                    Some(result) = tasks.join_next() => {
-                        let (hash, data, permit) = result
-                            .map_err(|e| OakError::Http(format!("chunk task panicked: {e}")))??;
-                        (vec![(hash, data)], permit)
-                    }
-                    Some(result) = range_tasks.join_next() => result
-                        .map_err(|e| OakError::Http(format!("range task panicked: {e}")))??,
-                    else => break,
-                };
+            // that many wait in memory.
+            while let Some(result) = tasks.join_next().await {
+                let (chunks, _permit) =
+                    result.map_err(|e| OakError::Http(format!("chunk task panicked: {e}")))??;
                 bulk.resume()?;
-                for (chunk_hash, data) in files {
-                    let chunk_hash = Hash(chunk_hash);
-                    let data = oak_core::chunk_decode(data, &chunk_hash);
-                    repo.store_chunk(&chunk_hash, &data)?;
-                }
+                repo.store_encoded_chunks(&chunks)?;
                 bulk.pause()?;
             }
             bulk.resume()?;
