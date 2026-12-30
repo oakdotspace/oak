@@ -354,6 +354,40 @@ fn a_task_in_a_worktree_is_finished_with_a_pull_request() {
 }
 
 #[test]
+fn a_finished_task_keeps_its_worktree_on_any_git_host() {
+    let w = World::new();
+    w.oak(w.temp.path(), &["clone", "./hub.git", "mine"]);
+    let dir = w.path("mine");
+    let start = |name: &str| {
+        let started = w.json(&dir, &["start", name, "--name", name, "--json"]);
+        PathBuf::from(started["worktree"].as_str().unwrap())
+    };
+    let tree = start("four");
+    std::fs::write(tree.join("four.txt"), "4\n").unwrap();
+    let done = w.json(&tree, &["finish", "--json"]);
+    assert_eq!(done["pushed"], true, "{done}");
+    assert_eq!(done["branch_url"], Value::Null, "{done}");
+    assert_eq!(done["worktree"]["removed"], false, "{done}");
+    assert_eq!(done["worktree"]["kept_reason"], "pushed_to_git", "{done}");
+    // What a review asks for goes on top, and finishing again changes nothing.
+    std::fs::write(tree.join("five.txt"), "5\n").unwrap();
+    assert_eq!(w.json(&tree, &["finish", "--json"])["pushed"], true);
+    let again = w.json(&tree, &["finish", "--json"]);
+    assert_eq!(again["pushed"], false, "{again}");
+    assert_eq!(again["worktree"]["removed"], false, "{again}");
+    assert_eq!(
+        w.hub(&["diff", "--name-only", "main", "four"]),
+        "five.txt\nfour.txt"
+    );
+
+    // One with nothing in it has nothing to keep.
+    let tree = start("empty");
+    let done = w.json(&tree, &["finish", "--json"]);
+    assert_eq!(done["worktree"]["removed"], true, "{done}");
+    assert!(!tree.exists());
+}
+
+#[test]
 fn work_that_was_not_pushed_from_here_is_never_replaced() {
     let w = World::new();
     let dir = w.clone();

@@ -1533,7 +1533,8 @@ pub struct FinishedWorktreeJson {
     pub path: String,
     pub removed: bool,
     /// Why it was kept, when it was: `"keep_worktree"` (asked to),
-    /// `"merge_conflicts"` (the branch needs `oak pull` there), or the
+    /// `"merge_conflicts"` (the branch needs `oak pull` there),
+    /// `"pull_request_open"` or `"pushed_to_git"` (a git host has it), or the
     /// error that stopped the removal.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kept_reason: Option<String>,

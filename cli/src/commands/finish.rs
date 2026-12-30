@@ -107,8 +107,8 @@ pub async fn run_json(
 }
 
 /// After a complete finish in a worktree: delete it, unless asked to keep
-/// it or the branch conflicts with main (resolving that needs the
-/// checkout). Runs once `run_inner` has dropped its database handles.
+/// it, the branch conflicts with main (resolving that needs the checkout),
+/// or it went to a git host. Runs once `run_inner` has dropped its database handles.
 async fn clean_up_worktree(root: &Path, finished: &mut FinishJson, keep_worktree: bool) {
     let conflicts = finished
         .merge_check
@@ -118,10 +118,13 @@ async fn clean_up_worktree(root: &Path, finished: &mut FinishJson, keep_worktree
         Some("keep_worktree")
     } else if conflicts {
         Some("merge_conflicts")
-    } else if finished.branch_url.is_some() && super::git_remote::of(root).is_some() {
-        // A git host can't give the Oak branch back, for changes a review
-        // asks for.
-        Some("pull_request_open")
+    } else if finished.description_synced && super::git_remote::of(root).is_some() {
+        // The branch is on a git host, which can't give the Oak branch back
+        // for changes a review asks for.
+        Some(match finished.branch_url {
+            Some(_) => "pull_request_open",
+            None => "pushed_to_git",
+        })
     } else {
         None
     };

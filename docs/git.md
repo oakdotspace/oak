@@ -26,11 +26,11 @@ oak finish                           # commit, push, open the pull request
 
 - `oak push` sends the branch to a GitHub branch of the same name and opens a pull request. The title is the first line of the branch's description and the body is the rest. Pushing again adds to the same pull request, and updates its text if you changed the description.
 - Each push is one git commit by your git identity, however many Oak commits it holds.
-- `oak finish` keeps the folder `oak start` made, for the changes a review asks for: make them there and run `oak finish` again. Once the pull request is merged, run `oak pull` there, then `oak worktree remove` it from the first checkout.
+- `oak finish` keeps the folder `oak start` made, for the changes a review asks for: make them there and run `oak finish` again. Once the branch is merged, run `oak pull` there, then `oak worktree remove` it from the first checkout.
 - Once the pull request is merged or closed, pushing the same work again says so and doesn't open another.
 - `oak pull` brings in new commits from GitHub's default branch and merges them into yours. `oak fetch` only updates `main`.
 - Merge on GitHub. `oak merge` says so and does nothing.
-- Without `gh`, or when it isn't signed in, `oak push` prints the link that opens the pull request. On other git hosts it only pushes the branch, and `oak finish` removes the folder unless you pass `--keep-worktree`.
+- Without `gh`, or when it isn't signed in, `oak push` prints the link that opens the pull request. On other git hosts it only pushes the branch.
 - To push to a fork, set git's own `remote.pushDefault`: `gh repo fork --remote --remote-name fork`, then `git config remote.pushDefault fork`.
 - `oak push` never replaces commits on the GitHub branch that your branch doesn't have, unless you pass `--force`. `oak pull` doesn't bring in commits others add to your branch there.
 - Submodules and other files Oak [leaves out](#whats-preserved) stay as they are in what you push. If git changes a file as it stores it (line endings, Git LFS), Oak keeps your version, and the two can conflict once the pull request is merged.

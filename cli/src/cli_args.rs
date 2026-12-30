@@ -144,8 +144,9 @@ pub(super) enum Commands {
     /// Checks the branch can publish, saves the description, commits any
     /// changes, pushes, and marks the branch ready. In a worktree made by
     /// `oak start`, it then deletes the worktree (kept when the branch
-    /// conflicts with main, or with --keep-worktree). If a step fails, the
-    /// JSON names the command to run next.
+    /// conflicts with main, in a clone of a git repository, or with
+    /// --keep-worktree). If a step fails, the JSON names the command to run
+    /// next.
     Finish(FinishArgs),
 
     /// List, inspect, rename and reopen branches
