@@ -761,6 +761,14 @@ pub(super) async fn preload_blobs_headless(
         error @ (OakError::AuthRequired { .. }
         | OakError::RemoteMoved { .. }
         | OakError::RepoLocked) => Err(error),
+        OakError::PushCapabilityUnavailable { message, .. } if message.starts_with("HTTP 413") => {
+            Err(OakError::PushCapabilityUnavailable {
+                message: format!(
+                    "the server refused this push's files (request {ordinal}/{total_requests}: {message}); no branch state was changed; {stored_blobs} of {total_blobs} new blob(s) were uploaded and won't be sent again; the commits stay safe locally"
+                ),
+                recommended_next_commands: vec!["oak status --json".to_string()],
+            })
+        }
         OakError::PushCapabilityUnavailable { message, .. } => {
             Err(OakError::PushCapabilityUnavailable {
                 message: format!(
@@ -930,6 +938,14 @@ pub(super) async fn preload_one_batch(
             return Err(OakError::Server(format!(
                 "the server kept answering HTTP {status} (a transient conflict it asks clients to retry)"
             )));
+        }
+        if status == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
+            // Out of space, or over a size limit: only the server knows
+            // which, and says so.
+            return Err(match crate::http::server_error(response).await {
+                OakError::Server(detail) => preload_refused(detail),
+                error => error,
+            });
         }
         if status.is_client_error() && !crate::http::retryable_idempotent_status(status) {
             // A deterministic refusal of the preload itself (for

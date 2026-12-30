@@ -1231,6 +1231,27 @@ async fn cli_refusal_is_exit_6_with_a_stable_code_and_a_truthful_plan() {
     assert_eq!(state.lock().unwrap().head_moves, 0);
 }
 
+/// A server without room for the files says so, and the message carries it:
+/// nothing about the server's protocols would let the push through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_preload_413_shows_the_servers_reason() {
+    let (server, state) = hosted(headless_capabilities(), None).await;
+    let checkout = linked_checkout(&server, &state);
+    checkout.write_files("many", 129);
+    oak_cli::commands::commit::run(checkout.dir()).unwrap();
+    state.lock().unwrap().preload_refusal_status = Some(413);
+
+    let (code, envelope, stderr) = checkout.run(&["push", "--json"]).await;
+
+    assert_eq!(code, 6, "{envelope} {stderr}");
+    let message = envelope["error"]["message"].as_str().unwrap();
+    assert!(message.contains("HTTP 413"), "{message}");
+    assert!(message.contains("injected"), "{message}");
+    assert!(message.contains("no branch state was changed"), "{message}");
+    assert!(!message.contains("staged_v1"), "{message}");
+    assert_eq!(state.lock().unwrap().head_moves, 0);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_preload_403_is_exit_6_capability_refusal_not_auth_denied() {
     let (server, state) = hosted(headless_capabilities(), None).await;
