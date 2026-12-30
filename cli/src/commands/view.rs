@@ -576,6 +576,21 @@ fn swap_in(
         .flat_map(|m| m.entries.iter().map(|e| (e.path.as_str(), e)))
         .collect();
 
+    // The tracked files in `.oak` go in with it. The clone left out those the
+    // checkout already holds, and the old `.oak` is about to go.
+    let unchanged = |entry: &oak_core::ManifestEntry| {
+        old_entries
+            .get(entry.path.as_str())
+            .is_some_and(|old| old.blob_hash == entry.blob_hash && old.mode == entry.mode)
+    };
+    let new_entries = || new_manifest.iter().flat_map(|m| m.entries.iter());
+    for entry in new_entries().filter(|e| in_metadata_dir(e) && unchanged(e)) {
+        let (from, to) = (work_tree.join(&entry.path), staging.join(&entry.path));
+        if std::fs::symlink_metadata(&to).is_err() && from.exists() {
+            std::fs::copy(&from, &to)?;
+        }
+    }
+
     // The metadata first: from here on the new `.oak` is authoritative, and
     // `oak reset -f` repairs a working tree a failure below left half-moved.
     let old_oak = work_tree.join(".oak");
@@ -603,11 +618,13 @@ fn swap_in(
     }
     let mut added = 0usize;
     let mut moved = Vec::new();
-    for entry in new_manifest.iter().flat_map(|m| m.entries.iter()) {
-        let same = old_entries
-            .get(entry.path.as_str())
-            .is_some_and(|old| old.blob_hash == entry.blob_hash && old.mode == entry.mode);
-        if same {
+    for entry in new_entries() {
+        if unchanged(entry) {
+            continue;
+        }
+        let new = !old_entries.contains_key(entry.path.as_str());
+        if in_metadata_dir(entry) {
+            added += usize::from(new);
             continue;
         }
         let from = staging.join(&entry.path);
@@ -624,15 +641,17 @@ fn swap_in(
         }
         std::fs::rename(&from, &to)?;
         moved.push((entry.path.clone(), entry.blob_hash.clone()));
-        if !old_entries.contains_key(entry.path.as_str()) {
-            added += 1;
-        }
+        added += usize::from(new);
     }
     if !removed.is_empty() {
         let ignore = oak_core::IgnorePatterns::new(work_tree)?;
         crate::materialize::prune_emptied_dirs(work_tree, &ignore, &removed)?;
     }
     Ok((added, removed.len(), moved))
+}
+
+fn in_metadata_dir(entry: &oak_core::ManifestEntry) -> bool {
+    oak_core::TRACKED_OAK_FILES.contains(&entry.path.as_str())
 }
 
 /// Whether the checkout's history stops at its head (a `--shallow` clone):

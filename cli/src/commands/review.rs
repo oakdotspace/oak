@@ -3698,18 +3698,24 @@ pub(crate) fn remote_branch_comparison(
     })
 }
 
+/// The branch's own commits among `walk`, which starts at its head. A commit
+/// keeps the name its branch had when it was made, so a renamed branch's
+/// commits carry another name: the head's, until the next commit.
 fn count_remote_branch_commits(
     walk: &ReviewAncestorWalk,
     branch: &str,
     mut load: impl FnMut(&Hash) -> Result<Option<oak_core::Commit>>,
 ) -> Result<usize> {
     let mut count = 0;
+    let mut head_name: Option<String> = None;
     for hash in &walk.ancestors {
         let commit = load(hash)?.ok_or_else(|| OakError::IncompleteCommitData {
             context: format!("remote branch '{branch}' contribution count"),
             missing: hash.to_string(),
         })?;
-        if commit.branch_name == branch {
+        let head_name = head_name.get_or_insert_with(|| commit.branch_name.clone());
+        let renamed = head_name != DEFAULT_BRANCH && commit.branch_name == *head_name;
+        if commit.branch_name == branch || renamed {
             count += 1;
         }
     }
