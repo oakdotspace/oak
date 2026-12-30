@@ -1315,12 +1315,38 @@ pub(crate) fn steps_before_head(reference: &str) -> Option<usize> {
     }
 }
 
-/// Resolve a commit hash, a unique prefix of one, `HEAD` or `HEAD~N` to a
-/// full commit hash. Errors if no commit matches or if the prefix is
+/// `main~2` or `4f1c02ab^` as what it starts from and how many commits before
+/// that it means. `None` when it isn't written that way.
+pub(crate) fn steps_back(reference: &str) -> Option<(&str, usize)> {
+    let base = reference.trim_end_matches('^');
+    if base.len() < reference.len() {
+        return (!base.is_empty()).then_some((base, reference.len() - base.len()));
+    }
+    let (base, steps) = reference.rsplit_once('~')?;
+    let steps = match steps {
+        "" => 1,
+        steps if steps.bytes().all(|b| b.is_ascii_digit()) => steps.parse().ok()?,
+        _ => return None,
+    };
+    (!base.is_empty()).then_some((base, steps))
+}
+
+/// Resolve a commit hash, a unique prefix of one, `HEAD`, or `HEAD~N`,
+/// `BRANCH~N` or `HASH~N` to a full commit hash. Errors if no commit matches or if the prefix is
 /// ambiguous.
 pub fn resolve_commit_ref(repo: &dyn Repository, reference: &str) -> Result<Hash> {
-    if let Some(steps) = steps_before_head(reference) {
-        let mut hash = super::hash::head(repo)?.ok_or(OakError::NoCommits)?;
+    let back = match reference {
+        "HEAD" => Some(("HEAD", 0)),
+        _ => steps_back(reference),
+    };
+    if let Some((base, steps)) = back {
+        let mut hash = if base == "HEAD" {
+            super::hash::head(repo)?.ok_or(OakError::NoCommits)?
+        } else if base == oak_core::DEFAULT_BRANCH || repo.get_branch(base)?.is_some() {
+            super::commit::resolve_effective_head(repo, base)?.ok_or(OakError::NoCommits)?
+        } else {
+            resolve_commit_ref(repo, base)?
+        };
         for _ in 0..steps {
             hash = repo
                 .get_commit_links(&hash)?

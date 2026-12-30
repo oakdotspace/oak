@@ -274,6 +274,51 @@ pub async fn run_json(
     from: Option<&str>,
     limit: Option<usize>,
 ) -> Result<()> {
+    output::print_json(&walk(path, branch, from, limit).await?)
+}
+
+/// `oak log --remote --oneline`: a row per commit, like `oak log --oneline`.
+pub async fn run_oneline(
+    path: &Path,
+    branch: Option<&str>,
+    from: Option<&str>,
+    limit: Option<usize>,
+) -> Result<()> {
+    let log = walk(path, branch, from, limit).await?;
+    for commit in &log.commits {
+        let mut row = format!(
+            "{} {}",
+            commit.hash.get(..8).unwrap_or(&commit.hash),
+            commit.timestamp.get(..10).unwrap_or(&commit.timestamp)
+        );
+        if log.branch.as_deref() != Some(commit.branch.as_str()) {
+            row.push_str(&format!(" ({})", commit.branch));
+        }
+        match commit.description.lines().find(|l| !l.trim().is_empty()) {
+            Some(subject) => row.push_str(&format!(" {}", subject.trim())),
+            None => row.push_str(&format!(" {} files", commit.files_changed)),
+        }
+        output::print_line(&row);
+    }
+    // As in `oak log`, a window the reader chose needs no hint.
+    let cut_short = log.truncation_reason.is_some_and(|why| why != "limit");
+    if limit.is_none() || cut_short {
+        if let Some(next) = log.recommended_next_commands.first() {
+            output::print_line(&format!(
+                "... more commits: {}",
+                next.replacen("--json", "--oneline", 1)
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn walk(
+    path: &Path,
+    branch: Option<&str>,
+    from: Option<&str>,
+    limit: Option<usize>,
+) -> Result<RemoteLogJson> {
     let limit = limit.unwrap_or(DEFAULT_LIMIT);
     if limit == 0 || limit > MAX_LIMIT {
         return Err(OakError::InvalidArgument(format!(
@@ -467,7 +512,7 @@ pub async fn run_json(
         .as_ref()
         .filter(|next| **next != head)
         .map(|next| continuation(branch_label.as_deref(), next, limit));
-    output::print_json(&RemoteLogJson {
+    Ok(RemoteLogJson {
         schema_version: SCHEMA_VERSION,
         kind: "remote_log",
         branch: branch_label,

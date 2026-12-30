@@ -435,6 +435,14 @@ pub(crate) fn annotate_local_head(
 }
 
 /// Show detailed information about a branch
+/// The branch checked out here.
+pub fn current_name(path: &Path) -> Result<String> {
+    crate::resolve::resolve(path)?
+        .open()?
+        .get_current_branch_name()?
+        .ok_or_else(|| OakError::InvalidArgument("no branch is checked out here".to_string()))
+}
+
 pub fn show_branch(path: &Path, name: &str) -> Result<()> {
     let ctx = crate::resolve::resolve(path)?;
     let repo = ctx.open()?;

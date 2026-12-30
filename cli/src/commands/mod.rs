@@ -474,6 +474,7 @@ pub mod restricted;
 pub mod retention;
 pub mod revert;
 pub mod review;
+pub mod show;
 pub mod site;
 pub mod skill;
 pub mod sparse;

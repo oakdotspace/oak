@@ -16,7 +16,14 @@ pub(crate) fn log(cwd: &Path, rt: &Runtime, args: LogArgs) -> oak_core::Result<(
         from,
     } = args;
 
-    if remote {
+    if remote && oneline {
+        rt.block_on(commands::log_remote::run_oneline(
+            cwd,
+            branch.as_deref(),
+            from.as_deref(),
+            limit,
+        ))
+    } else if remote {
         rt.block_on(commands::log_remote::run_json(
             cwd,
             branch.as_deref(),
@@ -42,6 +49,43 @@ pub(crate) fn log(cwd: &Path, rt: &Runtime, args: LogArgs) -> oak_core::Result<(
             search_regex.as_deref(),
         )
     }
+}
+
+pub(crate) fn show(cwd: &Path, args: ShowArgs) -> oak_core::Result<()> {
+    let ShowArgs {
+        revision,
+        paths,
+        stat,
+        name_only,
+        print,
+        json,
+        hunks,
+        max_bytes,
+        changed_files_limit,
+        changed_files_offset,
+        unified,
+        text,
+    } = args;
+    commands::show::run(
+        cwd,
+        commands::show::Request {
+            revision,
+            paths,
+            stat,
+            name_only,
+            print,
+            json,
+            json_options: commands::review::DiffJsonOptions {
+                changed_files_limit,
+                changed_files_offset,
+                hunks,
+                max_bytes,
+                context: unified.unwrap_or(oak_core::DEFAULT_CONTEXT_LINES),
+                force_text: text,
+                line_numbers: false,
+            },
+        },
+    )
 }
 
 pub(crate) fn blame(cwd: &Path, args: BlameArgs) -> oak_core::Result<()> {

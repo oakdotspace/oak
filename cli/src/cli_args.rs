@@ -180,6 +180,13 @@ pub(super) enum Commands {
     // Args in their own struct, like `Diff` (debug stack frame).
     Log(LogArgs),
 
+    /// Show a commit: its description and what it changed
+    ///
+    /// Compares the commit with the one before it on its branch. `COMMIT:PATH`
+    /// prints a file as that commit has it. Commits and files that aren't
+    /// stored here are downloaded.
+    Show(ShowArgs),
+
     /// Show which commit each line of a file comes from
     ///
     /// Shows the working tree's version, with lines that are not committed
@@ -1915,8 +1922,8 @@ pub(super) enum BranchCommands {
 
     /// Show one branch
     Show {
-        /// Branch name
-        name: String,
+        /// Branch name [default: the current branch]
+        name: Option<String>,
 
         /// Emit machine-readable JSON
         #[arg(long)]
@@ -2437,7 +2444,9 @@ pub(super) struct DiffArgs {
     /// select the diff endpoints: `oak diff <branch>` shows the
     /// branch's contribution checkout-free, `oak diff <commit>` compares
     /// it to the working tree, `oak diff <rev> <rev>` diffs two
-    /// revisions. `oak diff main` is `oak diff --branch`. A branch that
+    /// revisions, and so does `oak diff <rev>..<rev>`. `oak diff
+    /// <rev>...<branch>` is what the branch did since it left <rev>.
+    /// `<rev>~N` is N commits before. `oak diff main` is `oak diff --branch`. A branch that
     /// is only on the server is fetched. Remaining arguments (or everything after `--`) limit
     /// the diff to those files or directories
     pub(super) paths: Vec<PathBuf>,
@@ -2682,10 +2691,10 @@ pub(super) struct LogArgs {
     /// bounded, read-only first-parent walk from a head pinned by one
     /// branch listing. Each row is hash-verified and carries
     /// merge_source_branch (the merge parent's branch); truncation is explicit, with
-    /// a --from continuation. Output is JSON; -n defaults to 20 (max 200)
+    /// a --from continuation. Output is JSON unless --oneline; -n defaults to 20 (max 200)
     #[arg(
         long,
-        conflicts_with_all = ["verbose", "oneline", "paths", "search", "search_regex"]
+        conflicts_with_all = ["verbose", "paths", "search", "search_regex"]
     )]
     pub(super) remote: bool,
 
@@ -2697,6 +2706,62 @@ pub(super) struct LogArgs {
     /// the listed branch head (continuation from next_command)
     #[arg(long, requires = "remote")]
     pub(super) from: Option<String>,
+}
+
+#[derive(clap::Args)]
+pub(super) struct ShowArgs {
+    /// A commit (hash or unique prefix), a branch for its newest commit, or
+    /// either with ~N for N commits before. COMMIT:PATH prints a file
+    /// [default: HEAD]
+    #[arg(value_name = "COMMIT")]
+    pub(super) revision: Option<String>,
+
+    /// Only show changes to these files or directories
+    #[arg(value_name = "PATH")]
+    pub(super) paths: Vec<PathBuf>,
+
+    /// Show per-file +added/-removed line counts instead of full hunks. This
+    /// is the default when the output isn't a terminal
+    #[arg(long, conflicts_with_all = ["name_only", "print", "json"])]
+    pub(super) stat: bool,
+
+    /// Show only changed file paths
+    #[arg(long, conflicts_with_all = ["print", "json"])]
+    pub(super) name_only: bool,
+
+    /// Print the full hunks when the output isn't a terminal
+    #[arg(long, conflicts_with = "json")]
+    pub(super) print: bool,
+
+    /// Emit machine-readable JSON: the `oak diff --json` document, plus
+    /// `commit`
+    #[arg(long)]
+    pub(super) json: bool,
+
+    /// Include unified hunks per file in --json output
+    #[arg(long, requires = "json")]
+    pub(super) hunks: bool,
+
+    /// Byte budget across all --hunks patches
+    #[arg(long, requires = "hunks")]
+    pub(super) max_bytes: Option<usize>,
+
+    /// Return at most N changed-file summaries in --json output
+    #[arg(long, requires = "json")]
+    pub(super) changed_files_limit: Option<usize>,
+
+    /// Start --json changed-file summaries at this offset
+    #[arg(long, requires = "json", default_value_t = 0)]
+    pub(super) changed_files_offset: usize,
+
+    /// Number of context lines around hunks
+    #[arg(short = 'U', long = "unified", value_name = "N")]
+    pub(super) unified: Option<usize>,
+
+    /// Treat oversized text files as text instead of showing the
+    /// large-file notice
+    #[arg(short = 'a', long = "text")]
+    pub(super) text: bool,
 }
 
 #[derive(clap::Args)]

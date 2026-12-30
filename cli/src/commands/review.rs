@@ -65,6 +65,9 @@ mod tests;
 struct DiffJson {
     schema_version: u32,
     kind: &'static str,
+    /// `oak show`: the commit whose changes these are.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    commit: Option<crate::commands::show::ShownCommitJson>,
     diff_mode: &'static str,
     /// fb-453: what `changed_files` is evidence of — `snapshot`,
     /// `contribution`, `predicted_merge`, or `unavailable`. Omitted on
@@ -484,6 +487,7 @@ pub fn branch_diff_json(
     output::print_json(&DiffJson {
         schema_version: SCHEMA_VERSION,
         kind: "branch_diff",
+        commit: None,
         diff_mode: diff_mode.as_str(),
         evidence_kind: Some(evidence_kind),
         branch: Some(branch.to_string()),
@@ -755,6 +759,8 @@ pub(crate) fn endpoint_diff_json(
     against: Option<&str>,
     mode: Option<DiffMode>,
     options: DiffJsonOptions,
+    // `oak show`: the commit `endpoints` are the two sides of.
+    shown: Option<&oak_core::Commit>,
 ) -> Result<bool> {
     use crate::commands::diff::Endpoint;
 
@@ -905,6 +911,14 @@ pub(crate) fn endpoint_diff_json(
         }
     };
 
+    let stub = match shown {
+        Some(_) => crate::commands::diff::show_command_stub(endpoints),
+        None => stub,
+    };
+    if endpoints.len() == 2 {
+        crate::commands::show::download_contents(ctx.checkout_context(), &changes)?;
+    }
+
     // Scope conflicts to the user's path filters, like every change row.
     let conflict_paths: Vec<String> = conflict_paths
         .into_iter()
@@ -980,7 +994,12 @@ pub(crate) fn endpoint_diff_json(
 
     output::print_json(&DiffJson {
         schema_version: SCHEMA_VERSION,
-        kind: "endpoint_diff",
+        kind: if shown.is_some() {
+            "show"
+        } else {
+            "endpoint_diff"
+        },
+        commit: shown.map(crate::commands::show::ShownCommitJson::of),
         diff_mode: mode_label,
         evidence_kind: Some(evidence_kind),
         branch: Some(target_label),
@@ -1458,6 +1477,7 @@ fn endpoint_manifest(
 ) -> Result<Manifest> {
     use crate::commands::diff::Endpoint;
     match endpoint {
+        Endpoint::Nothing => Ok(Manifest::empty()),
         Endpoint::Branch(name) => {
             let head = crate::commands::commit::resolve_effective_head(repo, name)?;
             manifest_for_head(repo, head.as_ref())
@@ -1695,6 +1715,7 @@ fn worktree_diff_json_with_scope(
         } else {
             "working_tree_diff"
         },
+        commit: None,
         diff_mode: if whole_branch {
             "contribution"
         } else {
@@ -3831,7 +3852,7 @@ pub(crate) fn manifest_for_head(repo: &dyn Repository, head: Option<&Hash>) -> R
         .ok_or_else(|| OakError::ManifestNotFound(commit.manifest_hash.to_string()))
 }
 
-fn is_local_merge_data_unavailable(err: &OakError) -> bool {
+pub(crate) fn is_local_merge_data_unavailable(err: &OakError) -> bool {
     matches!(
         err,
         OakError::CommitNotFound(_)

@@ -1205,6 +1205,10 @@ pub struct StatusJson {
     /// converging with its parent; cleared by the next full `oak pull`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_sync_deferred: Option<ParentSyncDeferredJson>,
+    /// A newer release of the CLI. Upgrading is the person's call. Absent
+    /// means none is known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update_available: Option<crate::commands::version_check::UpdateJson>,
 }
 
 /// A working-tree path that couldn't be read, and what the system said.
@@ -1288,6 +1292,10 @@ pub struct StatusCompactJson {
     /// See [`StatusJson::parent_sync_deferred`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_sync_deferred: Option<ParentSyncDeferredJson>,
+    /// A newer release of the CLI. Upgrading is the person's call. Absent
+    /// means none is known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update_available: Option<crate::commands::version_check::UpdateJson>,
 }
 
 #[derive(Debug, Default, Serialize)]

@@ -149,6 +149,7 @@ retention remove	json
 retention run	json	
 retention set	json	
 revert	json	
+show	json	
 skill install	json	
 skill show	exempt	the output is the skill file itself, printed as-is
 skill status	json	

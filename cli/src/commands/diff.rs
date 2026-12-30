@@ -92,6 +92,10 @@ fn present(
         .iter()
         .filter(|path| filters.is_empty() || path_matches(path, filters))
         .collect();
+    let paged = print && !stat && !name_only && io::stdout().is_terminal();
+    if let Some(header) = source.header.as_deref().filter(|_| !paged) {
+        output::print_raw(header);
+    }
     if changes.is_empty() && conflicts.is_empty() {
         output::info(no_differences_message(filters));
         return Ok(false);
@@ -185,6 +189,7 @@ fn present(
             &changes,
             BlobSource::Snapshot(&source.worktree_blobs),
             options,
+            source.header.as_deref().filter(|_| paged),
         )?;
         for path in &conflicts {
             output::print_line(&predicted_conflict_line(path));
@@ -346,6 +351,8 @@ pub fn dispatch(path: &Path, request: DiffRequest) -> Result<bool> {
     let ctx = DiffWorkspace::resolve(path)?;
     let work_tree = ctx.work_tree.clone();
     let repo = ctx.open()?;
+    let mut request = request;
+    expand_range(repo.as_ref(), path, &mut request)?;
     fetch_endpoint_branches(
         repo.as_ref(),
         path,
@@ -361,7 +368,6 @@ pub fn dispatch(path: &Path, request: DiffRequest) -> Result<bool> {
     )?;
     // `oak diff main` asks how this branch differs from main, which is
     // `oak diff --branch`. (Main on its own has no parent to be read against.)
-    let mut request = request;
     if request.against.is_none()
         && request.mode.is_none()
         && matches!(endpoints.as_slice(), [Endpoint::Branch(name)] if name == oak_core::DEFAULT_BRANCH)
@@ -416,24 +422,33 @@ pub fn dispatch(path: &Path, request: DiffRequest) -> Result<bool> {
 
     if request.json && !request.check {
         drop(repo);
-        return super::review::endpoint_diff_json(
-            path,
-            &endpoints,
-            &paths,
-            request.against.as_deref(),
-            mode,
-            request.json_options,
-        );
+        return super::show::with_history(ctx.checkout_context(), &endpoints, || {
+            super::review::endpoint_diff_json(
+                path,
+                &endpoints,
+                &paths,
+                request.against.as_deref(),
+                mode,
+                request.json_options,
+                None,
+            )
+        });
     }
 
     let filters = resolve_filters(path, &work_tree, &paths)?;
-    let source = endpoint_source(
-        repo.as_ref(),
-        &work_tree,
-        &endpoints,
-        request.against.as_deref(),
-        mode,
-    )?;
+    let source = super::show::with_history(ctx.checkout_context(), &endpoints, || {
+        endpoint_source(
+            repo.as_ref(),
+            &work_tree,
+            &endpoints,
+            request.against.as_deref(),
+            mode,
+        )
+    })?;
+    if endpoints.len() == 2 && !request.name_only {
+        let shown = filter_changes(source.changes.clone(), &filters);
+        super::show::download_contents(ctx.checkout_context(), &shown)?;
+    }
     if request.check {
         return run_check(repo.as_ref(), &work_tree, source, &filters, request.json);
     }
@@ -448,6 +463,92 @@ pub fn dispatch(path: &Path, request: DiffRequest) -> Result<bool> {
         false,
         render_options(&request),
     )
+}
+
+/// What `oak show` prints around a commit's diff, and how.
+pub(crate) struct ShownCommit<'a> {
+    pub header: String,
+    pub paths: &'a [std::path::PathBuf],
+    pub stat: bool,
+    pub name_only: bool,
+    pub print: bool,
+    pub options: RenderOptions,
+}
+
+/// `oak show COMMIT`: `endpoints` are its parent, or nothing, and itself.
+pub(crate) fn show_commit(
+    cwd: &Path,
+    ctx: &crate::resolve::RepoContext,
+    repo: &dyn Repository,
+    endpoints: &[Endpoint],
+    shown: ShownCommit<'_>,
+) -> Result<()> {
+    let work_tree = &ctx.work_tree;
+    let filters = resolve_filters(cwd, work_tree, shown.paths)?;
+    let mut source = super::show::with_history(ctx, endpoints, || {
+        endpoint_source(repo, work_tree, endpoints, None, None)
+    })?;
+    source.changes = filter_changes(source.changes, &filters);
+    if !shown.name_only {
+        super::show::download_contents(ctx, &source.changes)?;
+    }
+    source.command_stub = show_command_stub(endpoints);
+    if source.changes.is_empty() {
+        output::print_raw(&shown.header);
+    } else {
+        source.header = Some(shown.header);
+    }
+    present(
+        repo,
+        work_tree,
+        source,
+        &filters,
+        shown.stat,
+        shown.name_only,
+        shown.print,
+        false,
+        shown.options,
+    )?;
+    Ok(())
+}
+
+pub(crate) fn show_command_stub(endpoints: &[Endpoint]) -> String {
+    let commit = endpoints.last().map(Endpoint::display).unwrap_or_default();
+    format!("oak show {commit}")
+}
+
+/// Git's ranges: `A..B` is `A B`, and `A...B` is what branch B did since A.
+/// A side left out is HEAD.
+fn expand_range(repo: &dyn Repository, cwd: &Path, request: &mut DiffRequest) -> Result<()> {
+    if request.args.len() == request.forced_path_count.unwrap_or(0) {
+        return Ok(());
+    }
+    let arg = request.args[0].to_string_lossy().into_owned();
+    if arg.contains(['/', '\\']) && arg.split(['/', '\\']).any(|part| part == "..") {
+        return Ok(());
+    }
+    let Some((from, to)) = arg.split_once("..") else {
+        return Ok(());
+    };
+    let (to, contribution) = match to.strip_prefix('.') {
+        Some(to) => (to, true),
+        None => (to, false),
+    };
+    if (from.is_empty() && to.is_empty()) || cwd.join(&arg).exists() {
+        return Ok(());
+    }
+    let side = |name: &str| if name.is_empty() { "HEAD" } else { name }.to_string();
+    let (from, mut to) = (side(from), side(to));
+    if contribution {
+        if to == "HEAD" {
+            to = repo.get_current_branch_name()?.unwrap_or(to);
+        }
+        request.args[0] = to.into();
+        request.against = Some(from);
+    } else {
+        request.args.splice(..1, [from.into(), to.into()]);
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -689,6 +790,7 @@ pub fn branch_diff_human(
     }
     let changes = data.changes(repo.as_ref())?;
     let source = DiffSource {
+        header: None,
         changes,
         base_manifest: Some(data.base),
         worktree_blobs: HashMap::new(),
@@ -745,6 +847,8 @@ impl Default for RenderOptions {
 /// point), the ephemeral blobs hashed off the working tree, and a scope label
 /// for the browser title.
 struct DiffSource {
+    /// Printed before the diff.
+    header: Option<String>,
     changes: Vec<FileChange>,
     base_manifest: Option<oak_core::Manifest>,
     worktree_blobs: HashMap<Hash, Vec<u8>>,
@@ -775,6 +879,7 @@ fn collect_source(repo: &dyn Repository, work_tree: &Path, branch: bool) -> Resu
         "will be removed from the branch by the next commit",
     );
     Ok(DiffSource {
+        header: None,
         base_manifest: Some(head_entries_for_changes(head_manifest, &changes)),
         changes,
         worktree_blobs,
@@ -792,6 +897,7 @@ fn branch_source(repo: &dyn Repository, work_tree: &Path) -> Result<DiffSource> 
         output::warning(caveat);
     }
     Ok(DiffSource {
+        header: None,
         changes: source.changes,
         base_manifest: Some(source.base_manifest),
         worktree_blobs: source.worktree_blobs,
@@ -862,6 +968,8 @@ pub(crate) fn branch_worktree_source(
 /// One side of an endpoint diff, as resolved from a CLI argument.
 #[derive(Debug, Clone)]
 pub(crate) enum Endpoint {
+    /// Before a repository's first commit.
+    Nothing,
     Branch(String),
     Commit(Hash),
 }
@@ -869,6 +977,7 @@ pub(crate) enum Endpoint {
 impl Endpoint {
     pub(crate) fn display(&self) -> String {
         match self {
+            Endpoint::Nothing => "nothing".to_string(),
             Endpoint::Branch(name) => name.clone(),
             Endpoint::Commit(hash) => hash.as_str().chars().take(12).collect(),
         }
@@ -878,6 +987,7 @@ impl Endpoint {
     /// commit itself).
     fn manifest(&self, repo: &dyn Repository) -> Result<oak_core::Manifest> {
         match self {
+            Endpoint::Nothing => Ok(oak_core::Manifest::empty()),
             Endpoint::Branch(name) => {
                 let head = super::commit::resolve_effective_head(repo, name)?;
                 super::review::manifest_for_head(repo, head.as_ref())
@@ -889,12 +999,12 @@ impl Endpoint {
 
 /// Try to resolve one CLI argument as a revision. `None` means "not a
 /// revision" — the caller treats it as a path filter.
-fn resolve_revision(repo: &dyn Repository, arg: &str) -> Result<Option<Endpoint>> {
+pub(crate) fn resolve_revision(repo: &dyn Repository, arg: &str) -> Result<Option<Endpoint>> {
     if repo.get_branch(arg)?.is_some() {
         return Ok(Some(Endpoint::Branch(arg.to_string())));
     }
     let hex_like = arg.len() >= 4 && arg.chars().all(|c| c.is_ascii_hexdigit());
-    if hex_like || super::switch::steps_before_head(arg).is_some() {
+    if hex_like || arg == "HEAD" || super::switch::steps_back(arg).is_some() {
         if let Ok(hash) = super::switch::resolve_commit_ref(repo, arg) {
             return Ok(Some(Endpoint::Commit(hash)));
         }
@@ -975,7 +1085,7 @@ pub(crate) fn split_endpoint_args(
                 if !double_dash && cwd.join(arg).exists() {
                     let kind = match &endpoint {
                         Endpoint::Branch(_) => "a branch",
-                        Endpoint::Commit(_) => "a commit",
+                        Endpoint::Commit(_) | Endpoint::Nothing => "a commit",
                     };
                     return Err(OakError::InvalidArgument(format!(
                         "'{text}' is both {kind} and an existing path\n  treat it as a revision:  oak diff {text} --\n  diff just the path:      oak diff -- {text}"
@@ -1056,6 +1166,7 @@ fn endpoint_source(
             let command_stub =
                 super::review::endpoint_command_stub(endpoints, Some(&against_name), Some(mode));
             Ok(DiffSource {
+                header: None,
                 changes,
                 base_manifest: Some(data.base),
                 worktree_blobs: HashMap::new(),
@@ -1077,6 +1188,7 @@ fn endpoint_source(
                 &base_manifest,
             )?;
             Ok(DiffSource {
+                header: None,
                 changes,
                 base_manifest: Some(base_manifest),
                 worktree_blobs,
@@ -1104,6 +1216,7 @@ fn endpoint_source(
                 }
                 let changes = data.changes(repo)?;
                 return Ok(DiffSource {
+                    header: None,
                     changes,
                     base_manifest: Some(data.base),
                     worktree_blobs: HashMap::new(),
@@ -1125,6 +1238,7 @@ fn endpoint_source(
                 &target_manifest,
             )?;
             Ok(DiffSource {
+                header: None,
                 changes,
                 base_manifest: Some(base_manifest),
                 worktree_blobs: HashMap::new(),
@@ -1384,13 +1498,14 @@ fn print_changes(
     changes: &[FileChange],
     worktree_blobs: BlobSource<'_>,
     options: RenderOptions,
+    paged_header: Option<&str>,
 ) -> Result<()> {
     let render = |change: &FileChange| {
         render_change_with_options(repo, work_tree, head_files, change, worktree_blobs, options)
     };
     if io::stdout().is_terminal() {
         let activity = output::activity("Rendering text diffs...");
-        let mut formatted = String::new();
+        let mut formatted = paged_header.unwrap_or_default().to_string();
         for_each_change(changes, render, |_, block| {
             formatted.push_str(&block);
             formatted.push('\n');

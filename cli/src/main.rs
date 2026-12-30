@@ -88,7 +88,7 @@ fn imply_json(command: &mut Commands) -> bool {
             *json = true;
             true
         }
-        Commands::Log(args) if args.remote => {
+        Commands::Log(args) if args.remote && !args.oneline => {
             args.json = true;
             true
         }
@@ -457,7 +457,7 @@ fn branch_remote_retry_command(command: &Commands) -> Option<oak_cli::contract::
     };
     let (branch, command) = match action {
         BranchCommands::Show {
-            name,
+            name: Some(name),
             remote: false,
             ..
         } => (name, NextCommand::BranchShowRemote { name: name.clone() }),
@@ -628,6 +628,9 @@ fn main() {
     );
     let structured_output = json_mode || command_emits_machine_rows(&cli.command);
     let skip_version_notice = skip_version_notice || structured_output;
+    // Its JSON names a newer release, so it keeps the answer fresh itself:
+    // agents may never run a command that prints the notice.
+    let reports_updates = json_mode && matches!(cli.command, Commands::Status(_));
     let branch_remote_retry = branch_remote_retry_command(&cli.command);
     output::configure_activity(structured_output);
 
@@ -644,6 +647,7 @@ fn main() {
             Commands::Status(_)
                 | Commands::Diff(_)
                 | Commands::Log(_)
+                | Commands::Show(_)
                 | Commands::Commit(_)
                 | Commands::Restore(_)
                 | Commands::Reset(_)
@@ -681,6 +685,7 @@ fn main() {
         Commands::Status(args) => run::work::status(&cwd, args),
         Commands::Hash => run::inspect::hash(&cwd),
         Commands::Log(args) => run::inspect::log(&cwd, &rt, args),
+        Commands::Show(args) => run::inspect::show(&cwd, args),
         Commands::Blame(args) => run::inspect::blame(&cwd, args),
         Commands::Why(args) => commands::why::run(&cwd, &rt, &args.target, args.limit, args.json),
         Commands::Push(args) => run::sync::push(&cwd, &rt, args),
@@ -747,6 +752,8 @@ fn main() {
     // a newer oak is available and, if so, prompt the user to run `oak upgrade`.
     if !skip_version_notice {
         commands::version_check::maybe_notify(&rt);
+    } else if reports_updates {
+        commands::version_check::refresh(&rt);
     }
 }
 

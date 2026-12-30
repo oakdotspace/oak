@@ -107,20 +107,59 @@ pub fn maybe_notify(rt: &LazyCell<Runtime>) {
         return;
     }
 
-    let Some(path) = state_path() else {
-        return;
-    };
+    let current = format!("v{VERSION}");
+    if let Some(latest) = check(rt).filter(|latest| is_newer_version(&current, latest)) {
+        notify("A new version of oak is available", &current, &latest);
+    }
+}
 
+/// The same check without the notice, for `oak status --json`, whose next
+/// run reports it (see [`available`]).
+pub fn refresh(rt: &LazyCell<Runtime>) {
+    if std::env::var_os("OAK_NO_UPDATE_CHECK").is_none() {
+        check(rt);
+    }
+}
+
+/// A newer release, in `oak status --json`.
+#[derive(Debug, Serialize)]
+pub struct UpdateJson {
+    pub current: String,
+    pub latest: String,
+    pub command: &'static str,
+}
+
+/// The newer release the last check found, if any. Never asks the server.
+pub fn available() -> Option<UpdateJson> {
+    if std::env::var_os("OAK_NO_UPDATE_CHECK").is_some() {
+        return None;
+    }
+    newer(load_state(&state_path()?)?, format!("v{VERSION}"))
+}
+
+fn newer(state: State, current: String) -> Option<UpdateJson> {
+    let latest = state
+        .latest_known
+        .filter(|latest| is_newer_version(&current, latest))?;
+    Some(UpdateJson {
+        current,
+        latest,
+        command: "oak upgrade",
+    })
+}
+
+/// The latest release, asked for at most once a day. `None` between checks
+/// and when the server couldn't say.
+fn check(rt: &LazyCell<Runtime>) -> Option<String> {
+    let path = state_path()?;
     let now = now_secs();
 
     // Within the check window: don't touch the network.
-    if let Some(state) = load_state(&path) {
-        if now.saturating_sub(state.last_check) < CHECK_INTERVAL_SECS {
-            return;
-        }
+    let before = load_state(&path).unwrap_or_default();
+    if now.saturating_sub(before.last_check) < CHECK_INTERVAL_SECS {
+        return None;
     }
 
-    let current = format!("v{VERSION}");
     let latest = rt.block_on(fetch_latest());
 
     // Record the attempt regardless of outcome so we don't re-check until the
@@ -129,13 +168,10 @@ pub fn maybe_notify(rt: &LazyCell<Runtime>) {
         &path,
         &State {
             last_check: now,
-            latest_known: latest.clone(),
+            latest_known: latest.clone().or(before.latest_known),
         },
     );
-
-    if let Some(latest) = latest.filter(|latest| is_newer_version(&current, latest)) {
-        notify("A new version of oak is available", &current, &latest);
-    }
+    latest
 }
 
 #[cfg(test)]
@@ -147,5 +183,22 @@ mod tests {
         std::env::set_var("OAK_NO_UPDATE_CHECK", "1");
         let rt: LazyCell<Runtime> = LazyCell::new(|| panic!("started a runtime"));
         maybe_notify(&rt);
+        refresh(&rt);
+        assert!(available().is_none());
+    }
+
+    #[test]
+    fn only_a_newer_release_is_reported() {
+        let seen = |latest: Option<&str>| {
+            let state = State {
+                last_check: 0,
+                latest_known: latest.map(str::to_string),
+            };
+            newer(state, "v0.140.0".to_string()).map(|update| update.latest)
+        };
+        assert_eq!(seen(Some("v0.141.0")).as_deref(), Some("v0.141.0"));
+        assert_eq!(seen(Some("v0.140.0")), None);
+        assert_eq!(seen(Some("v0.139.0")), None);
+        assert_eq!(seen(None), None);
     }
 }

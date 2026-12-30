@@ -126,6 +126,10 @@ pub(crate) fn branch(cwd: &Path, rt: &Runtime, args: BranchArgs) -> oak_core::Re
                 json: show_json,
                 remote,
             }) => {
+                let name = match name {
+                    Some(name) => name,
+                    None => commands::branch::current_name(cwd)?,
+                };
                 if remote {
                     // `--remote` implies `--json` (see `imply_json`).
                     rt.block_on(commands::branch::show_remote_branch_json(cwd, &name))

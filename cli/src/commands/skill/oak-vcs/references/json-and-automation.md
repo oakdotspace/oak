@@ -74,7 +74,7 @@ All carry `schema_version`, `kind`, operation fields, and `recommended_next_comm
 oak status --json --compact
 ```
 
-Branch, bounded changes, progress state, and `recommended_next_commands` (first choice first; absent when there is nothing to do). It reads local state only: run `oak pull` to pick up `main`. `others`, when present, names other open branches changing the same files. On an empty undescribed branch it recommends `oak start "<summary>"`.
+Branch, bounded changes, progress state, and `recommended_next_commands` (first choice first; absent when there is nothing to do). It reads local state only: run `oak pull` to pick up `main`. `others`, when present, names other open branches changing the same files. `update_available` (`current`, `latest`, `command`) names a newer release: tell the person, since a newer `oak` can upgrade the repository's store for good. On an empty undescribed branch it recommends `oak start "<summary>"`.
 
 ## Non-interactive discipline
 

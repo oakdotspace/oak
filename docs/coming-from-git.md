@@ -25,7 +25,7 @@ Type a git command Oak doesn't have, such as `add` or `push origin main`, after 
 | `git status` | `oak status` | `--short` and `--porcelain` print one line per path. |
 | `git diff` | `oak diff` | A full-screen viewer on a terminal; `--print` for plain output. |
 | `git diff --staged` | none | There is no staging area; `oak diff` shows every uncommitted change. |
-| `git diff main...feature` | `oak diff feature` | What the branch changed. `oak diff --branch` for the current branch. |
+| `git diff main...feature` | `oak diff feature` | What the branch changed. `oak diff --branch` for the current branch. Git's `A..B` and `A...B` work too. |
 | `git add -A && git commit -m …` | `oak commit` | `-m` is refused. Describe the branch with `oak desc`. |
 | `git commit --amend -m …` | `oak desc "…"` | Change what the branch says it does. |
 | `git push` | `oak push` | Publishes the current branch. Pushes to `main` are refused. |
@@ -47,6 +47,7 @@ Type a git command Oak doesn't have, such as `add` or `push origin main`, after 
 | `git rm`, `git mv` | your shell's `rm`, `mv` | `oak commit` records it. |
 | `git branch -m <old> <new>` | `oak branch rename <old> <new>` | |
 | `git log` | `oak log` | `-S` / `-G` pickaxe search work as in Git. |
+| `git show <commit>` | `oak show <commit>` | The description and the changes. `oak show <commit>:<path>` prints a file. |
 | `git blame` | `oak blame` | `-L` works as in Git, for line numbers. |
 | `git rev-parse HEAD` | `oak hash` | |
 | `.gitignore` | `.oakignore` | Same syntax. Oak reads `.gitignore` when there's no `.oakignore`. |

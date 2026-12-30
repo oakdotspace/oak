@@ -138,6 +138,7 @@ pub(crate) fn help_groups() -> Vec<HelpGroup> {
             CYAN,
             vec![
                 ("log", "Show commit history"),
+                ("show", "Show a commit and what it changed"),
                 ("blame", "Show which commit each line comes from"),
                 ("why", "Show the tasks that shaped a line, and why"),
                 ("hash", "Print the HEAD commit hash"),

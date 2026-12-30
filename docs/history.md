@@ -18,6 +18,17 @@ A commit is by the account that pushed it, which the server records; a commit ca
 
 The viewer takes arrow, vi and emacs keys; `?` lists them. See [reviewing](reviewing.md).
 
+### One commit
+
+```bash
+oak show                       # the current commit: its description and changes
+oak show 1a2b3c4d              # another one
+oak show main~2 src/           # two before main's newest, only under src/
+oak show 1a2b3c4d:src/lib.rs   # a file as that commit has it
+```
+
+Older commits often come without their files, and `oak show` downloads what it needs.
+
 ### Search history
 
 ```bash
@@ -55,6 +66,7 @@ It follows a line through edits, renames of the file, and moves within the file 
 ### Read a remote branch's history without fetching it
 
 ```bash
+oak log --remote --oneline             # main
 oak log --remote --json --branch fix-auth -n 50
 ```
 

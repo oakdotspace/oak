@@ -637,7 +637,7 @@ fn refuse_unknown_path_filters(
             format!(
                 "`oak log` takes path filters, not revisions: there is no file named `{arg}`. \
                  To find that commit use `oak log --oneline` or `oak log -v` (files per commit); \
-                 to see its content use `oak diff {arg}` (vs working tree) or `oak diff OLD {arg}` (between commits)."
+                 to see its content use `oak diff {arg}` (vs working tree) or `oak show {arg}` (what it changed)."
             )
         } else if looks_like_revision(repo, arg)? {
             format!(

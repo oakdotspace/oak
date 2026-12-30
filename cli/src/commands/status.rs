@@ -252,6 +252,7 @@ fn print_status_json(
             recommended_next_commands,
             others,
             parent_sync_deferred,
+            update_available: super::version_check::available(),
         })?;
         return Ok(());
     }
@@ -289,6 +290,7 @@ fn print_status_json(
         identity,
         others,
         parent_sync_deferred,
+        update_available: super::version_check::available(),
     })
 }
 

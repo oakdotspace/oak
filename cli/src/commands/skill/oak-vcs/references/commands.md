@@ -8,7 +8,7 @@
 - [Working tree](#working-tree): status, diff, commit, restore, reset, undo, conflict
 - [Branches & tasks](#branches--tasks): branch, start, worktree, switch, desc, finish, close, ready
 - [Review & merge](#review--merge): merge
-- [History & inspection](#history--inspection): log, blame, why, hash, doctor file
+- [History & inspection](#history--inspection): log, show, blame, why, hash, doctor file
 - [Sparse checkouts](#sparse-checkouts): sparse, restricted content
 - [Sync with the server](#sync-with-the-server): push, pull, fetch
 - [Account & repos](#account--repos): login/logout/whoami, auth, org, repo, webhook, revert, branch reopen
@@ -48,7 +48,7 @@ Clone from the server (bare `repo` defaults to personal org; omitting repo opens
 - `others` (both forms): other open branches the server last said change the same files (`branches`: `name`, `paths`, `path_count`) and folders limited to one open branch at a time that another branch has (`folders`). Up to 15 minutes old (`checked_at`, Unix seconds), refreshed in the background; absent means none known. Expect conflicts in those files: look with `oak diff BRANCH -- PATH`, keep edits there small, and tell the user.
 
 ### oak diff [REVS] [PATHS]
-Up to two leading revision args (branch or unique ≥4-hex prefix); remaining args (or after `--`) filter paths.
+Up to two leading revision args (branch, unique ≥4-hex prefix or `HEAD`, each with optional `~N`; or git's `A..B` / `A...B`); remaining args (or after `--`) filter paths.
 - Bare `oak diff` opens an **interactive browser**; use `--print`, `--stat`, `--name-only`, or `--json` unattended.
 - `oak diff <branch>` — checkout-free branch contribution vs fork point. `oak diff <rev> <rev>` — two revisions (default mode `tree`).
 - `--branch` — current branch (commits + dirty files) vs fork point (cannot combine with revision args). `--branch --json` emits `kind: current_branch_diff`, `diff_mode: contribution`, with local lineage evidence (missing ancestry errors, never falls back to `tree`; sparse/permission exclusions are omitted, not deletions; worktree scan is not atomic and does not persist dirty blobs).
@@ -134,7 +134,10 @@ Server-side squash-merge into `main` (nothing runs on the server; test locally f
 Arguments are paths, not revisions: a revision, a range, or a path not in the history exits `2`.
 - `-n N`, `--oneline`, `-v` (changed files), `--json` (`--oneline` conflicts with `-v`/`--json`).
 - `-S TERM` (literal count change), `-G PATTERN` (regex match on changed lines; mutually exclusive with `-S`).
-- `--remote --json [--branch NAME] [--from FULL_HASH] [-n N]` — hash-verified first-parent remote history (default `main`, `-n 20`, max `200`, `merge_source_branch`). Always JSON; no paths, `-v`, `--oneline`, `-S`/`-G`.
+- `--remote [--oneline|--json] [--branch NAME] [--from FULL_HASH] [-n N]` — hash-verified first-parent remote history (default `main`, `-n 20`, max `200`, `merge_source_branch`). JSON unless `--oneline`; no paths, `-v`, `-S`/`-G`.
+
+### oak show [COMMIT] [PATHS] | COMMIT:PATH
+A commit's description and its changes since its parent (default `HEAD`; hash, prefix or branch, with optional `~N`). Piped, it prints line counts: add `--print` for hunks, or `--name-only`. `--json [--hunks] [--max-bytes N]` is `oak diff --json` with `kind: show` and `commit` (`hash`, `parent`, `merge_parent`, `branch`, `timestamp`, `author`, `description`). `COMMIT:PATH` prints the file. Downloads what isn't local; a commit never seen here needs its full hash.
 
 ### oak blame FILE [--rev HASH] [-L START,END|START,+COUNT] [--json]
 Line-level commit/author/date (working tree by default, uncommitted lines have `commit: null`; `main` carries author, branch commits don't). Follows renames and squash merges. Local only (`boundary` / `^` / `history_incomplete` on shallow clones). JSON: `kind: blame`, `hunks[]`, `commits[]` (capped at 2000 lines or 512 KiB; `truncated` + next `-L` in `recommended_next_commands`). Binary/missing exits `2`.

@@ -76,6 +76,7 @@ mod restore_head;
 mod retention;
 mod review_evidence_ergonomics;
 mod shallow_parent_refresh;
+mod show;
 mod sparse;
 mod sparse_restricted;
 mod stalled_server;

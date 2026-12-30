@@ -143,9 +143,10 @@ It also says when another open branch is [changing the same files](branches.md#w
 
 ```text
 oak diff [REV [REV]] [PATHS...] [options]
+oak diff REV..REV | REV...BRANCH [PATHS...] [options]
 ```
 
-Show changes. With no revision: the working tree against your last checkpoint. One branch name: what that branch contributes, no checkout needed; a branch that's only on the server is fetched. `main`: this branch against `main`, the same as `--branch`. One commit: that commit against the working tree. Two revisions: between them. A commit is a hash, a unique prefix, `HEAD`, or `HEAD~N` for the Nth one before it. On a terminal, opens the full-screen viewer.
+Show changes. With no revision: the working tree against your last checkpoint. One branch name: what that branch contributes, no checkout needed; a branch that's only on the server is fetched. `main`: this branch against `main`, the same as `--branch`. One commit: that commit against the working tree. Two revisions, or `REV..REV`: between them. `REV...BRANCH`: what the branch did since it left REV. A commit is a hash, a unique prefix or `HEAD`; `~N` after it, or after a branch, is the Nth one before. Older commits whose files aren't stored here are downloaded. On a terminal, opens the full-screen viewer.
 
 | Flag | Effect |
 |---|---|
@@ -266,12 +267,12 @@ Set the current branch's description, the commit message it will merge with. `--
 ```text
 oak branch [--show-current] [--json]
 oak branch list [--remote] [--ready] [--status open|closed|all] [--limit N] [--after CURSOR] [--all] [--json]
-oak branch show <NAME> [--remote] [--json]
+oak branch show [NAME] [--remote] [--json]
 oak branch rename <OLD> <NEW>
 oak branch reopen <NAME> [--repo OWNER/NAME] [--json]
 ```
 
-List branches, print the current one, or show one branch's details. `--remote` reads the server and prints JSON; `oak branch list --remote` lists open branches unless you pass `--status closed` or `--status all`, the 1,000 most recently active by default: `--limit N` changes how many, and when more follow the JSON has a `next_cursor` to pass to `--after` (and the command for the next page in `recommended_next_commands`). `--all` reads every page. `--ready` lists only branches marked ready (see `oak ready`), and reads the server like `--remote`. `oak branch rename <old> <new>` renames a branch without altering commit hashes. To close a branch, use `oak close`; `oak branch reopen` opens a closed one again. Other `oak branch` subcommands: `triage`, `review` and `diff`.
+List branches, print the current one, or show one branch's details (default: the current one). `--remote` reads the server and prints JSON; `oak branch list --remote` lists open branches unless you pass `--status closed` or `--status all`, the 1,000 most recently active by default: `--limit N` changes how many, and when more follow the JSON has a `next_cursor` to pass to `--after` (and the command for the next page in `recommended_next_commands`). `--all` reads every page. `--ready` lists only branches marked ready (see `oak ready`), and reads the server like `--remote`. `oak branch rename <old> <new>` renames a branch without altering commit hashes. To close a branch, use `oak close`; `oak branch reopen` opens a closed one again. Other `oak branch` subcommands: `triage`, `review` and `diff`.
 
 ### oak close
 
@@ -380,10 +381,23 @@ Show or change the directories a [sparse checkout](sparse-clones.md) holds. In a
 
 ```text
 oak log [PATHS...] [-n N] [--oneline] [--verbose] [-S TERM | -G REGEX] [--json]
-oak log --remote --json [--branch NAME] [--from HASH] [-n N]
+oak log --remote [--oneline | --json] [--branch NAME] [--from HASH] [-n N]
 ```
 
-Show history, full-screen on a terminal. `-S` finds commits that add or remove a string, `-G` commits with a changed line matching a regex. Arguments are paths, not revisions; one that names no file here or in the history is an error. `--remote` reads a branch's history from the server without fetching it.
+Show history, full-screen on a terminal. `-S` finds commits that add or remove a string, `-G` commits with a changed line matching a regex. Arguments are paths, not revisions; one that names no file here or in the history is an error. `--remote` reads a branch's history from the server without fetching it, as JSON unless you pass `--oneline`.
+
+### oak show
+
+```text
+oak show [COMMIT] [PATHS...] [--stat | --name-only | --print] [--json]
+oak show COMMIT:PATH
+```
+
+Show a commit's description and what it changed since the one before it. COMMIT is a hash, a unique prefix, a branch (its newest commit) or `HEAD` (the default), and `~N` after it is the Nth one before. PATHS limit the changes shown. On a terminal the changes are full hunks; elsewhere they are line counts, and `--print` gives the hunks. `--json` is the `oak diff --json` document plus `commit`, and takes the same `--hunks`, `--max-bytes`, `--changed-files-limit` and `--changed-files-offset`. `-U`/`--unified <N>` and `-a`/`--text` work as in `oak diff`.
+
+`COMMIT:PATH` prints that file as the commit has it.
+
+Commits and files that aren't stored here are downloaded; a commit this checkout has never seen needs its full hash.
 
 ### oak blame
 

@@ -71,7 +71,6 @@ fn git_verbs_and_flags_name_the_oak_way() {
         (&["add", "."][..], "no staging area", Some("oak commit")),
         (&["stash"], "oak switch -c", Some("oak commit")),
         (&["rebase", "main"], "oak pull", Some("oak pull")),
-        (&["show", "HEAD"], "oak diff OLD NEW", None),
         (&["tag", "v1"], "oak mark", Some("oak mark --help")),
         (
             &["remote", "-v"],

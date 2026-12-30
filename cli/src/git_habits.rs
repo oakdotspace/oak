@@ -48,11 +48,6 @@ pub(crate) const VERBS: &[(&str, &str, Option<&str>)] = &[
         None,
     ),
     (
-        "show",
-        "Use `oak diff OLD NEW` to see what changed between two commits, or `oak log -v` to list the files in each.",
-        None,
-    ),
-    (
         "tag",
         "Oak has no tags. A mark points at a commit on main: see `oak mark --help`.",
         Some("oak mark --help"),

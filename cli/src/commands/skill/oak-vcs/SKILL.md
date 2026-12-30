@@ -85,6 +85,7 @@ On `event: conflicts` (exit `5`), run `recommended_next_commands` (reopen a work
 | `git add` + `git commit -m "msg"` | `oak commit`, then `oak desc "msg"` |
 | `git switch -c foo` | `oak switch -c foo` |
 | `git diff` / `git diff main...HEAD` | `oak diff --print` / `oak diff --branch` |
+| `git show C` / `C:FILE` | `oak show C` / `C:FILE` |
 | `git log -S term` / `git blame` | `oak log -S term` / `oak blame FILE [-L 10,20] --json` |
 | why is this line here? | `oak why FILE:LINE --json` (descriptions of every task that changed it) |
 | `git push` | `oak push` (new repo: `oak push --repo ORG/REPO`) |
@@ -112,7 +113,7 @@ Details: [references/commands.md](references/commands.md#groups-and-path-rules).
 - **Prefer `--json`:** follow `recommended_next_commands` rather than guessing flags; failures return one JSON object with `error.code` ([references/json-and-automation.md](references/json-and-automation.md)).
 - **Non-interactive forms:** bare `oak diff` opens a full-screen viewer (use `--print`, `--stat`, `--json`); pass a name to `oak switch` and a repo to `oak clone`.
 - **Destructive commands:** `oak reset` / `oak restore` prompt; pass `-f` only after `oak status` confirms what will be discarded. `oak undo` brings discarded work back.
-- **Lost?** Run `oak status --json --compact`.
+- **Lost?** Run `oak status --json --compact`. On `update_available`, tell the person; don't upgrade unasked.
 - **Pre-push check:** run `oak diff --branch --stat` to confirm only your files changed.
 
 ## Exit codes

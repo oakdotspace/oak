@@ -278,6 +278,7 @@ async fn compute(
     Ok(DiffJson {
         schema_version: SCHEMA_VERSION,
         kind: "remote_endpoint_diff",
+        commit: None,
         diff_mode: "tree",
         evidence_kind: Some(EVIDENCE_SNAPSHOT),
         branch: Some(new.to_string()),
